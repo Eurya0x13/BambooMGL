@@ -376,6 +376,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
+        const RenderStateParameters* PackedCopyRenderState(IntVec4& viewport) {
+            if (!SyncedRenderStateDescribesCurrentContext() || g_syncedBackendViewport.z() < 0 ||
+                g_syncedBackendViewport.w() < 0) {
+                return nullptr;
+            }
+            viewport = g_syncedBackendViewport;
+            return &g_syncedRenderStateParameters;
+        }
+
         Bool DriverScissorTestEnabled() {
             if (SyncedRenderStateDescribesCurrentContext())
                 return (g_syncedRenderStateParameters.ScissorTestEnabledMask & 1u) != 0;

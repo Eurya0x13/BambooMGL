@@ -133,114 +133,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
                 return true;
             }
-
-            struct PackedUploadPage {
-                GLuint texture = 0;
-                Uint generation = 0;
-                Uint64 context = 0;
-                Uint64 retireSerial = 0;
-            };
-
-            // The names live in the share group, while reuse is restricted to the
-            // EGL context that submitted the copies. Any retired context's page
-            // can be deleted the next time a shared context acquires its slot.
-            struct PackedUploadPages final : PerNativeContextBase {
-                std::mutex mutex;
-                std::array<PackedUploadPage, 4> pages;
-
-                void ForgetContext(Uint64 context) override {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    for (auto& page : pages) {
-                        if (page.context == context) page.context = 0;
-                    }
-                }
-
-                PackedUploadPage* FindIdle(Uint64 context) {
-                    const Uint64 completed = CompletedFrameSerial();
-                    PackedUploadPage* vacant = nullptr;
-                    for (auto& page : pages) {
-                        if (page.generation != g_backendContextGeneration) page = {};
-                        if (page.context == context && page.retireSerial <= completed) return &page;
-                        if (page.context == 0 && vacant == nullptr) vacant = &page;
-                    }
-                    return vacant;
-                }
-            };
-
-            enum class PackedUploadResult {
-                Unavailable,
-                Rejected,
-                Committed
-            };
-
-            static PackedUploadResult SubmitPackedUpload(const MG_Util::PackedTextureUpload::Batch& batch,
-                                                         GLuint destination, Uint64 unionTexels) {
-                const Uint64 context = CurrentNativeContextSerial();
-                if (context == 0) return PackedUploadResult::Unavailable;
-                static PackedUploadPages pool;
-                const std::unique_lock<std::mutex> lock(pool.mutex, std::try_to_lock);
-                if (!lock.owns_lock()) return PackedUploadResult::Unavailable;
-                auto* page = pool.FindIdle(context);
-                if (page == nullptr) return PackedUploadResult::Unavailable;
-
-                SizeT offset = 0;
-                if (!BufferImpl::TryAllocateMappedUnpackRing(batch.ByteSize(), offset)) {
-                    return PackedUploadResult::Unavailable;
-                }
-                auto* mapping = static_cast<Uint8*>(BufferImpl::UnpackRingMappedPtr());
-                MG_Util::PackedTextureUpload::WritePage(batch, mapping + offset);
-
-                DrainDriverErrors("packed texture upload");
-                if (page->context != context) {
-                    if (page->texture != 0) g_GLESFuncs.glDeleteTextures(1, &page->texture);
-                    *page = {0, g_backendContextGeneration, context, 0};
-                    g_GLESFuncs.glGenTextures(1, &page->texture);
-                    if (page->texture == 0) {
-                        *page = {};
-                        return PackedUploadResult::Rejected;
-                    }
-                    g_GLESFuncs.glBindTexture(GL_TEXTURE_2D, page->texture);
-                    g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, MG_Util::PackedTextureUpload::PageSide,
-                                               MG_Util::PackedTextureUpload::PageSide);
-                    g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                    g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                    if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
-                        g_GLESFuncs.glBindTexture(GL_TEXTURE_2D, destination);
-                        g_GLESFuncs.glDeleteTextures(1, &page->texture);
-                        *page = {};
-                        return PackedUploadResult::Rejected;
-                    }
-                } else {
-                    g_GLESFuncs.glBindTexture(GL_TEXTURE_2D, page->texture);
-                }
-
-                // SyncMipmapsToBackend has the destination bound on the temp unit.
-                // Restore that raw binding before returning to the cached GL state.
-                BufferImpl::BindPixelUnpackBufferId(BufferImpl::UnpackRingBufferId());
-                g_GLESFuncs.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, batch.width, batch.height, GL_RGBA,
-                                            GL_UNSIGNED_BYTE, UnpackRingPixelOffset(offset));
-                BufferImpl::BindPixelUnpackBufferId(0);
-                g_GLESFuncs.glBindTexture(GL_TEXTURE_2D, destination);
-                page->retireSerial = CurrentFrameSerial() + 1;
-                if (g_GLESFuncs.glGetError() != GL_NO_ERROR) return PackedUploadResult::Rejected;
-                if (MG_Util::PipeStats::Enabled()) {
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageTexture, batch.ByteSize());
-                }
-
-                for (SizeT i = 0; i < batch.count; ++i) {
-                    const auto& region = batch.regions[i];
-                    const auto& source = batch.offsets[i];
-                    g_GLESFuncs.glCopyImageSubData(page->texture, GL_TEXTURE_2D, 0, source.x, source.y, 0, destination,
-                                                   GL_TEXTURE_2D, region.level, region.x, region.y, 0, region.width,
-                                                   region.height, 1);
-                }
-                if (g_GLESFuncs.glGetError() != GL_NO_ERROR) return PackedUploadResult::Rejected;
-                MGLOG_I_ONCE(
-                    "Packed texture upload: %zu regions, %zu packed bytes, %llu bounding-box bytes", batch.count,
-                    batch.ByteSize(),
-                    static_cast<unsigned long long>(unionTexels * MG_Util::PackedTextureUpload::BytesPerTexel));
-                return PackedUploadResult::Committed;
-            }
         } // namespace
 
         static Uint GetNormFallbackComponentCount(TextureInternalFormat format) {
@@ -907,7 +799,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                      SizeT mipmapCount, GLuint destination) {
             using namespace MG_Util::PackedTextureUpload;
             Batch batch;
-            Uint64 unionTexels = 0;
+            DirectUploadCost direct;
             const auto targetCode = static_cast<Uint16>(uploadTarget);
             for (SizeT level = 0; level < mipmapCount; ++level) {
                 const auto levelCode = static_cast<Uint16>(level);
@@ -917,7 +809,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     return PackedUploadResult::Unavailable;
                 }
                 const auto size = MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level);
-                if (size.x() <= 0 || size.y() <= 0 || size.z() > 1 ||
+                if (size.x() <= 0 || size.y() <= 0 || size.z() != 1 ||
                     MGB_LEVEL_BYTE_SIZE(textureMipmapObject, uploadTarget, level) !=
                         static_cast<Uint64>(size.x()) * size.y() * BytesPerTexel) {
                     return PackedUploadResult::Unavailable;
@@ -931,11 +823,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     MGB_LEVEL_TEXELS(textureMipmapObject, uploadTarget, level, "packed-dirty-level"));
                 if (pixels == nullptr) return PackedUploadResult::Unavailable;
                 const SizeT pitch = static_cast<SizeT>(size.x()) * BytesPerTexel;
+                const SizeT slicePitch = static_cast<SizeT>(size.y()) * pitch;
                 for (const auto& region : pending->Regions) {
                     if (region.Z != 0 || region.D != 1 || region.W == 0 || region.H == 0 || region.W > PageSide ||
                         region.H > PageSide || region.X < 0 || region.Y < 0 || region.X >= size.x() ||
                         region.Y >= size.y() || region.W > static_cast<Uint>(size.x() - region.X) ||
-                        region.H > static_cast<Uint>(size.y() - region.Y)) {
+                        region.H > static_cast<Uint>(size.y() - region.Y) ||
+                        (region.SrcRowStride != 0 && region.SrcRowStride != pitch) ||
+                        (region.SrcSliceStride != 0 && region.SrcSliceStride != slicePitch)) {
                         return PackedUploadResult::Unavailable;
                     }
                     // Read the final shadow using level coordinates. Carried offsets can address smaller slabs.
@@ -947,11 +842,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                     static_cast<int>(region.W),
                                                     static_cast<int>(region.H)};
                 }
-                unionTexels += static_cast<Uint64>(pending->UnionBox.W) * pending->UnionBox.H;
+                MG_State::GLState::MipmapDirtyRegion directRects[2];
+                if (SplitMipUpload(*pending, size, directRects)) {
+                    for (const auto& rect : directRects) {
+                        direct.bytes += static_cast<Uint64>(rect.hi.x() - rect.lo.x()) * (rect.hi.y() - rect.lo.y()) *
+                                        BytesPerTexel;
+                    }
+                    direct.calls += 2;
+                } else {
+                    direct.bytes += static_cast<Uint64>(pending->UnionBox.W) * pending->UnionBox.H * BytesPerTexel;
+                    ++direct.calls;
+                }
             }
 
-            if (!Pack(batch, unionTexels)) return PackedUploadResult::Unavailable;
-            const auto result = SubmitPackedUpload(batch, destination, unionTexels);
+            static thread_local LayoutCache layoutCache;
+            if (!Pack(batch, direct, &layoutCache)) return PackedUploadResult::Unavailable;
+            const auto result = SubmitPackedUpload(batch, destination, direct.bytes);
             if (result == PackedUploadResult::Committed) {
                 // The copies rewrite storage the driver already holds, like any in-place level upload.
                 NoteInPlaceTextureUpload();
@@ -1658,12 +1564,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     const Bool rawRgba8Copy = storageFormat == TextureInternalFormat::RGBA8 &&
                                               glInternalFormat == GL_RGBA8 && glFormat == GL_RGBA &&
                                               glType == GL_UNSIGNED_BYTE;
-                    // Pack the small writes across all dirty mip levels before their
-                    // per-level union boxes can pull in untouched atlas texels. The packed
-                    // copies write the destination on the GPU too, so sampled storage skips them.
+                    // Pack across dirty mip levels only if the traffic savings justify the
+                    // extra transfers. Skip GPU copies to storage sampled in the current draw batch.
                     if (stableStorage && !useClientUnpack && !m_driverMayHoldGpuWrites && !m_packedUploadRejected &&
                         !m_imageBindableStorageRequired && target == GL_TEXTURE_2D && rawRgba8Copy &&
-                        pushedStorage != nullptr && uploadTargets.size() == 1 && g_GLESFuncs.glCopyImageSubData &&
+                        pushedStorage != nullptr && uploadTargets.size() == 1 && g_GLESFuncs.glDrawArraysInstanced &&
                         g_GLESFuncs.glTexStorage2D && BufferImpl::UnpackRingAvailable()) {
                         const auto result = TryPackedMipUpload(textureMipmapObject, pushedStorage, pushedRes,
                                                                uploadTargets.front(), mipmapCount, m_backendTextureId);

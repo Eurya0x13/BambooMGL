@@ -78,7 +78,12 @@
 #pragma pop_macro("Bool")
 #endif
 
+namespace MobileGL::MG_Util::PackedTextureUpload {
+    struct Batch;
+} // namespace MobileGL::MG_Util::PackedTextureUpload
+
 namespace MobileGL::MG_Backend::DirectGLES {
+    Uint64 NativeShareGroupSerial();
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight);
 
     // A4, TAKEN AT THE VERIFICATION ROUND, AND THE FOUR TEMPORARY LATCHES ARE GONE WITH IT.
@@ -280,6 +285,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace XfbImpl
 
     namespace TextureImpl {
+        enum class PackedUploadResult {
+            Unavailable,
+            Rejected,
+            Committed
+        };
+
+        PackedUploadResult SubmitPackedUpload(const MG_Util::PackedTextureUpload::Batch& batch, GLuint destination,
+                                              Uint64 directBytes);
+
         // The frontend texture-state keys the per-draw texture stages
         // (SyncNeccessaryTextures, then BindCurrentTextures) both consume. Captured
         // ONCE per draw/dispatch preparation and passed to both: nothing between the
@@ -361,12 +375,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void SyncCurrentFBO();
     } // namespace FramebufferImpl
 
+    namespace VertexArrayImpl {
+        GLuint PackedCopyBoundVAO();
+    } // namespace VertexArrayImpl
+
     namespace RenderStateImpl {
         extern RenderStateParameters g_syncedRenderStateParameters;
 
         extern Uint32 g_syncedColorMaskAlphaWidenMask;
 
         void InvalidateSyncedRenderState();
+
+        const RenderStateParameters* PackedCopyRenderState(IntVec4& viewport);
 
         Bool DriverScissorTestEnabled();
 

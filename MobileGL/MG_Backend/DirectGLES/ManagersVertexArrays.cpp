@@ -288,6 +288,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_boundBackendVAOKnown = true;
         }
 
+        GLuint PackedCopyBoundVAO() {
+            if (g_boundBackendVAOKnown) return g_boundBackendVAOId;
+            GLint binding = 0;
+            g_GLESFuncs.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &binding);
+            return static_cast<GLuint>(binding);
+        }
+
         void InvalidateVAOBindingCache() {
             g_boundBackendVAOKnown = false;
         }

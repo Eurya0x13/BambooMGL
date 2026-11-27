@@ -515,6 +515,7 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/DirectGLESContext.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESCopy.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESDraw.cpp
+    MobileGL/MG_Backend/DirectGLES/DirectGLESPackedUpload.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESReadback.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESSharedImage.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESState.cpp

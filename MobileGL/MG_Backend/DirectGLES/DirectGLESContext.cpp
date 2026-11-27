@@ -144,6 +144,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ...and that context's lifetime serial, the key of its container objects.
         // (t_nativeContextThread.BoundSerial, DirectGLES.h)
         std::atomic<Uint64> g_nativeContextSerials{0};
+        std::atomic<Uint64> g_nativeShareGroupSerial{0};
 
         std::mutex& PerNativeContextRegistryMutex() {
             static auto* mutex = new std::mutex();
@@ -769,6 +770,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return g_resetNotification.load(std::memory_order_acquire) == ResetNotification::On;
     }
 
+    Uint64 NativeShareGroupSerial() {
+        return g_nativeShareGroupSerial.load(std::memory_order_relaxed);
+    }
+
     static Bool EnsureNativeContext(NativeContextTuple& tuple, EGLint surfaceBit, NativeWindowType window) {
         if (!EnsureDisplayInitialized()) {
             MGLOG_E("EnsureNativeContext: the EGL display did not initialize");
@@ -809,6 +814,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
+        const auto registerContext = [&] {
+            tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
+            // GL names from an earlier share group must never be reused or deleted in this one.
+            if (share == EGL_NO_CONTEXT) g_nativeShareGroupSerial.store(tuple.Serial, std::memory_order_relaxed);
+            ++g_displayUsers;
+        };
+
         // Negotiate the highest ES 3.x context. Version-strict EGL implementations
         // (ANGLE) return exactly the requested minor, and a bare CLIENT_VERSION 3
         // request yields a 3.0 context that lacks the 3.1/3.2 texture targets the
@@ -844,8 +856,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             if (tuple.Context != EGL_NO_CONTEXT) {
                 NoteResetNotificationDecided(notify);
-                tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
-                ++g_displayUsers;
+                registerContext();
                 return true;
             }
         }
@@ -857,8 +868,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         tuple.Context = g_EGLFuncs.eglCreateContext(g_Display, tuple.Config, share, legacyContextAttribs);
         if (tuple.Context == EGL_NO_CONTEXT) return false;
         NoteResetNotificationDecided(notify);
-        tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
-        ++g_displayUsers;
+        registerContext();
         return true;
     }
 
