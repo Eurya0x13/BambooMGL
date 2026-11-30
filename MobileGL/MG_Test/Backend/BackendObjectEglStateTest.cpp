@@ -2623,6 +2623,22 @@ TEST(FrontendEGLDisplayLifetime, LastTerminationAllowsReinitializingTheSameDispl
     EXPECT_TRUE(Terminate(display));
 }
 
+TEST(FrontendEGLDisplayLifetime, FailedInitializationLeavesTheDisplayAndVersionOutputsUntouched) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLDisplay display = GetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY) GTEST_SKIP() << "No EGL display";
+    auto backend = Move(MG_Backend::pActiveBackendObject);
+    EGLint major = -1, minor = -1;
+    const EGLBoolean initialized = Initialize(display, &major, &minor);
+    MG_Backend::pActiveBackendObject = Move(backend);
+    EXPECT_FALSE(initialized);
+    EXPECT_EQ(GetError(), EGL_NOT_INITIALIZED);
+    EXPECT_FALSE(MG_State::pEGLContext->IsDisplayInitialized(display));
+    EXPECT_EQ(major, -1);
+    EXPECT_EQ(minor, -1);
+    EXPECT_TRUE(Terminate(display));
+}
+
 TEST_F(FrontendEGLThreadLifetime, UnboundThreadsStartWithFreshApiAndErrorState) {
     using namespace MG_Impl::EGLImpl;
     std::thread first([] {

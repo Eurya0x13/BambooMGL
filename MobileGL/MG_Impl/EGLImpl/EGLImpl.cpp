@@ -1056,19 +1056,20 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         (void)RecoverLostSession();
 #endif
-        if (!state->InitializeDisplay(dpy, major, minor)) {
+        if (!state->ValidateDisplay(dpy)) {
+            state->SetError(EGL_BAD_DISPLAY);
             return EGL_FALSE;
         }
-
-        auto* backendObject = GetBackendObject(state);
-        if (!backendObject) {
-            MGLOG_E_ONCE("activeBackendObject not initialized!");
-            return EGL_FALSE;
-        }
-        if (!backendObject->InitializeEGLDisplay(dpy, major, minor)) {
+        auto* backend = GetBackendObject(state);
+        if (!backend) return EGL_FALSE;
+        EGLint backendMajor = 0, backendMinor = 0;
+        if (!backend->InitializeEGLDisplay(dpy, &backendMajor, &backendMinor)) {
             state->SetError(EGL_NOT_INITIALIZED);
             return EGL_FALSE;
         }
+        if (!state->InitializeDisplay(dpy, nullptr, nullptr)) return EGL_FALSE;
+        if (major) *major = backendMajor;
+        if (minor) *minor = backendMinor;
         return EGL_TRUE;
     }
 
