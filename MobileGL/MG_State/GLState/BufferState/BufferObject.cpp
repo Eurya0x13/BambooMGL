@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "BufferObject.h"
+#include <MG_State/GLState/Core.h>
 
 #include <Config.h>
 
@@ -70,7 +71,11 @@ namespace MobileGL::MG_State::GLState {
         // The live persistent READ maps, keyed on the never-reused lifetime id. Recursive
         // because SyncGpuWrites runs under it and must stay free to reach map-state code.
         std::recursive_mutex g_persistentReadMapsMutex;
-        UnorderedMap<Uint64, BufferObject*> g_livePersistentReadMaps;
+        struct PersistentReadMap {
+            WeakPtr<ShareGroupState> Group;
+            BufferObject* Buffer;
+        };
+        UnorderedMap<Uint64, PersistentReadMap> g_livePersistentReadMaps;
     } // namespace
 
     void BufferObject::NotePersistentReadMapStateChanged() {
@@ -78,19 +83,21 @@ namespace MobileGL::MG_State::GLState {
                           (m_mappingAccess & BufferMappingAccessBit::Read);
         const std::lock_guard<std::recursive_mutex> lock(g_persistentReadMapsMutex);
         if (live) {
-            g_livePersistentReadMaps[m_lifetimeId] = this;
+            g_livePersistentReadMaps.emplace(
+                m_lifetimeId, PersistentReadMap{pGLContext ? pGLContext->GetShareGroup() : nullptr, this});
         } else {
             g_livePersistentReadMaps.erase(m_lifetimeId);
         }
     }
 
-    void SyncPersistentReadMapsFromGpu() {
+    Bool SyncPersistentReadMapsFromGpu() {
         const std::lock_guard<std::recursive_mutex> lock(g_persistentReadMapsMutex);
-        if (g_livePersistentReadMaps.empty()) return;
-        for (const auto& [lifetimeId, buffer] : g_livePersistentReadMaps) {
-            (void)lifetimeId;
-            buffer->SyncGpuWrites();
+        if (g_livePersistentReadMaps.empty()) return true;
+        const auto group = pGLContext ? pGLContext->GetShareGroup() : nullptr;
+        for (const auto& [id, map] : g_livePersistentReadMaps) {
+            if (map.Group.lock() == group && !map.Buffer->SyncGpuWrites()) return false;
         }
+        return true;
     }
 
     Uint64 BufferObject::AllocateLifetimeId() {
@@ -550,8 +557,10 @@ namespace MobileGL::MG_State::GLState {
         // A delayed capture may have produced bytes before a later dispatch marked this buffer
         // again, so only a newer producedAtSeq can retire the mark. Zero denotes a synchronous
         // writeback with no sequence to compare.
-        if (atOffset == 0 && data.size >= m_size && (producedAtSeq == 0 || producedAtSeq > m_gpuWriteMarkSeq)) {
-            m_gpuWritePending = false;
+        if (producedAtSeq == 0 || producedAtSeq > m_gpuWriteMarkSeq) {
+            if (atOffset <= m_readbackVisibleEnd)
+                m_readbackVisibleEnd = std::max(m_readbackVisibleEnd, atOffset + data.size);
+            if (atOffset == 0 && data.size == m_size) m_gpuWritePending = false;
         }
     }
 
@@ -566,12 +575,14 @@ namespace MobileGL::MG_State::GLState {
     void BufferObject::MarkGpuWrittenInChannelOrder() {
         CheckResidentStorage();
         m_hasDefinedContent = true;
+        m_readbackVisibleEnd = 0;
         m_gpuWritePending = true;
     }
 
     void BufferObject::MarkGpuWrittenAfter(Uint64 orderSeq) {
         CheckResidentStorage();
         m_hasDefinedContent = true;
+        m_readbackVisibleEnd = 0;
         m_gpuWritePending = true;
         // Assigned, not maxed: within a session the seq only grows, and a new session (or
         // none, 0) restarts the numbering - a stamp kept from the old one would outrank every
@@ -579,42 +590,45 @@ namespace MobileGL::MG_State::GLState {
         m_gpuWriteMarkSeq = orderSeq;
     }
 
-    void BufferObject::SyncGpuWrites() {
+    Bool BufferObject::SyncGpuWrites() {
         CheckResidentStorage();
-        if (!m_gpuWritePending) return;
+        if (!m_gpuWritePending) return true;
         if (m_size == 0 || !MG_Pipe::MGPipeResourceSubsystemEnabled()) {
             m_gpuWritePending = false;
-            return;
+            return true;
         }
 
-        // A resident store shares the GPU mapping, so a successful reply alone makes it
-        // current. An ordinary whole-buffer readback clears the mark when its bytes land.
         const Bool resident = m_resource.IsGpuResident();
+        SizeT slice = m_size;
 #if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith && !resident) {
-            const SizeT sliceBytes = MG_Remote::Client::BufferWritebackSliceBytes();
-            if (sliceBytes != 0 && m_size > sliceBytes) {
-                // Each slice is written back and drained before the next, keeping each payload
-                // within the event ring budget. The mark covers the whole store.
-                for (SizeT offset = 0; offset < m_size;) {
-                    const SizeT size = std::min(sliceBytes, m_size - offset);
-                    if (!MG_Pipe::MGPipeEmitResourceReadbackRange(*this, offset, size)) {
-                        MG_Pipe::MGPipeFailResourceReadback(GetExternalIndex(), offset, size, false);
-                    }
-                    offset += size;
-                }
-                m_gpuWritePending = false;
-                return;
-            }
+        if (!resident && MG_Config::Transport != MG_Config::TransportMode::Monolith) {
+            const SizeT limit = MG_Remote::Client::BufferWritebackSliceBytes();
+            if (limit != 0) slice = std::min(limit, m_size);
         }
 #endif
-        if (!MG_Pipe::MGPipeEmitResourceReadback(*this)) {
-            MG_Pipe::MGPipeFailResourceReadback(GetExternalIndex(), 0, m_size, false);
+        m_readbackVisibleEnd = 0;
+        for (SizeT offset = 0; offset < m_size;) {
+            const SizeT size = std::min(slice, m_size - offset);
+            const Bool accepted = MG_Pipe::MGPipeEmitResourceReadbackRange(*this, offset, size);
+            offset += size;
+            // A resident mapping already holds the bytes. A shadow also needs every requested byte delivered.
+            if (!accepted || (!resident && m_readbackVisibleEnd < offset)) {
+                m_gpuWritePending = true;
+#if MOBILEGL_BUILD_DISAGGREGATED
+                if (MG_Remote::Client::BufferReadbackDeviceLost() && CurrentContextNotifiesReset()) return false;
+#endif
+                if (pGLContext) {
+                    pGLContext->RecordError(
+                        ErrorCode::InvalidOperation,
+                        MakeUnique<GenericErrorInfo>("MG_State", "Buffer readback",
+                                                     accepted ? "GPU buffer bytes were not delivered."
+                                                              : "The backend declined the buffer readback."));
+                }
+                return false;
+            }
         }
-        if (resident) m_gpuWritePending = false;
-        if (m_gpuWritePending) {
-            MG_Pipe::MGPipeFailResourceReadback(GetExternalIndex(), 0, m_size, true);
-        }
+        m_gpuWritePending = false;
+        return true;
     }
 
     void BufferObject::UploadSubData(DataPtr data, SizeT atOffset) {
@@ -675,13 +689,7 @@ namespace MobileGL::MG_State::GLState {
         // No resident op: the write lands in place below, after retiring the GPU writes this
         // store is known to be waiting on - which is the same answer, and the same code, a
         // backend with a null ResidentSubData gets today.
-        if (MG_Pipe::MGPipeResourceSubsystemEnabled()) {
-            SyncGpuWrites();
-            Memcpy(m_resource.Bytes() + offset, bytes.data, bytes.size);
-            NotifyContentWrite(offset, bytes.size);
-            return;
-        }
-        SyncGpuWrites();
+        if (!SyncGpuWrites()) return;
         Memcpy(m_resource.Bytes() + offset, bytes.data, bytes.size);
         NotifyContentWrite(offset, bytes.size);
     }
@@ -723,7 +731,7 @@ namespace MobileGL::MG_State::GLState {
         // A clear is ordered after all earlier GPU writes; partial clears additionally need
         // the retained shadow bytes, and a resident store the backend cannot take the bytes
         // for is written in place, which needs the same synchronization the landing does.
-        SyncGpuWrites();
+        if (!SyncGpuWrites()) return;
 
         Uint8* dst = m_resource.Bytes() + atOffset;
         if (pattern.size == 1) {
@@ -758,7 +766,7 @@ namespace MobileGL::MG_State::GLState {
                         size, m_size);
 
         if (size == 0) return;
-        src->SyncGpuWrites();
+        if (!src->SyncGpuWrites()) return;
         CheckResidentStorage();
         // An adopted DESTINATION takes the same landing as UploadSubData: the in-place
         // write below would tear in-flight readers of the mapping, and pending recorded
@@ -773,7 +781,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void* BufferObject::AcquireMemory(Bool markMapped, Bool read, Bool write) {
-        SyncGpuWrites();
+        if (!SyncGpuWrites()) return nullptr;
         if (markMapped) {
             m_isMapped = true;
             m_mappingAccess = (read ? BufferMappingAccessBit::Read : BufferMappingAccessBit::Null) |
@@ -840,9 +848,7 @@ namespace MobileGL::MG_State::GLState {
         const Bool discardsWhatItMaps =
             (access & BufferMappingAccessBit::Write) && !(access & BufferMappingAccessBit::Persistent) &&
             (access & (BufferMappingAccessBit::InvalidateRange | BufferMappingAccessBit::InvalidateBuffer));
-        if (!(m_resource.IsGpuResident() && discardsWhatItMaps)) {
-            SyncGpuWrites();
-        }
+        if (!(m_resource.IsGpuResident() && discardsWhatItMaps) && !SyncGpuWrites()) return nullptr;
         m_isMapped = true;
         m_mappingAccess = access;
         m_mappedRange = range;

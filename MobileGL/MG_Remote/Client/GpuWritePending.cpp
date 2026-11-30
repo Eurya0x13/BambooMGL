@@ -60,6 +60,10 @@ namespace MobileGL::MG_Remote::Client {
         return MGPipeStageChunkBytesFor(session->StageCapacityBytes());
     }
 
+    Bool BufferReadbackDeviceLost() {
+        return ClientSession::DeviceLost();
+    }
+
     Uint64 GpuWriteOrderSeq() {
         ClientSession* session = ClientSession::Active();
         return session == nullptr ? 0 : session->LastPublishedSeq();

@@ -21,6 +21,7 @@ namespace MobileGL::MG_Remote::Client {
     // the server produced after that record can retire it (BufferObject::WritebackFromBackend).
     // 0 with no session, where every writeback is synchronous and needs no ordering.
     Uint64 GpuWriteOrderSeq();
+    Bool BufferReadbackDeviceLost();
 
     // The slice a whole-buffer readback is cut into so one writeback event always fits
     // SEG_EVENT. The writeback's bytes travel INLINE in the event record (P5c ev, CONTRACT-P5C

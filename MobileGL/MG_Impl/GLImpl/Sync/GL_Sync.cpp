@@ -111,7 +111,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // visible through a persistent read map (GL 4.6 core 7.13), and its pointer is the
         // frontend shadow, which only an explicit pull refreshes.
         if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) {
-            MG_State::GLState::SyncPersistentReadMapsFromGpu();
+            if (!MG_State::GLState::SyncPersistentReadMapsFromGpu()) return GL_WAIT_FAILED;
         }
         return result;
     }

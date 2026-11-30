@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <MG_Util/Debug/Log.h>
+#include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 
 #include <algorithm>
 #include <cstdio>

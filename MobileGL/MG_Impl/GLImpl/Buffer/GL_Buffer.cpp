@@ -718,7 +718,7 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         void* result = bufferObject->AcquireMemoryRange(
             {static_cast<SizeT>(offset), static_cast<SizeT>(offset + length)}, ApplyCoherentAsFlush(accessBits));
-        if (!result) {
+        if (!result && !bufferObject->HasOutstandingGpuWrite()) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::OutOfMemory,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapBufferRange_State",
@@ -766,7 +766,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateImmutableMapAccess(bufferObject, accessBits, BufferOp::MapBuffer)) return nullptr;
 
         void* result = bufferObject->AcquireMemory(true, readable, writable);
-        if (!result) {
+        if (!result && !bufferObject->HasOutstandingGpuWrite()) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::OutOfMemory,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapBuffer_State",
@@ -945,7 +945,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        bufferObject->SyncGpuWrites();
+        if (!bufferObject->SyncGpuWrites()) return;
         bufferObject->DownloadSubData(data, static_cast<SizeT>(offset), static_cast<SizeT>(size));
     }
 
@@ -980,7 +980,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        bufferObject->SyncGpuWrites();
+        if (!bufferObject->SyncGpuWrites()) return;
         bufferObject->DownloadSubData(data, static_cast<SizeT>(offset), static_cast<SizeT>(size));
     }
 

@@ -140,7 +140,7 @@ namespace MobileGL {
             void MarkGpuWrittenInChannelOrder();
             // Refreshes the shadow from the backend when a GPU write is outstanding. Called
             // from every path that reads the shadow on the app's behalf.
-            void SyncGpuWrites();
+            Bool SyncGpuWrites();
 
             // ---- P5 b1: the two things a split build has to do that a monolith does not ---
             //
@@ -289,6 +289,8 @@ namespace MobileGL {
             // seq, never a count of writebacks: only a writeback produced by a LATER record
             // can retire the mark (WritebackFromBackend).
             Uint64 m_gpuWriteMarkSeq = 0;
+            // End of the contiguous prefix delivered during the current synchronous readback.
+            SizeT m_readbackVisibleEnd = 0;
             // The last value of MGPResourceDesc::HasLiveHostWrites this object published.
             // Behind the option so the pull build's layout - and therefore every inlined
             // constructor and accessor in it - does not move (G1).
@@ -310,9 +312,9 @@ namespace MobileGL {
         // fence issued after them (coherent maps; a non-coherent map adds a
         // CLIENT_MAPPED_BUFFER_BARRIER_BIT barrier before that fence). The pointer such a map
         // hands out is the frontend shadow, which nothing else pulls the GPU's bytes into, so
-        // these two waits refresh every live persistent read map that has a GPU write
+        // these two waits refresh each persistent read map in the current share group with a GPU write
         // outstanding. A CLIENT_MAPPED_BUFFER_BARRIER_BIT barrier refreshes them too, for an
         // application that reads after some other wait instead of a fence.
-        void SyncPersistentReadMapsFromGpu();
+        Bool SyncPersistentReadMapsFromGpu();
     } // namespace MG_State::GLState
 } // namespace MobileGL

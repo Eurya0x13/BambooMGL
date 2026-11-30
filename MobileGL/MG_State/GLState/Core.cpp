@@ -95,6 +95,12 @@ namespace MobileGL::MG_State {
                !(pEGLContext && pEGLContext->IsCurrentContextOpenGLCoreProfile());
     }
 
+    Bool CurrentContextNotifiesReset() {
+        return (pEGLContext &&
+                pEGLContext->GetCurrentContextResetNotificationStrategy() == EGL_LOSE_CONTEXT_ON_RESET) ||
+               IsRelaxedSemanticsActive();
+    }
+
     namespace GLState {
         const SharedPtr<const MG_Util::ShaderTranspiler::CompileEnv>& GLContext::GetCompileEnv() {
             const void* backend = static_cast<const void*>(MG_Backend::pActiveBackendObject.get());

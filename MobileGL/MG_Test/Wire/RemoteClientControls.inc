@@ -940,16 +940,7 @@ TEST(RemoteClientControls, DeviceLostRespecifyDoesNotDieOfTheUncarriedBytesCheck
     ExpectChildSuccess(child);
 }
 
-// =====================================================================================
-// P9 F1 (CONTRACT-P9.md §4): the device is lost with a pack-buffer read still owed
-// =====================================================================================
-//
-// A glReadPixels into a pack buffer is answered by nothing (read_pixels_to_buffer) and marks the
-// buffer GPU-written; the bytes arrive only when a CPU read fetches them. If the server dies in
-// between, that fetch is DECLINED - and the client shadow still holds what the buffer held
-// before the read. The peer below plays a server that took the read and died before landing
-// it: it counts the record and writes nothing. The map that follows must end BY NAME, never
-// hand the old bytes back as pixels.
+// A pack-buffer read is owed until its GPU bytes are available to the application.
 struct PackReadPeer : Codec::WireVerbSink {
     std::atomic<Uint32> packReads{0};
     Bool OnReadPixelsToBuffer(const MGPReadbackToBuffer&) override {
@@ -966,14 +957,22 @@ struct PackReadPeer : Codec::WireVerbSink {
     }
 };
 
-void ReadBackWithScriptedPeer(Bool sliced, Bool decline) {
+enum class ReadbackReply {
+    Complete,
+    Decline,
+    MissingBytes
+};
+
+void ReadBackWithScriptedPeer(Bool sliced, ReadbackReply reply) {
     StartControlSession();
-    static Bool declineReadback = false;
-    declineReadback = decline;
+    static std::atomic<ReadbackReply> scriptedReply;
+    scriptedReply.store(reply);
     MGPipeResourceOps ops{};
     ops.Readback = [](MGPipeHandle handle, const MGPReadback& readback) -> Bool {
-        // For a sliced request, deliver the first slice and decline the second.
-        if (declineReadback && (readback.Offset != 0 || readback.Size <= 64)) return false;
+        if (readback.Offset != 0 || readback.Size <= 64) {
+            if (scriptedReply == ReadbackReply::Decline) return false;
+            if (scriptedReply == ReadbackReply::MissingBytes) return true;
+        }
         const Vector<Uint8> bytes(static_cast<SizeT>(readback.Size), 0x37);
         gMGPipeCallbacks.OnBufferWriteback(
             handle, readback.Offset,
@@ -1001,8 +1000,21 @@ void ReadBackWithScriptedPeer(Bool sliced, Bool decline) {
     buffer->MarkGpuWritten();
     Vector<Uint8> bytes(size, 0);
     MG_Impl::GLImpl::GetBufferSubData(kTarget, 0, size, bytes.data());
-    if (decline || buffer->HasOutstandingGpuWrite()) ::_exit(155);
-    if (!std::all_of(bytes.begin(), bytes.end(), [](Uint8 byte) { return byte == 0x37; })) ::_exit(156);
+    if (reply != ReadbackReply::Complete) {
+        if (!buffer->HasOutstandingGpuWrite() || MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION) ::_exit(155);
+        if (!std::all_of(bytes.begin(), bytes.end(), [](Uint8 byte) { return byte == 0; })) ::_exit(156);
+        if (MG_Impl::GLImpl::MapBuffer(kTarget, GL_READ_ONLY) != nullptr || buffer->IsMapped()) ::_exit(161);
+        if (MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION || MG_Impl::GLImpl::GetError() != GL_NO_ERROR)
+            ::_exit(162);
+        if (MG_Impl::GLImpl::MapBufferRange(kTarget, 0, size, GL_MAP_READ_BIT) != nullptr || buffer->IsMapped())
+            ::_exit(163);
+        if (MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION || MG_Impl::GLImpl::GetError() != GL_NO_ERROR)
+            ::_exit(164);
+        scriptedReply.store(ReadbackReply::Complete);
+        MG_Impl::GLImpl::GetBufferSubData(kTarget, 0, size, bytes.data());
+    }
+    if (buffer->HasOutstandingGpuWrite() || MG_Impl::GLImpl::GetError() != GL_NO_ERROR) ::_exit(157);
+    if (!std::all_of(bytes.begin(), bytes.end(), [](Uint8 byte) { return byte == 0x37; })) ::_exit(158);
     ClientSessionInstance().Stop();
     MGPipeSetResourceOps(nullptr);
 }
@@ -1010,16 +1022,16 @@ void ReadBackWithScriptedPeer(Bool sliced, Bool decline) {
 TEST(RemoteClientControls, SuccessfulWholeAndSlicedReadbacksReturnGpuBytes) {
     for (const Bool sliced : {false, true}) {
         SCOPED_TRACE(sliced);
-        ExpectChildSuccess(RunInChild([=] { ReadBackWithScriptedPeer(sliced, false); }));
+        ExpectChildSuccess(RunInChild([=] { ReadBackWithScriptedPeer(sliced, ReadbackReply::Complete); }));
     }
 }
 
 TEST(RemoteClientControls, BackendReadbackDeclinePreventsCpuRead) {
     for (const Bool sliced : {false, true}) {
         SCOPED_TRACE(sliced);
-        const auto child = RunInChild([=] { ReadBackWithScriptedPeer(sliced, true); });
-        ExpectNamedAbort(child, "Fatal{ReadbackDeclined, \"buffer-writeback\"}");
-        if (sliced) EXPECT_NE(child.Log.find("could not read back 1 bytes"), std::string::npos) << child.Log;
+        for (auto reply : {ReadbackReply::Decline, ReadbackReply::MissingBytes}) {
+            ExpectChildSuccess(RunInChild([=] { ReadBackWithScriptedPeer(sliced, reply); }));
+        }
     }
 }
 
@@ -1045,10 +1057,11 @@ TEST(RemoteClientControls, APackReadOwedWhenTheDeviceIsLostNeverReadsBackAsTheOl
         Uint8 after[64];
         std::memset(after, 0, sizeof(after));
         MG_Impl::GLImpl::GetBufferSubData(kPixelPackBuffer, 0, sizeof(after), after);
-        // Reaching here means the read returned: the bytes are the ones from BEFORE the pixels.
-        ::_exit(152);
+        if (!std::all_of(std::begin(after), std::end(after), [](Uint8 byte) { return byte == 0; })) ::_exit(152);
+        if (MG_Impl::GLImpl::GetError() != GL_CONTEXT_LOST) ::_exit(159);
+        if (!MG_State::pGLContext->GetBufferObject(buffer)->HasOutstandingGpuWrite()) ::_exit(160);
     });
-    ExpectNamedAbort(child, "Fatal{ReadbackDeclined, \"buffer-writeback\"}");
+    ExpectChildSuccess(child);
 }
 
 // =====================================================================================

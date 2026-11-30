@@ -1080,10 +1080,6 @@ namespace MobileGL::MG_Pipe {
         MGPipeRouteResourceFlushRange(record, buffer.MappedData() + offset);
     }
 
-    Bool MGPipeEmitResourceReadback(BufferObject& buffer) {
-        return MGPipeEmitResourceReadbackRange(buffer, 0, buffer.GetSize());
-    }
-
     Bool MGPipeEmitResourceReadbackRange(BufferObject& buffer, SizeT offset, SizeT size) {
         const MGPipeHandle handle = ContentHandleFor(buffer, "resource_readback");
         if (MGPipeHandleIsNull(handle)) return false;

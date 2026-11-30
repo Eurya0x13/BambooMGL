@@ -46,17 +46,6 @@
 // call sites below are declarations only, exactly as the frontend's mutators are.
 #include <MG_Pipe/PipeMutation.h>
 
-// P9 (W1 §1): AN UNPACK SOURCE IS READ FROM THE BUFFER'S CLIENT SHADOW,
-// and under a transport a GPU write into that buffer - a read_pixels_to_buffer, which is how a
-// glReadPixels into a pack buffer now crosses, or a shader store - reaches the shadow only through
-// SyncGpuWrites, exactly as glMapBufferRange and glGetBufferSubData already do. Monolith keeps its
-// read as it was: its ReadPixels maps the driver PBO back into the shadow inside the call, and the
-// pull build compiles this to nothing (G1).
-#define MGL_SYNC_PIXEL_UNPACK_SOURCE(buffer)                                                                           \
-    do {                                                                                                               \
-        (buffer)->SyncGpuWrites();                                                                                     \
-    } while (0)
-
 namespace MobileGL::MG_Impl::GLImpl {
     static SharedPtr<MG_State::GLState::ITextureObject> nullTextureObject;
 
@@ -1675,7 +1664,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "Unpacking would read past the end of the pixel unpack buffer."));
             return false;
         }
-        return true;
+        return unpackBuffer->SyncGpuWrites();
     }
 
     // Where a compressed upload reads its blocks from: `data` is an offset into the bound unpack
@@ -1686,7 +1675,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         const auto& unpackBuffer =
             MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelUnpack).GetBoundObject();
         if (!unpackBuffer) return data;
-        MGL_SYNC_PIXEL_UNPACK_SOURCE(unpackBuffer);
         return reinterpret_cast<const char*>(unpackBuffer->MappedData()) + reinterpret_cast<SizeT>(data);
     }
 
@@ -1805,7 +1793,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         const auto& unpackBuffer =
             MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelUnpack).GetBoundObject();
         if (unpackBuffer) {
-            MGL_SYNC_PIXEL_UNPACK_SOURCE(unpackBuffer);
+            if (!unpackBuffer->SyncGpuWrites()) return;
             source = reinterpret_cast<const char*>(unpackBuffer->MappedData()) + reinterpret_cast<SizeT>(pixels);
         }
         if (!source) {
@@ -2186,7 +2174,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (pixelUnpackBufferObject) {
             MGLOG_D("%s: Using Pixel Unpack Buffer Object ID: %u", __func__,
                     pixelUnpackBufferObject->GetExternalIndex());
-            MGL_SYNC_PIXEL_UNPACK_SOURCE(pixelUnpackBufferObject);
+            if (!pixelUnpackBufferObject->SyncGpuWrites()) return;
             originalPixels =
                 reinterpret_cast<const char*>(pixelUnpackBufferObject->MappedData()) + reinterpret_cast<SizeT>(pixels);
         }
@@ -2334,7 +2322,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (pixelUnpackBufferObject) {
             MGLOG_D("%s: Using Pixel Unpack Buffer Object ID: %u", __func__,
                     pixelUnpackBufferObject->GetExternalIndex());
-            MGL_SYNC_PIXEL_UNPACK_SOURCE(pixelUnpackBufferObject);
+            if (!pixelUnpackBufferObject->SyncGpuWrites()) return;
             originalPixels =
                 reinterpret_cast<const char*>(pixelUnpackBufferObject->MappedData()) + reinterpret_cast<SizeT>(pixels);
         }
@@ -2452,7 +2440,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         const auto& pixelUnpackBufferObject =
             MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelUnpack).GetBoundObject();
         if (pixelUnpackBufferObject) {
-            MGL_SYNC_PIXEL_UNPACK_SOURCE(pixelUnpackBufferObject);
+            if (!pixelUnpackBufferObject->SyncGpuWrites()) return;
             originalPixels =
                 reinterpret_cast<const char*>(pixelUnpackBufferObject->MappedData()) + reinterpret_cast<SizeT>(pixels);
         }

@@ -648,24 +648,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             return MG_State::pEGLContext && MG_State::pEGLContext->IsCurrentContextRobustAccessRequested() &&
                    BackendProvidesRobustBufferAccess();
         }
-
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // KHR_robustness 2.6.1: a context whose reset notification behavior is
-        // NO_RESET_NOTIFICATION is never told of a reset - glGetGraphicsResetStatus answers
-        // GL_NO_ERROR and no command raises GL_CONTEXT_LOST. That is what an explicit core-profile
-        // context gets. Everywhere else (MG_State::IsRelaxedSemanticsActive) the loss is reported
-        // to every context, as before the strategy existed: an application that queries the reset
-        // status without having asked for notification still learns that its context is gone,
-        // which on a split client it is - there is nothing to recover in place. A context created
-        // with EGL_LOSE_CONTEXT_ON_RESET is always told.
-        Bool ResetIsNotified() {
-            if (MG_State::pEGLContext &&
-                MG_State::pEGLContext->GetCurrentContextResetNotificationStrategy() == EGL_LOSE_CONTEXT_ON_RESET) {
-                return true;
-            }
-            return MG_State::IsRelaxedSemanticsActive();
-        }
-#endif
     } // namespace
 
     // Extensions this library implements itself, appended after the backend's own list (the
@@ -3144,15 +3126,16 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     GLenum GetError() {
+        if (!MG_State::pGLContext) return GL_NO_ERROR;
 #if MOBILEGL_BUILD_DISAGGREGATED
         // KHR_robustness: a lost context's commands generate GL_CONTEXT_LOST. Reported ONCE per
         // context and ahead of whatever else is queued, so an application that learns of the loss
         // from glGetError (Chromium's decoder does) learns of it, and one that drains errors in a
         // loop until GL_NO_ERROR still terminates.
-        // Only where the reset is notified at all (ResetIsNotified: not on a NO_RESET_NOTIFICATION
+        // Only where the reset is notified at all (the current reset strategy: not on a NO_RESET_NOTIFICATION
         // explicit core-profile context).
-        if (MG_Remote::Client::ClientSession::DeviceLost() && MG_State::pGLContext && ResetIsNotified() &&
-            MG_State::pGLContext->TakeContextLostReport()) {
+        if (MG_Remote::Client::ClientSession::DeviceLost() && MG_State::pGLContext &&
+            MG_State::CurrentContextNotifiesReset() && MG_State::pGLContext->TakeContextLostReport()) {
             return GL_CONTEXT_LOST;
         }
 #endif
@@ -3198,7 +3181,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // WHOLLY INSIDE THE GUARD, including the include above. In a pull build this function is
         // byte-for-byte what it was, which is what G1 measures.
         if (MG_Remote::Client::ClientSession::DeviceLost()) {
-            if (!ResetIsNotified()) return GL_NO_ERROR;
+            if (!MG_State::CurrentContextNotifiesReset()) return GL_NO_ERROR;
             if (MG_State::pGLContext && MG_State::pGLContext->TakeResetStatusReport()) {
                 const String reason = MG_Remote::Client::ClientSession::LastLossReason();
                 MGLOG_W("glGetGraphicsResetStatus: GL_UNKNOWN_CONTEXT_RESET for a context of a lost session (%s)",

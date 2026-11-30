@@ -69,19 +69,6 @@ namespace MobileGL::MG_Pipe {
         return g_monolithEscapes;
     }
 
-    void MGPipeFailResourceReadback(Uint buffer, SizeT offset, SizeT size, Bool accepted) {
-        if (!accepted) {
-            MGPipeRecordFail(MGFatalFamily::ReadbackDeclined,
-                             "MGPipe: Fatal{ReadbackDeclined, \"buffer-writeback\"} - buffer %u "
-                             "could not read back %zu bytes at offset %zu",
-                             buffer, size, offset);
-        }
-        MGPipeRecordFail(MGFatalFamily::UnimplementedWritebackWait,
-                         "MGPipe: Fatal{UnimplementedWritebackWait} - readback for buffer %u "
-                         "succeeded without making its GPU writes visible to the host",
-                         buffer);
-    }
-
     MGPReplySlot MGPipeMintReplySlot() {
         // 1-based, for ReplySlot.h's reason: "Seq is 1-based; 0 means 'no record'". A zero id
         // must stay unmintable so an un-posted mailbox is distinguishable from a posted one.
