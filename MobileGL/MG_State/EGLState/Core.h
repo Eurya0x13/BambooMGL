@@ -26,12 +26,13 @@ namespace MobileGL {
                 EGLContext() = default;
 
                 // Error
-                void SetError(EGLint errorCode);
-                EGLint ConsumeError();
+                static void SetError(EGLint errorCode);
+                static EGLint ConsumeError();
 
                 // API
-                void SetBoundAPI(EGLenum api);
-                EGLenum GetBoundAPI() const;
+                static void SetBoundAPI(EGLenum api);
+                static EGLenum GetBoundAPI();
+                static void ResetThreadAPI();
 
                 // Display
                 EGLDisplayHandle GetDisplay(NativeDisplayType nativeDisplay);
@@ -413,7 +414,7 @@ namespace MobileGL {
 
                 void ReleaseDisplayObjects(EGLDisplayHandle display);
                 void ReleaseThreadUnlocked(const std::thread::id& threadKey);
-                Bool IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface) const;
+                Bool IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface, std::thread::id except = {}) const;
                 void DestroyPendingSurfaceIfUnused(EGLSurfaceHandle surface);
 
             private:
@@ -439,8 +440,6 @@ namespace MobileGL {
                 UnorderedMap<EGLImageHandle, ImageObject> m_images;
                 Vector<Uint64> m_orphanedSharedImages;
 
-                UnorderedMap<std::thread::id, EGLint> m_threadErrors;
-                UnorderedMap<std::thread::id, EGLenum> m_threadBoundAPI;
                 UnorderedMap<std::thread::id, ThreadCurrentState> m_threadCurrents;
                 UnorderedMap<EGLContextHandle, std::thread::id> m_contextOwners;
             };

@@ -43,8 +43,9 @@ namespace MobileGL {
             return mutex;
         }
 
-        void DestroyImpl(Bool logLifecycle) {
+        void DestroyImpl(Bool logLifecycle, Bool keepDisplays) {
             if (!g_isInitialized) {
+                if (!keepDisplays) MG_State::pEGLContext.reset();
                 return;
             }
 
@@ -84,7 +85,7 @@ namespace MobileGL {
             MG_Impl::GLImpl::DestroyAllQueryObjects();
             MG_Backend::pActiveBackendObject.reset();
             MG_State::pGLContext.reset();
-            MG_State::pEGLContext.reset();
+            if (!keepDisplays) MG_State::pEGLContext.reset();
             MG_Impl::GLImpl::TextureImpl::pProxyTextureManager.reset();
             MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo.reset();
             // Must run AFTER pGLContext.reset(). FinalizeProcess -> ShFinalize deletes
@@ -246,7 +247,11 @@ namespace MobileGL {
     }
 
     void Destroy() {
-        DestroyImpl(true);
+        DestroyImpl(true, false);
+    }
+
+    void ReleaseIdleEGLRuntime() {
+        DestroyImpl(true, true);
     }
 
     Bool ImplementationAvailable() {

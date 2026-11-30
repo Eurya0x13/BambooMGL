@@ -104,39 +104,30 @@ namespace MobileGL {
                 return std::this_thread::get_id();
             }
 
+            namespace {
+                thread_local EGLint t_error = EGL_SUCCESS;
+                thread_local EGLenum t_boundAPI = EGL_OPENGL_ES_API;
+            } // namespace
+
             void EGLContext::SetError(EGLint errorCode) {
-                if (errorCode == EGL_SUCCESS) {
-                    return;
-                }
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                m_threadErrors[CurrentThreadKey()] = errorCode;
+                if (errorCode != EGL_SUCCESS) t_error = errorCode;
             }
 
             EGLint EGLContext::ConsumeError() {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                const auto threadKey = CurrentThreadKey();
-                auto errorIt = m_threadErrors.find(threadKey);
-                if (errorIt == m_threadErrors.end()) {
-                    return EGL_SUCCESS;
-                }
-
-                const EGLint error = errorIt->second;
-                m_threadErrors.erase(errorIt);
-                return error;
+                return std::exchange(t_error, EGL_SUCCESS);
             }
 
             void EGLContext::SetBoundAPI(EGLenum api) {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                m_threadBoundAPI[CurrentThreadKey()] = api;
+                t_boundAPI = api;
             }
 
-            EGLenum EGLContext::GetBoundAPI() const {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                auto apiIt = m_threadBoundAPI.find(CurrentThreadKey());
-                if (apiIt == m_threadBoundAPI.end()) {
-                    return EGL_OPENGL_API;
-                }
-                return apiIt->second;
+            EGLenum EGLContext::GetBoundAPI() {
+                return t_boundAPI;
+            }
+
+            void EGLContext::ResetThreadAPI() {
+                t_error = EGL_SUCCESS;
+                t_boundAPI = EGL_OPENGL_ES_API;
             }
 
             EGLContext::EGLDisplayHandle EGLContext::GetOrCreateDisplay(Uint64 nativeDisplayKey, EGLenum platform) {
@@ -228,7 +219,7 @@ namespace MobileGL {
 
             const EGLContext::SurfaceObject* EGLContext::TryGetSurface(EGLSurfaceHandle surface) const {
                 auto it = m_surfaces.find(surface);
-                return it == m_surfaces.end() ? nullptr : &it->second;
+                return it == m_surfaces.end() || it->second.DestroyPending ? nullptr : &it->second;
             }
 
             namespace {
@@ -345,16 +336,12 @@ namespace MobileGL {
                 }
             }
 
-            Bool EGLContext::IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface) const {
-                if (surface == EGL_NO_SURFACE) {
-                    return false;
-                }
-                for (const auto& current : m_threadCurrents) {
-                    if (current.second.DrawSurface == surface || current.second.ReadSurface == surface) {
-                        return true;
-                    }
-                }
-                return false;
+            Bool EGLContext::IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface, std::thread::id except) const {
+                if (surface == EGL_NO_SURFACE) return false;
+                return std::any_of(m_threadCurrents.begin(), m_threadCurrents.end(), [&](const auto& entry) {
+                    return entry.first != except &&
+                           (entry.second.DrawSurface == surface || entry.second.ReadSurface == surface);
+                });
             }
 
             void EGLContext::DestroyPendingSurfaceIfUnused(EGLSurfaceHandle surface) {
@@ -1293,7 +1280,7 @@ namespace MobileGL {
             Bool EGLContext::DestroySurface(EGLDisplayHandle display, EGLSurfaceHandle surface) {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
                 auto surfaceIt = m_surfaces.find(surface);
-                if (surfaceIt == m_surfaces.end()) {
+                if (surfaceIt == m_surfaces.end() || surfaceIt->second.DestroyPending) {
                     SetError(EGL_BAD_SURFACE);
                     return false;
                 }
@@ -1314,7 +1301,7 @@ namespace MobileGL {
                                            EGLint height) {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
                 auto surfaceIt = m_surfaces.find(surface);
-                if (surfaceIt == m_surfaces.end()) {
+                if (surfaceIt == m_surfaces.end() || surfaceIt->second.DestroyPending) {
                     SetError(EGL_BAD_SURFACE);
                     return false;
                 }
@@ -1365,7 +1352,7 @@ namespace MobileGL {
             Bool EGLContext::SetSurfaceExtent(EGLSurfaceHandle surface, EGLint width, EGLint height) {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
                 auto surfaceIt = m_surfaces.find(surface);
-                if (surfaceIt == m_surfaces.end() || width < 0 || height < 0) {
+                if (surfaceIt == m_surfaces.end() || surfaceIt->second.DestroyPending || width < 0 || height < 0) {
                     return false;
                 }
                 surfaceIt->second.Width = width;
@@ -1433,7 +1420,7 @@ namespace MobileGL {
 
             Bool EGLContext::ValidateSurface(EGLSurfaceHandle surface) const {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                return m_surfaces.find(surface) != m_surfaces.end();
+                return TryGetSurface(surface) != nullptr;
             }
 
             Bool EGLContext::ValidateSurfaceOnDisplay(EGLDisplayHandle display, EGLSurfaceHandle surface) const {
@@ -1535,7 +1522,9 @@ namespace MobileGL {
 
                 if (context != nullptr) {
                     auto ownerIt = m_contextOwners.find(context);
-                    if (ownerIt != m_contextOwners.end() && ownerIt->second != threadKey) {
+                    if ((ownerIt != m_contextOwners.end() && ownerIt->second != threadKey) ||
+                        IsSurfaceCurrentUnlocked(draw, threadKey) ||
+                        (read != draw && IsSurfaceCurrentUnlocked(read, threadKey))) {
                         SetError(EGL_BAD_ACCESS);
                         return false;
                     }
@@ -1577,10 +1566,8 @@ namespace MobileGL {
 
             void EGLContext::ReleaseThread() {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                const auto thread = CurrentThreadKey();
-                ReleaseThreadUnlocked(thread);
-                m_threadErrors.erase(thread);
-                m_threadBoundAPI.erase(thread);
+                ReleaseThreadUnlocked(CurrentThreadKey());
+                ResetThreadAPI();
             }
 
             EGLContext::EGLContextHandle EGLContext::GetCurrentContext() const {

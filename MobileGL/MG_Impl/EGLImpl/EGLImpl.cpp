@@ -1086,11 +1086,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLint GetError() {
-        auto* state = GetState();
-        if (!state) {
-            return EGL_NOT_INITIALIZED;
-        }
-        return state->ConsumeError();
+        return EGLStateContext::ConsumeError();
     }
 
     EGLBoolean MakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
@@ -1267,7 +1263,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             if (state->HasAnyInitializedDisplay() || state->HasAnyCurrentContext()) return;
             if (auto* backend = MG_Backend::pActiveBackendObject.get()) backend->ReleaseEGLResources();
             MG_State::ReleaseProcessDefaultGLContext();
-            MobileGL::Destroy();
+            MobileGL::ReleaseIdleEGLRuntime();
         }
     } // namespace
 
@@ -1281,6 +1277,16 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return EGL_FALSE;
         }
         std::erase_if(ContextStandIns(), [dpy](const auto& entry) { return entry.first.first == dpy; });
+        std::erase_if(DamageRegionSurfaces(), [state](EGLSurface surface) { return !state->ValidateSurface(surface); });
+#if MOBILEGL_WAYLAND_WINDOWS
+        auto& presentations = WaylandSurfaces();
+        for (auto it = presentations.begin(); it != presentations.end();) {
+            if (state->ValidateSurface(it->first))
+                ++it;
+            else
+                it = presentations.erase(it);
+        }
+#endif
         FinishReapedContexts(state);
         if (auto* backendObject = MG_Backend::pActiveBackendObject.get()) {
             // The display's dma-buf EGLImages went with it; so do their shared-image references.
@@ -1297,9 +1303,21 @@ namespace MobileGL::MG_Impl::EGLImpl {
     EGLBoolean ReleaseThread() {
         // EGL thread release also runs when an application thread exits.
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
-        if (!MG_State::pEGLContext) return EGL_TRUE;
+        if (!MG_State::pEGLContext) {
+            EGLStateContext::ResetThreadAPI();
+            return EGL_TRUE;
+        }
         auto* state = GetState();
         const EGLDisplay oldDisplay = state->GetCurrentDisplay();
+        if (oldDisplay == EGL_NO_DISPLAY) {
+            EGLStateContext::ResetThreadAPI();
+            return EGL_TRUE;
+        }
+#if MOBILEGL_BUILD_DISAGGREGATED
+        const EGLContext oldContext = state->GetCurrentContext();
+        const Uint64 oldToken = state->GetContextClientToken(oldContext);
+        const Bool oldLost = ContextIsLost(state, oldContext);
+#endif
         if (auto* backendObject = MG_Backend::pActiveBackendObject.get()) {
             (void)backendObject->MakeEGLCurrent(EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
@@ -1308,7 +1326,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #if MOBILEGL_BUILD_DISAGGREGATED
         // The release edge, as eglMakeCurrent's release sends it: this thread has no context now,
         // and the binding must not keep naming the one it had.
-        EmitContextBinding(state, EGL_NO_CONTEXT, 0);
+        if (!oldLost) EmitContextBinding(state, EGL_NO_CONTEXT, oldToken);
 #endif
         FinishReapedContexts(state);
         if (oldDisplay != EGL_NO_DISPLAY && !state->IsDisplayInitialized(oldDisplay)) TearDownIdleEGL(state);
@@ -1332,20 +1350,12 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLBoolean BindAPI(EGLenum api) {
-        auto* state = GetStateEnsureInitialized();
-        if (!state) {
+        if (api != EGL_OPENGL_API && api != EGL_OPENGL_ES_API) {
+            EGLStateContext::SetError(EGL_BAD_PARAMETER);
             return EGL_FALSE;
         }
-        switch (api) {
-        case EGL_OPENGL_API:
-        case EGL_OPENGL_ES_API:
-        case EGL_OPENVG_API:
-            state->SetBoundAPI(api);
-            return EGL_TRUE;
-        default:
-            state->SetError(EGL_BAD_PARAMETER);
-            return EGL_FALSE;
-        }
+        EGLStateContext::SetBoundAPI(api);
+        return EGL_TRUE;
     }
 
     EGLSurface GetCurrentSurface(EGLint readdraw) {
@@ -1624,11 +1634,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLenum QueryAPI() {
-        auto* state = GetState();
-        if (!state) {
-            return EGL_OPENGL_API;
-        }
-        return state->GetBoundAPI();
+        return EGLStateContext::GetBoundAPI();
     }
 
     EGLBoolean QueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute, EGLint* value) {

@@ -2604,6 +2604,44 @@ namespace {
     };
 } // namespace
 
+TEST(FrontendEGLDisplayLifetime, LastTerminationAllowsReinitializingTheSameDisplay) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLDisplay display = GetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY || !Initialize(display, nullptr, nullptr)) GTEST_SKIP() << "No EGL backend";
+    EGLConfig config{};
+    EGLint count = 0;
+    ASSERT_TRUE(ChooseConfig(display, nullptr, &config, 1, &count));
+    ASSERT_GT(count, 0);
+    const EGLContext old = CreateContext(display, config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_NE(old, EGL_NO_CONTEXT);
+    ASSERT_TRUE(Terminate(display));
+    ASSERT_TRUE(Initialize(display, nullptr, nullptr));
+    EGLint version = 0;
+    EXPECT_FALSE(QueryContext(display, old, EGL_CONTEXT_CLIENT_VERSION, &version));
+    EXPECT_EQ(GetError(), EGL_BAD_CONTEXT);
+    EXPECT_EQ(GetDisplay(EGL_DEFAULT_DISPLAY), display);
+    EXPECT_TRUE(Terminate(display));
+}
+
+TEST_F(FrontendEGLThreadLifetime, UnboundThreadsStartWithFreshApiAndErrorState) {
+    using namespace MG_Impl::EGLImpl;
+    std::thread first([] {
+        EXPECT_TRUE(BindAPI(EGL_OPENGL_API));
+        EXPECT_FALSE(BindAPI(EGL_NONE));
+    });
+    first.join();
+    std::thread next([] {
+        EXPECT_EQ(GetError(), EGL_SUCCESS);
+        EXPECT_EQ(QueryAPI(), EGL_OPENGL_ES_API);
+        EXPECT_TRUE(BindAPI(EGL_OPENGL_API));
+        EXPECT_FALSE(BindAPI(EGL_NONE));
+        EXPECT_TRUE(ReleaseThread());
+        EXPECT_EQ(GetError(), EGL_SUCCESS);
+        EXPECT_EQ(QueryAPI(), EGL_OPENGL_ES_API);
+    });
+    next.join();
+}
+
 TEST_F(FrontendEGLThreadLifetime, ThreadExitReleasesCurrentContextForAnotherThread) {
     using namespace MG_Impl::EGLImpl;
     const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
@@ -2612,6 +2650,22 @@ TEST_F(FrontendEGLThreadLifetime, ThreadExitReleasesCurrentContextForAnotherThre
     worker.join();
 
     EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+}
+
+TEST_F(FrontendEGLThreadLifetime, SurfacesCannotBeBorrowedFromAnotherCurrentContext) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLContext first = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    const EGLContext second = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_NE(first, EGL_NO_CONTEXT);
+    ASSERT_NE(second, EGL_NO_CONTEXT);
+    Worker owner;
+    ASSERT_TRUE(owner.Run([&] { return MakeCurrent(Display, Surface, Surface, first); }));
+    EXPECT_FALSE(MakeCurrent(Display, Surface, Surface, second));
+    EXPECT_EQ(GetError(), EGL_BAD_ACCESS);
+    EXPECT_EQ(GetCurrentContext(), EGL_NO_CONTEXT);
+    EXPECT_EQ(owner.Run([] { return GetCurrentContext(); }), first);
+    EXPECT_TRUE(owner.Run([] { return ReleaseThread(); }));
+    EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, second));
 }
 
 TEST_F(FrontendEGLThreadLifetime, ThreadExitReapsPendingContextAndSurface) {
@@ -2625,6 +2679,12 @@ TEST_F(FrontendEGLThreadLifetime, ThreadExitReapsPendingContextAndSurface) {
         ASSERT_TRUE(DestroyContext(Display, context));
         ASSERT_TRUE(DestroySurface(Display, Surface));
         EXPECT_EQ(Backend->ReleasedContextToken, 0u);
+        EGLint width = 0;
+        EXPECT_FALSE(QuerySurface(Display, Surface, EGL_WIDTH, &width));
+        EXPECT_EQ(GetError(), EGL_BAD_SURFACE);
+        EXPECT_FALSE(DestroySurface(Display, Surface));
+        EXPECT_EQ(GetError(), EGL_BAD_SURFACE);
+        EXPECT_EQ(worker.Run([] { return GetCurrentSurface(EGL_DRAW); }), Surface);
         EXPECT_TRUE(Backend->Record(Surface));
     }
     EXPECT_EQ(Backend->ReleasedContextToken, token);
