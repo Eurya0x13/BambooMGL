@@ -132,8 +132,11 @@ TEST(EGLStateProfile, CompatibilityProfileRequiresExplicitCompatBit) {
                                     EGL_CONTEXT_OPENGL_PROFILE_MASK,
                                     EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
                                     EGL_NONE};
+    const auto previousAPI = fixture->State.GetBoundAPI();
+    fixture->State.SetBoundAPI(EGL_OPENGL_API);
     const auto compatContext =
         fixture->State.CreateContext(fixture->Display, fixture->Config, EGL_NO_CONTEXT, compatAttribs);
+    fixture->State.SetBoundAPI(previousAPI);
     ASSERT_NE(compatContext, EGL_NO_CONTEXT);
     EXPECT_TRUE(fixture->State.MakeCurrent(fixture->Display, fixture->Surface, fixture->Surface, compatContext));
     EXPECT_TRUE(fixture->State.IsCurrentContextOpenGLCompatibilityProfile());
