@@ -2797,10 +2797,13 @@ TEST_F(NativeEGLContexts, TwoThreadsBindDifferentNativeContextsInOneShareGroup) 
     ASSERT_TRUE(DGLES::BindMonolithNativeContext(101, 17, a));
     const EGLContext first = Current;
     const Uint64 firstSerial = DGLES::CurrentNativeContextSerial();
+    const auto objectNamespace = DGLES::CurrentNativeObjectNamespaceSerial();
+    ASSERT_NE(objectNamespace, 0u);
     Worker worker;
     const EGLContext second = worker.Run([&] {
         EXPECT_TRUE(DGLES::BindMonolithNativeContext(102, 17, b));
         EXPECT_NE(DGLES::CurrentNativeContextSerial(), firstSerial);
+        EXPECT_EQ(DGLES::CurrentNativeObjectNamespaceSerial(), objectNamespace);
         EXPECT_EQ(DGLES::CurrentContextDrawSurface(), b);
         return Current;
     });
@@ -2817,6 +2820,21 @@ TEST_F(NativeEGLContexts, TwoThreadsBindDifferentNativeContextsInOneShareGroup) 
     EXPECT_EQ(DGLES::NativeContextHandleFor(0, 101), EGL_NO_CONTEXT);
     EXPECT_EQ(DGLES::NativeContextHandleFor(0, 102), second);
     EXPECT_TRUE(worker.Run([] { return DGLES::ReleaseCurrent(); }));
+}
+
+TEST_F(NativeEGLContexts, NewNativeShareGroupGetsFreshObjectNamesAfterLastContextDies) {
+    EGLSurface surface = EGL_NO_SURFACE;
+    ASSERT_TRUE(DGLES::InitPbufferSurface(4, 4, &surface));
+    ASSERT_TRUE(DGLES::BindMonolithNativeContext(71, 9, surface));
+    const auto first = DGLES::CurrentNativeObjectNamespaceSerial();
+    ASSERT_NE(first, 0u);
+    ASSERT_TRUE(DGLES::ReleaseCurrent());
+    DGLES::DestroyNativeContextFor(71);
+    DGLES::DestroyEGLContext();
+    ASSERT_TRUE(DGLES::InitPbufferSurface(4, 4, &surface));
+    ASSERT_TRUE(DGLES::BindMonolithNativeContext(72, 9, surface));
+    EXPECT_NE(DGLES::CurrentNativeObjectNamespaceSerial(), first);
+    EXPECT_TRUE(DGLES::ReleaseCurrent());
 }
 
 TEST_F(NativeEGLContexts, ResizeRebindsThePbufferOnItsOwningThread) {

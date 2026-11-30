@@ -149,7 +149,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             struct PackedUploadPage {
                 GLuint texture = 0;
-                Uint generation = 0;
+                Uint64 objectNamespace = 0;
                 Uint64 context = 0;
                 Uint64 retireSerial = 0;
                 GLuint readFramebuffer = 0;
@@ -171,11 +171,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                 }
 
-                PackedUploadPage* FindIdle(Uint64 context) {
+                PackedUploadPage* FindIdle(Uint64 context, Uint64 objectNamespace) {
                     const Uint64 completed = CompletedFrameSerial();
                     PackedUploadPage* vacant = nullptr;
                     for (auto& page : pages) {
-                        if (page.generation != g_backendContextGeneration) page = {};
+                        if (page.objectNamespace != objectNamespace) page = {};
                         if (page.context == context && page.retireSerial <= completed) return &page;
                         if (page.context == 0 && vacant == nullptr) vacant = &page;
                     }
@@ -215,10 +215,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                          GLuint destination, Uint64 directBytes) {
                 const Uint64 context = CurrentNativeContextSerial();
                 if (context == 0) return PackedUploadResult::Unavailable;
+                const Uint64 objectNamespace = CurrentNativeObjectNamespaceSerial();
+                if (!objectNamespace) return PackedUploadResult::Unavailable;
                 static PackedUploadPages pool;
                 const std::unique_lock<std::mutex> lock(pool.mutex, std::try_to_lock);
                 if (!lock.owns_lock()) return PackedUploadResult::Unavailable;
-                auto* page = pool.FindIdle(context);
+                auto* page = pool.FindIdle(context, objectNamespace);
                 if (page == nullptr) return PackedUploadResult::Unavailable;
 
                 SizeT offset = 0;
@@ -231,7 +233,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 DrainDriverErrors("packed texture upload");
                 if (page->context != context) {
                     if (page->texture != 0) g_GLESFuncs.glDeleteTextures(1, &page->texture);
-                    *page = {0, g_backendContextGeneration, context, 0};
+                    *page = {0, objectNamespace, context, 0};
                     g_GLESFuncs.glGenTextures(1, &page->texture);
                     if (page->texture == 0) {
                         *page = {};

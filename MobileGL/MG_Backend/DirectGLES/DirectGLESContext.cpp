@@ -126,6 +126,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return std::exchange(t_native.monolithShareGroup, shareGroup);
     }
 
+    Uint64 CurrentNativeObjectNamespaceSerial() {
+        return ActiveNativeContext().ObjectNamespaceSerial;
+    }
+
     Uint64 CurrentNativeSessionKey() {
         Uint64 session = 0;
         Uint64 token = 0;
@@ -788,10 +792,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the whole of "shared contexts see the same objects" on the server. The group is recorded
         // by CreateNativeContextFor before this runs; a tuple nobody named a group for starts one.
         EGLContext share = EGL_NO_CONTEXT;
+        Uint64 sharedSerial = 0;
         for (auto* other : NativeContexts()) {
             if (other != &tuple && other->SessionKey == tuple.SessionKey && other->Context != EGL_NO_CONTEXT &&
                 tuple.ShareGroupToken != 0 && other->ShareGroupToken == tuple.ShareGroupToken) {
                 share = other->Context;
+                sharedSerial = other->ObjectNamespaceSerial;
                 break;
             }
         }
@@ -806,10 +812,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (auto* other : NativeContexts()) {
                 if (other != &tuple && other->Context != EGL_NO_CONTEXT) {
                     share = other->Context;
+                    sharedSerial = other->ObjectNamespaceSerial;
                     break;
                 }
             }
         }
+
+        const auto recordCreation = [&] {
+            tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
+            tuple.ObjectNamespaceSerial = sharedSerial ? sharedSerial : tuple.Serial;
+            ++g_displayUsers;
+        };
 
         // Negotiate the highest ES 3.x context. Version-strict EGL implementations
         // (ANGLE) return exactly the requested minor, and a bare CLIENT_VERSION 3
@@ -846,8 +859,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             if (tuple.Context != EGL_NO_CONTEXT) {
                 NoteResetNotificationDecided(notify);
-                tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
-                ++g_displayUsers;
+                recordCreation();
                 return true;
             }
         }
@@ -859,8 +871,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         tuple.Context = g_EGLFuncs.eglCreateContext(g_Display, tuple.Config, share, legacyContextAttribs);
         if (tuple.Context == EGL_NO_CONTEXT) return false;
         NoteResetNotificationDecided(notify);
-        tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
-        ++g_displayUsers;
+        recordCreation();
         return true;
     }
 
@@ -1709,6 +1720,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
+                tuple->ObjectNamespaceSerial = 0;
                 if (g_EGLFuncs.eglDestroyContext) g_EGLFuncs.eglDestroyContext(g_Display, tuple->Context);
                 tuple->Context = EGL_NO_CONTEXT;
                 tuple->Config = nullptr;

@@ -303,6 +303,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // The calling thread's key. Answers false for {0, 0} - the process-wide group - which is
     // also the answer when no probe has ever been installed.
     Bool CurrentTwinKey(TwinKey* outKey);
+    // The shared native object namespace. Replacing its last context retires its GL names.
+    Uint64 CurrentNativeObjectNamespaceSerial();
 
     // Builds the native context for `contextToken` under the calling thread's session. A
     // `shareGroupToken` whose group already has a live native context in this session hands that
