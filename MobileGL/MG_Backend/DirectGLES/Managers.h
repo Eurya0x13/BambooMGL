@@ -1758,6 +1758,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             void NoteDriverSideWrite() { m_driverMayHoldGpuWrites = true; }
             void Bind(GLenum target, Uint unit = TempTextureUnit);
             Uint GetBackendTextureId() const;
+            static void BatchSampledTextureUploads();
 
             // The id to hand glBindImageTexture for a SPLIT buffer image, or 0 when this texture
             // takes no split. See m_bufferImageSplitViewId.

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,7 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
         const std::uint8_t* source;
         std::size_t sourcePitch;
         int level, x, y, width, height;
+        std::uint32_t destination = 0;
     };
 
     struct Copy {
@@ -44,46 +46,13 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
         return width > 0 && height > 0 && width <= PageSide && height <= PageSide && width * height < areaLimit;
     }
 
-    class Page {
-        struct Rect {
-            int x, y, width, height;
-            int Area() const { return width * height; }
-        };
-
-        std::vector<Rect> m_free{{0, 0, PageSide, PageSide}};
-
-    public:
+    struct Page {
         std::vector<Copy> copies;
         int width = 0, height = 0;
-        std::size_t ByteSize() const { return BytesPerTexel * width * height; }
-
-        bool Add(const Region& region) {
-            auto best = m_free.end();
-            for (auto it = m_free.begin(); it != m_free.end(); ++it) {
-                if (region.width <= it->width && region.height <= it->height &&
-                    (best == m_free.end() || it->Area() < best->Area())) {
-                    best = it;
-                }
-            }
-            if (best == m_free.end()) return false;
-
-            const Rect rect = *best;
-            *best = m_free.back();
-            m_free.pop_back();
-            const int right = rect.width - region.width, below = rect.height - region.height;
-            if (right)
-                m_free.push_back({rect.x + region.width, rect.y, right, right <= below ? region.height : rect.height});
-            if (below)
-                m_free.push_back({rect.x, rect.y + region.height, right <= below ? rect.width : region.width, below});
-            copies.push_back({region, rect.x, rect.y});
-            width = std::max(width, rect.x + region.width);
-            height = std::max(height, rect.y + region.height);
-            return true;
-        }
 
         void Write(std::uint8_t* pixels) const {
-            const auto pitch = width * BytesPerTexel;
-            std::memset(pixels, 0, ByteSize());
+            // Only these rectangles can be copied out of the private staging texture.
+            constexpr auto pitch = PageSide * BytesPerTexel;
             for (const auto& copy : copies) {
                 auto* dest = pixels + copy.y * pitch + copy.x * BytesPerTexel;
                 for (int y = 0; y < copy.region.height; ++y) {
@@ -94,7 +63,47 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
         }
     };
 
-    struct Plan {
+    class Plan {
+        struct Space {
+            std::size_t page;
+            int x, y, width, height;
+        };
+        std::array<std::vector<Space>, 3> bins;
+        static int Bin(int w, int h) {
+            const int side = std::min(w, h);
+            return side >= 32 ? 2 : side >= 16 ? 1 : 0;
+        }
+        void Keep(Space space) {
+            if (space.width && space.height) bins[Bin(space.width, space.height)].push_back(space);
+        }
+
+        Space Allocate(int width, int height) {
+            // Round subsequent allocations to reduce fragmentation. The first item in a fresh
+            // page can use its exact extent because it has no neighboring allocations.
+            const int roundedWidth = (width + 7) & ~7, roundedHeight = (height + 7) & ~7;
+            Space space{pages.size(), 0, 0, PageSide, PageSide};
+            for (std::size_t i = Bin(roundedWidth, roundedHeight); i < bins.size(); ++i) {
+                auto& bin = bins[i];
+                auto fit = std::find_if(bin.begin(), bin.end(), [&](const Space& r) {
+                    return r.width >= roundedWidth && r.height >= roundedHeight;
+                });
+                if (fit == bin.end()) continue;
+                space = *fit;
+                *fit = bin.back();
+                bin.pop_back();
+                width = roundedWidth;
+                height = roundedHeight;
+                break;
+            }
+            if (space.page == pages.size()) pages.emplace_back();
+            const int right = space.width - width, below = space.height - height;
+            const bool extendRight = right * height > below * width;
+            Keep({space.page, space.x + width, space.y, right, extendRight ? space.height : height});
+            Keep({space.page, space.x, space.y + height, extendRight ? width : space.width, below});
+            return space;
+        }
+
+    public:
         std::vector<Page> pages;
         std::vector<Region> direct;
         // In client-memory mode a large eligible item can use its own source rows
@@ -110,10 +119,11 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
                 standalone.push_back(region);
                 return;
             }
-            for (auto& page : pages) {
-                if (page.Add(region)) return;
-            }
-            pages.emplace_back().Add(region);
+            const auto space = Allocate(region.width, region.height);
+            auto& page = pages[space.page];
+            page.copies.push_back({region, space.x, space.y});
+            page.width = std::max(page.width, space.x + region.width);
+            page.height = std::max(page.height, space.y + region.height);
         }
     };
 } // namespace MobileGL::MG_Util::PackedTextureUpload

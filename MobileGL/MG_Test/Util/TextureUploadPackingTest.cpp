@@ -92,6 +92,21 @@ namespace {
         ASSERT_EQ(pbo.pages.size(), 2u);
     }
 
+    TEST(PackedTextureUpload, ReusesFreeRectanglesAcrossPages) {
+        Packed::Plan plan;
+        for (int i = 0; i < 35; ++i)
+            plan.Add({nullptr, 0, 0, 0, 0, 110, 90}, true);
+        for (int level = 1; level < 5; ++level) {
+            for (int i = 0; i < 3; ++i)
+                plan.Add({nullptr, 0, level, 0, 0, (i == 2 ? 16 : 32) >> level, (i == 2 ? 64 : 16) >> level}, true);
+        }
+        // Reference layout from WebRender's GuillotineAllocator, including the unrounded first slot.
+        ASSERT_EQ(plan.pages.size(), 3u);
+        EXPECT_EQ(plan.pages[0].copies.size(), 29u);
+        EXPECT_EQ(plan.pages[1].copies.size(), 17u);
+        EXPECT_EQ(plan.pages[2].copies.size(), 1u);
+    }
+
     TEST(PackedTextureUpload, AllocatesMultiplePagesAndCopiesOnlyTheSourceRows) {
         Level level(1024, 512);
         Packed::Plan plan;
@@ -100,9 +115,9 @@ namespace {
         ASSERT_GT(plan.pages.size(), 1u);
         std::size_t count = 0;
         for (const auto& page : plan.pages) {
-            std::vector<std::uint8_t> data(page.ByteSize(), 0xcd);
+            std::vector<std::uint8_t> data(Packed::PageSide * page.height * Packed::BytesPerTexel, 0xcd);
             page.Write(data.data());
-            std::vector<bool> occupied(page.width * page.height);
+            std::vector<bool> occupied(Packed::PageSide * page.height);
             for (const auto& copy : page.copies) {
                 const auto& r = copy.region;
                 ++count;
@@ -111,7 +126,7 @@ namespace {
                 ASSERT_LE(copy.x + r.width, page.width);
                 ASSERT_LE(copy.y + r.height, page.height);
                 for (int y = 0; y < r.height; ++y) {
-                    const auto index = (copy.y + y) * page.width + copy.x;
+                    const auto index = (copy.y + y) * Packed::PageSide + copy.x;
                     ASSERT_EQ(std::memcmp(data.data() + index * Packed::BytesPerTexel, r.source + y * r.sourcePitch,
                                           r.width * Packed::BytesPerTexel),
                               0);

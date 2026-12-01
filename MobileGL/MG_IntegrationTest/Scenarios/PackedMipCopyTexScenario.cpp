@@ -132,6 +132,7 @@ void main() {
                 EXPECT_NE(source, 0);
                 EXPECT_EQ(source, active->lastUploadedTexture);
                 EXPECT_NE(source, DriverInteger(GL_TEXTURE_BINDING_2D));
+                active->destinations.push_back(DriverInteger(GL_TEXTURE_BINDING_2D));
                 active->levels.push_back(level);
                 if (active->reject && active->levels.size() == 2) width = -1;
                 active->copyTex(target, level, xoffset, yoffset, x, y, width, height);
@@ -158,8 +159,11 @@ void main() {
                 attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
                 EXPECT_TRUE(std::find(active->uploaded.begin(), active->uploaded.end(), src) != active->uploaded.end());
                 EXPECT_NE(src, dst);
-                EXPECT_EQ(dst, DriverInteger(GL_TEXTURE_BINDING_2D));
-                if (!active->levels.empty()) EXPECT_LE(active->levels.back(), level);
+                if (!active->destinations.empty()) {
+                    EXPECT_LE(active->destinations.back(), dst);
+                    if (active->destinations.back() == dst) EXPECT_LE(active->levels.back(), level);
+                }
+                active->destinations.push_back(dst);
                 active->levels.push_back(level);
                 if (active->reject && active->levels.size() == 2) filter = GL_LINEAR_MIPMAP_LINEAR;
                 active->blit(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter);
@@ -181,7 +185,7 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glBufferStorageEXT) bufferStorage = GLES::g_GLESFuncs.glBufferStorageEXT;
             const decltype(GLES::g_GLESFuncs.glBlitFramebuffer) blit = GLES::g_GLESFuncs.glBlitFramebuffer;
             const bool reject, useBlit;
-            std::vector<GLint> uploaded;
+            std::vector<GLint> uploaded, destinations;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
@@ -197,6 +201,93 @@ void main() {
 
         class PackedMipCopyTexScenario : public ScenarioTest {
         protected:
+            void VerifySharedPage(UploadPath path) {
+                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                    GTEST_SKIP() << "requires in-process native GLES call inspection";
+                constexpr auto shader = R"(#version 430 core
+uniform sampler2D firstAtlas, secondAtlas;
+out vec4 color;
+void main() {
+    ivec2 p = ivec2(int(gl_FragCoord.x), 0);
+    color = vec4(texelFetch(firstAtlas, p, 0).rg, texelFetch(secondAtlas, p, 0).ba);
+}
+)";
+                auto first = MakeColorFbo(2, 1);
+                auto second = MakeColorFbo(2, 1);
+                std::string error;
+                const GLuint program = CompileProgram(vertexShader, shader, &error);
+                ASSERT_NE(program, 0u) << error;
+                glUseProgram(program);
+                glUniform1i(glGetUniformLocation(program, "firstAtlas"), 0);
+                glUniform1i(glGetUniformLocation(program, "secondAtlas"), 1);
+                GLuint vao = 0;
+                glGenVertexArrays(1, &vao);
+                glBindVertexArray(vao);
+                GLuint atlas[2];
+                glGenTextures(2, atlas);
+                const Pixels initial{1, 2, 3, 4, 11, 12, 13, 14};
+                for (int unit = 0; unit < 2; ++unit) {
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    glBindTexture(GL_TEXTURE_2D, atlas[unit]);
+                    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 1);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+                }
+                BindFbo(first);
+                glViewport(0, 0, 2, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                ASSERT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+
+                const auto update = [&](int unit, int x, int value) {
+                    const std::array<GLubyte, 4> pixel{GLubyte(value), GLubyte(value + 1), GLubyte(value + 2),
+                                                       GLubyte(value + 3)};
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, x, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+                };
+                BindFbo(second);
+                glClear(GL_COLOR_BUFFER_BIT);
+                update(0, 0, 21);
+                update(1, 1, 31);
+                {
+                    NativeHooks hooks{path};
+                    hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                    hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    EXPECT_EQ(hooks.levels.size(), 2u);
+                    EXPECT_EQ(hooks.destinations.size(), 2u);
+                    if (hooks.destinations.size() == 2) EXPECT_NE(hooks.destinations[0], hooks.destinations[1]);
+                    if (hooks.reject) {
+                        for (GLint destination : hooks.destinations)
+                            EXPECT_NE(std::find(hooks.uploaded.begin(), hooks.uploaded.end(), destination),
+                                      hooks.uploaded.end());
+                    } else {
+                        EXPECT_EQ(hooks.uploads, 1);
+                        if (hooks.firstUnpackBuffer == 0) EXPECT_EQ(hooks.uploadBytes, 2 * 4);
+                    }
+                }
+                // These updates must be visible to the second draw, but never to the first one.
+                update(0, 0, 41);
+                update(1, 1, 51);
+                BindFbo(first);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                Pixels actual(8);
+                BindFbo(second);
+                glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                EXPECT_EQ(actual, (Pixels{21, 22, 3, 4, 11, 12, 33, 34}));
+                BindFbo(first);
+                glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                EXPECT_EQ(actual, (Pixels{41, 42, 3, 4, 11, 12, 53, 54}));
+                EXPECT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+                BindDefaultFramebuffer();
+                glUseProgram(0);
+                glDeleteProgram(program);
+                glDeleteVertexArrays(1, &vao);
+                glDeleteTextures(2, atlas);
+                glActiveTexture(GL_TEXTURE0);
+                DestroyColorFbo(first);
+                DestroyColorFbo(second);
+            }
+
             void Verify(UploadPath path) {
                 if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane()) {
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
@@ -408,7 +499,10 @@ void main() {
                             else
                                 EXPECT_EQ(hooks.uploads, 1);
                             if (path == UploadPath::BusyRing || clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
-                            if (path == UploadPath::Packed) EXPECT_GT(hooks.firstUnpackBuffer, 0);
+                            if (path == UploadPath::Packed) {
+                                EXPECT_GT(hooks.firstUnpackBuffer, 0);
+                                EXPECT_EQ(hooks.uploadBytes, 512 * 512 * 4);
+                            }
                         }
                     }
                 }
@@ -477,6 +571,18 @@ void main() {
                 Gl().EndFrame();
             }
         };
+
+        TEST_F(PackedMipCopyTexScenario, BlitsOnePageToTwoSampledTexturesBeforeTheDraw) {
+            if (Ready()) VerifySharedPage(UploadPath::ClientStaging);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, CopiesOnePageToTwoSampledTexturesBeforeTheDraw) {
+            if (Ready()) VerifySharedPage(UploadPath::NoBufferStorage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, ReplaysBothTexturesAfterTheSecondBlitFails) {
+            if (Ready()) VerifySharedPage(UploadPath::MaliFailedBlit);
+        }
 
         TEST_F(PackedMipCopyTexScenario, CopiesFiveMipsAndRestoresDriverState) {
             if (Ready()) Verify(UploadPath::Packed);
