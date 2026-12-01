@@ -19,6 +19,7 @@
 // Neither context draws between the change and the switch back, so the monolith's one tracker is
 // still latched on A when A draws again - the shape where no context switch can rescue it.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <string>
@@ -136,6 +137,47 @@ void main() {
         glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(result), result.data());
         EXPECT_EQ(result[0], replacement);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
+        EXPECT_EQ(FirstGLError(), 0u);
+    }
+
+    TEST_F(SharedContextChangeScenario, PersistentBufferMappingSurvivesItsCreatingContext) {
+        if (!Ready() || IsSkipped()) return;
+        if (!SwitchToSibling()) GTEST_SKIP() << "EGL did not make a sharing context current";
+        GLuint buffer = 0;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+        constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glBufferStorage(GL_PIXEL_UNPACK_BUFFER, 8, nullptr, access);
+        auto* mapped = static_cast<GLubyte*>(glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, 8, access));
+        ASSERT_NE(mapped, nullptr);
+        glFinish();
+        ASSERT_TRUE(SwitchBack());
+        Gl().DestroySharingContext(m_sibling);
+        m_sibling = nullptr;
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+        void* retained = nullptr;
+        glGetBufferPointerv(GL_PIXEL_UNPACK_BUFFER, GL_BUFFER_MAP_POINTER, &retained);
+        ASSERT_EQ(retained, mapped);
+
+        const std::array<GLubyte, 4> pixel{17, 91, 173, 255};
+        std::copy(pixel.begin(), pixel.end(), mapped + 4);
+        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, reinterpret_cast<void*>(4));
+        GLuint fbo = 0;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+        std::array<GLubyte, 4> result{};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, result.data());
+        EXPECT_EQ(result, pixel);
+        EXPECT_TRUE(glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER));
+        glDeleteBuffers(1, &buffer);
+        glDeleteTextures(1, &texture);
+        glDeleteFramebuffers(1, &fbo);
         EXPECT_EQ(FirstGLError(), 0u);
     }
 
