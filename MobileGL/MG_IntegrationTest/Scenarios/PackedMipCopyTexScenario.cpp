@@ -27,8 +27,6 @@ namespace MGITest {
     namespace {
         namespace GLES = MobileGL::MG_Backend::DirectGLES;
         constexpr int mipCount = 5;
-        constexpr int atlasWidth = 1024;
-        constexpr int atlasHeight = 512;
         using Pixels = std::vector<std::uint8_t>;
 
         struct Patch {
@@ -49,7 +47,10 @@ namespace MGITest {
             BusyRing,
             ClientStaging,
             NoBufferStorage,
-            MultiPage
+            MultiPage,
+            MaliMultiPage,
+            MaliFailedBlit,
+            MaliMissingBlit
         };
 
         constexpr const char* vertexShader = R"(#version 430 core
@@ -80,7 +81,13 @@ void main() {
 
         struct NativeHooks {
             explicit NativeHooks(UploadPath path)
-                : reject(path == UploadPath::RejectedCopy || path == UploadPath::RejectedMixedCopy) {
+                : reject(path == UploadPath::RejectedCopy || path == UploadPath::RejectedMixedCopy ||
+                         path == UploadPath::MaliFailedBlit),
+                  useBlit(path == UploadPath::ClientStaging || path == UploadPath::MaliMultiPage ||
+                          path == UploadPath::MaliFailedBlit) {
+                GLES::g_GLESCapabilities.GLESRendererString =
+                    useBlit || path == UploadPath::MaliMissingBlit ? "Mali-G78" : "Test GLES";
+                if (path == UploadPath::MaliFailedBlit) GLES::g_GLESCapabilities.GLESRendererString = "Mali-T880";
                 MobileGL::MG_Config::Features.EsprytBatchTextureUploads = path != UploadPath::DirectSplit;
                 if (path == UploadPath::DirectSplit) GLES::g_GLESCapabilities.GLESRendererString = "Adreno (TM) 740";
                 if (path == UploadPath::SoftwareImmediate) {
@@ -88,7 +95,6 @@ void main() {
                     MobileGL::MG_Config::Features.EsprytDisableUnpackRing = false;
                 }
                 if (path == UploadPath::ClientStaging) {
-                    GLES::g_GLESCapabilities.GLESRendererString = "Mali-G78";
                     MobileGL::MG_Config::Features.EsprytBatchTextureUploads = false;
                     MobileGL::MG_Config::Features.EsprytDisableUnpackRing = true;
                 }
@@ -96,7 +102,8 @@ void main() {
                     GLES::g_GLESFuncs.glBufferStorageEXT = nullptr;
                 }
                 active = this;
-                GLES::g_GLESFuncs.glCopyTexSubImage2D = CopyTex;
+                GLES::g_GLESFuncs.glCopyTexSubImage2D = useBlit ? nullptr : CopyTex;
+                GLES::g_GLESFuncs.glBlitFramebuffer = path == UploadPath::MaliMissingBlit ? nullptr : Blit;
                 GLES::g_GLESFuncs.glTexSubImage2D = Upload;
             }
 
@@ -106,12 +113,14 @@ void main() {
                 MobileGL::MG_Config::Features.EsprytDisableUnpackRing = disableRing;
                 GLES::g_GLESFuncs.glBufferStorageEXT = bufferStorage;
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = copyTex;
+                GLES::g_GLESFuncs.glBlitFramebuffer = blit;
                 GLES::g_GLESFuncs.glTexSubImage2D = upload;
                 active = nullptr;
             }
 
             static void GL_APIENTRY CopyTex(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
                                             GLsizei width, GLsizei height) {
+                EXPECT_FALSE(active->useBlit);
                 EXPECT_EQ(target, GLenum{GL_TEXTURE_2D});
                 EXPECT_EQ(DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING), active->drawFramebuffer);
                 EXPECT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_COLOR_ATTACHMENT0});
@@ -128,9 +137,39 @@ void main() {
                 active->copyTex(target, level, xoffset, yoffset, x, y, width, height);
             }
 
+            static void GL_APIENTRY Blit(GLint x0, GLint y0, GLint x1, GLint y1, GLint dx0, GLint dy0, GLint dx1,
+                                         GLint dy1, GLbitfield mask, GLenum filter) {
+                EXPECT_TRUE(active->useBlit);
+                EXPECT_EQ(mask, GLbitfield{GL_COLOR_BUFFER_BIT});
+                EXPECT_EQ(filter, GLenum{GL_NEAREST});
+                EXPECT_EQ(x1 - x0, dx1 - dx0);
+                EXPECT_EQ(y1 - y0, dy1 - dy0);
+                EXPECT_EQ(GLES::g_GLESFuncs.glIsEnabled(GL_SCISSOR_TEST), GL_FALSE);
+                EXPECT_EQ(GLES::g_GLESFuncs.glIsEnabled(GL_RASTERIZER_DISCARD), GL_FALSE);
+                EXPECT_NE(DriverInteger(GL_READ_FRAMEBUFFER_BINDING), active->readFramebuffer);
+                active->blitFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                EXPECT_NE(active->blitFramebuffer, active->drawFramebuffer);
+                EXPECT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_COLOR_ATTACHMENT0});
+                EXPECT_EQ(DriverInteger(GL_DRAW_BUFFER0), GLint{GL_COLOR_ATTACHMENT0});
+                GLint src = 0, dst = 0, level = -1;
+                const auto attachment = GLES::g_GLESFuncs.glGetFramebufferAttachmentParameteriv;
+                attachment(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &src);
+                attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &dst);
+                attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
+                EXPECT_TRUE(std::find(active->uploaded.begin(), active->uploaded.end(), src) != active->uploaded.end());
+                EXPECT_NE(src, dst);
+                EXPECT_EQ(dst, DriverInteger(GL_TEXTURE_BINDING_2D));
+                if (!active->levels.empty()) EXPECT_LE(active->levels.back(), level);
+                active->levels.push_back(level);
+                if (active->reject && active->levels.size() == 2) filter = GL_LINEAR_MIPMAP_LINEAR;
+                active->blit(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter);
+            }
+
             static void GL_APIENTRY Upload(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
                                            GLenum format, GLenum type, const void* data) {
                 active->lastUploadedTexture = DriverInteger(GL_TEXTURE_BINDING_2D);
+                if (active->useBlit && !active->reject) EXPECT_TRUE(active->levels.empty());
+                active->uploaded.push_back(active->lastUploadedTexture);
                 if (++active->uploads == 1) active->firstUnpackBuffer = DriverInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
                 active->uploadBytes += 4 * width * height;
                 active->upload(target, level, x, y, width, height, format, type, data);
@@ -140,12 +179,15 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glCopyTexSubImage2D) copyTex = GLES::g_GLESFuncs.glCopyTexSubImage2D;
             const decltype(GLES::g_GLESFuncs.glTexSubImage2D) upload = GLES::g_GLESFuncs.glTexSubImage2D;
             const decltype(GLES::g_GLESFuncs.glBufferStorageEXT) bufferStorage = GLES::g_GLESFuncs.glBufferStorageEXT;
-            const bool reject;
+            const decltype(GLES::g_GLESFuncs.glBlitFramebuffer) blit = GLES::g_GLESFuncs.glBlitFramebuffer;
+            const bool reject, useBlit;
+            std::vector<GLint> uploaded;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
             const bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUnpackRing;
             GLint lastUploadedTexture = 0;
+            GLint blitFramebuffer = 0;
             GLint readFramebuffer = 0;
             GLint drawFramebuffer = 0;
             int uploads = 0;
@@ -159,6 +201,10 @@ void main() {
                 if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane()) {
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 }
+                const bool largeBatch = path == UploadPath::MaliMultiPage;
+                const bool multiPage = largeBatch || path == UploadPath::MultiPage;
+                const int atlasWidth = largeBatch ? 2048 : 1024;
+                const int atlasHeight = largeBatch ? 1024 : 512;
                 const bool clientUpload = path == UploadPath::ClientStaging || path == UploadPath::NoBufferStorage;
                 if (!clientUpload && path != UploadPath::SoftwareImmediate &&
                     !GLES::BufferImpl::UnpackRingAvailable()) {
@@ -240,6 +286,7 @@ void main() {
                 const GLint initialRead = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
                 ASSERT_NE(initialDraw, initialRead);
                 ASSERT_NE(initialRead, 0);
+                const auto initialDrawBuffer = DriverInteger(GL_DRAW_BUFFER0);
                 const auto initialProgram = DriverInteger(GL_CURRENT_PROGRAM);
                 const auto initialVao = DriverInteger(GL_VERTEX_ARRAY_BINDING);
                 const auto initialSampler = DriverInteger(GL_SAMPLER_BINDING);
@@ -270,12 +317,12 @@ void main() {
                         patches[0] = {1, 0, 1, 12};
                         patches[1] = level < 2 ? Patch{levelWidth - 13, levelHeight - 9, 13, 9} : Patch{20, 0, 13, 9};
                     }
-                    const int patchCount = path == UploadPath::MultiPage && level == 0 ? 35 : (cheapSplit ? 2 : 3);
+                    const int patchCount = multiPage && level == 0 ? (largeBatch ? 112 : 35) : (cheapSplit ? 2 : 3);
                     for (int patch = 0; patch < patchCount; ++patch) {
-                        const auto [x0, y0, width, height] =
-                            path == UploadPath::MultiPage && level == 0
-                                ? Patch{(patch % 8) * 128 + 3, (patch / 8) * 98 + 1, 110, 90}
-                                : patches[patch];
+                        const auto [x0, y0, width, height] = multiPage && level == 0
+                                                                 ? Patch{(patch % (atlasWidth / 128)) * 128 + 3,
+                                                                         (patch / (atlasWidth / 128)) * 98 + 1, 110, 90}
+                                                                 : patches[patch];
                         Pixels patchData(width * height * 4);
                         for (int y = 0; y < height; ++y) {
                             for (int x = 0; x < width; ++x) {
@@ -303,6 +350,16 @@ void main() {
                     hooks.drawFramebuffer = initialDraw;
                     hooks.readFramebuffer = initialRead;
                     glDrawArrays(GL_TRIANGLES, 0, 3);
+                    if (hooks.blitFramebuffer) {
+                        const GLint restoredDraw = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                        EXPECT_EQ(restoredDraw, initialDraw);
+                        GLES::g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hooks.blitFramebuffer);
+                        GLint type = -1;
+                        GLES::g_GLESFuncs.glGetFramebufferAttachmentParameteriv(
+                            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+                        EXPECT_EQ(type, GLint{GL_NONE});
+                        GLES::g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, restoredDraw);
+                    }
                     if (cheapSplit) {
                         EXPECT_TRUE(hooks.levels.empty());
                         EXPECT_EQ(hooks.uploads, 7);
@@ -321,26 +378,45 @@ void main() {
                             EXPECT_EQ(hooks.uploads, 2);
                         else
                             EXPECT_GT(hooks.uploads, 2);
-                    } else if (path == UploadPath::MultiPage) {
-                        EXPECT_EQ(hooks.levels.size(), 47u);
+                    } else if (path == UploadPath::MaliMissingBlit) {
+                        EXPECT_TRUE(hooks.levels.empty());
+                        EXPECT_GT(hooks.uploads, 1);
+                    } else if (multiPage) {
+                        EXPECT_EQ(hooks.levels.size(), largeBatch ? 124u : 47u);
+                        if (largeBatch) {
+                            std::sort(hooks.uploaded.begin(), hooks.uploaded.end());
+                            EXPECT_EQ(std::adjacent_find(hooks.uploaded.begin(), hooks.uploaded.end()),
+                                      hooks.uploaded.end());
+                            EXPECT_GT(hooks.uploads, 4);
+                            EXPECT_EQ(std::count_if(
+                                          hooks.uploaded.begin(), hooks.uploaded.end(),
+                                          [](GLint name) { return GLES::g_GLESFuncs.glIsTexture(name) == GL_TRUE; }),
+                                      4);
+                        }
                         EXPECT_GT(hooks.uploads, 1);
                         EXPECT_LT(hooks.uploads, 47);
                     } else {
-                        EXPECT_EQ(hooks.levels.size(), 15u);
-                        for (int level = 0; level < mipCount; ++level)
-                            EXPECT_EQ(std::count(hooks.levels.begin(), hooks.levels.end(), level), 3);
-                        if (path == UploadPath::RejectedCopy)
-                            EXPECT_EQ(hooks.uploads, 8);
-                        else
-                            EXPECT_EQ(hooks.uploads, 1);
-                        if (path == UploadPath::BusyRing || clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
-                        if (path == UploadPath::Packed) EXPECT_GT(hooks.firstUnpackBuffer, 0);
+                        if (path == UploadPath::MaliFailedBlit) {
+                            EXPECT_GE(hooks.levels.size(), 2u);
+                            EXPECT_GT(hooks.uploads, 1);
+                        } else {
+                            EXPECT_EQ(hooks.levels.size(), 15u);
+                            for (int level = 0; level < mipCount; ++level)
+                                EXPECT_EQ(std::count(hooks.levels.begin(), hooks.levels.end(), level), 3);
+                            if (path == UploadPath::RejectedCopy)
+                                EXPECT_EQ(hooks.uploads, 8);
+                            else
+                                EXPECT_EQ(hooks.uploads, 1);
+                            if (path == UploadPath::BusyRing || clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
+                            if (path == UploadPath::Packed) EXPECT_GT(hooks.firstUnpackBuffer, 0);
+                        }
                     }
                 }
 
                 EXPECT_EQ(DriverInteger(GL_READ_FRAMEBUFFER_BINDING), initialRead);
                 EXPECT_EQ(DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING), initialDraw);
                 EXPECT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_NONE});
+                EXPECT_EQ(DriverInteger(GL_DRAW_BUFFER0), initialDrawBuffer);
                 EXPECT_EQ(DriverInteger(GL_CURRENT_PROGRAM), initialProgram);
                 EXPECT_EQ(DriverInteger(GL_VERTEX_ARRAY_BINDING), initialVao);
                 EXPECT_EQ(DriverInteger(GL_SAMPLER_BINDING), initialSampler);
@@ -432,6 +508,18 @@ void main() {
 
         TEST_F(PackedMipCopyTexScenario, ReusesStagingStorageAcrossMultiplePages) {
             if (Ready()) Verify(UploadPath::MultiPage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, MaliUploadsDistinctPagesBeforeBlittingTheMips) {
+            if (Ready()) Verify(UploadPath::MaliMultiPage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, FailedMaliBlitRestoresStateAndReplaysThePixels) {
+            if (Ready()) Verify(UploadPath::MaliFailedBlit);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, MaliUploadsDirectlyWhenBlitIsUnavailable) {
+            if (Ready()) Verify(UploadPath::MaliMissingBlit);
         }
 
         TEST_F(PackedMipCopyTexScenario, SoftwareRendererUploadsImmediatelyWithBothPreferencesEnabled) {
