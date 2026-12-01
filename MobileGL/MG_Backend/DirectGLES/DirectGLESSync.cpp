@@ -15,6 +15,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         struct GLESSyncObject {
             GLsync esSync = nullptr;
             Uint64 objectNamespace = 0;
+            WeakPtr<NativeObjectNamespace> owner;
         };
 
         // Query names belong to the native context that allocated them.
@@ -74,6 +75,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return true;
     }
 
+    void NativeObjectNamespace::RetireFence(GLsync fence) {
+        const std::lock_guard lock(m_mutex);
+        m_fenceDeletes.push_back(fence);
+        m_hasFenceDeletes.store(true, std::memory_order_release);
+    }
+
+    void NativeObjectNamespace::DrainFenceDeletes() {
+        if (!m_hasFenceDeletes.load(std::memory_order_acquire) || !g_GLESFuncs.glDeleteSync) return;
+        Vector<GLsync> deletes;
+        {
+            const std::lock_guard lock(m_mutex);
+            deletes.swap(m_fenceDeletes);
+            m_hasFenceDeletes.store(false, std::memory_order_release);
+        }
+        for (auto fence : deletes)
+            g_GLESFuncs.glDeleteSync(fence);
+    }
+
     BackendSyncHandle FenceSync() {
         // ES fences can only be created on the thread that owns the ES context
         // (Flywheel and friends fence on the render thread, which does).
@@ -82,11 +101,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glFenceSync) {
             return nullptr;
         }
+        const auto& objects = ActiveNativeContext().Objects;
+        if (!objects) return nullptr;
+        objects->DrainFenceDeletes();
         GLsync esSync = g_GLESFuncs.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (esSync == nullptr) {
             return nullptr;
         }
-        return new GLESSyncObject{esSync, CurrentNativeObjectNamespaceSerial()};
+        return new GLESSyncObject{esSync, objects->Serial, objects};
     }
 
     namespace {
@@ -115,9 +137,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DeleteSync(BackendSyncHandle handle) {
-        const auto fence = NativeFence(handle);
-        if (fence && g_GLESFuncs.glDeleteSync) g_GLESFuncs.glDeleteSync(fence);
-        delete static_cast<GLESSyncObject*>(handle);
+        const UniquePtr<GLESSyncObject> sync(static_cast<GLESSyncObject*>(handle));
+        if (!sync) return;
+        if (const auto fence = NativeFence(handle); fence && g_GLESFuncs.glDeleteSync) {
+            g_GLESFuncs.glDeleteSync(fence);
+        } else if (auto owner = sync->owner.lock()) {
+            // An unbound thread can release the last GL reference. A surviving native
+            // context collects the fence, or EGL reclaims it when the namespace ends.
+            owner->RetireFence(sync->esSync);
+        }
     }
 
     Bool GetSyncStatus(BackendSyncHandle handle) {

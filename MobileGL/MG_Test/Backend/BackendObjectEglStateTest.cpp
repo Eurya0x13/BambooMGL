@@ -2934,6 +2934,36 @@ TEST_F(NativeEGLContexts, NewNativeShareGroupGetsFreshObjectNamesAfterLastContex
     EXPECT_TRUE(DGLES::ReleaseCurrent());
 }
 
+TEST_F(NativeEGLContexts, DeleteNativeFenceWithoutACurrentContextUsesOnlyItsSurvivingNamespace) {
+    static Vector<GLsync> deleted;
+    deleted.clear();
+    MG_External::GLESFunctionsTable gl{};
+    gl.glFenceSync = [](GLenum, GLbitfield) { return Fake<GLsync>(71); };
+    gl.glDeleteSync = [](GLsync fence) { deleted.push_back(fence); };
+    DGLES::SetGLESFuncsTable(gl);
+    EGLSurface surface = EGL_NO_SURFACE;
+    ASSERT_TRUE(DGLES::InitPbufferSurface(4, 4, &surface));
+    ASSERT_TRUE(DGLES::BindMonolithNativeContext(71, 9, surface));
+    auto fence = DGLES::FenceSync();
+    ASSERT_NE(fence, nullptr);
+    ASSERT_TRUE(DGLES::ReleaseCurrent());
+    DGLES::DestroyNativeContextFor(71);
+    DGLES::DeleteSync(fence);
+    EXPECT_TRUE(deleted.empty());
+    ASSERT_TRUE(DGLES::BindMonolithNativeContext(72, 9, surface));
+    EXPECT_EQ(deleted, (Vector<GLsync>{Fake<GLsync>(71)}));
+
+    fence = DGLES::FenceSync();
+    ASSERT_NE(fence, nullptr);
+    ASSERT_TRUE(DGLES::ReleaseCurrent());
+    DGLES::DeleteSync(fence);
+    DGLES::DestroyEGLContext();
+    ASSERT_TRUE(DGLES::InitPbufferSurface(4, 4, &surface));
+    ASSERT_TRUE(DGLES::BindMonolithNativeContext(73, 9, surface));
+    EXPECT_EQ(deleted, (Vector<GLsync>{Fake<GLsync>(71)}));
+    EXPECT_TRUE(DGLES::ReleaseCurrent());
+}
+
 TEST_F(NativeEGLContexts, ResizeRebindsThePbufferOnItsOwningThread) {
     ResizeBackend backend;
     ASSERT_TRUE(backend.InitializeFakeDisplay());

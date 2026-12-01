@@ -127,7 +127,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     Uint64 CurrentNativeObjectNamespaceSerial() {
-        return ActiveNativeContext().ObjectNamespaceSerial;
+        const auto& objects = ActiveNativeContext().Objects;
+        return objects ? objects->Serial : 0;
     }
 
     Uint64 CurrentNativeSessionKey() {
@@ -792,12 +793,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the whole of "shared contexts see the same objects" on the server. The group is recorded
         // by CreateNativeContextFor before this runs; a tuple nobody named a group for starts one.
         EGLContext share = EGL_NO_CONTEXT;
-        Uint64 sharedSerial = 0;
+        SharedPtr<NativeObjectNamespace> sharedObjects;
         for (auto* other : NativeContexts()) {
             if (other != &tuple && other->SessionKey == tuple.SessionKey && other->Context != EGL_NO_CONTEXT &&
                 tuple.ShareGroupToken != 0 && other->ShareGroupToken == tuple.ShareGroupToken) {
                 share = other->Context;
-                sharedSerial = other->ObjectNamespaceSerial;
+                sharedObjects = other->Objects;
                 break;
             }
         }
@@ -812,7 +813,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (auto* other : NativeContexts()) {
                 if (other != &tuple && other->Context != EGL_NO_CONTEXT) {
                     share = other->Context;
-                    sharedSerial = other->ObjectNamespaceSerial;
+                    sharedObjects = other->Objects;
                     break;
                 }
             }
@@ -820,7 +821,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         const auto recordCreation = [&] {
             tuple.Serial = g_nativeContextSerials.fetch_add(1, std::memory_order_relaxed) + 1;
-            tuple.ObjectNamespaceSerial = sharedSerial ? sharedSerial : tuple.Serial;
+            tuple.Objects = sharedObjects ? sharedObjects : MakeShared<NativeObjectNamespace>(tuple.Serial);
             ++g_displayUsers;
         };
 
@@ -1570,6 +1571,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         t_native.boundContext = tuple.Context;
         t_native.boundDraw = draw;
         t_nativeContextThread.BoundSerial = tuple.Serial;
+        if (tuple.Objects) tuple.Objects->DrainFenceDeletes();
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
         // The ops table may have been unregistered when a previous ES context was
         // destroyed (e.g. a probe context); re-register now that GL is usable.
@@ -1592,6 +1594,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return;
         }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
+        const auto& tuple = ActiveNativeContext();
+        if (tuple.Context == t_native.boundContext && tuple.Objects) tuple.Objects->DrainFenceDeletes();
         InvalidateNativeBindingShadows();
     }
 
@@ -1720,7 +1724,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
-                tuple->ObjectNamespaceSerial = 0;
+                tuple->Objects.reset();
                 if (g_EGLFuncs.eglDestroyContext) g_EGLFuncs.eglDestroyContext(g_Display, tuple->Context);
                 tuple->Context = EGL_NO_CONTEXT;
                 tuple->Config = nullptr;

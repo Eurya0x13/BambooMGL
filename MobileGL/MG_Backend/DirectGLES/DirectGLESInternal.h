@@ -920,6 +920,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     extern std::atomic<Uint64> g_displayTerminations;
 
+    struct NativeObjectNamespace {
+        explicit NativeObjectNamespace(Uint64 serial) : Serial(serial) {}
+        const Uint64 Serial;
+        void RetireFence(GLsync fence);
+        void DrainFenceDeletes();
+
+    private:
+        std::mutex m_mutex;
+        std::atomic<Bool> m_hasFenceDeletes{false};
+        Vector<GLsync> m_fenceDeletes;
+    };
+
     struct NativeContextTuple {
         Uint64 SessionKey = 0;
         Uint64 ContextToken = 0;
@@ -927,8 +939,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         EGLContext Context = EGL_NO_CONTEXT;
         // Context's lifetime serial (CurrentNativeContextSerial); a new one per eglCreateContext.
         Uint64 Serial = 0;
-        // Lifetime serial of the first native context in this driver's share group.
-        Uint64 ObjectNamespaceSerial = 0;
+        SharedPtr<NativeObjectNamespace> Objects;
         EGLConfig Config = nullptr;
         // The session surface this context draws to / reads from, as last made current for it.
         EGLSurface Draw = EGL_NO_SURFACE;
