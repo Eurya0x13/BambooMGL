@@ -2918,7 +2918,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool UnpackRingAvailable() {
-            if (MG_Config::Features.EsprytDisableUnpackRing) return false;
+            if (MG_Config::Features.EsprytDisableUnpackRing ||
+                g_GLESCapabilities.GLESRendererString.starts_with("Software WebRender"))
+                return false;
             return RingAvailable(UnpackRing());
         }
 

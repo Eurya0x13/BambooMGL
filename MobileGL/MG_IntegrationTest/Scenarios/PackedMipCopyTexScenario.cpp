@@ -7,7 +7,7 @@
 // End of Source File Header
 
 #include <MG_IntegrationTest/Harness/ScenarioFixture.h>
-#include <MG_Backend/DirectGLES/Managers.h>
+#include <MG_Backend/DirectGLES/ManagersInternal.h>
 
 #ifdef GLAPI
 #undef GLAPI
@@ -36,13 +36,20 @@ namespace MGITest {
         };
 
         // A measured atlas update. Direct uploads split the first two levels
-        // and transfer 37568 bytes. The packed page transfers 12288 bytes.
+        // and transfer 37568 bytes.
         constexpr std::array<Patch, 3> atlasPatches{{{112, 96, 32, 16}, {0, 112, 32, 16}, {432, 96, 16, 64}}};
 
         enum class UploadPath {
             Packed,
             RejectedCopy,
-            DirectSplit
+            DirectSplit,
+            SoftwareImmediate,
+            OversizedLevel,
+            RejectedMixedCopy,
+            BusyRing,
+            ClientStaging,
+            NoBufferStorage,
+            MultiPage
         };
 
         constexpr const char* vertexShader = R"(#version 430 core
@@ -72,13 +79,32 @@ void main() {
         }
 
         struct NativeHooks {
-            explicit NativeHooks(bool reject) : reject(reject) {
+            explicit NativeHooks(UploadPath path)
+                : reject(path == UploadPath::RejectedCopy || path == UploadPath::RejectedMixedCopy) {
+                MobileGL::MG_Config::Features.EsprytBatchTextureUploads = path != UploadPath::DirectSplit;
+                if (path == UploadPath::DirectSplit) GLES::g_GLESCapabilities.GLESRendererString = "Adreno (TM) 740";
+                if (path == UploadPath::SoftwareImmediate) {
+                    GLES::g_GLESCapabilities.GLESRendererString = "Software WebRender test";
+                    MobileGL::MG_Config::Features.EsprytDisableUnpackRing = false;
+                }
+                if (path == UploadPath::ClientStaging) {
+                    GLES::g_GLESCapabilities.GLESRendererString = "Mali-G78";
+                    MobileGL::MG_Config::Features.EsprytBatchTextureUploads = false;
+                    MobileGL::MG_Config::Features.EsprytDisableUnpackRing = true;
+                }
+                if (path == UploadPath::NoBufferStorage) {
+                    GLES::g_GLESFuncs.glBufferStorageEXT = nullptr;
+                }
                 active = this;
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = CopyTex;
                 GLES::g_GLESFuncs.glTexSubImage2D = Upload;
             }
 
             ~NativeHooks() {
+                GLES::g_GLESCapabilities.GLESRendererString = renderer;
+                MobileGL::MG_Config::Features.EsprytBatchTextureUploads = batchPreference;
+                MobileGL::MG_Config::Features.EsprytDisableUnpackRing = disableRing;
+                GLES::g_GLESFuncs.glBufferStorageEXT = bufferStorage;
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = copyTex;
                 GLES::g_GLESFuncs.glTexSubImage2D = upload;
                 active = nullptr;
@@ -90,11 +116,13 @@ void main() {
                 EXPECT_EQ(DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING), active->drawFramebuffer);
                 EXPECT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_COLOR_ATTACHMENT0});
                 EXPECT_NE(DriverInteger(GL_READ_FRAMEBUFFER_BINDING), active->readFramebuffer);
-                EXPECT_NE(DriverInteger(GL_TEXTURE_BINDING_2D), active->stagingTexture);
+
                 GLint source = 0;
                 GLES::g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                                                         GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &source);
-                EXPECT_EQ(source, active->stagingTexture);
+                EXPECT_NE(source, 0);
+                EXPECT_EQ(source, active->lastUploadedTexture);
+                EXPECT_NE(source, DriverInteger(GL_TEXTURE_BINDING_2D));
                 active->levels.push_back(level);
                 if (active->reject && active->levels.size() == 2) width = -1;
                 active->copyTex(target, level, xoffset, yoffset, x, y, width, height);
@@ -102,7 +130,8 @@ void main() {
 
             static void GL_APIENTRY Upload(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
                                            GLenum format, GLenum type, const void* data) {
-                if (++active->uploads == 1) active->stagingTexture = DriverInteger(GL_TEXTURE_BINDING_2D);
+                active->lastUploadedTexture = DriverInteger(GL_TEXTURE_BINDING_2D);
+                if (++active->uploads == 1) active->firstUnpackBuffer = DriverInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
                 active->uploadBytes += 4 * width * height;
                 active->upload(target, level, x, y, width, height, format, type, data);
             }
@@ -110,8 +139,13 @@ void main() {
             inline static NativeHooks* active = nullptr;
             const decltype(GLES::g_GLESFuncs.glCopyTexSubImage2D) copyTex = GLES::g_GLESFuncs.glCopyTexSubImage2D;
             const decltype(GLES::g_GLESFuncs.glTexSubImage2D) upload = GLES::g_GLESFuncs.glTexSubImage2D;
+            const decltype(GLES::g_GLESFuncs.glBufferStorageEXT) bufferStorage = GLES::g_GLESFuncs.glBufferStorageEXT;
             const bool reject;
-            GLint stagingTexture = 0;
+            GLint firstUnpackBuffer = -1;
+            const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
+            const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
+            const bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUnpackRing;
+            GLint lastUploadedTexture = 0;
             GLint readFramebuffer = 0;
             GLint drawFramebuffer = 0;
             int uploads = 0;
@@ -125,7 +159,9 @@ void main() {
                 if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane()) {
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 }
-                if (!GLES::BufferImpl::UnpackRingAvailable()) {
+                const bool clientUpload = path == UploadPath::ClientStaging || path == UploadPath::NoBufferStorage;
+                if (!clientUpload && path != UploadPath::SoftwareImmediate &&
+                    !GLES::BufferImpl::UnpackRingAvailable()) {
                     GTEST_SKIP() << "the native driver does not provide the persistent unpack ring";
                 }
                 std::array<Pixels, mipCount> expected;
@@ -211,6 +247,7 @@ void main() {
                 ASSERT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_NONE});
 
                 const bool cheapSplit = path == UploadPath::DirectSplit;
+                const bool mixed = path == UploadPath::OversizedLevel || path == UploadPath::RejectedMixedCopy;
                 for (int level = 0; level < mipCount; ++level) {
                     const int levelWidth = atlasWidth >> level;
                     const int levelHeight = atlasHeight >> level;
@@ -218,15 +255,27 @@ void main() {
                     for (auto& patch : patches) {
                         patch = {patch.x >> level, patch.y >> level, patch.width >> level, patch.height >> level};
                     }
+                    if (mixed) {
+                        patches[0].x = patches[0].y = 0;
+                        patches[2].x = levelWidth - patches[2].width;
+                        patches[2].y = levelHeight - patches[2].height;
+                    }
+                    if (mixed && level == 0) {
+                        // The final shadow contains the later writes where the three updates overlap.
+                        patches = {{{8, 2, 32, 16}, {0, 0, 513, 12}, {12, 4, 16, 8}}};
+                    }
                     if (cheapSplit) {
                         // Two widely separated patches in the largest levels fit
                         // two cheap direct boxes. Smaller levels stay compact.
                         patches[0] = {1, 0, 1, 12};
                         patches[1] = level < 2 ? Patch{levelWidth - 13, levelHeight - 9, 13, 9} : Patch{20, 0, 13, 9};
                     }
-                    const int patchCount = cheapSplit ? 2 : 3;
+                    const int patchCount = path == UploadPath::MultiPage && level == 0 ? 35 : (cheapSplit ? 2 : 3);
                     for (int patch = 0; patch < patchCount; ++patch) {
-                        const auto [x0, y0, width, height] = patches[patch];
+                        const auto [x0, y0, width, height] =
+                            path == UploadPath::MultiPage && level == 0
+                                ? Patch{(patch % 8) * 128 + 3, (patch / 8) * 98 + 1, 110, 90}
+                                : patches[patch];
                         Pixels patchData(width * height * 4);
                         for (int y = 0; y < height; ++y) {
                             for (int x = 0; x < width; ++x) {
@@ -245,7 +294,12 @@ void main() {
                 }
 
                 {
-                    NativeHooks hooks{path == UploadPath::RejectedCopy};
+                    if (path == UploadPath::BusyRing) {
+                        ASSERT_NE(GLES::BufferImpl::UnpackRingBufferId(), 0u);
+                        MobileGL::SizeT offset = 0;
+                        while (GLES::BufferImpl::TryAllocateMappedUnpackRing(4096, offset)) {}
+                    }
+                    NativeHooks hooks{path};
                     hooks.drawFramebuffer = initialDraw;
                     hooks.readFramebuffer = initialRead;
                     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -255,18 +309,32 @@ void main() {
                         // Two exact rects in each of two levels, one compact
                         // union in each of the three smaller levels.
                         EXPECT_EQ(hooks.uploadBytes, 4 * (2 * (12 + 13 * 9) + 3 * 32 * 12));
+                    } else if (path == UploadPath::SoftwareImmediate) {
+                        EXPECT_TRUE(hooks.levels.empty());
+                        EXPECT_GT(hooks.uploads, 0);
+                        EXPECT_EQ(hooks.firstUnpackBuffer, 0);
+                    } else if (mixed) {
+                        // The covered writes form one large rect plus the small strip below it.
+                        EXPECT_EQ(hooks.levels.size(), 13u);
+                        EXPECT_EQ(std::count(hooks.levels.begin(), hooks.levels.end(), 0), 1);
+                        if (path == UploadPath::OversizedLevel)
+                            EXPECT_EQ(hooks.uploads, 2);
+                        else
+                            EXPECT_GT(hooks.uploads, 2);
+                    } else if (path == UploadPath::MultiPage) {
+                        EXPECT_EQ(hooks.levels.size(), 47u);
+                        EXPECT_GT(hooks.uploads, 1);
+                        EXPECT_LT(hooks.uploads, 47);
                     } else {
                         EXPECT_EQ(hooks.levels.size(), 15u);
-                        for (int level = 0; level < mipCount; ++level) {
+                        for (int level = 0; level < mipCount; ++level)
                             EXPECT_EQ(std::count(hooks.levels.begin(), hooks.levels.end(), level), 3);
-                        }
-                        if (path == UploadPath::RejectedCopy) {
+                        if (path == UploadPath::RejectedCopy)
                             EXPECT_EQ(hooks.uploads, 8);
-                            EXPECT_EQ(hooks.uploadBytes, 12288 + 37568);
-                        } else {
+                        else
                             EXPECT_EQ(hooks.uploads, 1);
-                            EXPECT_EQ(hooks.uploadBytes, 12288);
-                        }
+                        if (path == UploadPath::BusyRing || clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
+                        if (path == UploadPath::Packed) EXPECT_GT(hooks.firstUnpackBuffer, 0);
                     }
                 }
 
@@ -342,7 +410,35 @@ void main() {
             if (Ready()) Verify(UploadPath::RejectedCopy);
         }
 
-        TEST_F(PackedMipCopyTexScenario, PrefersTwoCheapDirectBoxesOverPackedCopy) {
+        TEST_F(PackedMipCopyTexScenario, PacksSmallUpdatesBesideALargeUpdateInTheSameLevel) {
+            if (Ready()) Verify(UploadPath::OversizedLevel);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, ReplaysPackedAndDirectLevelsWhenAMixedCopyFails) {
+            if (Ready()) Verify(UploadPath::RejectedMixedCopy);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, PacksIntoClientMemoryWhenTheMappedRingIsFull) {
+            if (Ready()) Verify(UploadPath::BusyRing);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, PacksSmallUpdatesWithoutBufferStorage) {
+            if (Ready()) Verify(UploadPath::NoBufferStorage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, DisablingPboPreservesMandatoryBatching) {
+            if (Ready()) Verify(UploadPath::ClientStaging);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, ReusesStagingStorageAcrossMultiplePages) {
+            if (Ready()) Verify(UploadPath::MultiPage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, SoftwareRendererUploadsImmediatelyWithBothPreferencesEnabled) {
+            if (Ready()) Verify(UploadPath::SoftwareImmediate);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, UsesDirectBoxesWithBatchingDisabledOnAdreno) {
             if (Ready()) Verify(UploadPath::DirectSplit);
         }
     } // namespace

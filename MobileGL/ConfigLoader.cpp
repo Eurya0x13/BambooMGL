@@ -245,9 +245,9 @@ namespace MobileGL::MG_ConfigLoader {
         return lowered != "false";
     }
 
-    inline Bool QueryEnvFlag(const String& key) {
+    inline Bool QueryEnvFlag(const String& key, Bool fallback = false) {
         auto it = acceptedEnvVariablesMap->find(key);
-        return it != acceptedEnvVariablesMap->end() && IsTruthyValue(it->second);
+        return it != acceptedEnvVariablesMap->end() ? IsTruthyValue(it->second) : fallback;
     }
 
     // Quirk overrides are tri-state: an unset variable keeps device auto-detection, a truthy
@@ -406,7 +406,10 @@ namespace MobileGL::MG_ConfigLoader {
         features.ClipDistanceEmulation = QueryEnvQuirkOverride("MOBILEGL_CLIP_DISTANCE_EMULATION");
         features.CoherentAsFlush = QueryEnvFlag("MOBILEGL_COHERENT_AS_FLUSH");
         features.EsprytDisableUboRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UBO_RING");
-        features.EsprytDisableUnpackRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UNPACK_RING");
+        features.EsprytDisableUnpackRing =
+            QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UNPACK_RING", MG_Config::DefaultDisableUnpackRing);
+        features.EsprytBatchTextureUploads =
+            QueryEnvFlag("MOBILEGL_ESPRYT_BATCH_TEXTURE_UPLOADS", MG_Config::DefaultBatchTextureUploads);
         features.EsprytDisableUploadRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UPLOAD_RING");
         features.EsprytDisableInvalidateFlush = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_INVALIDATE_FLUSH");
         features.DisableLargeBufferAdoption = QueryEnvFlag("MOBILEGL_DISABLE_LARGE_BUFFER_ADOPTION");
