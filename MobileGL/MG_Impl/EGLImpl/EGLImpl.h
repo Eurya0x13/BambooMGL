@@ -118,6 +118,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     Bool StreamBoundShareGroupToken(Uint64* outToken);
 #endif
 
+    Bool HasLocalCurrentContext();
     // Serialize commands that use the same backend binding shadows.
     std::recursive_mutex* LockGLCommands(Bool bindStream = true);
 

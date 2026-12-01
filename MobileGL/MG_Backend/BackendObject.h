@@ -16,6 +16,11 @@
 
 namespace MobileGL {
     namespace MG_Backend {
+        struct NativeClientFence {
+            GLsync Handle = nullptr;
+            PFNGLCLIENTWAITSYNCPROC Wait = nullptr;
+        };
+
         class BackendObject {
         public:
             virtual ~BackendObject() = default;
@@ -54,6 +59,8 @@ namespace MobileGL {
             virtual void ReleaseEGLContext(Uint64) {}
             virtual Uint64 SetEGLObjectShareGroup(Uint64) { return 0; }
             virtual void BeginEGLCommands() {}
+            // The driver can wait on this fence while another context uses the backend.
+            virtual NativeClientFence GetNativeClientFence(BackendSyncHandle) { return {}; }
 
             void SetWindowHandle(const WindowHandle& handle);
 

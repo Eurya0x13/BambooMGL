@@ -230,6 +230,13 @@ namespace MobileGL::MG_Impl::EGLImpl {
         }
     } // namespace
 
+    Bool HasLocalCurrentContext() {
+#if MOBILEGL_BUILD_DISAGGREGATED
+        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) return false;
+#endif
+        return ThreadBinding().Bound;
+    }
+
     std::recursive_mutex* LockGLCommands(Bool bindStream) {
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (MG_Remote::Client::RunsAsTheServerRole()) return nullptr;

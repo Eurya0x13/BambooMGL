@@ -43,6 +43,13 @@
 #include <thread>
 #include <utility>
 
+extern "C" GLsync GLAPIENTRY glFenceSync(GLenum, GLbitfield);
+extern "C" GLenum GLAPIENTRY glClientWaitSync(GLsync, GLbitfield, GLuint64);
+extern "C" void GLAPIENTRY glDeleteSync(GLsync);
+extern "C" GLboolean GLAPIENTRY glIsSync(GLsync);
+extern "C" void GLAPIENTRY glFlush();
+extern "C" GLenum GLAPIENTRY glGetError();
+
 using namespace MobileGL;
 using MG_Backend::WindowBackend;
 using MG_Backend::WindowHandle;
@@ -2682,6 +2689,80 @@ TEST_F(FrontendEGLThreadLifetime, SurfacesCannotBeBorrowedFromAnotherCurrentCont
     EXPECT_EQ(owner.Run([] { return GetCurrentContext(); }), first);
     EXPECT_TRUE(owner.Run([] { return ReleaseThread(); }));
     EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, second));
+}
+
+namespace {
+    struct FenceWaitProbe {
+        FenceWaitProbe() {
+            active = this;
+            auto& gl = MG_Backend::gBackendFunctionsTable.GL;
+            gl.FenceSync = []() -> void* { return active; };
+            gl.ClientWaitSync = [](void* handle, GLbitfield, GLuint64 timeout) -> GLenum {
+                auto& probe = *static_cast<FenceWaitProbe*>(handle);
+                probe.entered.Set();
+                return probe.flushed.WaitFor(std::chrono::nanoseconds(timeout)) ? GL_CONDITION_SATISFIED
+                                                                                : GL_TIMEOUT_EXPIRED;
+            };
+            gl.DeleteSync = [](void* handle) {
+                if (handle == active && active) ++active->deletes;
+            };
+        }
+        ~FenceWaitProbe() {
+            MG_Backend::gBackendFunctionsTable.GL = saved;
+            active = nullptr;
+        }
+        decltype(MG_Backend::gBackendFunctionsTable.GL) saved = MG_Backend::gBackendFunctionsTable.GL;
+        inline static FenceWaitProbe* active = nullptr;
+        Latch entered, flushed;
+        std::atomic<int> deletes{0};
+    };
+} // namespace
+
+TEST_F(FrontendEGLThreadLifetime, SharingContextCanFlushAndDeleteWhileAnotherWaits) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLContext first = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    const EGLContext second = CreateContext(Display, Config, first, nullptr);
+    const EGLint attributes[] = {EGL_WIDTH, 4, EGL_HEIGHT, 4, EGL_NONE};
+    const EGLSurface other = CreatePbufferSurface(Display, Config, attributes);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, first));
+    FenceWaitProbe probe;
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ASSERT_NE(fence, nullptr);
+    Worker waiter;
+    ASSERT_TRUE(waiter.Run([&] { return MakeCurrent(Display, other, other, second); }));
+    auto result = waiter.Post([&] { return glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 500000000); });
+    ASSERT_TRUE(probe.entered.WaitFor(std::chrono::seconds(2)));
+    glFlush();
+    glDeleteSync(fence);
+    EXPECT_FALSE(glIsSync(fence));
+    EXPECT_EQ(probe.deletes.load(), 0);
+    probe.flushed.Set();
+    EXPECT_EQ(result.get(), static_cast<GLenum>(GL_CONDITION_SATISFIED));
+    EXPECT_EQ(probe.deletes.load(), 1);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(FrontendEGLThreadLifetime, FenceDiesWithItsLastSharingContext) {
+    using namespace MG_Impl::EGLImpl;
+    FenceWaitProbe probe;
+    const EGLContext owner = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    const EGLContext sibling = CreateContext(Display, Config, owner, nullptr);
+    const EGLContext independent = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, owner));
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ASSERT_NE(fence, nullptr);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, independent));
+    EXPECT_FALSE(glIsSync(fence));
+    glDeleteSync(fence);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_INVALID_VALUE));
+    ASSERT_TRUE(DestroyContext(Display, owner));
+    EXPECT_EQ(probe.deletes.load(), 0);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, sibling));
+    EXPECT_TRUE(glIsSync(fence));
+    ASSERT_TRUE(DestroyContext(Display, sibling));
+    EXPECT_EQ(probe.deletes.load(), 0);
+    ASSERT_TRUE(ReleaseThread());
+    EXPECT_EQ(probe.deletes.load(), 1);
 }
 
 TEST_F(FrontendEGLThreadLifetime, ThreadExitReapsPendingContextAndSurface) {

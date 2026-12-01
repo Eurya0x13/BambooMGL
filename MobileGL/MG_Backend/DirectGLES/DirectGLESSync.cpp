@@ -7,14 +7,14 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "BackendObject_DirectGLES.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace {
-        // Backend fence handle: a native ES sync plus the ES context
-        // generation it was created under.
+        // A native fence belongs to the native share group that created it.
         struct GLESSyncObject {
             GLsync esSync = nullptr;
-            Uint contextGeneration = 0;
+            Uint64 objectNamespace = 0;
         };
 
         // Query names belong to the native context that allocated them.
@@ -86,64 +86,46 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (esSync == nullptr) {
             return nullptr;
         }
-        return new GLESSyncObject{esSync, g_syncContextGeneration};
+        return new GLESSyncObject{esSync, CurrentNativeObjectNamespaceSerial()};
     }
+
+    namespace {
+        GLsync NativeFence(BackendSyncHandle handle) {
+            const auto* sync = static_cast<GLESSyncObject*>(handle);
+            if (!sync || !IsBackendContextCurrentOnThisThread() ||
+                sync->objectNamespace != CurrentNativeObjectNamespaceSerial())
+                return nullptr;
+            return sync->esSync;
+        }
+    } // namespace
 
     GLenum ClientWaitSync(BackendSyncHandle handle, GLbitfield flags, GLuint64 timeout) {
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr) {
-            return GL_ALREADY_SIGNALED;
-        }
-        // The creating ES context is gone: its GPU work either completed or
-        // died with the context; waiting is meaningless either way.
-        if (sync->contextGeneration != g_syncContextGeneration) {
-            return GL_ALREADY_SIGNALED;
-        }
-        // Degraded path: a thread that does not own the ES context cannot
-        // issue GL calls, so report signaled instead of blocking on state we
-        // cannot observe. Fence waits normally arrive on the render thread,
-        // which owns the context.
-        if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glClientWaitSync) {
-            return GL_ALREADY_SIGNALED;
-        }
-        return g_GLESFuncs.glClientWaitSync(sync->esSync, flags & GL_SYNC_FLUSH_COMMANDS_BIT, timeout);
+        const auto fence = NativeFence(handle);
+        if (!fence || !g_GLESFuncs.glClientWaitSync) return GL_ALREADY_SIGNALED;
+        return g_GLESFuncs.glClientWaitSync(fence, flags, timeout);
     }
 
-    void WaitSync(BackendSyncHandle handle, GLbitfield flags, GLuint64 timeout) {
-        (void)flags;
-        (void)timeout;
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr || sync->contextGeneration != g_syncContextGeneration ||
-            !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glWaitSync) {
-            return;
-        }
-        // ES 3.0 requires flags == 0 and timeout == GL_TIMEOUT_IGNORED.
-        g_GLESFuncs.glWaitSync(sync->esSync, 0, GL_TIMEOUT_IGNORED);
+    NativeClientFence BackendObject_DirectGLES::GetNativeClientFence(BackendSyncHandle handle) {
+        return {NativeFence(handle), g_GLESFuncs.glClientWaitSync};
+    }
+
+    void WaitSync(BackendSyncHandle handle, GLbitfield, GLuint64) {
+        const auto fence = NativeFence(handle);
+        if (fence && g_GLESFuncs.glWaitSync) g_GLESFuncs.glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
     }
 
     void DeleteSync(BackendSyncHandle handle) {
-        auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr) {
-            return;
-        }
-        if (sync->contextGeneration == g_syncContextGeneration && IsBackendContextCurrentOnThisThread() &&
-            g_GLESFuncs.glDeleteSync) {
-            g_GLESFuncs.glDeleteSync(sync->esSync);
-        }
-        // Otherwise the ES sync is abandoned; the ES context reclaims all of
-        // its sync objects when it is destroyed.
-        delete sync;
+        const auto fence = NativeFence(handle);
+        if (fence && g_GLESFuncs.glDeleteSync) g_GLESFuncs.glDeleteSync(fence);
+        delete static_cast<GLESSyncObject*>(handle);
     }
 
     Bool GetSyncStatus(BackendSyncHandle handle) {
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr || sync->contextGeneration != g_syncContextGeneration ||
-            !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glGetSynciv) {
-            return true;
-        }
+        const auto fence = NativeFence(handle);
+        if (!fence || !g_GLESFuncs.glGetSynciv) return true;
         GLint status = GL_SIGNALED;
         GLsizei length = 0;
-        g_GLESFuncs.glGetSynciv(sync->esSync, GL_SYNC_STATUS, 1, &length, &status);
+        g_GLESFuncs.glGetSynciv(fence, GL_SYNC_STATUS, 1, &length, &status);
         return status == GL_SIGNALED;
     }
 
