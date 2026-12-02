@@ -1897,6 +1897,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_driverMayHoldGpuWrites = false;
             // Retry the packed path when the texture's storage changes.
             Bool m_packedUploadRejected = false;
+            SharedPtr<const Uint64> m_packedUploadIdentity;
+
+            const SharedPtr<const Uint64>& PackedUploadIdentity();
+            void InvalidatePackedUploadIdentity();
             // Latches the "this driver has no buffer textures" report to once per texture. The
             // report is emitted from the respecify path, which bails before recording the state
             // it was asked to apply - so without the latch the texture stays permanently dirty
@@ -2119,6 +2123,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void NoteDrawTextureFramebuffer(Uint framebuffer);
         void DeleteDrawTextureFramebuffer(Uint framebuffer);
         void EndDrawTextureBatch();
+        void ReclaimPackedDrawFramebuffers();
         Bool WasTextureReadInDrawBatch(MG_Pipe::MGPipeHandle storage);
         // The barrier bits owed for the uploads noted since the last call (0 when none), and
         // the note cleared: the caller issues them, folded into any barrier of its own.

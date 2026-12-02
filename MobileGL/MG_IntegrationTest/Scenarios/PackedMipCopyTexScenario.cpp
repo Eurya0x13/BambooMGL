@@ -158,6 +158,7 @@ void main() {
                 EXPECT_EQ(GLES::g_GLESFuncs.glIsEnabled(GL_RASTERIZER_DISCARD), GL_FALSE);
                 EXPECT_NE(DriverInteger(GL_READ_FRAMEBUFFER_BINDING), active->readFramebuffer);
                 active->blitFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                active->blitFramebuffers.push_back(active->blitFramebuffer);
                 EXPECT_NE(active->blitFramebuffer, active->drawFramebuffer);
                 EXPECT_EQ(DriverInteger(GL_READ_BUFFER), GLint{GL_COLOR_ATTACHMENT0});
                 EXPECT_EQ(DriverInteger(GL_DRAW_BUFFER0), GLint{GL_COLOR_ATTACHMENT0});
@@ -213,7 +214,7 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glMapBufferRange) map = GLES::g_GLESFuncs.glMapBufferRange;
             const decltype(GLES::g_GLESFuncs.glUnmapBuffer) unmap = GLES::g_GLESFuncs.glUnmapBuffer;
             const bool reject, useBlit, failMapping;
-            std::vector<GLint> uploaded, destinations;
+            std::vector<GLint> uploaded, destinations, blitFramebuffers;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
@@ -232,6 +233,7 @@ void main() {
         class PackedMipCopyTexScenario : public ScenarioTest {
         protected:
             void VerifySharedPage(UploadPath path, bool rebindSamplers = false) {
+                const bool checkCache = path == UploadPath::ClientStaging && !rebindSamplers;
                 if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 constexpr auto shader = R"(#version 430 core
@@ -261,9 +263,13 @@ void main() {
                 for (int unit = 0; unit < 2; ++unit) {
                     glActiveTexture(GL_TEXTURE0 + unit);
                     glBindTexture(GL_TEXTURE_2D, atlas[unit]);
-                    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 1);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+                    if (checkCache) {
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+                    } else {
+                        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 1);
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+                    }
                 }
                 BindFbo(first);
                 glViewport(0, 0, 2, 1);
@@ -288,6 +294,7 @@ void main() {
                     glUniform1i(firstSampler, 1);
                     glUniform1i(secondSampler, 0);
                 }
+                std::vector<GLint> firstFramebuffers;
                 {
                     NativeHooks hooks{path};
                     hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -304,12 +311,28 @@ void main() {
                         EXPECT_EQ(hooks.uploads, 1);
                         if (hooks.firstUnpackBuffer == 0) EXPECT_EQ(hooks.uploadBytes, 2 * 4);
                     }
+                    firstFramebuffers = hooks.blitFramebuffers;
+                }
+                if (checkCache) {
+                    Gl().EndFrame();
+                    BindFbo(first);
+                    glClear(GL_COLOR_BUFFER_BIT);
                 }
                 // These updates must be visible to the second draw, but never to the first one.
                 update(rebindSamplers ? 1 : 0, 0, 41);
                 update(rebindSamplers ? 0 : 1, 1, 51);
                 BindFbo(first);
-                glDrawArrays(GL_TRIANGLES, 0, 3);
+                if (checkCache) {
+                    NativeHooks hooks{path};
+                    hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                    hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    ASSERT_EQ(firstFramebuffers.size(), 2u);
+                    EXPECT_NE(firstFramebuffers.front(), firstFramebuffers.back());
+                    EXPECT_EQ(hooks.blitFramebuffers, firstFramebuffers);
+                } else {
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                }
                 Pixels actual(8);
                 BindFbo(second);
                 glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
@@ -317,6 +340,32 @@ void main() {
                 BindFbo(first);
                 glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
                 EXPECT_EQ(actual, (Pixels{41, 42, 3, 4, 11, 12, 53, 54}));
+                if (checkCache) {
+                    const Pixels widened{5, 6, 7, 8, 15, 16, 17, 18, 25, 26, 27, 28};
+                    glActiveTexture(GL_TEXTURE0);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 3, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, widened.data());
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    const auto isFramebuffer = GLES::g_GLESFuncs.glIsFramebuffer;
+                    const bool firstRetired = !isFramebuffer(firstFramebuffers.front());
+                    const GLint stale = firstRetired ? firstFramebuffers.front() : firstFramebuffers.back();
+                    const GLint other = firstRetired ? firstFramebuffers.back() : firstFramebuffers.front();
+                    EXPECT_EQ(isFramebuffer(stale), GL_FALSE);
+                    EXPECT_EQ(isFramebuffer(other), GL_TRUE);
+
+                    BindFbo(second);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    update(0, 0, 71);
+                    {
+                        NativeHooks hooks{path};
+                        hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                        hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                        glDrawArrays(GL_TRIANGLES, 0, 3);
+                        ASSERT_EQ(hooks.blitFramebuffers.size(), 1u);
+                        EXPECT_NE(hooks.blitFramebuffers.front(), other);
+                    }
+                    glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                    EXPECT_EQ(actual, (Pixels{71, 72, 3, 4, 15, 16, 53, 54}));
+                }
                 if (rebindSamplers) {
                     BindFbo(second);
                     glActiveTexture(GL_TEXTURE0);
@@ -339,6 +388,11 @@ void main() {
                 glDeleteProgram(program);
                 glDeleteVertexArrays(1, &vao);
                 glDeleteTextures(2, atlas);
+                if (checkCache) {
+                    ASSERT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+                    for (const auto fbo : firstFramebuffers)
+                        EXPECT_EQ(GLES::g_GLESFuncs.glIsFramebuffer(fbo), GL_FALSE);
+                }
                 glActiveTexture(GL_TEXTURE0);
                 DestroyColorFbo(first);
                 DestroyColorFbo(second);
@@ -504,7 +558,7 @@ void main() {
                         GLint type = -1;
                         GLES::g_GLESFuncs.glGetFramebufferAttachmentParameteriv(
                             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-                        EXPECT_EQ(type, GLint{GL_NONE});
+                        EXPECT_EQ(type, GLint{GL_TEXTURE});
                         GLES::g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, restoredDraw);
                     }
                     if (cheapSplit) {
@@ -633,7 +687,7 @@ void main() {
             }
         };
 
-        TEST_F(PackedMipCopyTexScenario, BlitsOnePageToTwoSampledTexturesBeforeTheDraw) {
+        TEST_F(PackedMipCopyTexScenario, BlitsOnePageAndReusesLiveDestinationFramebuffers) {
             if (Ready()) VerifySharedPage(UploadPath::ClientStaging);
         }
 

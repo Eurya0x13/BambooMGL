@@ -583,6 +583,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Bool canFence = IsBackendContextCurrentOnThisThread() && g_GLESFuncs.glFenceSync;
         Uint64 presentedSerial = 0;
         if (canFence) {
+            TextureImpl::ReclaimPackedDrawFramebuffers();
             const Uint64 serial = g_currentFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
             presentedSerial = serial;
             FrameFence& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];

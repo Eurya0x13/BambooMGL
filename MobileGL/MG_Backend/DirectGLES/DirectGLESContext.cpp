@@ -1577,6 +1577,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // destroyed (e.g. a probe context); re-register now that GL is usable.
         BufferImpl::RegisterBufferBackendOps();
         InvalidateNativeBindingShadows();
+        TextureImpl::ReclaimPackedDrawFramebuffers();
         // eglSwapInterval requires a current context; a request made while none was
         // current (and dropped by the driver) is retried here.
         ApplyRequestedSwapInterval();

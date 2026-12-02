@@ -9,9 +9,26 @@
 #pragma once
 
 #include "DirectGLESInternal.h"
+#include <MG_Util/Texture/PackedTextureUpload.h>
+#include <span>
 
 namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
     Bool PackedUnpackBuffersEnabled();
+
+    struct PackedTextureDestination {
+        GLuint texture;
+        SharedPtr<const Uint64> identity;
+    };
+
+    enum class PackedUploadResult {
+        Unavailable,
+        Rejected,
+        Committed
+    };
+
+    PackedUploadResult SubmitPackedUploads(const MG_Util::PackedTextureUpload::Plan& plan,
+                                           std::span<const PackedTextureDestination> destinations,
+                                           GLuint originalBinding, Bool usePbo, Bool useBlit);
 
     class PackedTextureUploader {
     public:
