@@ -529,6 +529,7 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/ManagersPrograms.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersSamplers.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersTextureSync.cpp
+    MobileGL/MG_Backend/DirectGLES/PackedTextureUploader.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersTextures.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersVertexArrays.cpp
     MobileGL/MG_Backend/DirectGLES/MultiDraw.cpp

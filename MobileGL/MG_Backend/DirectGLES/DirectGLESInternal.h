@@ -920,16 +920,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     extern std::atomic<Uint64> g_displayTerminations;
 
+    namespace TextureImpl {
+        struct PackedUploadBufferPool;
+    } // namespace TextureImpl
+
     struct NativeObjectNamespace {
         explicit NativeObjectNamespace(Uint64 serial) : Serial(serial) {}
         const Uint64 Serial;
         void RetireFence(GLsync fence);
         void DrainFenceDeletes();
+        TextureImpl::PackedUploadBufferPool& GetPackedUploadBufferPool();
 
     private:
         std::mutex m_mutex;
         std::atomic<Bool> m_hasFenceDeletes{false};
         Vector<GLsync> m_fenceDeletes;
+        std::once_flag m_packedUploadBufferPoolOnce;
+        SharedPtr<TextureImpl::PackedUploadBufferPool> m_packedUploadBufferPool;
     };
 
     struct NativeContextTuple {

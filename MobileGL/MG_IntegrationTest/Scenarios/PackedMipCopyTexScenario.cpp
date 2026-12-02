@@ -47,6 +47,8 @@ namespace MGITest {
             BusyRing,
             ClientStaging,
             NoBufferStorage,
+            AdrenoTransient,
+            MapFailure,
             MultiPage,
             MaliMultiPage,
             MaliFailedBlit,
@@ -84,7 +86,8 @@ void main() {
                 : reject(path == UploadPath::RejectedCopy || path == UploadPath::RejectedMixedCopy ||
                          path == UploadPath::MaliFailedBlit),
                   useBlit(path == UploadPath::ClientStaging || path == UploadPath::MaliMultiPage ||
-                          path == UploadPath::MaliFailedBlit) {
+                          path == UploadPath::MaliFailedBlit),
+                  failMapping(path == UploadPath::MapFailure) {
                 GLES::g_GLESCapabilities.GLESRendererString =
                     useBlit || path == UploadPath::MaliMissingBlit ? "Mali-G78" : "Test GLES";
                 if (path == UploadPath::MaliFailedBlit) GLES::g_GLESCapabilities.GLESRendererString = "Mali-T880";
@@ -98,13 +101,17 @@ void main() {
                     MobileGL::MG_Config::Features.EsprytBatchTextureUploads = false;
                     MobileGL::MG_Config::Features.EsprytDisableUnpackRing = true;
                 }
-                if (path == UploadPath::NoBufferStorage) {
+                if (path == UploadPath::AdrenoTransient)
+                    GLES::g_GLESCapabilities.GLESRendererString = "Adreno (TM) 740";
+                if (path == UploadPath::NoBufferStorage || path == UploadPath::MapFailure) {
                     GLES::g_GLESFuncs.glBufferStorageEXT = nullptr;
                 }
                 active = this;
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = useBlit ? nullptr : CopyTex;
                 GLES::g_GLESFuncs.glBlitFramebuffer = path == UploadPath::MaliMissingBlit ? nullptr : Blit;
                 GLES::g_GLESFuncs.glTexSubImage2D = Upload;
+                GLES::g_GLESFuncs.glMapBufferRange = Map;
+                GLES::g_GLESFuncs.glUnmapBuffer = Unmap;
             }
 
             ~NativeHooks() {
@@ -115,6 +122,8 @@ void main() {
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = copyTex;
                 GLES::g_GLESFuncs.glBlitFramebuffer = blit;
                 GLES::g_GLESFuncs.glTexSubImage2D = upload;
+                GLES::g_GLESFuncs.glMapBufferRange = map;
+                GLES::g_GLESFuncs.glUnmapBuffer = unmap;
                 active = nullptr;
             }
 
@@ -130,7 +139,7 @@ void main() {
                 GLES::g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                                                         GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &source);
                 EXPECT_NE(source, 0);
-                EXPECT_EQ(source, active->lastUploadedTexture);
+                EXPECT_NE(std::find(active->uploaded.begin(), active->uploaded.end(), source), active->uploaded.end());
                 EXPECT_NE(source, DriverInteger(GL_TEXTURE_BINDING_2D));
                 active->destinations.push_back(DriverInteger(GL_TEXTURE_BINDING_2D));
                 active->levels.push_back(level);
@@ -169,11 +178,28 @@ void main() {
                 active->blit(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter);
             }
 
+            static void* GL_APIENTRY Map(GLenum target, GLintptr offset, GLsizeiptr size, GLbitfield flags) {
+                if (target == GL_PIXEL_UNPACK_BUFFER) {
+                    active->mappingFlags.push_back(flags);
+                    if (active->failMapping) return nullptr;
+                    if ((flags & 0x0040) == 0) active->transientMapped = true;
+                }
+                return active->map(target, offset, size, flags);
+            }
+
+            static GLboolean GL_APIENTRY Unmap(GLenum target) {
+                if (target == GL_PIXEL_UNPACK_BUFFER) {
+                    active->transientMapped = false;
+                    ++active->unmaps;
+                }
+                return active->unmap(target);
+            }
+
             static void GL_APIENTRY Upload(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
                                            GLenum format, GLenum type, const void* data) {
-                active->lastUploadedTexture = DriverInteger(GL_TEXTURE_BINDING_2D);
-                if (active->useBlit && !active->reject) EXPECT_TRUE(active->levels.empty());
-                active->uploaded.push_back(active->lastUploadedTexture);
+                EXPECT_FALSE(active->transientMapped);
+                if (!active->reject) EXPECT_TRUE(active->levels.empty());
+                active->uploaded.push_back(DriverInteger(GL_TEXTURE_BINDING_2D));
                 if (++active->uploads == 1) active->firstUnpackBuffer = DriverInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
                 active->uploadBytes += 4 * width * height;
                 active->upload(target, level, x, y, width, height, format, type, data);
@@ -184,13 +210,17 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glTexSubImage2D) upload = GLES::g_GLESFuncs.glTexSubImage2D;
             const decltype(GLES::g_GLESFuncs.glBufferStorageEXT) bufferStorage = GLES::g_GLESFuncs.glBufferStorageEXT;
             const decltype(GLES::g_GLESFuncs.glBlitFramebuffer) blit = GLES::g_GLESFuncs.glBlitFramebuffer;
-            const bool reject, useBlit;
+            const decltype(GLES::g_GLESFuncs.glMapBufferRange) map = GLES::g_GLESFuncs.glMapBufferRange;
+            const decltype(GLES::g_GLESFuncs.glUnmapBuffer) unmap = GLES::g_GLESFuncs.glUnmapBuffer;
+            const bool reject, useBlit, failMapping;
             std::vector<GLint> uploaded, destinations;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
             const bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUnpackRing;
-            GLint lastUploadedTexture = 0;
+            std::vector<GLbitfield> mappingFlags;
+            bool transientMapped = false;
+            int unmaps = 0;
             GLint blitFramebuffer = 0;
             GLint readFramebuffer = 0;
             GLint drawFramebuffer = 0;
@@ -322,10 +352,10 @@ void main() {
                 const bool multiPage = largeBatch || path == UploadPath::MultiPage;
                 const int atlasWidth = largeBatch ? 2048 : 1024;
                 const int atlasHeight = largeBatch ? 1024 : 512;
-                const bool clientUpload = path == UploadPath::ClientStaging || path == UploadPath::NoBufferStorage;
-                if (!clientUpload && path != UploadPath::SoftwareImmediate &&
-                    !GLES::BufferImpl::UnpackRingAvailable()) {
-                    GTEST_SKIP() << "the native driver does not provide the persistent unpack ring";
+                const bool clientUpload = path == UploadPath::ClientStaging || path == UploadPath::MapFailure;
+                const bool transient = path == UploadPath::NoBufferStorage || path == UploadPath::AdrenoTransient;
+                if (path == UploadPath::BusyRing && !GLES::BufferImpl::UnpackRingAvailable()) {
+                    GTEST_SKIP() << "requires the ordinary persistent unpack ring";
                 }
                 std::array<Pixels, mipCount> expected;
                 GLuint atlas = 0;
@@ -524,8 +554,13 @@ void main() {
                                 EXPECT_EQ(hooks.uploads, 8);
                             else
                                 EXPECT_EQ(hooks.uploads, 1);
-                            if (path == UploadPath::BusyRing || clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
-                            if (path == UploadPath::Packed) {
+                            if (clientUpload) EXPECT_EQ(hooks.firstUnpackBuffer, 0);
+                            if (transient || path == UploadPath::MapFailure) {
+                                ASSERT_EQ(hooks.mappingFlags.size(), 1u);
+                                EXPECT_EQ(hooks.mappingFlags.front() & (0x0040 | GL_MAP_FLUSH_EXPLICIT_BIT), 0u);
+                                EXPECT_EQ(hooks.unmaps, transient ? 1 : 0);
+                            }
+                            if (path == UploadPath::Packed || path == UploadPath::BusyRing || transient) {
                                 EXPECT_GT(hooks.firstUnpackBuffer, 0);
                                 EXPECT_EQ(hooks.uploadBytes, 512 * 512 * 4);
                             }
@@ -630,12 +665,20 @@ void main() {
             if (Ready()) Verify(UploadPath::RejectedMixedCopy);
         }
 
-        TEST_F(PackedMipCopyTexScenario, PacksIntoClientMemoryWhenTheMappedRingIsFull) {
+        TEST_F(PackedMipCopyTexScenario, UsesAPboWhenTheOrdinaryUnpackRingIsBusy) {
             if (Ready()) Verify(UploadPath::BusyRing);
         }
 
-        TEST_F(PackedMipCopyTexScenario, PacksSmallUpdatesWithoutBufferStorage) {
+        TEST_F(PackedMipCopyTexScenario, MapsATransientPboWithoutBufferStorage) {
             if (Ready()) Verify(UploadPath::NoBufferStorage);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, KeepsUsingAPboOnAdrenoWithBufferStorage) {
+            if (Ready()) Verify(UploadPath::AdrenoTransient);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, FallsBackToClientMemoryWhenPboMappingFails) {
+            if (Ready()) Verify(UploadPath::MapFailure);
         }
 
         TEST_F(PackedMipCopyTexScenario, DisablingPboPreservesMandatoryBatching) {
