@@ -113,6 +113,7 @@ void main() {
                 GLES::g_GLESFuncs.glMapBufferRange = Map;
                 GLES::g_GLESFuncs.glUnmapBuffer = Unmap;
                 GLES::g_GLESFuncs.glGenTextures = GenTextures;
+                GLES::g_GLESFuncs.glBufferData = BufferData;
             }
 
             ~NativeHooks() {
@@ -126,6 +127,7 @@ void main() {
                 GLES::g_GLESFuncs.glMapBufferRange = map;
                 GLES::g_GLESFuncs.glUnmapBuffer = unmap;
                 GLES::g_GLESFuncs.glGenTextures = genTextures;
+                GLES::g_GLESFuncs.glBufferData = bufferData;
                 active = nullptr;
             }
 
@@ -186,6 +188,12 @@ void main() {
                 active->generatedTextures += count;
             }
 
+            static void GL_APIENTRY BufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+                if (target == GL_PIXEL_UNPACK_BUFFER && size == 0)
+                    active->orphanedBuffers.push_back(DriverInteger(GL_PIXEL_UNPACK_BUFFER_BINDING));
+                active->bufferData(target, size, data, usage);
+            }
+
             static void* GL_APIENTRY Map(GLenum target, GLintptr offset, GLsizeiptr size, GLbitfield flags) {
                 if (target == GL_PIXEL_UNPACK_BUFFER) {
                     active->mappingFlags.push_back(flags);
@@ -223,9 +231,10 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glMapBufferRange) map = GLES::g_GLESFuncs.glMapBufferRange;
             const decltype(GLES::g_GLESFuncs.glUnmapBuffer) unmap = GLES::g_GLESFuncs.glUnmapBuffer;
             const decltype(GLES::g_GLESFuncs.glGenTextures) genTextures = GLES::g_GLESFuncs.glGenTextures;
+            const decltype(GLES::g_GLESFuncs.glBufferData) bufferData = GLES::g_GLESFuncs.glBufferData;
             const bool reject, useBlit, failMapping;
             int generatedTextures = 0;
-            std::vector<GLint> uploaded, destinations, blitFramebuffers;
+            std::vector<GLint> uploaded, destinations, blitFramebuffers, orphanedBuffers;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
@@ -518,6 +527,61 @@ void main() {
                 DestroyColorFbo(output);
                 glPixelStorei(GL_PACK_ALIGNMENT, 4);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            }
+
+            void VerifyOversizedPboReuse() {
+                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                    GTEST_SKIP() << "requires in-process native GLES call inspection";
+                constexpr int atlasSide = 520, patchSide = 513;
+                auto output = MakeColorFbo(1, 1);
+                std::string error;
+                const GLuint program = CompileProgram(vertexShader, fragmentShader, &error);
+                ASSERT_NE(program, 0u) << error;
+                glUseProgram(program);
+                glUniform1i(glGetUniformLocation(program, "atlas"), 0);
+                GLuint vao = 0, atlas = 0;
+                glGenVertexArrays(1, &vao);
+                glBindVertexArray(vao);
+                glActiveTexture(GL_TEXTURE0);
+                glGenTextures(1, &atlas);
+                glBindTexture(GL_TEXTURE_2D, atlas);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, atlasSide, atlasSide);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                const Pixels initial(atlasSide * atlasSide * 4, 0);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, atlasSide, atlasSide, GL_RGBA, GL_UNSIGNED_BYTE,
+                                initial.data());
+                BindFbo(output);
+                glViewport(0, 0, 1, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                GLint firstBuffer = 0;
+                for (GLubyte value : {19, 187}) {
+                    Gl().EndFrame();
+                    const Pixels patch(patchSide * patchSide * 4, value);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, patchSide, patchSide, GL_RGBA, GL_UNSIGNED_BYTE,
+                                    patch.data());
+                    {
+                        NativeHooks hooks{UploadPath::Packed};
+                        glDrawArrays(GL_TRIANGLES, 0, 3);
+                        ASSERT_EQ(hooks.uploads, 1);
+                        EXPECT_EQ(hooks.unmaps, 1);
+                        EXPECT_TRUE(hooks.levels.empty());
+                        EXPECT_GT(hooks.firstUnpackBuffer, 0);
+                        EXPECT_EQ(hooks.orphanedBuffers, (std::vector<GLint>{hooks.firstUnpackBuffer}));
+                        if (firstBuffer) EXPECT_EQ(hooks.firstUnpackBuffer, firstBuffer);
+                        firstBuffer = hooks.firstUnpackBuffer;
+                    }
+                    Pixels actual(4);
+                    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                    EXPECT_EQ(actual, Pixels(4, value));
+                }
+                EXPECT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+                BindDefaultFramebuffer();
+                glUseProgram(0);
+                glDeleteProgram(program);
+                glDeleteVertexArrays(1, &vao);
+                glDeleteTextures(1, &atlas);
+                DestroyColorFbo(output);
             }
 
             void VerifyStagingContextLifetime() {
@@ -881,6 +945,10 @@ void main() {
 
         TEST_F(PackedMipCopyTexScenario, PreservesAllSixteenBitsThroughPboAndBlit) {
             if (Ready()) VerifyMixedFormats(true, true);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, ReusesTheBufferNameAfterAnOversizedTransfer) {
+            if (Ready()) VerifyOversizedPboReuse();
         }
 
         TEST_F(PackedMipCopyTexScenario, RetiresStagingPagesWhenTheirContextCloses) {

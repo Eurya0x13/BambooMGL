@@ -45,10 +45,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             std::mutex mutex;
             Vector<Buffer> available;
+            Vector<GLuint> orphaned;
             std::deque<Pending> waiting;
             Bool persistentAllocationFailed = false;
 
             static void Delete(Buffer buffer) { g_GLESFuncs.glDeleteBuffers(1, &buffer.id); }
+
+            void Orphan(Buffer buffer) {
+                BufferImpl::BindPixelUnpackBufferId(buffer.id);
+                g_GLESFuncs.glBufferData(GL_PIXEL_UNPACK_BUFFER, 0, nullptr, GL_STREAM_DRAW);
+                BufferImpl::BindPixelUnpackBufferId(0);
+                if (g_GLESFuncs.glGetError() == GL_NO_ERROR) {
+                    orphaned.push_back(buffer.id);
+                } else {
+                    Delete(buffer);
+                }
+            }
 
             void Poll() {
                 for (auto it = waiting.begin(); it != waiting.end();) {
@@ -99,7 +111,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             GL_PIXEL_UNPACK_BUFFER, 0, capacity, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
                     }
                 } else {
-                    g_GLESFuncs.glGenBuffers(1, &buffer.id);
+                    if (orphaned.empty()) {
+                        g_GLESFuncs.glGenBuffers(1, &buffer.id);
+                    } else {
+                        buffer.id = orphaned.back();
+                        orphaned.pop_back();
+                    }
                     if (buffer.id == 0) {
                         g_GLESFuncs.glGetError();
                         return {};
@@ -142,7 +159,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         }
                     }
                     if (lease.buffer.size != kPackedBufferBytes) {
-                        Delete(lease.buffer);
+                        Orphan(lease.buffer);
                     } else if (lease.submitted) {
                         submitted.push_back(lease.buffer);
                     } else {
@@ -216,8 +233,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return {lease.mapping + offset, stride, index, offset};
         }
 
-        void PackedTextureUploader::Queue(const Image& image, const Staging& staging) {
-            m_leases[staging.bufferIndex].chunks.push_back({image, staging.offset, staging.stride});
+        Bool PackedTextureUploader::Queue(const Image& image, const Staging& staging) {
+            auto& lease = m_leases[staging.bufferIndex];
+            lease.chunks.push_back({image, staging.offset, staging.stride});
+            return lease.used < lease.buffer.size || FlushLease(lease);
         }
 
         void PackedTextureUploader::Issue(const Image& image, const void* pixels, SizeT stride) {
@@ -239,28 +258,42 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_GLESFuncs.glGetError() == GL_NO_ERROR;
         }
 
+        Bool PackedTextureUploader::FlushLease(Lease& lease) {
+            BufferImpl::BindPixelUnpackBufferId(lease.buffer.id);
+            if (lease.transientMapped) {
+                lease.transientMapped = false;
+                if (!g_GLESFuncs.glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
+                    BufferImpl::BindPixelUnpackBufferId(0);
+                    PackedUploadBufferPool::Delete(lease.buffer);
+                    lease.buffer = {};
+                    return false;
+                }
+            } else {
+                g_GLESFuncs.glFlushMappedBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, lease.used);
+            }
+            for (const auto& chunk : lease.chunks) {
+                Issue(chunk.image, reinterpret_cast<const void*>(chunk.offset), chunk.stride);
+            }
+            lease.submitted = true;
+            BufferImpl::BindPixelUnpackBufferId(0);
+            if (g_GLESFuncs.glGetError() != GL_NO_ERROR) return false;
+
+            // Large one-off stores are released immediately. The GL name can carry
+            // another allocation without waiting for the driver to finish the old commands.
+            if (lease.buffer.size > kPackedBufferBytes) {
+                m_pool->Orphan(lease.buffer);
+                lease.buffer = {};
+            }
+            return true;
+        }
+
         Bool PackedTextureUploader::Flush() {
             for (auto& lease : m_leases) {
-                BufferImpl::BindPixelUnpackBufferId(lease.buffer.id);
-                if (lease.transientMapped) {
-                    lease.transientMapped = false;
-                    if (!g_GLESFuncs.glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
-                        BufferImpl::BindPixelUnpackBufferId(0);
-                        PackedUploadBufferPool::Delete(lease.buffer);
-                        lease.buffer = {};
-                        return false;
-                    }
-                } else {
-                    g_GLESFuncs.glFlushMappedBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, lease.used);
-                }
-                for (const auto& chunk : lease.chunks) {
-                    Issue(chunk.image, reinterpret_cast<const void*>(chunk.offset), chunk.stride);
-                }
-                lease.submitted = true;
+                if (lease.buffer.id && !lease.submitted && !FlushLease(lease)) return false;
             }
-            BufferImpl::BindPixelUnpackBufferId(0);
-            return g_GLESFuncs.glGetError() == GL_NO_ERROR;
+            return true;
         }
+
         namespace {
             constexpr std::array kPackedTextureFormats{
                 PackedTextureFormat{GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, 0},
@@ -414,8 +447,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 for (GLsizei row = 0; row < region.height; ++row) {
                     Memcpy(staging.pixels + row * staging.stride, region.source + row * region.sourcePitch, rowBytes);
                 }
-                uploader.Queue(image, staging);
-                return true;
+                return uploader.Queue(image, staging);
             }
 
             static Bool BindPackedTexture(PackedTextureUploader& uploader, PackedUploadPage& page,
@@ -444,8 +476,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const auto staging = uploader.Stage(image);
                 if (staging.pixels) {
                     layout.Write(staging.pixels, format.texelBytes);
-                    uploader.Queue(image, staging);
-                    return PackedUploadResult::Committed;
+                    return uploader.Queue(image, staging) ? PackedUploadResult::Committed
+                                                          : PackedUploadResult::Rejected;
                 }
                 if (!pool.clientBytes) {
                     pool.clientBytes.reset(new (std::nothrow) Uint8[kPackedBufferBytes]{});

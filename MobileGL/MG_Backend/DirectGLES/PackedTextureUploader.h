@@ -70,7 +70,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
 
         void BindTexture(GLuint texture);
         Staging Stage(const Image& image);
-        void Queue(const Image& image, const Staging& staging);
+        Bool Queue(const Image& image, const Staging& staging);
         Bool UploadClient(const Image& image, const void* pixels, SizeT stride);
         Bool Flush();
 
@@ -95,6 +95,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
             Vector<Chunk> chunks;
         };
 
+        Bool FlushLease(Lease& lease);
         void Issue(const Image& image, const void* pixels, SizeT stride);
 
         SharedPtr<NativeObjectNamespace> m_owner;
