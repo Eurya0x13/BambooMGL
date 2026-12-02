@@ -1471,6 +1471,7 @@ namespace MobileGL::MG_Pipe {
                     record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, kMGPipeMaxPendingUploads);
                 return false;
             }
+            MGPipeApplier().Objects.UpdatePendingTexture(*stored);
             // The serial moves for the buffer half's reason: the twin stamps its own synced
             // serial from inside the sync that reads this record, so a bump afterwards would
             // leave it one mutation behind and the next draw would re-upload what it had just
@@ -1805,6 +1806,26 @@ namespace MobileGL::MG_Pipe {
         ++MGPipeApplier().ShaderBuffersSerial;
     }
 
+    void MGPipeObjectRecords::UpdatePendingTexture(MGPipeResourceRecord& record) {
+        if (record.PendingUploads.empty()) {
+            ForgetPendingTexture(record);
+        } else if (record.PendingTextureIndex == 0) {
+            PendingTextureUploads.push_back(record.Desc.Resource);
+            record.PendingTextureIndex = static_cast<Uint32>(PendingTextureUploads.size());
+        }
+    }
+
+    void MGPipeObjectRecords::ForgetPendingTexture(MGPipeResourceRecord& record) {
+        if (record.PendingTextureIndex == 0) return;
+        const auto index = record.PendingTextureIndex - 1;
+        MOBILEGL_ASSERT(PendingTextureUploads[index] == record.Desc.Resource, "Pending texture index lost its owner");
+        const auto last = PendingTextureUploads.back();
+        PendingTextureUploads[index] = last;
+        TextureResources[last.Slot].PendingTextureIndex = index + 1;
+        PendingTextureUploads.pop_back();
+        record.PendingTextureIndex = 0;
+    }
+
     void MGPipeApplierReleaseObjectRecords() {
         if ((g_resourceOps == nullptr || g_resourceOps->TextureDestroy == nullptr)) {
             MG_Record::ServerStagedTexture().DropAll();
@@ -1826,6 +1847,7 @@ namespace MobileGL::MG_Pipe {
         // P4a's five object tables go with them, and the working handles they could name go
         // too - a bound shader CSO whose record has just been dropped must not survive as a
         // handle the next call resolves against.
+        MGPipeApplier().Objects.PendingTextureUploads.clear();
         MGPipeApplier().TextureResources.clear();
         MGPipeApplier().RenderbufferResources.clear();
         MGPipeApplier().SamplerCsos.clear();
@@ -2162,6 +2184,7 @@ namespace MobileGL::MG_Pipe {
         // self-healing create do the right thing if a table appears later.
         if (desc.Target != kMGPipeResourceTargetBuffer && NoP4aConsumer()) return false;
 
+        MGPipeApplier().Objects.ForgetPendingTexture(*record);
         *record = MGPipeResourceRecord{};
         record->Gen = desc.Resource.Gen;
         record->Live = true;
@@ -2283,6 +2306,8 @@ namespace MobileGL::MG_Pipe {
         } else {
             record->PendingUploads.clear();
         }
+        if (record->PendingTextureIndex != 0 && record->PendingUploads.empty())
+            MGPipeApplier().Objects.ForgetPendingTexture(*record);
 
         // P5c (tx): the staged-texture store's defined-ness and drop bookkeeping rides THE SAME
         // scope rules as the pending-set drops above - a named level redefines that one
@@ -2459,6 +2484,7 @@ namespace MobileGL::MG_Pipe {
         // double free could skip a generation. Everything else goes: a stale read of a
         // destroyed slot must find nothing, not the extent of the buffer that used to be there.
         const Uint32 gen = record->Gen;
+        MGPipeApplier().Objects.ForgetPendingTexture(*record);
         *record = MGPipeResourceRecord{};
         record->Gen = gen;
         // P5c (rv): a destroyed object may still be BOUND somewhere the texture shutters guard;

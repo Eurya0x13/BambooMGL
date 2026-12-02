@@ -201,7 +201,7 @@ void main() {
 
         class PackedMipCopyTexScenario : public ScenarioTest {
         protected:
-            void VerifySharedPage(UploadPath path) {
+            void VerifySharedPage(UploadPath path, bool rebindSamplers = false) {
                 if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 constexpr auto shader = R"(#version 430 core
@@ -218,8 +218,10 @@ void main() {
                 const GLuint program = CompileProgram(vertexShader, shader, &error);
                 ASSERT_NE(program, 0u) << error;
                 glUseProgram(program);
-                glUniform1i(glGetUniformLocation(program, "firstAtlas"), 0);
-                glUniform1i(glGetUniformLocation(program, "secondAtlas"), 1);
+                const GLint firstSampler = glGetUniformLocation(program, "firstAtlas");
+                const GLint secondSampler = glGetUniformLocation(program, "secondAtlas");
+                glUniform1i(firstSampler, 0);
+                glUniform1i(secondSampler, 1);
                 GLuint vao = 0;
                 glGenVertexArrays(1, &vao);
                 glBindVertexArray(vao);
@@ -248,6 +250,14 @@ void main() {
                 glClear(GL_COLOR_BUFFER_BIT);
                 update(0, 0, 21);
                 update(1, 1, 31);
+                if (rebindSamplers) {
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, atlas[1]);
+                    glActiveTexture(GL_TEXTURE1);
+                    glBindTexture(GL_TEXTURE_2D, atlas[0]);
+                    glUniform1i(firstSampler, 1);
+                    glUniform1i(secondSampler, 0);
+                }
                 {
                     NativeHooks hooks{path};
                     hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -266,8 +276,8 @@ void main() {
                     }
                 }
                 // These updates must be visible to the second draw, but never to the first one.
-                update(0, 0, 41);
-                update(1, 1, 51);
+                update(rebindSamplers ? 1 : 0, 0, 41);
+                update(rebindSamplers ? 0 : 1, 1, 51);
                 BindFbo(first);
                 glDrawArrays(GL_TRIANGLES, 0, 3);
                 Pixels actual(8);
@@ -277,6 +287,22 @@ void main() {
                 BindFbo(first);
                 glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
                 EXPECT_EQ(actual, (Pixels{41, 42, 3, 4, 11, 12, 53, 54}));
+                if (rebindSamplers) {
+                    BindFbo(second);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, atlas[0]);
+                    update(1, 0, 61);
+                    {
+                        NativeHooks hooks{path};
+                        hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                        hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                        glDrawArrays(GL_TRIANGLES, 0, 3);
+                        EXPECT_EQ(hooks.uploads, 1);
+                        EXPECT_EQ(hooks.destinations.size(), 1u);
+                    }
+                    glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                    EXPECT_EQ(actual, (Pixels{61, 62, 63, 64, 11, 12, 13, 14}));
+                }
                 EXPECT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
                 BindDefaultFramebuffer();
                 glUseProgram(0);
@@ -574,6 +600,10 @@ void main() {
 
         TEST_F(PackedMipCopyTexScenario, BlitsOnePageToTwoSampledTexturesBeforeTheDraw) {
             if (Ready()) VerifySharedPage(UploadPath::ClientStaging);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, BatchesDistinctTexturesAfterChangingSamplerBindings) {
+            if (Ready()) VerifySharedPage(UploadPath::ClientStaging, true);
         }
 
         TEST_F(PackedMipCopyTexScenario, CopiesOnePageToTwoSampledTexturesBeforeTheDraw) {

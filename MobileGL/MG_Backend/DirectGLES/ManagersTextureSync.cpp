@@ -1117,10 +1117,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                             Vector<Uint16>& levels) {
             using namespace MG_Util::PackedTextureUpload;
             const auto targetCode = static_cast<Uint16>(uploadTarget);
-            for (SizeT level = 0; level < mipmapCount; ++level) {
-                const auto levelCode = static_cast<Uint16>(level);
-                const auto* pending = FindPipeTextureUpload(*pushedStorage, targetCode, levelCode);
-                if (!pending) continue;
+            for (const auto& upload : pushedStorage->PendingUploads) {
+                if (upload.Level >= mipmapCount ||
+                    MG_Pipe::MGPipeSubDataUploadTargetOf(upload.UploadTarget) != targetCode)
+                    continue;
+                const auto level = upload.Level;
+                const auto levelCode = upload.Level;
+                const auto* pending = &upload;
+                NotePipeSubDataTargetLowByte(*pushedStorage, pending->UploadTarget, levelCode);
                 const auto size = MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level);
                 if (size.x() <= 0 || size.y() <= 0 || size.z() != 1 ||
                     MGB_LEVEL_BYTE_SIZE(textureMipmapObject, uploadTarget, level) !=
@@ -1184,6 +1188,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void BackendTextureObject::BatchSampledTextureUploads() {
             const Bool useBlit = g_GLESCapabilities.GLESRendererString.starts_with("Mali");
             if (!PackedUploadsEnabled(useBlit) || !MG_Record::ServerStagedTexture().Holds()) return;
+            const auto& st = MG_Pipe::MGPipeApplier();
+            const auto end = std::min<SizeT>(static_cast<SizeT>(st.SamplerViewStart) + st.SamplerViewCount,
+                                             st.BoundSamplerViews.size());
+            const auto& pending = st.Objects.PendingTextureUploads;
+            if (pending.size() < 2 || end <= st.SamplerViewStart) return;
+
+            // The pending list supplies the work. The sampler window only defines which
+            // of those uploads can be consumed at this draw.
+            Array<MG_Pipe::MGPipeHandle, MG_Pipe::kMGPipeMaxTextureUnits> sampled;
+            auto* sampledEnd = sampled.data();
+            for (SizeT i = st.SamplerViewStart; i < end; ++i) {
+                const auto handle = st.BoundSamplerViews[i].Texture;
+                if (!MG_Pipe::MGPipeHandleIsNull(handle)) *sampledEnd++ = handle;
+            }
+            const auto less = [](const auto& a, const auto& b) {
+                return std::tie(a.Slot, a.Gen) < std::tie(b.Slot, b.Gen);
+            };
+            std::sort(sampled.data(), sampledEnd, less);
             struct Candidate {
                 MG_Pipe::MGPipeHandle handle;
                 const MG_Pipe::MGPipeResourceRecord* record;
@@ -1191,12 +1213,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Vector<Uint16> levels;
             };
             Vector<Candidate> candidates;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const auto end = std::min<SizeT>(static_cast<SizeT>(st.SamplerViewStart) + st.SamplerViewCount,
-                                             st.BoundSamplerViews.size());
-            for (SizeT i = st.SamplerViewStart; i < end; ++i) {
-                const auto handle = st.BoundSamplerViews[i].Texture;
-                if (MG_Pipe::MGPipeHandleIsNull(handle)) continue;
+            for (const auto handle : pending) {
+                if (!std::binary_search(sampled.data(), sampledEnd, handle, less)) continue;
                 const auto* record = PipeTextureRecordForHandle(handle);
                 if (!record || record->PendingUploads.empty()) continue;
                 const auto& desc = record->Desc;
@@ -1218,9 +1236,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const StateTextureBasicInfo shape{
                     TextureInternalFormat::RGBA8,  desc.Width, desc.Height, desc.Depth, desc.Levels, 0, desc.Samples,
                     desc.FixedSampleLocations != 0};
-                if (shape != twin->m_prevTextureInfo || std::any_of(candidates.begin(), candidates.end(),
-                                                                    [&](const auto& c) { return c.handle == handle; }))
-                    continue;
+                if (shape != twin->m_prevTextureInfo) continue;
                 candidates.push_back({handle, record, twin, {}});
             }
             if (candidates.size() < 2) return;

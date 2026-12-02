@@ -1361,6 +1361,37 @@ namespace {
             << "the relaxed pin must be silent on a producer that covers its declaration";
     }
 
+    TEST(ResourceEmit, PendingTextureListTracksRedefinitionDestructionAndSlotReuse) {
+        ApplierGuard guard;
+        ScopedResourceOps consumer;
+
+        const MGPipeHandle first{12, 1}, second{13, 1}, successor{12, 2};
+        const Uint8 texels[64] = {};
+        const auto& objects = MGPipeApplier().Objects;
+        ASSERT_TRUE(MGPipeApplyResourceCreate(Tex2DDesc(first, 4, 2, 91)));
+        ASSERT_TRUE(MGPipeApplyResourceCreate(Tex2DDesc(second, 4, 2, 92)));
+        ASSERT_TRUE(MGPipeApplyResourceSubData(TextureWrite(first, kTex2DUpload, 0, 4), texels, nullptr));
+        ASSERT_TRUE(MGPipeApplyResourceSubData(TextureWrite(second, kTex2DUpload, 0, 4), texels, nullptr));
+        ASSERT_TRUE(MGPipeApplyResourceSubData(TextureWrite(second, kTex2DUpload, 1, 2), texels, nullptr));
+        EXPECT_EQ(objects.PendingTextureUploads, (Vector<MGPipeHandle>{first, second}));
+
+        MGPipeApplyResourceDestroy(MGPHandleOnly{first, static_cast<Uint32>(MGPipeKind::Texture), 0});
+        EXPECT_EQ(objects.PendingTextureUploads, (Vector<MGPipeHandle>{second}));
+        ASSERT_TRUE(MGPipeApplyResourceCreate(Tex2DDesc(successor, 4, 2, 91)));
+        ASSERT_TRUE(MGPipeApplyResourceSubData(TextureWrite(successor, kTex2DUpload, 0, 4), texels, nullptr));
+        EXPECT_EQ(objects.PendingTextureUploads, (Vector<MGPipeHandle>{second, successor}));
+
+        MGPResourceDesc perLevel = Tex2DDesc(second, 4, 2, 92);
+        MGPipeSetRespecifiedLevel(perLevel, kTex2DUpload, 1, 2, 2, 1);
+        const auto level = MGPipeMakeRespecifiedLevel(kTex2DUpload, 1, 2, 2, 1);
+        ASSERT_TRUE(MGPipeApplyResourceRespecify(perLevel, nullptr, &level));
+        EXPECT_EQ(objects.PendingTextureUploads, (Vector<MGPipeHandle>{second, successor}));
+        ASSERT_TRUE(MGPipeApplyResourceRespecify(Tex2DDesc(second, 8, 1, 92), nullptr));
+        EXPECT_EQ(objects.PendingTextureUploads, (Vector<MGPipeHandle>{successor}));
+        MGPipeApplyResourceDestroy(MGPHandleOnly{successor, static_cast<Uint32>(MGPipeKind::Texture), 0});
+        EXPECT_TRUE(objects.PendingTextureUploads.empty());
+    }
+
     // THE NEGATIVE, and it is the whole reason the pin is relaxed rather than deleted. A
     // producer that DECLARES a range and does not cover it is still refused by name: a null
     // pointer takes the whole-resource arm and eats every other level's texels, and a pointer

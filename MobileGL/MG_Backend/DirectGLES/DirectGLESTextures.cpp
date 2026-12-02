@@ -615,11 +615,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                    g_unitTextureSyncListByHandleStart == st.SamplerViewStart &&
                                    g_unitTextureSyncListByHandleCount == st.SamplerViewCount &&
                                    g_unitTextureSyncListByHandleContextGeneration == g_backendContextGeneration;
+            const Bool multipleSamplers = st.SamplerViewCount > 1;
             if (listValid) {
                 if (MG_Util::PipeStats::Enabled()) {
                     MG_Util::PipeStats::CountGate(MG_Util::PipeStats::Gate::EsprytTextureSyncList, /*hit=*/true);
                 }
-                Bool canBatch = st.SamplerViewCount > 1;
+                Bool canBatch = multipleSamplers;
                 for (const auto& entry : g_unitTextureSyncListByHandle) {
                     const auto* record = PipeTextureRecordForHandle(entry.Res);
                     if (record == nullptr) continue;
@@ -627,7 +628,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // no frontend version, no context id, no sampling generation.
                     if (entry.backend->IsDrawSyncCleanByRecord(entry.Res, *record)) continue;
                     if (canBatch && !record->PendingUploads.empty()) {
-                        BackendTextureObject::BatchSampledTextureUploads();
+                        if (st.Objects.PendingTextureUploads.size() > 1)
+                            BackendTextureObject::BatchSampledTextureUploads();
                         canBatch = false;
                     }
                     SyncTextureToBackendByHandle(entry.Res);
@@ -638,7 +640,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
                 g_unitTextureSyncListByHandleValid = false;
                 g_unitTextureSyncListByHandle.clear();
-                if (st.SamplerViewCount > 1) BackendTextureObject::BatchSampledTextureUploads();
+                if (multipleSamplers && st.Objects.PendingTextureUploads.size() > 1)
+                    BackendTextureObject::BatchSampledTextureUploads();
                 const Uint32 windowEnd = st.SamplerViewStart + st.SamplerViewCount;
                 for (Uint32 index = st.SamplerViewStart; index < windowEnd && index < st.BoundSamplerViews.size();
                      ++index) {

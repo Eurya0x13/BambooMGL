@@ -300,6 +300,8 @@ namespace MobileGL::MG_Pipe {
             Vector<MGPSubRegion> Regions;
         };
         Vector<PendingUpload> PendingUploads;
+        // One-based position in the share group's pending texture list.
+        Uint32 PendingTextureIndex = 0;
     };
 
     // ---------------------------------------------------------------------------------
@@ -516,6 +518,9 @@ namespace MobileGL::MG_Pipe {
         // Like the two above they are share-group state: MGPipeApplierReset does not touch
         // them, and only the object's own death signal and the group's teardown clear them.
         Vector<MGPipeResourceRecord> TextureResources;
+        Vector<MGPipeHandle> PendingTextureUploads;
+        void UpdatePendingTexture(MGPipeResourceRecord& record);
+        void ForgetPendingTexture(MGPipeResourceRecord& record);
         Vector<MGPipeResourceRecord> RenderbufferResources;
         Vector<MGPipeSamplerCsoRecord> SamplerCsos;
         Vector<MGPipeSamplerViewRecord> SamplerViewCsos;

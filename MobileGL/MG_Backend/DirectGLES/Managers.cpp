@@ -1002,6 +1002,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // cube-map drain.
             record.PendingUploads[index] = std::move(record.PendingUploads.back());
             record.PendingUploads.pop_back();
+            if (record.PendingUploads.empty()) applier.Objects.ForgetPendingTexture(record);
             return;
         }
     }
@@ -1063,6 +1064,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         entry.Level = level;
         entry.UnionBox = wholeLevel;
         record.PendingUploads.push_back(std::move(entry));
+        applier.Objects.UpdatePendingTexture(record);
         return true;
     }
 
