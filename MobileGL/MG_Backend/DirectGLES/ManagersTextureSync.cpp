@@ -815,8 +815,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         static Bool CollectPackedMipUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
                                             const MG_Pipe::MGPipeResourceRecord* pushedStorage,
                                             MG_Pipe::MGPipeHandle pushedRes, TextureUploadTarget uploadTarget,
-                                            SizeT mipmapCount, GLuint destination, AddRegion addRegion,
-                                            Vector<Uint16>& levels) {
+                                            SizeT mipmapCount, GLuint destination, SizeT texelBytes,
+                                            AddRegion addRegion, Vector<Uint16>& levels) {
             using namespace MG_Util::PackedTextureUpload;
             const auto targetCode = static_cast<Uint16>(uploadTarget);
             for (const auto& upload : pushedStorage->PendingUploads) {
@@ -830,7 +830,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const auto size = MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level);
                 if (size.x() <= 0 || size.y() <= 0 || size.z() != 1 ||
                     MGB_LEVEL_BYTE_SIZE(textureMipmapObject, uploadTarget, level) !=
-                        static_cast<Uint64>(size.x()) * size.y() * BytesPerTexel) {
+                        static_cast<Uint64>(size.x()) * size.y() * texelBytes) {
                     return false;
                 }
                 const auto bounds = MipUploadBounds(*pending, size);
@@ -843,11 +843,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const auto* pixels = static_cast<const Uint8*>(
                     MGB_LEVEL_TEXELS(textureMipmapObject, uploadTarget, level, "packed-dirty-level"));
                 if (pixels == nullptr) return false;
-                const SizeT pitch = static_cast<SizeT>(size.x()) * BytesPerTexel;
+                const SizeT pitch = static_cast<SizeT>(size.x()) * texelBytes;
                 const SizeT slicePitch = static_cast<SizeT>(size.y()) * pitch;
                 const auto& box = pending->UnionBox;
                 if (pending->Regions.empty()) {
-                    addRegion(Packed::Region{pixels + box.Y * pitch + box.X * BytesPerTexel, pitch,
+                    addRegion(Packed::Region{pixels + box.Y * pitch + box.X * texelBytes, pitch,
                                              static_cast<int>(level), box.X, box.Y, static_cast<int>(box.W),
                                              static_cast<int>(box.H), destination});
                 }
@@ -861,7 +861,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         return false;
                     }
                     // Read the final shadow using level coordinates. Carried offsets can address smaller slabs.
-                    addRegion(Packed::Region{pixels + region.Y * pitch + region.X * BytesPerTexel, pitch,
+                    addRegion(Packed::Region{pixels + region.Y * pitch + region.X * texelBytes, pitch,
                                              static_cast<int>(level), region.X, region.Y, static_cast<int>(region.W),
                                              static_cast<int>(region.H), destination});
                 }
@@ -912,6 +912,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 MG_Pipe::MGPipeHandle handle;
                 const MG_Pipe::MGPipeResourceRecord* record;
                 BackendTextureObject* twin;
+                const PackedTextureFormat* format;
                 Vector<Uint16> levels;
             };
             Vector<Candidate> candidates;
@@ -922,7 +923,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const auto& desc = record->Desc;
                 if (desc.Target != static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D) ||
                     desc.StorageKind != static_cast<Uint8>(TextureStorageType::Mipmap) ||
-                    static_cast<TextureInternalFormat>(desc.InternalFormat) != TextureInternalFormat::RGBA8 ||
                     !MG_Pipe::MGPipeHandleIsNull(desc.ViewOf) || record->SharedImageId || desc.ImageBindableHint ||
                     (desc.BindMask & MG_Pipe::kMGPipeBindShaderImage) || WasTextureReadInDrawBatch(handle))
                     continue;
@@ -935,44 +935,46 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if MOBILEGL_BUILD_DISAGGREGATED
                 if (twin->m_sharedImageId) continue;
 #endif
+                const auto storage = static_cast<TextureInternalFormat>(desc.InternalFormat);
                 const StateTextureBasicInfo shape{
-                    TextureInternalFormat::RGBA8,  desc.Width, desc.Height, desc.Depth, desc.Levels, 0, desc.Samples,
-                    desc.FixedSampleLocations != 0};
+                    storage,     desc.Width, desc.Height,  desc.Depth,
+                    desc.Levels, 0,          desc.Samples, desc.FixedSampleLocations != 0};
                 if (shape != twin->m_prevTextureInfo) continue;
-                candidates.push_back({handle, record, twin, {}});
+                GLenum glInternal, glFormat, glType;
+                GenerateTextureFormatInfo(storage, &glInternal, &glFormat, &glType, TextureTarget::Texture2D);
+                const auto* format = FindPackedTextureFormat(storage, glInternal, glFormat, glType);
+                if (format) candidates.push_back({handle, record, twin, format, {}});
             }
             if (candidates.size() < 2) return;
             constexpr auto target = TextureUploadTarget::Texture2D;
-            Vector<Packed::Region> regions;
-            GLenum internalFormat, format, type;
-            GenerateTextureFormatInfo(TextureInternalFormat::RGBA8, &internalFormat, &format, &type,
-                                      TextureTarget::Texture2D);
-            if (internalFormat != GL_RGBA8 || format != GL_RGBA || type != GL_UNSIGNED_BYTE) return;
-            auto append = [&](const Packed::Region& region) { regions.push_back(region); };
+            const Bool usePbo = PackedUnpackBuffersEnabled();
+            Vector<PackedFormatPlan> plans;
             Vector<PackedTextureDestination> destinations;
+            Vector<Packed::Region> regions;
             for (auto& c : candidates) {
-                const auto start = regions.size();
+                regions.clear();
+                const auto append = [&](const Packed::Region& region) { regions.push_back(region); };
                 if (!CollectPackedMipUploads(nullptr, c.record, c.handle, target, c.record->Desc.Levels,
-                                             static_cast<Uint>(destinations.size()), append, c.levels)) {
-                    regions.resize(start);
+                                             static_cast<Uint>(destinations.size()), c.format->texelBytes, append,
+                                             c.levels)) {
                     c.levels.clear();
-                } else {
-                    destinations.push_back(
-                        {c.twin->m_backendTextureId, useBlit ? c.twin->PackedUploadIdentity() : nullptr});
+                    continue;
                 }
+                destinations.push_back(
+                    {c.twin->m_backendTextureId, useBlit ? c.twin->PackedUploadIdentity() : nullptr});
+                auto i = std::find_if(plans.begin(), plans.end(), [&](const auto& p) { return &p.format == c.format; });
+                auto& plan = i != plans.end() ? i->plan : plans.emplace_back(PackedFormatPlan{*c.format, {}}).plan;
+                for (const auto& region : regions)
+                    plan.Add(region, usePbo);
             }
             std::erase_if(candidates, [](const Candidate& c) { return c.levels.empty(); });
             if (candidates.size() < 2) return;
-            Packed::Plan plan;
-            const Bool usePbo = PackedUnpackBuffersEnabled();
-            for (const auto& region : regions)
-                plan.Add(region, usePbo);
             const ScopedDefaultUnpackState unpack;
             const Uint previousUnit = g_activeTextureUnit;
             ActivateTextureUnit(TempTextureUnit);
             const auto* bound = g_boundTexturesCache[TempTextureUnit][static_cast<SizeT>(TextureTarget::Texture2D)];
             const auto result =
-                SubmitPackedUploads(plan, destinations, bound ? bound->GetBackendTextureId() : 0, usePbo, useBlit);
+                SubmitPackedUploads(plans, destinations, bound ? bound->GetBackendTextureId() : 0, usePbo, useBlit);
             ActivateTextureUnit(previousUnit);
             if (result == PackedUploadResult::Committed) {
                 NoteInPlaceTextureUpload();
@@ -986,31 +988,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         // Pack the small writes across all dirty mip levels before their per-level union boxes can pull
-        // in untouched atlas texels. The staging page copies the shadow bytes as-is, so both the shadow
-        // and the driver format must be plain RGBA8: a driver format can also carry converted data.
+        // in untouched atlas texels. A packed page holds raw texels of one format, so only stage
+        // levels whose shadow is already in the exact driver format.
         void BackendTextureObject::TryPackedLevelUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
                                                          const MG_Pipe::MGPipeResourceRecord* pushedStorage,
                                                          MG_Pipe::MGPipeHandle pushedRes, TextureTarget target,
                                                          const Vector<TextureUploadTarget>& uploadTargets,
                                                          SizeT mipmapCount, TextureInternalFormat storageFormat,
                                                          GLenum glInternalFormat, GLenum glFormat, GLenum glType) {
-            const Bool rawRgba8Copy = storageFormat == TextureInternalFormat::RGBA8 && glInternalFormat == GL_RGBA8 &&
-                                      glFormat == GL_RGBA && glType == GL_UNSIGNED_BYTE;
+            const auto* format = FindPackedTextureFormat(storageFormat, glInternalFormat, glFormat, glType);
             const Bool useBlit = g_GLESCapabilities.GLESRendererString.starts_with("Mali");
-            if (!PackedUploadsEnabled(useBlit) || !rawRgba8Copy || m_driverMayHoldGpuWrites || m_packedUploadRejected ||
+            if (!PackedUploadsEnabled(useBlit) || !format || m_driverMayHoldGpuWrites || m_packedUploadRejected ||
                 m_imageBindableStorageRequired || target != TextureTarget::Texture2D || pushedStorage == nullptr ||
                 pushedStorage->PendingUploads.empty() || uploadTargets.size() != 1)
                 return;
-            Packed::Plan plan;
+            PackedFormatPlan plan{*format, {}};
             const Bool usePbo = PackedUnpackBuffersEnabled();
-            auto add = [&](const Packed::Region& region) { plan.Add(region, usePbo); };
+            auto add = [&](const Packed::Region& region) { plan.plan.Add(region, usePbo); };
             Vector<Uint16> levels;
             const auto uploadTarget = uploadTargets.front();
             if (!CollectPackedMipUploads(textureMipmapObject, pushedStorage, pushedRes, uploadTarget, mipmapCount, 0,
-                                         add, levels))
+                                         format->texelBytes, add, levels))
                 return;
             const PackedTextureDestination destination{m_backendTextureId, useBlit ? PackedUploadIdentity() : nullptr};
-            const auto result = SubmitPackedUploads(plan, {&destination, 1}, m_backendTextureId, usePbo, useBlit);
+            const auto result = SubmitPackedUploads({&plan, 1}, {&destination, 1}, m_backendTextureId, usePbo, useBlit);
             if (result == PackedUploadResult::Committed) {
                 NoteInPlaceTextureUpload();
                 CompletePackedMipUploads(textureMipmapObject, pushedStorage, pushedRes, uploadTarget, levels);

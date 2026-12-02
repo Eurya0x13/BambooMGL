@@ -18,16 +18,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
             constexpr GLbitfield kPersistentMap = 0x0040;
 
             Bool PersistentPackedMappingSupported() {
-                return !g_GLESCapabilities.GLESRendererString.starts_with("Adreno") && g_GLESFuncs.glBufferStorageEXT &&
+                return !g_GLESCapabilities.GLESRendererString.starts_with("Adreno") &&
+                       g_GLESCapabilities.SupportsPersistentMapping && g_GLESFuncs.glBufferStorageEXT &&
                        g_GLESFuncs.glFlushMappedBufferRange;
             }
 
-            SizeT PackedTransferStride(SizeT width, SizeT bytesPerTexel) {
+            SizeT TransferAlignment(SizeT texelBytes) {
                 const auto& renderer = g_GLESCapabilities.GLESRendererString;
-                const SizeT alignment = renderer.starts_with("Adreno (TM) 3") ? 128
-                                        : renderer.starts_with("Adreno")      ? 64 * bytesPerTexel
-                                                                              : 4;
-                return (width * bytesPerTexel + alignment - 1) / alignment * alignment;
+                if (renderer.starts_with("Adreno (TM) 3")) return 128;
+                if (renderer.starts_with("Adreno")) return 64 * texelBytes;
+                return 4;
+            }
+
+            SizeT AlignTransfer(SizeT bytes, SizeT alignment) {
+                return (bytes + alignment - 1) & ~(alignment - 1);
             }
         } // namespace
 
@@ -190,10 +194,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         PackedTextureUploader::Staging PackedTextureUploader::Stage(const Image& image) {
             if (!m_pool || m_stagingFailed) return {};
-            const SizeT stride = PackedTransferStride(image.width, image.texelBytes);
+            const SizeT alignment = TransferAlignment(image.format.texelBytes);
+            const SizeT stride = AlignTransfer(image.width * image.format.texelBytes, alignment);
+            if (stride > std::numeric_limits<GLsizeiptr>::max() / static_cast<SizeT>(image.height)) return {};
             const SizeT bytes = stride * image.height;
             const auto position = std::find_if(m_leases.begin(), m_leases.end(), [=](const auto& lease) {
-                return lease.buffer.size - lease.used >= bytes;
+                return bytes <= lease.buffer.size && AlignTransfer(lease.used, alignment) <= lease.buffer.size - bytes;
             });
             const SizeT index = std::distance(m_leases.begin(), position);
             if (position == m_leases.end()) {
@@ -205,8 +211,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 m_leases.push_back(std::move(lease));
             }
             auto& lease = m_leases[index];
-            const SizeT offset = lease.used;
-            lease.used += bytes;
+            const SizeT offset = AlignTransfer(lease.used, alignment);
+            lease.used = offset + bytes;
             return {lease.mapping + offset, stride, index, offset};
         }
 
@@ -216,14 +222,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void PackedTextureUploader::Issue(const Image& image, const void* pixels, SizeT stride) {
             BindTexture(image.texture);
-            const auto rowLength = static_cast<GLint>(stride / image.texelBytes);
+            const auto rowLength = static_cast<GLint>(stride / image.format.texelBytes);
             if (rowLength != image.width) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
             g_GLESFuncs.glTexSubImage2D(GL_TEXTURE_2D, image.level, image.x, image.y, image.width, image.height,
-                                        image.format, image.type, pixels);
+                                        image.format.externalFormat, image.format.pixelType, pixels);
             if (rowLength != image.width) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             if (MG_Util::PipeStats::Enabled()) {
                 MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageTexture,
-                                             image.width * image.height * image.texelBytes);
+                                             static_cast<SizeT>(image.width) * image.height * image.format.texelBytes);
             }
         }
 
@@ -255,10 +261,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BufferImpl::BindPixelUnpackBufferId(0);
             return g_GLESFuncs.glGetError() == GL_NO_ERROR;
         }
+        namespace {
+            constexpr std::array kPackedTextureFormats{
+                PackedTextureFormat{GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, 0},
+                PackedTextureFormat{GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, 1},
+                PackedTextureFormat{GL_R16, GL_RED, GL_UNSIGNED_SHORT, 2, 2},
+            };
+        } // namespace
+
+        const PackedTextureFormat* FindPackedTextureFormat(TextureInternalFormat storage, GLenum internalFormat,
+                                                           GLenum externalFormat, GLenum pixelType) {
+            // BGRA client pixels already have the canonical RGBA8 shadow layout.
+            if (MG_Util::ConvertTextureInternalFormatToGLEnum(storage) != internalFormat) return nullptr;
+            const auto i = std::find_if(kPackedTextureFormats.begin(), kPackedTextureFormats.end(), [&](const auto& f) {
+                return f.internalFormat == internalFormat && f.externalFormat == externalFormat &&
+                       f.pixelType == pixelType;
+            });
+            return i != kPackedTextureFormats.end() ? &*i : nullptr;
+        }
+
         struct PackedUploadPage {
             GLuint texture = 0;
             GLuint readFramebuffer = 0;
             Uint64 lastFrame = 0;
+            SizeT formatSlot = 0;
         };
 
         struct PackedUploadPages {
@@ -267,10 +293,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             static constexpr SizeT IdleStock = 8;
             static constexpr SizeT MaxRetained = 3 * IdleStock;
             static constexpr Uint64 TrimDelay = 120;
-            std::deque<PackedUploadPage> pages;
+            struct FormatPool {
+                std::deque<PackedUploadPage> pages;
+                Uint64 trimAfter = TrimDelay;
+            };
+
+            std::array<FormatPool, kPackedTextureFormats.size()> byFormat;
             UniquePtr<Uint8[]> clientBytes;
             Uint64 frame = 0;
-            Uint64 trimAfter = TrimDelay;
 
             static void Delete(const PackedUploadPage& page) {
                 if (page.readFramebuffer) {
@@ -282,8 +312,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             Bool Reusable(const PackedUploadPage& page) const { return frame - page.lastFrame > 2; }
 
-            PackedUploadPage Take() {
-                if (pages.empty() || !Reusable(pages.front())) return {};
+            PackedUploadPage Take(const PackedTextureFormat& format) {
+                auto& pages = byFormat[format.slot].pages;
+                if (pages.empty() || !Reusable(pages.front())) return {0, 0, 0, format.slot};
                 const auto page = pages.front();
                 pages.pop_front();
                 return page;
@@ -291,6 +322,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             void Return(PackedUploadPage page) {
                 if (!page.texture) return;
+                auto& pages = byFormat[page.formatSlot].pages;
                 if (pages.size() == MaxRetained) {
                     Delete(page);
                     return;
@@ -300,14 +332,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
 
             void EndFrame() {
-                const auto firstBusy =
-                    std::find_if_not(pages.begin(), pages.end(), [this](const auto& page) { return Reusable(page); });
-                const auto reusable = static_cast<SizeT>(std::distance(pages.begin(), firstBusy));
-                if (reusable < IdleStock) trimAfter = frame + TrimDelay;
-                if (frame > trimAfter) {
-                    for (SizeT i = 0; i < std::min(reusable, SizeT{4}); ++i) {
-                        Delete(pages.front());
-                        pages.pop_front();
+                for (auto& [pages, trimAfter] : byFormat) {
+                    const auto firstBusy = std::find_if_not(pages.begin(), pages.end(),
+                                                            [this](const auto& page) { return Reusable(page); });
+                    const auto reusable = static_cast<SizeT>(std::distance(pages.begin(), firstBusy));
+                    if (reusable < IdleStock) trimAfter = frame + TrimDelay;
+                    if (frame > trimAfter) {
+                        for (SizeT i = 0; i < std::min(reusable, SizeT{4}); ++i) {
+                            Delete(pages.front());
+                            pages.pop_front();
+                        }
                     }
                 }
                 ++frame;
@@ -327,9 +361,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // The source FBOs are context-local. Texture names must be deleted from
             // a surviving context of this share group if it outlives their creator.
             Vector<GLuint> textures;
-            textures.reserve(context.PackedPages->pages.size());
-            for (const auto& page : context.PackedPages->pages)
-                textures.push_back(page.texture);
+            for (const auto& pool : context.PackedPages->byFormat) {
+                for (const auto& page : pool.pages)
+                    textures.push_back(page.texture);
+            }
             context.Objects->RetirePackedTextures(std::move(textures));
             context.PackedPages.reset();
         }
@@ -370,11 +405,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             namespace Packed = MG_Util::PackedTextureUpload;
 
             static Bool QueueShadowUpload(PackedTextureUploader& uploader, const Packed::Region& region, GLuint texture,
-                                          GLint level, GLint x, GLint y, Bool allowPbo) {
-                const PackedTextureUploader::Image image{texture, level, x, y, region.width, region.height};
+                                          GLint level, GLint x, GLint y, const PackedTextureFormat& format,
+                                          Bool allowPbo) {
+                const PackedTextureUploader::Image image{texture, level, x, y, region.width, region.height, format};
                 const auto staging = allowPbo ? uploader.Stage(image) : PackedTextureUploader::Staging{};
                 if (!staging.pixels) return uploader.UploadClient(image, region.source, region.sourcePitch);
-                const SizeT rowBytes = region.width * Packed::BytesPerTexel;
+                const SizeT rowBytes = region.width * format.texelBytes;
                 for (GLsizei row = 0; row < region.height; ++row) {
                     Memcpy(staging.pixels + row * staging.stride, region.source + row * region.sourcePitch, rowBytes);
                 }
@@ -382,7 +418,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return true;
             }
 
-            static Bool BindPackedTexture(PackedTextureUploader& uploader, PackedUploadPage& page) {
+            static Bool BindPackedTexture(PackedTextureUploader& uploader, PackedUploadPage& page,
+                                          const PackedTextureFormat& format) {
                 if (page.texture) {
                     uploader.BindTexture(page.texture);
                     return true;
@@ -390,7 +427,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_GLESFuncs.glGenTextures(1, &page.texture);
                 if (!page.texture) return false;
                 uploader.BindTexture(page.texture);
-                g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Packed::PageSide, Packed::PageSide);
+                g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, format.internalFormat, Packed::PageSide, Packed::PageSide);
                 g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 if (g_GLESFuncs.glGetError() == GL_NO_ERROR) return true;
@@ -401,23 +438,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
 
             static PackedUploadResult QueuePackedLayout(PackedTextureUploader& uploader, const Packed::Page& layout,
-                                                        GLuint texture, PackedUploadPages& pool) {
-                const PackedTextureUploader::Image image{texture, 0, 0, 0, Packed::PageSide, Packed::PageSide};
+                                                        GLuint texture, const PackedTextureFormat& format,
+                                                        PackedUploadPages& pool) {
+                const PackedTextureUploader::Image image{texture, 0, 0, 0, Packed::PageSide, Packed::PageSide, format};
                 const auto staging = uploader.Stage(image);
                 if (staging.pixels) {
-                    layout.Write(staging.pixels);
+                    layout.Write(staging.pixels, format.texelBytes);
                     uploader.Queue(image, staging);
                     return PackedUploadResult::Committed;
                 }
-                constexpr SizeT pageStride = Packed::PageSide * Packed::BytesPerTexel;
                 if (!pool.clientBytes) {
-                    pool.clientBytes.reset(new (std::nothrow) Uint8[pageStride * Packed::PageSide]{});
+                    pool.clientBytes.reset(new (std::nothrow) Uint8[kPackedBufferBytes]{});
                     if (!pool.clientBytes) return PackedUploadResult::Unavailable;
                 }
-                layout.Write(pool.clientBytes.get());
-                const PackedTextureUploader::Image used{texture, 0, 0, 0, layout.width, layout.height};
-                return uploader.UploadClient(used, pool.clientBytes.get(), pageStride) ? PackedUploadResult::Committed
-                                                                                       : PackedUploadResult::Rejected;
+                layout.Write(pool.clientBytes.get(), format.texelBytes);
+                const PackedTextureUploader::Image used{texture, 0, 0, 0, layout.width, layout.height, format};
+                return uploader.UploadClient(used, pool.clientBytes.get(), Packed::PageSide * format.texelBytes)
+                           ? PackedUploadResult::Committed
+                           : PackedUploadResult::Rejected;
             }
 
             struct PackedBlit {
@@ -556,18 +594,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (CurrentNativeContextSerial()) g_packedDrawFramebuffers.Current().Drop(identity);
         }
 
-        PackedUploadResult SubmitPackedUploads(const Packed::Plan& plan,
+        PackedUploadResult SubmitPackedUploads(std::span<const PackedFormatPlan> plans,
                                                std::span<const PackedTextureDestination> destinations,
                                                GLuint originalBinding, Bool usePbo, Bool useBlit) {
             DrainDriverErrors("packed texture upload");
             // All sources address the authoritative final level shadow. Overlapping writes
             // therefore agree even when direct and staged regions are submitted separately.
             PackedTextureUploader uploader(originalBinding, usePbo);
-            for (const auto& r : plan.direct) {
-                if (!QueueShadowUpload(uploader, r, destinations[r.destination].texture, r.level, r.x, r.y, true))
-                    return PackedUploadResult::Rejected;
+            SizeT pageCount = 0;
+            for (const auto& [format, plan] : plans) {
+                pageCount += plan.pages.size() + plan.standalone.size();
+                for (const auto& r : plan.direct) {
+                    if (!QueueShadowUpload(uploader, r, destinations[r.destination].texture, r.level, r.x, r.y, format,
+                                           true))
+                        return PackedUploadResult::Rejected;
+                }
             }
-            if (plan.pages.empty() && plan.standalone.empty()) {
+            if (pageCount == 0) {
                 return uploader.Flush() ? PackedUploadResult::Committed : PackedUploadResult::Rejected;
             }
 
@@ -580,20 +623,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
             PackedPageBatch batch{pool, {}};
             const ScopedFramebufferBinding restoreBindings(true, useBlit);
             Vector<PackedBlit> blits;
-            const SizeT count = plan.pages.size() + plan.standalone.size();
-            for (SizeT i = 0; i < count; ++i) {
-                auto& page = batch.pages.emplace_back(pool.Take());
-                if (!BindPackedTexture(uploader, page)) return PackedUploadResult::Rejected;
-                if (i < plan.pages.size()) {
-                    const auto result = QueuePackedLayout(uploader, plan.pages[i], page.texture, pool);
-                    if (result != PackedUploadResult::Committed) return result;
-                    for (const auto& item : plan.pages[i].copies)
-                        blits.push_back({&item.region, i, item.x, item.y});
-                } else {
-                    const auto& region = plan.standalone[i - plan.pages.size()];
-                    if (!QueueShadowUpload(uploader, region, page.texture, 0, 0, 0, false))
-                        return PackedUploadResult::Rejected;
-                    blits.push_back({&region, i, 0, 0});
+            batch.pages.reserve(pageCount);
+            for (const auto& [format, plan] : plans) {
+                const SizeT count = plan.pages.size() + plan.standalone.size();
+                for (SizeT i = 0; i < count; ++i) {
+                    const auto pageIndex = batch.pages.size();
+                    auto& page = batch.pages.emplace_back(pool.Take(format));
+                    if (!BindPackedTexture(uploader, page, format)) return PackedUploadResult::Rejected;
+                    if (i < plan.pages.size()) {
+                        const auto result = QueuePackedLayout(uploader, plan.pages[i], page.texture, format, pool);
+                        if (result != PackedUploadResult::Committed) return result;
+                        for (const auto& item : plan.pages[i].copies)
+                            blits.push_back({&item.region, pageIndex, item.x, item.y});
+                    } else {
+                        const auto& region = plan.standalone[i - plan.pages.size()];
+                        if (!QueueShadowUpload(uploader, region, page.texture, 0, 0, 0, format, false))
+                            return PackedUploadResult::Rejected;
+                        blits.push_back({&region, pageIndex, 0, 0});
+                    }
                 }
             }
 

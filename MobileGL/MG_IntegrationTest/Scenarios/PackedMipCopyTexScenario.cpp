@@ -209,7 +209,9 @@ void main() {
                 if (!active->reject) EXPECT_TRUE(active->levels.empty());
                 active->uploaded.push_back(DriverInteger(GL_TEXTURE_BINDING_2D));
                 if (++active->uploads == 1) active->firstUnpackBuffer = DriverInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
-                active->uploadBytes += 4 * width * height;
+                active->uploadFormats.emplace_back(format, type);
+                const int texelBytes = format == GL_RED ? (type == GL_UNSIGNED_SHORT ? 2 : 1) : 4;
+                active->uploadBytes += texelBytes * width * height;
                 active->upload(target, level, x, y, width, height, format, type, data);
             }
 
@@ -229,6 +231,7 @@ void main() {
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
             const bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUnpackRing;
             std::vector<GLbitfield> mappingFlags;
+            std::vector<std::pair<GLenum, GLenum>> uploadFormats;
             bool transientMapped = false;
             int unmaps = 0;
             GLint blitFramebuffer = 0;
@@ -415,6 +418,106 @@ void main() {
                 glActiveTexture(GL_TEXTURE0);
                 DestroyColorFbo(first);
                 DestroyColorFbo(second);
+            }
+
+            void VerifyMixedFormats(bool useR16, bool usePbo) {
+                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                    GTEST_SKIP() << "requires in-process native GLES call inspection";
+                if (useR16 && !GLES::g_GLESCapabilities.SupportsNorm16Texture)
+                    GTEST_SKIP() << "requires native normalized 16-bit texture storage";
+
+                constexpr auto shader = R"(#version 430 core
+uniform sampler2D redAtlas, colorAtlas;
+out vec4 color;
+void main() {
+    color = vec4(texelFetch(redAtlas, ivec2(1, 1), 0).r, texelFetch(colorAtlas, ivec2(2, 0), 0).gba);
+}
+)";
+                constexpr int width = 5, height = 3;
+                auto output = MakeColorFbo(1, 1);
+                std::string error;
+                const GLuint program = CompileProgram(vertexShader, shader, &error);
+                ASSERT_NE(program, 0u) << error;
+                glUseProgram(program);
+                glUniform1i(glGetUniformLocation(program, "redAtlas"), 0);
+                glUniform1i(glGetUniformLocation(program, "colorAtlas"), 1);
+                GLuint vao = 0;
+                glGenVertexArrays(1, &vao);
+                glBindVertexArray(vao);
+                GLuint atlas[2];
+                glGenTextures(2, atlas);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                const GLenum redType = useR16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+                const std::array<GLushort, width * height * 4> zeros{};
+                for (int unit = 0; unit < 2; ++unit) {
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    glBindTexture(GL_TEXTURE_2D, atlas[unit]);
+                    glTexStorage2D(GL_TEXTURE_2D, 1, unit ? GL_RGBA8 : (useR16 ? GL_R16 : GL_R8), width, height);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, unit ? GL_RGBA : GL_RED,
+                                    unit ? GL_UNSIGNED_BYTE : redType, zeros.data());
+                }
+                BindFbo(output);
+                glViewport(0, 0, 1, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                Gl().EndFrame();
+
+                const std::array<GLushort, 6> red16{0x1379, 0x8723, 0xf01e, 0x3171, 0x9028, 0x41ab};
+                const std::array<GLubyte, 6> red8{0x13, 0x87, 0xf0, 0x31, 0x90, 0x41};
+                const std::array<GLubyte, 12> bgra{90, 40, 11, 255, 31, 80, 91, 245, 10, 15, 28, 160};
+                glActiveTexture(GL_TEXTURE0);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 3, 2, GL_RED, redType,
+                                useR16 ? static_cast<const void*>(red16.data()) : red8.data());
+                glActiveTexture(GL_TEXTURE1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 0, 3, 1, GL_BGRA, GL_UNSIGNED_BYTE, bgra.data());
+                {
+                    NativeHooks hooks{usePbo ? UploadPath::MaliMultiPage : UploadPath::ClientStaging};
+                    hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                    hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    const auto has = [&](GLenum format, GLenum type) {
+                        return std::find(hooks.uploadFormats.begin(), hooks.uploadFormats.end(),
+                                         std::pair{format, type}) != hooks.uploadFormats.end();
+                    };
+                    EXPECT_TRUE(has(GL_RED, redType));
+                    EXPECT_TRUE(has(GL_RGBA, GL_UNSIGNED_BYTE));
+                    EXPECT_EQ(hooks.levels.size(), 2u);
+                    ASSERT_EQ(hooks.uploaded.size(), 2u);
+                    EXPECT_NE(hooks.uploaded[0], hooks.uploaded[1]);
+                    EXPECT_EQ(hooks.uploadBytes,
+                              usePbo ? 512 * 512 * (4 + (useR16 ? 2 : 1)) : 3 * 4 + 6 * (useR16 ? 2 : 1));
+                }
+
+                Pixels color(width * height * 4), expectedColor(width * height * 4);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, color.data());
+                for (int x = 0; x < 3; ++x) {
+                    std::copy_n(bgra.data() + x * 4, 4, expectedColor.data() + (x + 2) * 4);
+                    std::swap(expectedColor[(x + 2) * 4], expectedColor[(x + 2) * 4 + 2]);
+                }
+                EXPECT_EQ(color, expectedColor);
+                glActiveTexture(GL_TEXTURE0);
+                const auto checkRed = [&](const auto& update) {
+                    using Pixel = typename std::decay_t<decltype(update)>::value_type;
+                    std::array<Pixel, width * height> actual{}, expected{};
+                    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, redType, actual.data());
+                    for (int row = 0; row < 2; ++row)
+                        std::copy_n(update.data() + row * 3, 3, expected.data() + width * (row + 1) + 1);
+                    EXPECT_EQ(actual, expected);
+                };
+                if (useR16)
+                    checkRed(red16);
+                else
+                    checkRed(red8);
+                EXPECT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+                BindDefaultFramebuffer();
+                glUseProgram(0);
+                glDeleteProgram(program);
+                glDeleteVertexArrays(1, &vao);
+                glDeleteTextures(2, atlas);
+                DestroyColorFbo(output);
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             }
 
             void VerifyStagingContextLifetime() {
@@ -770,6 +873,14 @@ void main() {
 
         TEST_F(PackedMipCopyTexScenario, BlitsOnePageAndReusesLiveDestinationFramebuffers) {
             if (Ready()) VerifySharedPage(UploadPath::ClientStaging);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, SeparatesRedAndColorPagesWithClientMemory) {
+            if (Ready()) VerifyMixedFormats(false, false);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, PreservesAllSixteenBitsThroughPboAndBlit) {
+            if (Ready()) VerifyMixedFormats(true, true);
         }
 
         TEST_F(PackedMipCopyTexScenario, RetiresStagingPagesWhenTheirContextCloses) {

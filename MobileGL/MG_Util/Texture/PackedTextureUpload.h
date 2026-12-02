@@ -50,14 +50,14 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
         std::vector<Copy> copies;
         int width = 0, height = 0;
 
-        void Write(std::uint8_t* pixels) const {
+        void Write(std::uint8_t* pixels, std::size_t texelBytes = BytesPerTexel) const {
             // Only these rectangles can be copied out of the private staging texture.
-            constexpr auto pitch = PageSide * BytesPerTexel;
+            const auto pitch = PageSide * texelBytes;
             for (const auto& copy : copies) {
-                auto* dest = pixels + copy.y * pitch + copy.x * BytesPerTexel;
+                auto* dest = pixels + copy.y * pitch + copy.x * texelBytes;
                 for (int y = 0; y < copy.region.height; ++y) {
                     std::memcpy(dest + y * pitch, copy.region.source + y * copy.region.sourcePitch,
-                                copy.region.width * BytesPerTexel);
+                                copy.region.width * texelBytes);
                 }
             }
         }

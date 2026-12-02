@@ -21,13 +21,29 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
         SharedPtr<const Uint64> identity;
     };
 
+    struct PackedTextureFormat {
+        GLenum internalFormat;
+        GLenum externalFormat;
+        GLenum pixelType;
+        SizeT texelBytes;
+        SizeT slot;
+    };
+
+    struct PackedFormatPlan {
+        const PackedTextureFormat& format;
+        MG_Util::PackedTextureUpload::Plan plan;
+    };
+
+    const PackedTextureFormat* FindPackedTextureFormat(TextureInternalFormat storage, GLenum internalFormat,
+                                                       GLenum externalFormat, GLenum pixelType);
+
     enum class PackedUploadResult {
         Unavailable,
         Rejected,
         Committed
     };
 
-    PackedUploadResult SubmitPackedUploads(const MG_Util::PackedTextureUpload::Plan& plan,
+    PackedUploadResult SubmitPackedUploads(std::span<const PackedFormatPlan> plans,
                                            std::span<const PackedTextureDestination> destinations,
                                            GLuint originalBinding, Bool usePbo, Bool useBlit);
 
@@ -37,9 +53,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
             GLuint texture;
             GLint level, x, y;
             GLsizei width, height;
-            GLenum format = GL_RGBA;
-            GLenum type = GL_UNSIGNED_BYTE;
-            SizeT texelBytes = 4;
+            const PackedTextureFormat& format;
         };
 
         struct Staging {
