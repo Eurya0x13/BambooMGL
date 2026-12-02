@@ -255,79 +255,93 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BufferImpl::BindPixelUnpackBufferId(0);
             return g_GLESFuncs.glGetError() == GL_NO_ERROR;
         }
+        struct PackedUploadPage {
+            GLuint texture = 0;
+            GLuint readFramebuffer = 0;
+            Uint64 lastFrame = 0;
+        };
+
+        struct PackedUploadPages {
+            // Keep three frames of the target idle stock. Offscreen contexts can run
+            // indefinitely without a swap, so overflow pages leave the pool after use.
+            static constexpr SizeT IdleStock = 8;
+            static constexpr SizeT MaxRetained = 3 * IdleStock;
+            static constexpr Uint64 TrimDelay = 120;
+            std::deque<PackedUploadPage> pages;
+            UniquePtr<Uint8[]> clientBytes;
+            Uint64 frame = 0;
+            Uint64 trimAfter = TrimDelay;
+
+            static void Delete(const PackedUploadPage& page) {
+                if (page.readFramebuffer) {
+                    FramebufferImpl::NoteFramebufferIdDeleted(page.readFramebuffer);
+                    g_GLESFuncs.glDeleteFramebuffers(1, &page.readFramebuffer);
+                }
+                g_GLESFuncs.glDeleteTextures(1, &page.texture);
+            }
+
+            Bool Reusable(const PackedUploadPage& page) const { return frame - page.lastFrame > 2; }
+
+            PackedUploadPage Take() {
+                if (pages.empty() || !Reusable(pages.front())) return {};
+                const auto page = pages.front();
+                pages.pop_front();
+                return page;
+            }
+
+            void Return(PackedUploadPage page) {
+                if (!page.texture) return;
+                if (pages.size() == MaxRetained) {
+                    Delete(page);
+                    return;
+                }
+                page.lastFrame = frame;
+                pages.push_back(page);
+            }
+
+            void EndFrame() {
+                const auto firstBusy =
+                    std::find_if_not(pages.begin(), pages.end(), [this](const auto& page) { return Reusable(page); });
+                const auto reusable = static_cast<SizeT>(std::distance(pages.begin(), firstBusy));
+                if (reusable < IdleStock) trimAfter = frame + TrimDelay;
+                if (frame > trimAfter) {
+                    for (SizeT i = 0; i < std::min(reusable, SizeT{4}); ++i) {
+                        Delete(pages.front());
+                        pages.pop_front();
+                    }
+                }
+                ++frame;
+            }
+        };
+
+        void PackedUploadFramePresented() {
+            if (!CurrentNativeContextSerial()) return;
+            auto& context = ActiveNativeContext();
+            if (context.Serial != CurrentNativeContextSerial() || !context.Objects) return;
+            context.Objects->DrainPackedTextureDeletes();
+            if (context.PackedPages) context.PackedPages->EndFrame();
+        }
+
+        void RetirePackedStagingPages(NativeContextTuple& context) {
+            if (!context.PackedPages) return;
+            // The source FBOs are context-local. Texture names must be deleted from
+            // a surviving context of this share group if it outlives their creator.
+            Vector<GLuint> textures;
+            textures.reserve(context.PackedPages->pages.size());
+            for (const auto& page : context.PackedPages->pages)
+                textures.push_back(page.texture);
+            context.Objects->RetirePackedTextures(std::move(textures));
+            context.PackedPages.reset();
+        }
+
         namespace {
-            struct PackedUploadPage {
-                GLuint texture = 0;
-                WeakPtr<NativeObjectNamespace> owner;
-                Uint64 context = 0;
-                Uint64 retireSerial = 0;
-                GLuint readFramebuffer = 0;
-            };
-
-            // A page texture is shared, but its read framebuffer belongs to the
-            // submitting EGL context and dies with it.
-            struct PackedUploadPages final : PerNativeContextBase {
-                std::mutex mutex;
-                Vector<PackedUploadPage> pages;
-                UniquePtr<Uint8[]> clientBytes;
-
-                void ForgetContext(Uint64 context) override {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    for (auto& page : pages) {
-                        if (page.context == context) {
-                            page.context = 0;
-                            page.readFramebuffer = 0;
-                        }
-                    }
-                }
-
-                static constexpr SizeT CachedPagesPerContext = 4;
-
-                PackedUploadPage Take(Uint64 context, const SharedPtr<NativeObjectNamespace>& owner, SizeT held) {
-                    const Uint64 completed = CompletedFrameSerial();
-                    auto chosen = pages.end(), oldest = pages.end(), vacant = pages.end();
-                    SizeT inFlight = held;
-                    for (auto it = pages.begin(); it != pages.end(); ++it) {
-                        if (it->owner.lock() != owner) continue;
-                        if (it->context == 0) vacant = it;
-                        if (it->context != context) continue;
-                        if (it->retireSerial <= completed) {
-                            chosen = it;
-                            break;
-                        }
-                        if (oldest == pages.end() || oldest->retireSerial > it->retireSerial) oldest = it;
-                        ++inFlight;
-                    }
-                    if (chosen == pages.end())
-                        chosen = inFlight >= CachedPagesPerContext && oldest != pages.end() ? oldest : vacant;
-                    if (chosen == pages.end()) return {};
-                    auto page = *chosen;
-                    *chosen = pages.back();
-                    pages.pop_back();
-                    return page;
-                }
-            };
-
-            // A blit batch keeps its source textures distinct until all copies have been issued.
-            // The context retains four pages between batches. GL retires overflow pages after their queued uses.
             struct PackedPageBatch {
                 PackedUploadPages& pool;
                 Vector<PackedUploadPage> pages;
 
                 ~PackedPageBatch() {
-                    for (SizeT i = 0; i < pages.size(); ++i) {
-                        auto& page = pages[i];
-                        if (!page.texture) continue;
-                        if (i < PackedUploadPages::CachedPagesPerContext) {
-                            pool.pages.push_back(page);
-                        } else {
-                            if (page.readFramebuffer) {
-                                FramebufferImpl::NoteFramebufferIdDeleted(page.readFramebuffer);
-                                g_GLESFuncs.glDeleteFramebuffers(1, &page.readFramebuffer);
-                            }
-                            g_GLESFuncs.glDeleteTextures(1, &page.texture);
-                        }
-                    }
+                    for (const auto& page : pages)
+                        pool.Return(page);
                 }
             };
 
@@ -368,30 +382,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return true;
             }
 
-            static Bool BindPackedTexture(PackedTextureUploader& uploader, PackedUploadPage& page, Uint64 context,
-                                          const SharedPtr<NativeObjectNamespace>& owner) {
-                if (page.context != context) {
-                    if (page.texture != 0) g_GLESFuncs.glDeleteTextures(1, &page.texture);
-                    page = {0, owner, context, 0};
-                    g_GLESFuncs.glGenTextures(1, &page.texture);
-                    if (!page.texture) {
-                        page = {};
-                        return false;
-                    }
+            static Bool BindPackedTexture(PackedTextureUploader& uploader, PackedUploadPage& page) {
+                if (page.texture) {
                     uploader.BindTexture(page.texture);
-                    g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Packed::PageSide, Packed::PageSide);
-                    g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                    g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                    if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
-                        uploader.BindTexture(0);
-                        g_GLESFuncs.glDeleteTextures(1, &page.texture);
-                        page = {};
-                        return false;
-                    }
-                } else {
-                    uploader.BindTexture(page.texture);
+                    return true;
                 }
-                return true;
+                g_GLESFuncs.glGenTextures(1, &page.texture);
+                if (!page.texture) return false;
+                uploader.BindTexture(page.texture);
+                g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Packed::PageSide, Packed::PageSide);
+                g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                g_GLESFuncs.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                if (g_GLESFuncs.glGetError() == GL_NO_ERROR) return true;
+                uploader.BindTexture(0);
+                g_GLESFuncs.glDeleteTextures(1, &page.texture);
+                page = {};
+                return false;
             }
 
             static PackedUploadResult QueuePackedLayout(PackedTextureUploader& uploader, const Packed::Page& layout,
@@ -565,21 +571,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return uploader.Flush() ? PackedUploadResult::Committed : PackedUploadResult::Rejected;
             }
 
-            const Uint64 context = CurrentNativeContextSerial();
-            const auto owner = ActiveNativeContext().Objects;
-            if (!context || !owner) return PackedUploadResult::Unavailable;
-            static PackedUploadPages pool;
-            const std::unique_lock<std::mutex> lock(pool.mutex, std::try_to_lock);
-            if (!lock.owns_lock()) return PackedUploadResult::Unavailable;
-            std::erase_if(pool.pages, [](const auto& page) { return page.owner.expired(); });
+            auto& context = ActiveNativeContext();
+            if (!context.Objects || context.Serial != CurrentNativeContextSerial())
+                return PackedUploadResult::Unavailable;
+            context.Objects->DrainPackedTextureDeletes();
+            if (!context.PackedPages) context.PackedPages = MakeShared<PackedUploadPages>();
+            auto& pool = *context.PackedPages;
             PackedPageBatch batch{pool, {}};
             const ScopedFramebufferBinding restoreBindings(true, useBlit);
             Vector<PackedBlit> blits;
             const SizeT count = plan.pages.size() + plan.standalone.size();
             for (SizeT i = 0; i < count; ++i) {
-                auto& page = batch.pages.emplace_back(pool.Take(context, owner, batch.pages.size()));
-                if (!BindPackedTexture(uploader, page, context, owner)) return PackedUploadResult::Rejected;
-                page.retireSerial = CurrentFrameSerial() + 1;
+                auto& page = batch.pages.emplace_back(pool.Take());
+                if (!BindPackedTexture(uploader, page)) return PackedUploadResult::Rejected;
                 if (i < plan.pages.size()) {
                     const auto result = QueuePackedLayout(uploader, plan.pages[i], page.texture, pool);
                     if (result != PackedUploadResult::Committed) return result;
@@ -613,6 +617,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return PackedUploadResult::Committed;
         }
     } // namespace TextureImpl
+
+    void NativeObjectNamespace::RetirePackedTextures(Vector<GLuint>&& textures) {
+        if (textures.empty()) return;
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_packedTextureDeletes.empty()) {
+            m_packedTextureDeletes = std::move(textures);
+        } else {
+            m_packedTextureDeletes.insert(m_packedTextureDeletes.end(), textures.begin(), textures.end());
+        }
+        m_hasPackedTextureDeletes.store(true, std::memory_order_release);
+    }
+
+    void NativeObjectNamespace::DrainPackedTextureDeletes() {
+        if (!m_hasPackedTextureDeletes.load(std::memory_order_acquire)) return;
+        Vector<GLuint> textures;
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            textures.swap(m_packedTextureDeletes);
+            m_hasPackedTextureDeletes.store(false, std::memory_order_release);
+        }
+        if (!textures.empty()) g_GLESFuncs.glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
 
     TextureImpl::PackedUploadBufferPool& NativeObjectNamespace::GetPackedUploadBufferPool() {
         std::call_once(m_packedUploadBufferPoolOnce,

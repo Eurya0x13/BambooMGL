@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "PackedTextureUploader.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace PrgramImpl {
@@ -961,6 +962,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             t_native.boundDraw = EGL_NO_SURFACE;
             t_nativeContextThread.BoundSerial = 0;
         }
+        if (tuple->PackedPages) {
+            TextureImpl::RetirePackedStagingPages(*tuple);
+            const Uint64 bound = CurrentNativeContextSerial();
+            if (bound != 0) {
+                const auto current = std::find_if(NativeContexts().begin(), NativeContexts().end(), [&](const auto* c) {
+                    return c->Serial == bound && c->Objects == tuple->Objects;
+                });
+                if (current != NativeContexts().end()) tuple->Objects->DrainPackedTextureDeletes();
+            }
+        }
         ForgetNativeContextObjects(tuple->Serial);
         std::erase(NativeContexts(), tuple);
         delete tuple;
@@ -1571,7 +1582,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         t_native.boundContext = tuple.Context;
         t_native.boundDraw = draw;
         t_nativeContextThread.BoundSerial = tuple.Serial;
-        if (tuple.Objects) tuple.Objects->DrainFenceDeletes();
+        if (tuple.Objects) {
+            tuple.Objects->DrainFenceDeletes();
+            tuple.Objects->DrainPackedTextureDeletes();
+        }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
         // The ops table may have been unregistered when a previous ES context was
         // destroyed (e.g. a probe context); re-register now that GL is usable.
@@ -1596,7 +1610,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
         const auto& tuple = ActiveNativeContext();
-        if (tuple.Context == t_native.boundContext && tuple.Objects) tuple.Objects->DrainFenceDeletes();
+        if (tuple.Context == t_native.boundContext && tuple.Objects) {
+            tuple.Objects->DrainFenceDeletes();
+            tuple.Objects->DrainPackedTextureDeletes();
+        }
         InvalidateNativeBindingShadows();
     }
 
@@ -1723,6 +1740,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             t_nativeContextThread.BoundSerial = 0;
             for (auto* tuple : NativeContexts()) {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
+                TextureImpl::RetirePackedStagingPages(*tuple);
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
                 tuple->Objects.reset();

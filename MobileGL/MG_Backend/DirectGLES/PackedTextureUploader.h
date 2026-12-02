@@ -14,6 +14,7 @@
 
 namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
     Bool PackedUnpackBuffersEnabled();
+    void RetirePackedStagingPages(NativeContextTuple& context);
 
     struct PackedTextureDestination {
         GLuint texture;

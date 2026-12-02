@@ -922,6 +922,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     namespace TextureImpl {
         struct PackedUploadBufferPool;
+        struct PackedUploadPages;
     } // namespace TextureImpl
 
     struct NativeObjectNamespace {
@@ -929,12 +930,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Uint64 Serial;
         void RetireFence(GLsync fence);
         void DrainFenceDeletes();
+        void RetirePackedTextures(Vector<GLuint>&& textures);
+        void DrainPackedTextureDeletes();
         TextureImpl::PackedUploadBufferPool& GetPackedUploadBufferPool();
 
     private:
         std::mutex m_mutex;
         std::atomic<Bool> m_hasFenceDeletes{false};
         Vector<GLsync> m_fenceDeletes;
+        std::atomic<Bool> m_hasPackedTextureDeletes{false};
+        Vector<GLuint> m_packedTextureDeletes;
         std::once_flag m_packedUploadBufferPoolOnce;
         SharedPtr<TextureImpl::PackedUploadBufferPool> m_packedUploadBufferPool;
     };
@@ -947,6 +952,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Context's lifetime serial (CurrentNativeContextSerial); a new one per eglCreateContext.
         Uint64 Serial = 0;
         SharedPtr<NativeObjectNamespace> Objects;
+        SharedPtr<TextureImpl::PackedUploadPages> PackedPages;
         EGLConfig Config = nullptr;
         // The session surface this context draws to / reads from, as last made current for it.
         EGLSurface Draw = EGL_NO_SURFACE;

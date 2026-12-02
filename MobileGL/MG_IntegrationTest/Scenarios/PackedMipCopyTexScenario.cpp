@@ -112,6 +112,7 @@ void main() {
                 GLES::g_GLESFuncs.glTexSubImage2D = Upload;
                 GLES::g_GLESFuncs.glMapBufferRange = Map;
                 GLES::g_GLESFuncs.glUnmapBuffer = Unmap;
+                GLES::g_GLESFuncs.glGenTextures = GenTextures;
             }
 
             ~NativeHooks() {
@@ -124,6 +125,7 @@ void main() {
                 GLES::g_GLESFuncs.glTexSubImage2D = upload;
                 GLES::g_GLESFuncs.glMapBufferRange = map;
                 GLES::g_GLESFuncs.glUnmapBuffer = unmap;
+                GLES::g_GLESFuncs.glGenTextures = genTextures;
                 active = nullptr;
             }
 
@@ -179,6 +181,11 @@ void main() {
                 active->blit(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter);
             }
 
+            static void GL_APIENTRY GenTextures(GLsizei count, GLuint* ids) {
+                active->genTextures(count, ids);
+                active->generatedTextures += count;
+            }
+
             static void* GL_APIENTRY Map(GLenum target, GLintptr offset, GLsizeiptr size, GLbitfield flags) {
                 if (target == GL_PIXEL_UNPACK_BUFFER) {
                     active->mappingFlags.push_back(flags);
@@ -213,7 +220,9 @@ void main() {
             const decltype(GLES::g_GLESFuncs.glBlitFramebuffer) blit = GLES::g_GLESFuncs.glBlitFramebuffer;
             const decltype(GLES::g_GLESFuncs.glMapBufferRange) map = GLES::g_GLESFuncs.glMapBufferRange;
             const decltype(GLES::g_GLESFuncs.glUnmapBuffer) unmap = GLES::g_GLESFuncs.glUnmapBuffer;
+            const decltype(GLES::g_GLESFuncs.glGenTextures) genTextures = GLES::g_GLESFuncs.glGenTextures;
             const bool reject, useBlit, failMapping;
+            int generatedTextures = 0;
             std::vector<GLint> uploaded, destinations, blitFramebuffers;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
@@ -295,6 +304,7 @@ void main() {
                     glUniform1i(secondSampler, 0);
                 }
                 std::vector<GLint> firstFramebuffers;
+                GLint firstStaging = 0;
                 {
                     NativeHooks hooks{path};
                     hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -312,6 +322,10 @@ void main() {
                         if (hooks.firstUnpackBuffer == 0) EXPECT_EQ(hooks.uploadBytes, 2 * 4);
                     }
                     firstFramebuffers = hooks.blitFramebuffers;
+                    if (checkCache) {
+                        ASSERT_EQ(hooks.uploaded.size(), 1u);
+                        firstStaging = hooks.uploaded.front();
+                    }
                 }
                 if (checkCache) {
                     Gl().EndFrame();
@@ -330,6 +344,8 @@ void main() {
                     ASSERT_EQ(firstFramebuffers.size(), 2u);
                     EXPECT_NE(firstFramebuffers.front(), firstFramebuffers.back());
                     EXPECT_EQ(hooks.blitFramebuffers, firstFramebuffers);
+                    ASSERT_EQ(hooks.uploaded.size(), 1u);
+                    EXPECT_NE(hooks.uploaded.front(), firstStaging);
                 } else {
                     glDrawArrays(GL_TRIANGLES, 0, 3);
                 }
@@ -352,6 +368,8 @@ void main() {
                     EXPECT_EQ(isFramebuffer(stale), GL_FALSE);
                     EXPECT_EQ(isFramebuffer(other), GL_TRUE);
 
+                    Gl().EndFrame();
+                    Gl().EndFrame();
                     BindFbo(second);
                     glClear(GL_COLOR_BUFFER_BIT);
                     update(0, 0, 71);
@@ -362,6 +380,7 @@ void main() {
                         glDrawArrays(GL_TRIANGLES, 0, 3);
                         ASSERT_EQ(hooks.blitFramebuffers.size(), 1u);
                         EXPECT_NE(hooks.blitFramebuffers.front(), other);
+                        EXPECT_EQ(hooks.generatedTextures, 0);
                     }
                     glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
                     EXPECT_EQ(actual, (Pixels{71, 72, 3, 4, 15, 16, 53, 54}));
@@ -396,6 +415,68 @@ void main() {
                 glActiveTexture(GL_TEXTURE0);
                 DestroyColorFbo(first);
                 DestroyColorFbo(second);
+            }
+
+            void VerifyStagingContextLifetime() {
+                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                    GTEST_SKIP() << "requires in-process native GLES call inspection";
+                void* sibling = Gl().CreateSharingContext();
+                if (!sibling) GTEST_SKIP() << "EGL did not create a sharing context";
+                struct Sibling {
+                    void* context;
+                    ~Sibling() {
+                        if (context) HeadlessGL::Get().DestroySharingContext(context);
+                    }
+                } context{sibling};
+                ASSERT_TRUE(Gl().MakeContextCurrent(sibling));
+                auto output = MakeColorFbo(1, 1);
+                std::string error;
+                const GLuint program = CompileProgram(vertexShader, fragmentShader, &error);
+                ASSERT_NE(program, 0u) << error;
+                glUseProgram(program);
+                glUniform1i(glGetUniformLocation(program, "atlas"), 0);
+                GLuint vao = 0, atlas = 0;
+                glGenVertexArrays(1, &vao);
+                glBindVertexArray(vao);
+                glActiveTexture(GL_TEXTURE0);
+                glGenTextures(1, &atlas);
+                glBindTexture(GL_TEXTURE_2D, atlas);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 1);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                const Pixels initial{1, 2, 3, 4, 11, 12, 13, 14};
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, initial.data());
+                BindFbo(output);
+                glViewport(0, 0, 1, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                Gl().EndFrame();
+                const Pixels update{31, 32, 33, 34};
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, update.data());
+                GLuint page = 0;
+                {
+                    NativeHooks hooks{UploadPath::ClientStaging};
+                    hooks.drawFramebuffer = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                    hooks.readFramebuffer = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    ASSERT_EQ(hooks.uploaded.size(), 1u);
+                    ASSERT_EQ(hooks.blitFramebuffers.size(), 1u);
+                    page = static_cast<GLuint>(hooks.uploaded.front());
+                }
+                Pixels actual(4);
+                glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+                EXPECT_EQ(actual, update);
+                EXPECT_EQ(GLES::g_GLESFuncs.glIsTexture(page), GL_TRUE);
+                BindDefaultFramebuffer();
+                DestroyColorFbo(output);
+                glDeleteVertexArrays(1, &vao);
+                glUseProgram(0);
+                glDeleteProgram(program);
+                glFinish();
+                ASSERT_EQ(FirstGLError(), GLenum{GL_NO_ERROR});
+                Gl().DestroySharingContext(sibling);
+                context.context = nullptr;
+                EXPECT_EQ(GLES::g_GLESFuncs.glIsTexture(page), GL_FALSE);
+                EXPECT_EQ(glIsTexture(atlas), GL_TRUE);
+                glDeleteTextures(1, &atlas);
             }
 
             void Verify(UploadPath path) {
@@ -592,7 +673,7 @@ void main() {
                             EXPECT_EQ(std::count_if(
                                           hooks.uploaded.begin(), hooks.uploaded.end(),
                                           [](GLint name) { return GLES::g_GLESFuncs.glIsTexture(name) == GL_TRUE; }),
-                                      4);
+                                      hooks.uploads);
                         }
                         EXPECT_GT(hooks.uploads, 1);
                         EXPECT_LT(hooks.uploads, 47);
@@ -689,6 +770,10 @@ void main() {
 
         TEST_F(PackedMipCopyTexScenario, BlitsOnePageAndReusesLiveDestinationFramebuffers) {
             if (Ready()) VerifySharedPage(UploadPath::ClientStaging);
+        }
+
+        TEST_F(PackedMipCopyTexScenario, RetiresStagingPagesWhenTheirContextCloses) {
+            if (Ready()) VerifyStagingContextLifetime();
         }
 
         TEST_F(PackedMipCopyTexScenario, BatchesDistinctTexturesAfterChangingSamplerBindings) {

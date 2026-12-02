@@ -2124,6 +2124,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void DeleteDrawTextureFramebuffer(Uint framebuffer);
         void EndDrawTextureBatch();
         void ReclaimPackedDrawFramebuffers();
+        void PackedUploadFramePresented();
         Bool WasTextureReadInDrawBatch(MG_Pipe::MGPipeHandle storage);
         // The barrier bits owed for the uploads noted since the last call (0 when none), and
         // the note cleared: the caller issues them, folded into any barrier of its own.
