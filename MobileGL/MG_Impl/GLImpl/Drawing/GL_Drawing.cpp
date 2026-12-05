@@ -21,6 +21,7 @@
 // in FixupGsStripCaptureOrder - for the reason CONTRACT-P5B.md §6.5 gives.
 #include <MG_Remote/Client/SlotCaps.h>
 #include "../Getter/GL_Getter.h"
+#include "../Framebuffer/GL_Framebuffer.h"
 
 namespace MobileGL::MG_Impl::GLImpl {
     static Bool ValidateProgramForExecution(const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram,
@@ -87,7 +88,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return false;
         }
 
-        return true;
+        return ValidateMultiviewDraw(*currentProgram, functionName);
     }
 
     // gl_NumSamples has no SPIR-V built-in, so the source pipeline lowers it onto a reserved
@@ -1387,7 +1388,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             // BeginXfbCaptureForDraw does mark the capture targets - where the fence at the
             // caller still runs, so the readback it emits is pure new work on the monolith
             // path and integration-gpu cannot see it.
-            buffer->SyncGpuWrites();
+            if (!buffer->SyncGpuWrites()) return;
             const Range1D range = bindingPoint.GetRange();
             const Uint8* mapped = buffer->MappedData();
             if (mapped == nullptr) continue;

@@ -792,7 +792,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Vector<Uint8> bytes;
             };
             Vector<PendingResidentWrite> pendingResidentWrites;
-            std::mutex pendingMutex;
+            mutable std::mutex pendingMutex;
             // Buffer-mutation epoch (see CurrentBufferMutationEpoch) at which this
             // resource last probed IsBufferDrawClean == true, 0 = never (epochs start
             // at 1). Written only on the draw thread; per-draw resource consumers
@@ -902,12 +902,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // substitution, the multi-draw index rebase): the R-11 staged copy, or - for a T0 store,
         // which has none - this server's own coherent map of the client's AHardwareBuffer, read
         // exactly as the monolith arm reads the adopted map through MappedData().
+        Uint CurrentBufferContextGeneration();
+
         inline const Uint8* SplitHostBytes(const GLESBufferResource& resource) {
             if (resource.hostBytes != nullptr) return resource.hostBytes;
             // P13 W4a: any coherent persistent store, not only T0's - monolith's record arm donates
             // its maps in-process (Ops_H_MapPersistent), and such a store keeps no shadow at all.
             // Under split the wire's map_persistent declines, so there this is still T0 alone.
-            return resource.persistentMapped && resource.persistentPtr != nullptr
+            return resource.persistentMapped && resource.persistentPtr != nullptr &&
+                           resource.contextGeneration == CurrentBufferContextGeneration()
                        ? static_cast<const Uint8*>(resource.persistentPtr)
                        : nullptr;
         }
@@ -1039,8 +1042,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // at the definition; passing null means "no live map", not "unknown".
         Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
                                        const MG_State::GLState::BufferObject* frontend);
-        GLESBufferResource* EnsureBufferResourceForHandle(
-            const SharedPtr<MG_State::GLState::BufferObject>& bufferObject, MG_Pipe::MGPipeHandle res);
+        GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
 
         // The applier's stored extent for this resource, 0 when it has no record. The one
         // thing outside BufferImpl that needs it is the fp64 narrowing, whose source extent
@@ -1050,12 +1052,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // record. It is what the narrowed-fp64 memo keys its freshness on now that the
         // frontend change serial is gone from the backend's view.
         Uint64 ResourceSerialForHandle(MG_Pipe::MGPipeHandle res);
-        // The ES context generation a twin's driver id must carry to be current. Its one
-        // consumer is the draw-clean probe's unit test, which has to build a twin that answers
-        // CLEAN to every question except the one under test - a case that cannot go red for
-        // that question otherwise. Push-only, like the rest of this block.
-        Uint CurrentBufferContextGeneration();
-
         // Registered as the frontend's BufferBackendOps at backend init and on
         // every MakeCurrent (the ES context can be destroyed and recreated, e.g.
         // by the trace replayer's probe context).
@@ -1067,6 +1063,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // process-wide share group): drops only the ending session's own staged bytes.
         void OnServerSessionEndedWithOthersLive();
         void OnBackendContextDestroyed();
+        void OnShareGroupDestroyed(Uint64 sessionKey, Uint64 shareGroupToken);
+        Uint32 DropBuffersForEndedServerSession(const TwinKey* key);
+        void RevokeResidentBuffersForCurrentSession();
 
         // Deletes GL buffers whose owning frontend objects died (possibly on a
         // thread without a current ES context). Called from draw-time sync.
@@ -1427,6 +1426,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ResolvedDrawBuffers m_resolvedDrawBuffers;
             PendingAttribValueMask m_pendingAttribValueMask;
             Uint m_backendVAOId = 0;
+            Uint64 m_nativeContextSerial = 0;
             Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_clientAttributeBufferIds;
             // Scratch stores for the buffer-backed GL_DOUBLE narrowing and BGRA swizzle. Deliberately separate
             // from m_clientAttributeBufferIds: that one holds the per-draw upload of a
@@ -1758,6 +1758,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             void NoteDriverSideWrite() { m_driverMayHoldGpuWrites = true; }
             void Bind(GLenum target, Uint unit = TempTextureUnit);
             Uint GetBackendTextureId() const;
+            static void BatchSampledTextureUploads();
 
             // The id to hand glBindImageTexture for a SPLIT buffer image, or 0 when this texture
             // takes no split. See m_bufferImageSplitViewId.
@@ -1837,6 +1838,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         private:
             void RecreateBackendTexture();
+            // SyncMipmapsToBackend's packed path for storage that is unchanged and not sampled in
+            // the current draw batch. It commits every eligible level or leaves them all pending.
+            void TryPackedLevelUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
+                                       const MG_Pipe::MGPipeResourceRecord* pushedStorage,
+                                       MG_Pipe::MGPipeHandle pushedRes, TextureTarget target,
+                                       const Vector<TextureUploadTarget>& uploadTargets, SizeT mipmapCount,
+                                       TextureInternalFormat storageFormat, GLenum glInternalFormat, GLenum glFormat,
+                                       GLenum glType);
 
             Uint m_backendTextureId = 0;
             // A SECOND buffer-texture name over the SAME buffer object, viewed in the split's
@@ -1888,6 +1897,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_driverMayHoldGpuWrites = false;
             // Retry the packed path when the texture's storage changes.
             Bool m_packedUploadRejected = false;
+            SharedPtr<const Uint64> m_packedUploadIdentity;
+
+            const SharedPtr<const Uint64>& PackedUploadIdentity();
+            void InvalidatePackedUploadIdentity();
             // Latches the "this driver has no buffer textures" report to once per texture. The
             // report is emitted from the respecify path, which bails before recording the state
             // it was asked to apply - so without the latch the texture stays permanently dirty
@@ -2110,6 +2123,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void NoteDrawTextureFramebuffer(Uint framebuffer);
         void DeleteDrawTextureFramebuffer(Uint framebuffer);
         void EndDrawTextureBatch();
+        void ReclaimPackedDrawFramebuffers();
+        void PackedUploadFramePresented();
         Bool WasTextureReadInDrawBatch(MG_Pipe::MGPipeHandle storage);
         // The barrier bits owed for the uploads noted since the last call (0 when none), and
         // the note cleared: the caller issues them, folded into any barrier of its own.
@@ -2168,7 +2183,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         private:
             Uint m_backendFBOId = 0;
-            Uint m_contextGeneration = 0;
+            Uint64 m_nativeContextSerial = 0;
 
             /* this will save buffers in its original form,
                reversion, absence or not consecutive are all allowed, as long as GL spec allows it
@@ -2678,6 +2693,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // build's (ProgramBuildSource), so the pull build compiles the very same text
             // against a ProgramObject and G1's byte identity survives.
             Uint GetExternalIndex() const { return Identity; }
+            // GL_OVR_multiview's num_views of the vertex stage, 0 without one.
+            Int GetVertexNumViews() const { return Link ? Link->vsNumViews : 0; }
             Bool GetLinkStatus() const { return Linked; }
             Bool GetSpirvStatus() const { return SpirvUsable; }
             Bool GetSpirvValidationEnabled() const { return SpirvValidationEnabled; }

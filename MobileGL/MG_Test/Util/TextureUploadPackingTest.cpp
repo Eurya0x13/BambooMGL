@@ -20,8 +20,6 @@ namespace {
     namespace Packed = MobileGL::MG_Util::PackedTextureUpload;
     namespace Boxes = MobileGL::MG_Util::TextureUploadBoxes;
 
-    constexpr Packed::DirectUploadCost LargeDirectUpload{1024 * 1024, 1};
-
     // A level shadow whose every texel names its own coordinates, so a copied row shows where
     // it came from.
     struct Level {
@@ -49,199 +47,97 @@ namespace {
         }
     };
 
-    void AddRegion(Packed::Batch& batch, const Packed::Region& region) {
-        batch.regions[batch.count++] = region;
+    TEST(PackedTextureUpload, AppliesRendererPolicyIndependentlyOfPboSupport) {
+        EXPECT_TRUE(Packed::BatchingEnabled("Mali-G78", false));
+        EXPECT_TRUE(Packed::BatchingEnabled("Mali-G925-Immortalis", false));
+        EXPECT_FALSE(Packed::BatchingEnabled("Mali-T880", false));
+        EXPECT_FALSE(Packed::BatchingEnabled("Adreno (TM) 740", false));
+        EXPECT_TRUE(Packed::BatchingEnabled("Adreno (TM) 740", true));
+        EXPECT_FALSE(Packed::BatchingEnabled("Software WebRender", true));
     }
 
-    bool Overlap(const Packed::Point& a, const Packed::Region& ra, const Packed::Point& b, const Packed::Region& rb) {
-        return a.x < b.x + rb.width && b.x < a.x + ra.width && a.y < b.y + rb.height && b.y < a.y + ra.height;
-    }
-
-    void ExpectValidLayout(const Packed::Batch& batch) {
-        ASSERT_GT(batch.width, 0);
-        ASSERT_GT(batch.height, 0);
-        EXPECT_LE(batch.width, Packed::PageSide);
-        EXPECT_LE(batch.height, Packed::PageSide);
-        for (std::size_t i = 0; i < batch.count; ++i) {
-            const auto& region = batch.regions[i];
-            const auto& offset = batch.offsets[i];
-            EXPECT_GE(offset.x, 0);
-            EXPECT_GE(offset.y, 0);
-            EXPECT_LE(offset.x + region.width, batch.width) << "region " << i;
-            EXPECT_LE(offset.y + region.height, batch.height) << "region " << i;
-            for (std::size_t j = i + 1; j < batch.count; ++j) {
-                EXPECT_FALSE(Overlap(offset, region, batch.offsets[j], batch.regions[j]))
-                    << "regions " << i << " and " << j;
-            }
+    TEST(PackedTextureUpload, ClassifiesEachUpdateByItsOwnSize) {
+        EXPECT_TRUE(Packed::CanBatch(512, 1));
+        EXPECT_FALSE(Packed::CanBatch(513, 1));
+        EXPECT_FALSE(Packed::CanBatch(0, 16));
+        EXPECT_TRUE(Packed::CanBatch(255, 256, 65536));
+        EXPECT_FALSE(Packed::CanBatch(256, 256, 65536));
+        EXPECT_TRUE(Packed::CanBatch(511, 512, 262144));
+        EXPECT_FALSE(Packed::CanBatch(512, 512, 262144));
+        Level level(1024, 512);
+        for (bool usePbo : {false, true}) {
+            Packed::Plan plan;
+            plan.Add(level.Region(0, 1, 3, 32, 4), usePbo);
+            plan.Add(level.Region(0, 0, 0, 513, 1), usePbo);
+            plan.Add(level.Region(0, 650, 300, 4, 32), usePbo);
+            ASSERT_EQ(plan.direct.size(), 1u);
+            ASSERT_EQ(plan.pages.size(), 1u);
+            ASSERT_EQ(plan.pages[0].copies.size(), 2u);
         }
     }
 
-    TEST(PackedTextureUpload, PacksScatteredSpritesWithoutOverlap) {
-        Level mip0(512, 512);
-        Level mip1(256, 256);
-        Packed::Batch batch;
-        AddRegion(batch, mip0.Region(0, 0, 0, 16, 16));
-        AddRegion(batch, mip0.Region(0, 480, 32, 32, 16));
-        AddRegion(batch, mip0.Region(0, 200, 400, 16, 32));
-        AddRegion(batch, mip0.Region(0, 300, 300, 64, 64));
-        AddRegion(batch, mip1.Region(1, 8, 8, 8, 8));
-        AddRegion(batch, mip1.Region(1, 240, 240, 16, 16));
-
-        ASSERT_TRUE(Packed::Pack(batch, LargeDirectUpload));
-        ExpectValidLayout(batch);
-        // The largest sprite takes the page origin and keeps its input position.
-        EXPECT_EQ(batch.regions[3].source, mip0.Texel(300, 300));
-        EXPECT_EQ(batch.offsets[3].x, 0);
-        EXPECT_EQ(batch.offsets[3].y, 0);
-        EXPECT_EQ(batch.regions[4].level, 1);
+    TEST(PackedTextureUpload, LargeClientImageSkipsTheCpuStagingCopy) {
+        Level level(512, 512);
+        Packed::Plan client, pbo;
+        for (const int width : {256, 257}) {
+            auto r = level.Region(0, 0, 0, width, 512);
+            client.Add(r, false, 262144);
+            pbo.Add(r, true, 262144);
+        }
+        ASSERT_EQ(client.standalone.size(), 1u);
+        EXPECT_EQ(client.standalone[0].width, 257);
+        ASSERT_EQ(client.pages.size(), 1u);
+        EXPECT_EQ(client.pages[0].copies.size(), 1u);
+        EXPECT_TRUE(pbo.standalone.empty());
+        ASSERT_EQ(pbo.pages.size(), 2u);
     }
 
-    TEST(PackedTextureUpload, WritePageCopiesEachRegionToItsOffset) {
-        Level mip0(512, 512);
-        Packed::Batch batch;
-        AddRegion(batch, mip0.Region(0, 3, 5, 7, 9));
-        AddRegion(batch, mip0.Region(0, 400, 300, 20, 11));
-        AddRegion(batch, mip0.Region(0, 260, 17, 13, 13));
-        ASSERT_TRUE(Packed::Pack(batch, LargeDirectUpload));
-        ExpectValidLayout(batch);
+    TEST(PackedTextureUpload, ReusesFreeRectanglesAcrossPages) {
+        Packed::Plan plan;
+        for (int i = 0; i < 35; ++i)
+            plan.Add({nullptr, 0, 0, 0, 0, 110, 90}, true);
+        for (int level = 1; level < 5; ++level) {
+            for (int i = 0; i < 3; ++i)
+                plan.Add({nullptr, 0, level, 0, 0, (i == 2 ? 16 : 32) >> level, (i == 2 ? 64 : 16) >> level}, true);
+        }
+        // Reference layout from WebRender's GuillotineAllocator, including the unrounded first slot.
+        ASSERT_EQ(plan.pages.size(), 3u);
+        EXPECT_EQ(plan.pages[0].copies.size(), 29u);
+        EXPECT_EQ(plan.pages[1].copies.size(), 17u);
+        EXPECT_EQ(plan.pages[2].copies.size(), 1u);
+    }
 
-        std::vector<std::uint8_t> page(batch.ByteSize(), 0xCD);
-        Packed::WritePage(batch, page.data());
-        const std::size_t pitch = static_cast<std::size_t>(batch.width) * Packed::BytesPerTexel;
-        for (std::size_t i = 0; i < batch.count; ++i) {
-            const auto& region = batch.regions[i];
-            const auto& offset = batch.offsets[i];
-            for (int y = 0; y < region.height; ++y) {
-                for (int x = 0; x < region.width; ++x) {
-                    const std::uint8_t* texel =
-                        page.data() + (offset.y + y) * pitch + (offset.x + x) * Packed::BytesPerTexel;
-                    ASSERT_EQ(texel[0], static_cast<std::uint8_t>(region.x + x)) << "region " << i;
-                    ASSERT_EQ(texel[1], static_cast<std::uint8_t>(region.y + y)) << "region " << i;
+    TEST(PackedTextureUpload, AllocatesMultiplePagesAndCopiesOnlyTheSourceRows) {
+        Level level(1024, 512);
+        Packed::Plan plan;
+        for (int i = 0; i < 47; ++i)
+            plan.Add(level.Region(0, 3 * i, 2 * i, 120, 127), true);
+        ASSERT_GT(plan.pages.size(), 1u);
+        std::size_t count = 0;
+        for (const auto& page : plan.pages) {
+            std::vector<std::uint8_t> data(Packed::PageSide * page.height * Packed::BytesPerTexel, 0xcd);
+            page.Write(data.data());
+            std::vector<bool> occupied(Packed::PageSide * page.height);
+            for (const auto& copy : page.copies) {
+                const auto& r = copy.region;
+                ++count;
+                ASSERT_GE(copy.x, 0);
+                ASSERT_GE(copy.y, 0);
+                ASSERT_LE(copy.x + r.width, page.width);
+                ASSERT_LE(copy.y + r.height, page.height);
+                for (int y = 0; y < r.height; ++y) {
+                    const auto index = (copy.y + y) * Packed::PageSide + copy.x;
+                    ASSERT_EQ(std::memcmp(data.data() + index * Packed::BytesPerTexel, r.source + y * r.sourcePitch,
+                                          r.width * Packed::BytesPerTexel),
+                              0);
+                    for (int x = 0; x < r.width; ++x) {
+                        ASSERT_FALSE(occupied[index + x]);
+                        occupied[index + x] = true;
+                    }
                 }
             }
         }
-    }
-
-    TEST(PackedTextureUpload, DeclinesBatchesThatSaveTooLittle) {
-        Level mip0(512, 512);
-        Packed::Batch single;
-        AddRegion(single, mip0.Region(0, 0, 0, 16, 16));
-        EXPECT_FALSE(Packed::Pack(single, LargeDirectUpload)) << "one region already uploads exactly";
-
-        Packed::Batch dense;
-        AddRegion(dense, mip0.Region(0, 0, 0, 16, 16));
-        AddRegion(dense, mip0.Region(0, 16, 0, 16, 16));
-        EXPECT_FALSE(Packed::Pack(dense, {32 * 16 * Packed::BytesPerTexel, 1})) << "the union box is already small";
-    }
-
-    TEST(PackedTextureUpload, PacksSparseMipsAgainstTheMeasuredDirectUpload) {
-        Level mip(512, 512);
-        Packed::Batch batch{};
-        for (int level = 0; level <= 4; ++level) {
-            const int large = 32 >> level;
-            const int small = 16 >> level;
-            AddRegion(batch, mip.Region(level, 0, 0, large, large));
-            AddRegion(batch, mip.Region(level, 128 >> level, 0, large, large));
-            AddRegion(batch, mip.Region(level, 320 >> level, 0, small, small));
-        }
-
-        Packed::LayoutCache cache;
-        ASSERT_TRUE(Packed::Pack(batch, {37568, 7}, &cache));
-        EXPECT_EQ(batch.ByteSize(), 12288u);
-        ExpectValidLayout(batch);
-
-        // For the same direct bytes, fewer direct calls can make the blits too costly.
-        EXPECT_FALSE(Packed::Pack(batch, {33000, 7}, &cache));
-        EXPECT_TRUE(Packed::Pack(batch, {33000, 10}, &cache));
-    }
-
-    TEST(PackedTextureUpload, DeclinesRegionsThatCannotFitThePage) {
-        Level mip0(512, 512);
-        Packed::Batch wide;
-        AddRegion(wide, mip0.Region(0, 0, 0, Packed::PageSide + 1, 4));
-        AddRegion(wide, mip0.Region(0, 300, 300, 4, 4));
-        EXPECT_FALSE(Packed::Pack(wide, LargeDirectUpload));
-
-        Packed::Batch full;
-        AddRegion(full, mip0.Region(0, 0, 0, Packed::PageSide, Packed::PageSide));
-        AddRegion(full, mip0.Region(0, 256, 256, Packed::PageSide, Packed::PageSide));
-        EXPECT_FALSE(Packed::Pack(full, LargeDirectUpload)) << "more dirty texels than one page holds";
-    }
-
-    TEST(PackedTextureUpload, PacksTheMaximumRegionCount) {
-        Level mip0(512, 512);
-        Packed::Batch batch;
-        for (std::size_t i = 0; i < Packed::MaxRegions; ++i) {
-            const int size = 8 + static_cast<int>(i % 4) * 4;
-            AddRegion(batch, mip0.Region(0, static_cast<int>(i) * 15, static_cast<int>(i) * 15, size, size));
-        }
-        ASSERT_TRUE(Packed::Pack(batch, LargeDirectUpload));
-        ExpectValidLayout(batch);
-    }
-
-    TEST(PackedTextureUpload, CachedLayoutUsesTheCurrentMipSources) {
-        Level original(512, 512);
-        Level updated(256, 256);
-        Packed::LayoutCache cache;
-        Packed::Batch first;
-        AddRegion(first, original.Region(0, 0, 0, 8, 16));
-        AddRegion(first, original.Region(0, 300, 300, 32, 32));
-        AddRegion(first, original.Region(0, 400, 350, 16, 8));
-        AddRegion(first, original.Region(0, 480, 480, 8, 16));
-        ASSERT_TRUE(Packed::Pack(first, LargeDirectUpload, &cache));
-
-        Packed::Batch current;
-        AddRegion(current, updated.Region(1, 17, 32, 8, 16));
-        AddRegion(current, updated.Region(2, 119, 99, 32, 32));
-        AddRegion(current, updated.Region(1, 206, 48, 16, 8));
-        AddRegion(current, updated.Region(2, 218, 221, 8, 16));
-        Packed::Batch uncached;
-        for (std::size_t i = 0; i < current.count; ++i)
-            AddRegion(uncached, current.regions[i]);
-        ASSERT_TRUE(Packed::Pack(current, LargeDirectUpload, &cache));
-        ASSERT_TRUE(Packed::Pack(uncached, LargeDirectUpload));
-        ExpectValidLayout(current);
-        EXPECT_EQ(current.width, uncached.width);
-        EXPECT_EQ(current.height, uncached.height);
-        for (std::size_t i = 0; i < current.count; ++i) {
-            EXPECT_EQ(current.regions[i].source, uncached.regions[i].source);
-            EXPECT_EQ(current.regions[i].sourcePitch, uncached.regions[i].sourcePitch);
-            EXPECT_EQ(current.regions[i].level, uncached.regions[i].level);
-            EXPECT_EQ(current.regions[i].x, uncached.regions[i].x);
-            EXPECT_EQ(current.regions[i].y, uncached.regions[i].y);
-            EXPECT_EQ(current.offsets[i].x, uncached.offsets[i].x);
-            EXPECT_EQ(current.offsets[i].y, uncached.offsets[i].y);
-        }
-        std::vector<std::uint8_t> page(current.ByteSize());
-        std::vector<std::uint8_t> expected(uncached.ByteSize());
-        Packed::WritePage(current, page.data());
-        Packed::WritePage(uncached, expected.data());
-        EXPECT_EQ(page, expected);
-    }
-
-    TEST(PackedTextureUpload, RechecksShapeAndSavingsOnCachedBatches) {
-        Level mip(512, 512);
-        Packed::LayoutCache cache;
-        Packed::Batch batch;
-        AddRegion(batch, mip.Region(0, 0, 0, 16, 16));
-        AddRegion(batch, mip.Region(0, 100, 100, 40, 40));
-        ASSERT_TRUE(Packed::Pack(batch, LargeDirectUpload, &cache));
-        ASSERT_GT(batch.ByteSize(), (16 * 16 + 40 * 40) * Packed::BytesPerTexel);
-        Packed::Batch small;
-        AddRegion(small, mip.Region(0, 1, 1, 16, 16));
-        AddRegion(small, mip.Region(0, 32, 32, 40, 40));
-        // Reject the cached page when padding uses up the remaining budget.
-        EXPECT_FALSE(Packed::Pack(small, {18 * 1024, 2}, &cache));
-
-        Packed::Batch reshaped;
-        AddRegion(reshaped, mip.Region(0, 0, 0, 8, 72));
-        AddRegion(reshaped, mip.Region(0, 100, 100, 48, 48));
-        ASSERT_TRUE(Packed::Pack(reshaped, LargeDirectUpload, &cache));
-        ExpectValidLayout(reshaped);
-        EXPECT_GE(reshaped.height, 72);
-
-        reshaped.regions[0].source = nullptr;
-        EXPECT_FALSE(Packed::Pack(reshaped, LargeDirectUpload, &cache));
+        EXPECT_EQ(count, 47u);
     }
 
     std::array<Boxes::Box, Boxes::MaxRegions> Regions(std::initializer_list<Boxes::Box> boxes) {

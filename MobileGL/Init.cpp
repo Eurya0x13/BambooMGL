@@ -10,6 +10,7 @@
 #include "Config.h"
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/DirectVulkan/DirectVulkan.h>
+#include <MG_Backend/DirectVulkan/Renderer/VulkanRenderer.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_Impl/GLImpl/Texture/ProxyTexture.h>
@@ -42,8 +43,9 @@ namespace MobileGL {
             return mutex;
         }
 
-        void DestroyImpl(Bool logLifecycle) {
+        void DestroyImpl(Bool logLifecycle, Bool keepDisplays) {
             if (!g_isInitialized) {
+                if (!keepDisplays) MG_State::pEGLContext.reset();
                 return;
             }
 
@@ -83,7 +85,7 @@ namespace MobileGL {
             MG_Impl::GLImpl::DestroyAllQueryObjects();
             MG_Backend::pActiveBackendObject.reset();
             MG_State::pGLContext.reset();
-            MG_State::pEGLContext.reset();
+            if (!keepDisplays) MG_State::pEGLContext.reset();
             MG_Impl::GLImpl::TextureImpl::pProxyTextureManager.reset();
             MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo.reset();
             // Must run AFTER pGLContext.reset(). FinalizeProcess -> ShFinalize deletes
@@ -135,6 +137,14 @@ namespace MobileGL {
         MG_Util::Debug::InitFile();
         MGLOG_I("Initializing MobileGL...");
         MG_ConfigLoader::Init();
+        if (MG_Config::AutoSelectBackend) {
+            if (MG_Backend::DirectVulkan::VulkanRenderer::ProbeDefaultBackend()) {
+                MG_Config::ActiveBackendType = BackendType::DirectVulkan;
+                MGLOG_I("Config: automatically selected DirectVulkan");
+            } else {
+                MGLOG_I("Config: automatically selected DirectGLES");
+            }
+        }
         MGLOG_I("Config loaded");
         // Immediately after the config load and before anything can count: the MGPipe
         // boundary counters latch their enable flag here, so every counting site in the
@@ -237,7 +247,11 @@ namespace MobileGL {
     }
 
     void Destroy() {
-        DestroyImpl(true);
+        DestroyImpl(true, false);
+    }
+
+    void ReleaseIdleEGLRuntime() {
+        DestroyImpl(true, true);
     }
 
     Bool ImplementationAvailable() {

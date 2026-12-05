@@ -26,12 +26,13 @@ namespace MobileGL {
                 EGLContext() = default;
 
                 // Error
-                void SetError(EGLint errorCode);
-                EGLint ConsumeError();
+                static void SetError(EGLint errorCode);
+                static EGLint ConsumeError();
 
                 // API
-                void SetBoundAPI(EGLenum api);
-                EGLenum GetBoundAPI() const;
+                static void SetBoundAPI(EGLenum api);
+                static EGLenum GetBoundAPI();
+                static void ResetThreadAPI();
 
                 // Display
                 EGLDisplayHandle GetDisplay(NativeDisplayType nativeDisplay);
@@ -65,7 +66,7 @@ namespace MobileGL {
                 // first (the server must know the context before anything is filed under it).
                 EGLContextHandle CreateContext(EGLDisplayHandle display, EGLConfigHandle config,
                                                EGLContextHandle shareCtx, const EGLint* attribList,
-                                               Bool deferGLState = false);
+                                               Bool deferGLState = false, Bool allowResetNotification = true);
                 Bool BuildContextGLState(EGLContextHandle context);
                 // EGL 1.5 3.7.2: a context current to some thread is not destroyed until it is no
                 // longer current. Such a destroy answers true with `*deferred` set: the handle is
@@ -154,7 +155,7 @@ namespace MobileGL {
 
                 // Current
                 Bool MakeCurrent(EGLDisplayHandle display, EGLSurfaceHandle draw, EGLSurfaceHandle read,
-                                 EGLContextHandle context);
+                                 EGLContextHandle context, Bool validateOnly = false);
                 void ReleaseThread();
                 EGLContextHandle GetCurrentContext() const;
                 EGLDisplayHandle GetCurrentDisplay() const;
@@ -413,7 +414,7 @@ namespace MobileGL {
 
                 void ReleaseDisplayObjects(EGLDisplayHandle display);
                 void ReleaseThreadUnlocked(const std::thread::id& threadKey);
-                Bool IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface) const;
+                Bool IsSurfaceCurrentUnlocked(EGLSurfaceHandle surface, std::thread::id except = {}) const;
                 void DestroyPendingSurfaceIfUnused(EGLSurfaceHandle surface);
 
             private:
@@ -439,8 +440,6 @@ namespace MobileGL {
                 UnorderedMap<EGLImageHandle, ImageObject> m_images;
                 Vector<Uint64> m_orphanedSharedImages;
 
-                UnorderedMap<std::thread::id, EGLint> m_threadErrors;
-                UnorderedMap<std::thread::id, EGLenum> m_threadBoundAPI;
                 UnorderedMap<std::thread::id, ThreadCurrentState> m_threadCurrents;
                 UnorderedMap<EGLContextHandle, std::thread::id> m_contextOwners;
             };

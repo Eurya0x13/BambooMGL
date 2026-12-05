@@ -940,21 +940,7 @@ TEST(RemoteClientControls, DeviceLostRespecifyDoesNotDieOfTheUncarriedBytesCheck
     ExpectChildSuccess(child);
 }
 
-// =====================================================================================
-// P9 F1 (CONTRACT-P9.md §4): the device is lost with a pack-buffer read still owed
-// =====================================================================================
-//
-// A glReadPixels into a pack buffer is answered by nothing (read_pixels_to_buffer) and marks the
-// buffer GPU-written; the bytes arrive only when a CPU read fetches them. If the server dies in
-// between, that fetch is DECLINED - and the client shadow still holds what the buffer held
-// before the read. The peer below plays a server that took the read and died before landing
-// it: it counts the record and writes nothing. The map that follows must end BY NAME, never
-// hand the old bytes back as pixels.
-//
-// THE REDS, RUN ONCE: with MOBILEGL_IPC_PBO_READBACK_SYNC=1 the read takes the reply form, the
-// peer sees no pack-buffer record and the child exits 151; without AwaitBufferWriteback's
-// device-lost arm the child still aborts, but as Fatal{UnimplementedWritebackWait}, which names
-// a missing wait rather than a lost device.
+// A pack-buffer read is owed until its GPU bytes are available to the application.
 struct PackReadPeer : Codec::WireVerbSink {
     std::atomic<Uint32> packReads{0};
     Bool OnReadPixelsToBuffer(const MGPReadbackToBuffer&) override {
@@ -970,6 +956,84 @@ struct PackReadPeer : Codec::WireVerbSink {
         if (rc != MOBILEGL_OK) ::_exit(150);
     }
 };
+
+enum class ReadbackReply {
+    Complete,
+    Decline,
+    MissingBytes
+};
+
+void ReadBackWithScriptedPeer(Bool sliced, ReadbackReply reply) {
+    StartControlSession();
+    static std::atomic<ReadbackReply> scriptedReply;
+    scriptedReply.store(reply);
+    MGPipeResourceOps ops{};
+    ops.Readback = [](MGPipeHandle handle, const MGPReadback& readback) -> Bool {
+        if (readback.Offset != 0 || readback.Size <= 64) {
+            if (scriptedReply == ReadbackReply::Decline) return false;
+            if (scriptedReply == ReadbackReply::MissingBytes) return true;
+        }
+        const Vector<Uint8> bytes(static_cast<SizeT>(readback.Size), 0x37);
+        gMGPipeCallbacks.OnBufferWriteback(
+            handle, readback.Offset,
+            MGPBlobRef{reinterpret_cast<Uint64>(bytes.data()), readback.Size, kMGHostSpanSegNone, 0});
+        return true;
+    };
+    const auto rc = Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+        [](void* table) {
+            MGPipeSetResourceOps(static_cast<MGPipeResourceOps*>(table));
+            return MOBILEGL_OK;
+        },
+        &ops);
+    if (rc != MOBILEGL_OK) ::_exit(153);
+
+    MG_Config::Features.PipePush |= kMGPipeSubsystemResources;
+    MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
+    constexpr GLenum kTarget = GL_ARRAY_BUFFER;
+    const SizeT size = sliced ? BufferWritebackSliceBytes() + 1 : 64;
+    GLuint name = 0;
+    MG_Impl::GLImpl::GenBuffers(1, &name);
+    MG_Impl::GLImpl::BindBuffer(kTarget, name);
+    MG_Impl::GLImpl::BufferData(kTarget, size, nullptr, GL_STREAM_READ);
+    const auto& buffer = MG_State::pGLContext->GetBufferObject(name);
+    if (!buffer) ::_exit(154);
+    buffer->MarkGpuWritten();
+    Vector<Uint8> bytes(size, 0);
+    MG_Impl::GLImpl::GetBufferSubData(kTarget, 0, size, bytes.data());
+    if (reply != ReadbackReply::Complete) {
+        if (!buffer->HasOutstandingGpuWrite() || MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION) ::_exit(155);
+        if (!std::all_of(bytes.begin(), bytes.end(), [](Uint8 byte) { return byte == 0; })) ::_exit(156);
+        if (MG_Impl::GLImpl::MapBuffer(kTarget, GL_READ_ONLY) != nullptr || buffer->IsMapped()) ::_exit(161);
+        if (MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION || MG_Impl::GLImpl::GetError() != GL_NO_ERROR)
+            ::_exit(162);
+        if (MG_Impl::GLImpl::MapBufferRange(kTarget, 0, size, GL_MAP_READ_BIT) != nullptr || buffer->IsMapped())
+            ::_exit(163);
+        if (MG_Impl::GLImpl::GetError() != GL_INVALID_OPERATION || MG_Impl::GLImpl::GetError() != GL_NO_ERROR)
+            ::_exit(164);
+        scriptedReply.store(ReadbackReply::Complete);
+        MG_Impl::GLImpl::GetBufferSubData(kTarget, 0, size, bytes.data());
+    }
+    if (buffer->HasOutstandingGpuWrite() || MG_Impl::GLImpl::GetError() != GL_NO_ERROR) ::_exit(157);
+    if (!std::all_of(bytes.begin(), bytes.end(), [](Uint8 byte) { return byte == 0x37; })) ::_exit(158);
+    ClientSessionInstance().Stop();
+    MGPipeSetResourceOps(nullptr);
+}
+
+TEST(RemoteClientControls, SuccessfulWholeAndSlicedReadbacksReturnGpuBytes) {
+    for (const Bool sliced : {false, true}) {
+        SCOPED_TRACE(sliced);
+        ExpectChildSuccess(RunInChild([=] { ReadBackWithScriptedPeer(sliced, ReadbackReply::Complete); }));
+    }
+}
+
+TEST(RemoteClientControls, BackendReadbackDeclinePreventsCpuRead) {
+    for (const Bool sliced : {false, true}) {
+        SCOPED_TRACE(sliced);
+        for (auto reply : {ReadbackReply::Decline, ReadbackReply::MissingBytes}) {
+            ExpectChildSuccess(RunInChild([=] { ReadBackWithScriptedPeer(sliced, reply); }));
+        }
+    }
+}
 
 TEST(RemoteClientControls, APackReadOwedWhenTheDeviceIsLostNeverReadsBackAsTheOldBytes) {
     const auto child = RunInChild([] {
@@ -993,10 +1057,11 @@ TEST(RemoteClientControls, APackReadOwedWhenTheDeviceIsLostNeverReadsBackAsTheOl
         Uint8 after[64];
         std::memset(after, 0, sizeof(after));
         MG_Impl::GLImpl::GetBufferSubData(kPixelPackBuffer, 0, sizeof(after), after);
-        // Reaching here means the read returned: the bytes are the ones from BEFORE the pixels.
-        ::_exit(152);
+        if (!std::all_of(std::begin(after), std::end(after), [](Uint8 byte) { return byte == 0; })) ::_exit(152);
+        if (MG_Impl::GLImpl::GetError() != GL_CONTEXT_LOST) ::_exit(159);
+        if (!MG_State::pGLContext->GetBufferObject(buffer)->HasOutstandingGpuWrite()) ::_exit(160);
     });
-    ExpectNamedAbort(child, "Fatal{ReadbackDeclined, \"buffer-writeback\"}");
+    ExpectChildSuccess(child);
 }
 
 // =====================================================================================

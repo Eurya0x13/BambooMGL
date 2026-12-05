@@ -7,24 +7,21 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "BackendObject_DirectGLES.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace {
-        // Backend fence handle: a native ES sync plus the ES context
-        // generation it was created under.
+        // A native fence belongs to the native share group that created it.
         struct GLESSyncObject {
             GLsync esSync = nullptr;
-            Uint contextGeneration = 0;
+            Uint64 objectNamespace = 0;
+            WeakPtr<NativeObjectNamespace> owner;
         };
 
-        // Backend timer-query handle: a native GL query object name plus the
-        // ES context generation it was created under. Stale-generation
-        // handles read as available with a zero result, and deleting them
-        // only frees the wrapper (the dead ES context already reclaimed the
-        // query object).
+        // Query names belong to the native context that allocated them.
         struct GLESQueryObject {
             GLuint queryId = 0;
-            Uint contextGeneration = 0;
+            Uint64 nativeContextSerial = 0;
             // Non-zero for the core (non-timer) query targets - occlusion and transform
             // feedback primitives - and then holds the glBeginQuery target, which glEndQuery
             // needs back. Their results are counts reachable only through the core
@@ -78,6 +75,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return true;
     }
 
+    void NativeObjectNamespace::RetireFence(GLsync fence) {
+        const std::lock_guard lock(m_mutex);
+        m_fenceDeletes.push_back(fence);
+        m_hasFenceDeletes.store(true, std::memory_order_release);
+    }
+
+    void NativeObjectNamespace::DrainFenceDeletes() {
+        if (!m_hasFenceDeletes.load(std::memory_order_acquire) || !g_GLESFuncs.glDeleteSync) return;
+        Vector<GLsync> deletes;
+        {
+            const std::lock_guard lock(m_mutex);
+            deletes.swap(m_fenceDeletes);
+            m_hasFenceDeletes.store(false, std::memory_order_release);
+        }
+        for (auto fence : deletes)
+            g_GLESFuncs.glDeleteSync(fence);
+    }
+
     BackendSyncHandle FenceSync() {
         // ES fences can only be created on the thread that owns the ES context
         // (Flywheel and friends fence on the render thread, which does).
@@ -86,68 +101,59 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glFenceSync) {
             return nullptr;
         }
+        const auto& objects = ActiveNativeContext().Objects;
+        if (!objects) return nullptr;
+        objects->DrainFenceDeletes();
         GLsync esSync = g_GLESFuncs.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (esSync == nullptr) {
             return nullptr;
         }
-        return new GLESSyncObject{esSync, g_syncContextGeneration};
+        return new GLESSyncObject{esSync, objects->Serial, objects};
     }
+
+    namespace {
+        GLsync NativeFence(BackendSyncHandle handle) {
+            const auto* sync = static_cast<GLESSyncObject*>(handle);
+            if (!sync || !IsBackendContextCurrentOnThisThread() ||
+                sync->objectNamespace != CurrentNativeObjectNamespaceSerial())
+                return nullptr;
+            return sync->esSync;
+        }
+    } // namespace
 
     GLenum ClientWaitSync(BackendSyncHandle handle, GLbitfield flags, GLuint64 timeout) {
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr) {
-            return GL_ALREADY_SIGNALED;
-        }
-        // The creating ES context is gone: its GPU work either completed or
-        // died with the context; waiting is meaningless either way.
-        if (sync->contextGeneration != g_syncContextGeneration) {
-            return GL_ALREADY_SIGNALED;
-        }
-        // Degraded path: a thread that does not own the ES context cannot
-        // issue GL calls, so report signaled instead of blocking on state we
-        // cannot observe. Fence waits normally arrive on the render thread,
-        // which owns the context.
-        if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glClientWaitSync) {
-            return GL_ALREADY_SIGNALED;
-        }
-        return g_GLESFuncs.glClientWaitSync(sync->esSync, flags & GL_SYNC_FLUSH_COMMANDS_BIT, timeout);
+        const auto fence = NativeFence(handle);
+        if (!fence || !g_GLESFuncs.glClientWaitSync) return GL_ALREADY_SIGNALED;
+        return g_GLESFuncs.glClientWaitSync(fence, flags, timeout);
     }
 
-    void WaitSync(BackendSyncHandle handle, GLbitfield flags, GLuint64 timeout) {
-        (void)flags;
-        (void)timeout;
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr || sync->contextGeneration != g_syncContextGeneration ||
-            !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glWaitSync) {
-            return;
-        }
-        // ES 3.0 requires flags == 0 and timeout == GL_TIMEOUT_IGNORED.
-        g_GLESFuncs.glWaitSync(sync->esSync, 0, GL_TIMEOUT_IGNORED);
+    NativeClientFence BackendObject_DirectGLES::GetNativeClientFence(BackendSyncHandle handle) {
+        return {NativeFence(handle), g_GLESFuncs.glClientWaitSync};
+    }
+
+    void WaitSync(BackendSyncHandle handle, GLbitfield, GLuint64) {
+        const auto fence = NativeFence(handle);
+        if (fence && g_GLESFuncs.glWaitSync) g_GLESFuncs.glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
     }
 
     void DeleteSync(BackendSyncHandle handle) {
-        auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr) {
-            return;
+        const UniquePtr<GLESSyncObject> sync(static_cast<GLESSyncObject*>(handle));
+        if (!sync) return;
+        if (const auto fence = NativeFence(handle); fence && g_GLESFuncs.glDeleteSync) {
+            g_GLESFuncs.glDeleteSync(fence);
+        } else if (auto owner = sync->owner.lock()) {
+            // An unbound thread can release the last GL reference. A surviving native
+            // context collects the fence, or EGL reclaims it when the namespace ends.
+            owner->RetireFence(sync->esSync);
         }
-        if (sync->contextGeneration == g_syncContextGeneration && IsBackendContextCurrentOnThisThread() &&
-            g_GLESFuncs.glDeleteSync) {
-            g_GLESFuncs.glDeleteSync(sync->esSync);
-        }
-        // Otherwise the ES sync is abandoned; the ES context reclaims all of
-        // its sync objects when it is destroyed.
-        delete sync;
     }
 
     Bool GetSyncStatus(BackendSyncHandle handle) {
-        const auto* sync = static_cast<GLESSyncObject*>(handle);
-        if (sync == nullptr || sync->contextGeneration != g_syncContextGeneration ||
-            !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glGetSynciv) {
-            return true;
-        }
+        const auto fence = NativeFence(handle);
+        if (!fence || !g_GLESFuncs.glGetSynciv) return true;
         GLint status = GL_SIGNALED;
         GLsizei length = 0;
-        g_GLESFuncs.glGetSynciv(sync->esSync, GL_SYNC_STATUS, 1, &length, &status);
+        g_GLESFuncs.glGetSynciv(fence, GL_SYNC_STATUS, 1, &length, &status);
         return status == GL_SIGNALED;
     }
 
@@ -251,12 +257,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return nullptr;
         }
         g_GLESFuncs.glBeginQuery(GL_TIME_ELAPSED, queryId);
-        return new GLESQueryObject{queryId, g_syncContextGeneration};
+        return new GLESQueryObject{queryId, CurrentNativeContextSerial()};
     }
 
     void EndTimeElapsedQuery(BackendQueryHandle handle) {
         const auto* query = static_cast<GLESQueryObject*>(handle);
-        if (query == nullptr || query->contextGeneration != g_syncContextGeneration ||
+        if (query == nullptr || query->nativeContextSerial != CurrentNativeContextSerial() ||
             !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glEndQuery) {
             return;
         }
@@ -275,7 +281,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return nullptr;
         }
         g_GLESFuncs.glQueryCounterEXT(queryId, GL_TIMESTAMP);
-        return new GLESQueryObject{queryId, g_syncContextGeneration};
+        return new GLESQueryObject{queryId, CurrentNativeContextSerial()};
     }
 
     // The core (non-timer) query targets - occlusion and transform feedback primitives.
@@ -296,12 +302,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return nullptr;
         }
         g_GLESFuncs.glBeginQuery(target, queryId);
-        return new GLESQueryObject{queryId, g_syncContextGeneration, target};
+        return new GLESQueryObject{queryId, CurrentNativeContextSerial(), target};
     }
 
     static void EndCoreQuery(BackendQueryHandle handle) {
         const auto* query = static_cast<GLESQueryObject*>(handle);
-        if (query == nullptr || query->coreTarget == 0 || query->contextGeneration != g_syncContextGeneration ||
+        if (query == nullptr || query->coreTarget == 0 || query->nativeContextSerial != CurrentNativeContextSerial() ||
             !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glEndQuery) {
             return;
         }
@@ -344,7 +350,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // not own the ES context also reports available: GetQueryResult64
         // then returns false and the frontend keeps the handle for a later
         // read from the owning thread.
-        if (query == nullptr || query->contextGeneration != g_syncContextGeneration ||
+        if (query == nullptr || query->nativeContextSerial != CurrentNativeContextSerial() ||
             !IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glGetQueryObjectuiv) {
             return true;
         }
@@ -362,7 +368,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // require them): zero is the FINAL result in all three cases, so
         // report it as produced and let the frontend cache it and release
         // the handle.
-        if (query == nullptr || query->contextGeneration != g_syncContextGeneration ||
+        if (query == nullptr || query->nativeContextSerial != CurrentNativeContextSerial() ||
             !g_GLESFuncs.glGetQueryObjectuiv || (query->coreTarget == 0 && !g_GLESFuncs.glGetQueryObjectui64vEXT)) {
             return true;
         }
@@ -418,7 +424,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (query == nullptr) {
             return;
         }
-        if (query->contextGeneration == g_syncContextGeneration && IsBackendContextCurrentOnThisThread() &&
+        if (query->nativeContextSerial == CurrentNativeContextSerial() && IsBackendContextCurrentOnThisThread() &&
             g_GLESFuncs.glDeleteQueries) {
             g_GLESFuncs.glDeleteQueries(1, &query->queryId);
         }
@@ -531,6 +537,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
             }
             t_deviceLossLatched = true;
+            BufferImpl::RevokeResidentBuffersForCurrentSession();
             (void)MG_Pipe::MGPipeSessionLatch(MG_Pipe::MGPipeFatalFamily::DeviceLost,
                                               "MGPipe: Fatal{BackendDeviceLost, \"Espryt:%s\"} - this session's EGL "
                                               "context was reset (glGetGraphicsResetStatus 0x%x); the session ends "
@@ -576,6 +583,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Bool canFence = IsBackendContextCurrentOnThisThread() && g_GLESFuncs.glFenceSync;
         Uint64 presentedSerial = 0;
         if (canFence) {
+            TextureImpl::ReclaimPackedDrawFramebuffers();
             const Uint64 serial = g_currentFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
             presentedSerial = serial;
             FrameFence& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];
@@ -613,7 +621,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ONLY A WINDOW SURFACE TAKES RECTANGLES: the platform's swap-with-damage hands them to the
         // surface's native window, and a pbuffer has none (Android's dereferences it regardless).
         NativeSessionState& session = ActiveNativeSession(); // before the lock: it takes it too
-        const EGLSurface drawSurface = session.Draw;
+        const EGLSurface drawSurface = CurrentContextDrawSurface();
         Bool windowSurface = false;
         if (drawSurface != EGL_NO_SURFACE) {
             const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
@@ -641,7 +649,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         } else if (g_EGLFuncs.eglSwapBuffers != nullptr) {
             mglSwapped = g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface);
         }
-        if (mglSwapped == EGL_TRUE) TextureImpl::EndDrawTextureBatch();
+        if (mglSwapped == EGL_TRUE) {
+            TextureImpl::EndDrawTextureBatch();
+            TextureImpl::PackedUploadFramePresented();
+        }
         NoteDrawSurfaceMoved(); // a window surface takes a new size at its swap
         if (drawSurface != EGL_NO_SURFACE) {
             const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);

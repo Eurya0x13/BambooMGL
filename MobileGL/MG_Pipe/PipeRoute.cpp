@@ -16,6 +16,8 @@
 // static-archive link can drop this object), so no MGP_* thunk needs a null check.
 
 #include "PipeRoute.h"
+#include "PipeMutation.h"
+#include "PipeSessionFail.h"
 
 #include <MG_Util/Debug/Log.h>
 #include <Config.h>
@@ -260,14 +262,9 @@ namespace MobileGL::MG_Pipe {
             std::abort();
         }
 
-        // resource_readback carries kReplySlot but its answer is COMPLETION, not a value: the
-        // bytes go server -> client through SEG_EVENT's OnBufferWriteback (CONTRACT-P5 table 1
-        // row 22), and the split decoder posts exactly kStatusOk with a zero-length payload.
-        // The monolith arm says the same thing, so the two arms hand their caller the same
-        // answer rather than one of them handing it nothing.
         void Mono_ResourceReadback(const MGPReadback* payload, MGPReplySlot* reply) {
-            MGPipeApplyResourceReadback(*payload);
-            MGPipePostReply(*reply, 0, 0);
+            const Bool accepted = MGPipeApplyResourceReadback(*payload);
+            MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
         }
 
         // The three acceptance rows that DO fit a generated signature. Each posts the

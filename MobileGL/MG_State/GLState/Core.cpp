@@ -87,12 +87,18 @@ namespace MobileGL::MG_State {
         DefaultFramebufferSlot().reset();
         DefaultGLContextSlot() = MakeShared<GLState::GLContext>();
         pGLContext = ProcessDefaultGLContext();
-        pEGLContext = MakeUnique<EGLState::EGLContext>();
+        if (!pEGLContext) pEGLContext = MakeUnique<EGLState::EGLContext>();
     }
 
     Bool IsRelaxedSemanticsActive() {
         return MG_Config::Features.RelaxedSemantics ||
                !(pEGLContext && pEGLContext->IsCurrentContextOpenGLCoreProfile());
+    }
+
+    Bool CurrentContextNotifiesReset() {
+        return (pEGLContext &&
+                pEGLContext->GetCurrentContextResetNotificationStrategy() == EGL_LOSE_CONTEXT_ON_RESET) ||
+               IsRelaxedSemanticsActive();
     }
 
     namespace GLState {

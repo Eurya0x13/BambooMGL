@@ -977,6 +977,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             }
             record.PendingUploads[index] = std::move(record.PendingUploads.back());
             record.PendingUploads.pop_back();
+            if (record.PendingUploads.empty()) MG_Pipe::MGPipeApplier().Objects.ForgetPendingTexture(record);
             return;
         }
     }

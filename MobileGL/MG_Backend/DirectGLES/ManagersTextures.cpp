@@ -53,6 +53,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (m_backendTextureId == 0) {
                 return;
             }
+            InvalidatePackedUploadIdentity();
             // Scrub every driver-state shadow that could false-skip when the name
             // or this heap address is recycled - regardless of whether the id can
             // still be deleted.
@@ -422,6 +423,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         void BackendTextureObject::RecreateBackendTexture() {
+            InvalidatePackedUploadIdentity();
             if (m_backendTextureId != 0) {
                 ScratchFBOImpl::NoteTextureIdDeleted(m_backendTextureId);
                 // Application FBO twins that attached the dying id memoize on FRONTEND

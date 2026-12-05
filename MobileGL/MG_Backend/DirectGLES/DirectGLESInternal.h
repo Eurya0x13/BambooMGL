@@ -78,12 +78,7 @@
 #pragma pop_macro("Bool")
 #endif
 
-namespace MobileGL::MG_Util::PackedTextureUpload {
-    struct Batch;
-} // namespace MobileGL::MG_Util::PackedTextureUpload
-
 namespace MobileGL::MG_Backend::DirectGLES {
-    Uint64 NativeShareGroupSerial();
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight);
 
     // A4, TAKEN AT THE VERIFICATION ROUND, AND THE FOUR TEMPORARY LATCHES ARE GONE WITH IT.
@@ -285,15 +280,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace XfbImpl
 
     namespace TextureImpl {
-        enum class PackedUploadResult {
-            Unavailable,
-            Rejected,
-            Committed
-        };
-
-        PackedUploadResult SubmitPackedUpload(const MG_Util::PackedTextureUpload::Batch& batch, GLuint destination,
-                                              Uint64 directBytes);
-
         // The frontend texture-state keys the per-draw texture stages
         // (SyncNeccessaryTextures, then BindCurrentTextures) both consume. Captured
         // ONCE per draw/dispatch preparation and passed to both: nothing between the
@@ -375,18 +361,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void SyncCurrentFBO();
     } // namespace FramebufferImpl
 
-    namespace VertexArrayImpl {
-        GLuint PackedCopyBoundVAO();
-    } // namespace VertexArrayImpl
-
     namespace RenderStateImpl {
         extern RenderStateParameters g_syncedRenderStateParameters;
 
         extern Uint32 g_syncedColorMaskAlphaWidenMask;
 
         void InvalidateSyncedRenderState();
-
-        const RenderStateParameters* PackedCopyRenderState(IntVec4& viewport);
 
         Bool DriverScissorTestEnabled();
 
@@ -940,6 +920,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     extern std::atomic<Uint64> g_displayTerminations;
 
+    namespace TextureImpl {
+        struct PackedUploadBufferPool;
+        struct PackedUploadPages;
+    } // namespace TextureImpl
+
+    struct NativeObjectNamespace {
+        explicit NativeObjectNamespace(Uint64 serial) : Serial(serial) {}
+        const Uint64 Serial;
+        void RetireFence(GLsync fence);
+        void DrainFenceDeletes();
+        void RetirePackedTextures(Vector<GLuint>&& textures);
+        void DrainPackedTextureDeletes();
+        TextureImpl::PackedUploadBufferPool& GetPackedUploadBufferPool();
+
+    private:
+        std::mutex m_mutex;
+        std::atomic<Bool> m_hasFenceDeletes{false};
+        Vector<GLsync> m_fenceDeletes;
+        std::atomic<Bool> m_hasPackedTextureDeletes{false};
+        Vector<GLuint> m_packedTextureDeletes;
+        std::once_flag m_packedUploadBufferPoolOnce;
+        SharedPtr<TextureImpl::PackedUploadBufferPool> m_packedUploadBufferPool;
+    };
+
     struct NativeContextTuple {
         Uint64 SessionKey = 0;
         Uint64 ContextToken = 0;
@@ -947,6 +951,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         EGLContext Context = EGL_NO_CONTEXT;
         // Context's lifetime serial (CurrentNativeContextSerial); a new one per eglCreateContext.
         Uint64 Serial = 0;
+        SharedPtr<NativeObjectNamespace> Objects;
+        SharedPtr<TextureImpl::PackedUploadPages> PackedPages;
         EGLConfig Config = nullptr;
         // The session surface this context draws to / reads from, as last made current for it.
         EGLSurface Draw = EGL_NO_SURFACE;
@@ -965,6 +971,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Presents made on this native surface since it was created: a pbuffer's content is
             // the last presented frame once there has been one (its buffer age is then 1).
             Uint64 Presents = 0;
+            EGLConfig Config = nullptr;
         };
         Vector<SurfaceEntry> Surfaces;
         // The surface the session currently draws to / reads from - what a bind to another context
@@ -1000,6 +1007,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool forcedValid = false;
         Uint64 forcedSession = 0;
         Uint64 forcedToken = 0;
+        Uint64 monolithToken = 0;
+        Uint64 monolithShareGroup = 0;
         NativeContextTuple* activeTuple = nullptr;
         Uint64 activeEpoch = 0;
         Uint64 activeSession = 0;
@@ -1022,7 +1031,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return;
         }
         outSession = 0;
-        outToken = 0;
+        outToken = t_native.monolithToken;
         const NativeContextKeyResolver resolver = g_nativeContextKeyResolver.load(std::memory_order_acquire);
         if (resolver != nullptr) (void)resolver(&outSession, &outToken);
     }

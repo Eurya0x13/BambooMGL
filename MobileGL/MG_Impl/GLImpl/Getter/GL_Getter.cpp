@@ -50,6 +50,9 @@ namespace MobileGL::MG_Impl::GLImpl {
     // a free function named BlendEquation, which would hide the ::MobileGL::BlendEquation enum
     // this file's blend-state queries name unqualified.
     GLboolean IsEnabledi(GLenum target, GLuint index);
+    // GL_Framebuffer.h, declared here for the same reason.
+    Int GetMaxViews_State();
+    Bool IsMultiviewSupported_State();
 
     namespace {
         enum class IndexedBufferQueryKind {
@@ -608,7 +611,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                 MG_State::pEGLContext && MG_State::pEGLContext->GetCurrentContextClientAPI() == EGL_OPENGL_ES_API;
             const Bool external =
                 images && ClientSideExternalImageExtensionsAllowed() && MG_Impl::EGLImpl::SharedImageYuvAvailable();
-            return ClientSideExtensionList(images, external, EsIdentityActive(), esApi);
+            return ClientSideExtensionList(images, external, EsIdentityActive(), esApi,
+                                           MG_Impl::EGLImpl::ResetNotificationAvailable());
         }
 
         // Robust buffer access as GL 4.5 / KHR_robust_buffer_access_behavior define it: the backend
@@ -644,51 +648,30 @@ namespace MobileGL::MG_Impl::GLImpl {
             return MG_State::pEGLContext && MG_State::pEGLContext->IsCurrentContextRobustAccessRequested() &&
                    BackendProvidesRobustBufferAccess();
         }
-
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // KHR_robustness 2.6.1: a context whose reset notification behavior is
-        // NO_RESET_NOTIFICATION is never told of a reset - glGetGraphicsResetStatus answers
-        // GL_NO_ERROR and no command raises GL_CONTEXT_LOST. That is what an explicit core-profile
-        // context gets. Everywhere else (MG_State::IsRelaxedSemanticsActive) the loss is reported
-        // to every context, as before the strategy existed: an application that queries the reset
-        // status without having asked for notification still learns that its context is gone,
-        // which on a split client it is - there is nothing to recover in place. A context created
-        // with EGL_LOSE_CONTEXT_ON_RESET is always told.
-        Bool ResetIsNotified() {
-            if (MG_State::pEGLContext &&
-                MG_State::pEGLContext->GetCurrentContextResetNotificationStrategy() == EGL_LOSE_CONTEXT_ON_RESET) {
-                return true;
-            }
-            return MG_State::IsRelaxedSemanticsActive();
-        }
-#endif
     } // namespace
 
     // Extensions this library implements itself, appended after the backend's own list (the
     // server's, under split), which cannot know about them:
     //   * GL_OES_EGL_image binds the EGL side's dma-buf images, which only a backend with
     //     shared images has (EGLImpl::SharedImagesAvailable);
-    //   * the robustness family - reset notification (glGetGraphicsResetStatus, the contexts'
-    //     EGL reset strategy, GL_CONTEXT_LOST) and the bounded queries (glReadnPixels,
-    //     glGetnUniform*) are this frontend's, whatever the backend. KHR for GL and ES, ARB for
-    //     desktop GL applications that ask for that name, EXT for ES applications that ask for
-    //     that one. Robust buffer ACCESS is a separate promise (GL_CONTEXT_ROBUST_ACCESS) and is
-    //     not implied by any of them.
-    const Vector<const char*>& ClientSideExtensionList(Bool images, Bool external, Bool es, Bool esApi) {
+    //   * the robustness family includes reset reporting, which the split client provides.
+    const Vector<const char*>& ClientSideExtensionList(Bool images, Bool external, Bool es, Bool esApi,
+                                                       Bool robustness) {
         // GL_OES_EGL_image_external(_essl3) only where the server samples YUV images: an
         // external texture is a 2D texture holding the image converted to RGBA, which needs
         // the server to hold the YUV image in the first place (EGLImpl::SharedImageYuvAvailable).
-        static const auto build = [](Bool images, Bool external, Bool es, Bool esApi) {
+        static const auto build = [](Bool images, Bool external, Bool es, Bool esApi, Bool robustness) {
             Vector<const char*> list;
             if (images) list.push_back("GL_OES_EGL_image");
             if (images && external) {
                 list.push_back("GL_OES_EGL_image_external");
                 list.push_back("GL_OES_EGL_image_external_essl3");
             }
-            // An ES context lists no ARB names (KHR-GLES*.exposed_extensions).
-            list.push_back("GL_KHR_robustness");
-            if (!esApi) list.push_back("GL_ARB_robustness");
-            list.push_back("GL_EXT_robustness");
+            if (robustness) {
+                list.push_back("GL_KHR_robustness");
+                if (!esApi) list.push_back("GL_ARB_robustness");
+                list.push_back("GL_EXT_robustness");
+            }
             // Under the ES identity (EsIdentityActive) the ES names of what desktop GL has in core:
             // BGRA textures, render targets and read-backs. GL_BGRA_EXT / GL_BGRA8_EXT as internal
             // formats are taken as RGBA storage (TextureEnumConverter), the byte order being the
@@ -707,14 +690,13 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
             return list;
         };
-        static const Vector<const char*> lists[16] = {
-            build(false, false, false, false), build(false, false, false, true), build(false, false, true, false),
-            build(false, false, true, true),   build(false, true, false, false), build(false, true, false, true),
-            build(false, true, true, false),   build(false, true, true, true),   build(true, false, false, false),
-            build(true, false, false, true),   build(true, false, true, false),  build(true, false, true, true),
-            build(true, true, false, false),   build(true, true, false, true),   build(true, true, true, false),
-            build(true, true, true, true)};
-        return lists[(images ? 8 : 0) + (external ? 4 : 0) + (es ? 2 : 0) + (esApi ? 1 : 0)];
+        static const auto lists = [] {
+            std::array<Vector<const char*>, 32> result;
+            for (SizeT i = 0; i < result.size(); ++i)
+                result[i] = build(i & 8, i & 4, i & 2, i & 1, i & 16);
+            return result;
+        }();
+        return lists[(robustness ? 16 : 0) + (images ? 8 : 0) + (external ? 4 : 0) + (es ? 2 : 0) + (esApi ? 1 : 0)];
     }
 
     // The external-image names are ES extensions (GL_OES_EGL_image_external_essl3 extends ESSL
@@ -1631,6 +1613,14 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
     }
 
+    // GL_MAX_VIEWS_OVR, answered only where GL_OVR_multiview is advertised; anywhere else it is an
+    // unknown pname like any other extension's.
+    static Bool TryGetMultiviewInteger(GLenum pname, GLint* params) {
+        if (pname != GL_MAX_VIEWS_OVR || !IsMultiviewSupported_State()) return false;
+        *params = GetMaxViews_State();
+        return true;
+    }
+
     // GL_EXT_fragment_shading_rate's state and limits (tables 23.9 / 23.53 of the extension).
     // Returns false for any other pname. The tokens belong to the extension, so a context whose
     // backend cannot back it answers them like any unknown pname, and the attachment limits the
@@ -1762,7 +1752,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        if (TryGetFragmentShadingRateInteger(pname, params)) return;
+        if (TryGetFragmentShadingRateInteger(pname, params) || TryGetMultiviewInteger(pname, params)) return;
 
         switch (pname) {
         case GL_ACTIVE_TEXTURE:
@@ -3136,15 +3126,16 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     GLenum GetError() {
+        if (!MG_State::pGLContext) return GL_NO_ERROR;
 #if MOBILEGL_BUILD_DISAGGREGATED
         // KHR_robustness: a lost context's commands generate GL_CONTEXT_LOST. Reported ONCE per
         // context and ahead of whatever else is queued, so an application that learns of the loss
         // from glGetError (Chromium's decoder does) learns of it, and one that drains errors in a
         // loop until GL_NO_ERROR still terminates.
-        // Only where the reset is notified at all (ResetIsNotified: not on a NO_RESET_NOTIFICATION
+        // Only where the reset is notified at all (the current reset strategy: not on a NO_RESET_NOTIFICATION
         // explicit core-profile context).
-        if (MG_Remote::Client::ClientSession::DeviceLost() && MG_State::pGLContext && ResetIsNotified() &&
-            MG_State::pGLContext->TakeContextLostReport()) {
+        if (MG_Remote::Client::ClientSession::DeviceLost() && MG_State::pGLContext &&
+            MG_State::CurrentContextNotifiesReset() && MG_State::pGLContext->TakeContextLostReport()) {
             return GL_CONTEXT_LOST;
         }
 #endif
@@ -3190,7 +3181,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // WHOLLY INSIDE THE GUARD, including the include above. In a pull build this function is
         // byte-for-byte what it was, which is what G1 measures.
         if (MG_Remote::Client::ClientSession::DeviceLost()) {
-            if (!ResetIsNotified()) return GL_NO_ERROR;
+            if (!MG_State::CurrentContextNotifiesReset()) return GL_NO_ERROR;
             if (MG_State::pGLContext && MG_State::pGLContext->TakeResetStatusReport()) {
                 const String reason = MG_Remote::Client::ClientSession::LastLossReason();
                 MGLOG_W("glGetGraphicsResetStatus: GL_UNKNOWN_CONTEXT_RESET for a context of a lost session (%s)",

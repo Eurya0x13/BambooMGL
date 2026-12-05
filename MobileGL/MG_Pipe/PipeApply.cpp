@@ -1471,6 +1471,7 @@ namespace MobileGL::MG_Pipe {
                     record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, kMGPipeMaxPendingUploads);
                 return false;
             }
+            MGPipeApplier().Objects.UpdatePendingTexture(*stored);
             // The serial moves for the buffer half's reason: the twin stamps its own synced
             // serial from inside the sync that reads this record, so a bump afterwards would
             // leave it one mutation behind and the next draw would re-upload what it had just
@@ -1631,6 +1632,7 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeSetResourceOps(const MGPipeResourceOps* ops) {
+        if (g_resourceOps != ops) MGPipeRevokeAllResidentBuffers();
         g_resourceOps = ops;
     }
     const MGPipeResourceOps* MGPipeGetResourceOps() {
@@ -1804,6 +1806,26 @@ namespace MobileGL::MG_Pipe {
         ++MGPipeApplier().ShaderBuffersSerial;
     }
 
+    void MGPipeObjectRecords::UpdatePendingTexture(MGPipeResourceRecord& record) {
+        if (record.PendingUploads.empty()) {
+            ForgetPendingTexture(record);
+        } else if (record.PendingTextureIndex == 0) {
+            PendingTextureUploads.push_back(record.Desc.Resource);
+            record.PendingTextureIndex = static_cast<Uint32>(PendingTextureUploads.size());
+        }
+    }
+
+    void MGPipeObjectRecords::ForgetPendingTexture(MGPipeResourceRecord& record) {
+        if (record.PendingTextureIndex == 0) return;
+        const auto index = record.PendingTextureIndex - 1;
+        MOBILEGL_ASSERT(PendingTextureUploads[index] == record.Desc.Resource, "Pending texture index lost its owner");
+        const auto last = PendingTextureUploads.back();
+        PendingTextureUploads[index] = last;
+        TextureResources[last.Slot].PendingTextureIndex = index + 1;
+        PendingTextureUploads.pop_back();
+        record.PendingTextureIndex = 0;
+    }
+
     void MGPipeApplierReleaseObjectRecords() {
         if ((g_resourceOps == nullptr || g_resourceOps->TextureDestroy == nullptr)) {
             MG_Record::ServerStagedTexture().DropAll();
@@ -1825,6 +1847,7 @@ namespace MobileGL::MG_Pipe {
         // P4a's five object tables go with them, and the working handles they could name go
         // too - a bound shader CSO whose record has just been dropped must not survive as a
         // handle the next call resolves against.
+        MGPipeApplier().Objects.PendingTextureUploads.clear();
         MGPipeApplier().TextureResources.clear();
         MGPipeApplier().RenderbufferResources.clear();
         MGPipeApplier().SamplerCsos.clear();
@@ -2161,6 +2184,7 @@ namespace MobileGL::MG_Pipe {
         // self-healing create do the right thing if a table appears later.
         if (desc.Target != kMGPipeResourceTargetBuffer && NoP4aConsumer()) return false;
 
+        MGPipeApplier().Objects.ForgetPendingTexture(*record);
         *record = MGPipeResourceRecord{};
         record->Gen = desc.Resource.Gen;
         record->Live = true;
@@ -2282,6 +2306,8 @@ namespace MobileGL::MG_Pipe {
         } else {
             record->PendingUploads.clear();
         }
+        if (record->PendingTextureIndex != 0 && record->PendingUploads.empty())
+            MGPipeApplier().Objects.ForgetPendingTexture(*record);
 
         // P5c (tx): the staged-texture store's defined-ness and drop bookkeeping rides THE SAME
         // scope rules as the pending-set drops above - a named level redefines that one
@@ -2413,9 +2439,9 @@ namespace MobileGL::MG_Pipe {
         }
     }
 
-    void MGPipeApplyResourceReadback(const MGPReadback& record) {
+    Bool MGPipeApplyResourceReadback(const MGPReadback& record) {
         MGPipeResourceRecord* stored = ResolveResource("resource_readback", record.Res);
-        if (stored == nullptr) return;
+        if (stored == nullptr) return false;
 
         const char* fault = BufferRangeFault(record.Offset, record.Size, stored->Desc.Width);
         if (fault != nullptr) {
@@ -2425,29 +2451,14 @@ namespace MobileGL::MG_Pipe {
                                  record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
                                  static_cast<unsigned long long>(record.Offset),
                                  static_cast<unsigned long long>(record.Size), stored->Desc.Width);
-            return;
+            return false;
         }
-        // The readback READS the store this flag describes, so it is one of the calls whose
-        // answer would change silently the day a producer sets it (D-A4).
         PinNoLiveHostWrites(*stored, record.Res, "resource_readback");
 
-        // NO SERIAL MOVES. A readback does not mutate the resource; it produces host bytes out
-        // of it. Bumping here would tell the backend twin its store had changed and buy a
-        // re-upload of what it had just been read out of.
-        //
-        // THE ANSWER TRAVELS BACK THROUGH THE REVERSE CHANNEL, NOT THROUGH THIS FUNCTION, and
-        // the applier's contribution to that is the ORDER: the hook is called synchronously
-        // and this returns only once it has finished, so the writeback into the client's
-        // shadow and the mutation-epoch bump that must follow it have both happened before the
-        // caller reads. The epoch bump stays server-side and happens AFTER the writeback,
-        // never before - a rule the reverse channel needs as much as the forward one, because
-        // a bump that overtook its writeback would leave the draw-clean memo stale behind it.
-        //
-        // With no table registered nothing answers, and nothing asks either: the frontend is
-        // still on the path this call replaces.
-        if (g_resourceOps != nullptr && g_resourceOps->Readback != nullptr) {
-            g_resourceOps->Readback(record.Res, record);
-        }
+        // Readback changes no resource serial. The synchronous hook delivers the bytes or
+        // synchronizes shared memory before reporting success.
+        return g_resourceOps != nullptr && g_resourceOps->Readback != nullptr &&
+               g_resourceOps->Readback(record.Res, record);
     }
 
     void MGPipeApplyResourceDestroy(const MGPHandleOnly& handle) {
@@ -2473,6 +2484,7 @@ namespace MobileGL::MG_Pipe {
         // double free could skip a generation. Everything else goes: a stale read of a
         // destroyed slot must find nothing, not the extent of the buffer that used to be there.
         const Uint32 gen = record->Gen;
+        MGPipeApplier().Objects.ForgetPendingTexture(*record);
         *record = MGPipeResourceRecord{};
         record->Gen = gen;
         // P5c (rv): a destroyed object may still be BOUND somewhere the texture shutters guard;
@@ -2523,19 +2535,7 @@ namespace MobileGL::MG_Pipe {
         PinNoLiveHostWrites(*record, handle.Handle, "map_persistent");
 
 #if MOBILEGL_BUILD_DISAGGREGATED
-        // R-6: A SPLIT BUILD RUNS AT TIER T2 AND DECLINES EVERY ACQUISITION, ALWAYS.
-        //
-        // The mint returns a raw void* that the client stores as the store's base
-        // (BufferObject.cpp:238 / :603 / :658). Across a process boundary that address is
-        // meaningless, and under `inproc` it is WORSE than meaningless: it happens to work,
-        // so a lane that kept adoption alive would be green for a reason spawn cannot
-        // reproduce, and persistent-map-push - an exit-gate counter - would be structurally
-        // zero (PipeStats.cpp says so in as many words). Forcing T2 here rather than at the
-        // three client call sites is what keeps `mpr` identical between the arms: the
-        // roundtrip is COUNTED above, unconditionally, because a decline costs the same round
-        // trip as a mint.
-        //
-        // The frontend already tolerates a decline in all three places, and has since P3a.
+        // The emulated tier has its own shadow and never borrows a backend pointer.
         if (MG_Config::Transport != MG_Config::TransportMode::Monolith && MG_Remote::Client::AdoptTierIsEmulate()) {
             return nullptr;
         }
@@ -2554,7 +2554,10 @@ namespace MobileGL::MG_Pipe {
         // An adopted store has no live host writer to announce: the client writes the store's
         // own memory and tells the applier nothing (BufferObject::NotePersistentMapStateChanged
         // sends no falling edge for it), so the rising edge the map published ends here.
-        if (base != nullptr) record->HasLiveHostWrites = false;
+        if (base != nullptr) {
+            record->HasLiveHostWrites = false;
+            MGPipeNoteResidentMapBase(handle.Handle, base);
+        }
         return base;
     }
 
@@ -2628,7 +2631,10 @@ namespace MobileGL::MG_Pipe {
         PinNoLiveHostWrites(*record, handle.Handle, "donate_in_process");
         if (g_resourceOps == nullptr || g_resourceOps->DonateInProcess == nullptr) return nullptr;
         void* base = g_resourceOps->DonateInProcess(handle.Handle, record->Desc.Width);
-        if (base != nullptr) record->HasLiveHostWrites = false; // as map_persistent's mint
+        if (base != nullptr) {
+            record->HasLiveHostWrites = false;
+            MGPipeNoteResidentMapBase(handle.Handle, base);
+        }
         return base;
     }
 #endif

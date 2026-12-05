@@ -19,6 +19,8 @@ namespace MobileGL {
     // NSOpenGL method hooks.
     void EnsureInitialized();
     void Destroy();
+    // Release renderer resources while keeping EGL display handles valid for reinitialization.
+    void ReleaseIdleEGLRuntime();
 
     namespace MG_Util::Debug {
         void InitFile();

@@ -27,6 +27,12 @@ namespace MobileGL::MG_State::GLState {
     // feedback) - so two contexts sharing a group see the same objects and their own bindings.
     class ShareGroupState {
     public:
+        struct SyncObject {
+            SharedPtr<void> BackendHandle;
+        };
+        using SyncMap = UnorderedMap<GLsync, SharedPtr<SyncObject>>;
+        SyncMap& SyncObjects() { return m_syncObjects; }
+
         ShareGroupState() = default;
         explicit ShareGroupState(Uint64 token) : m_token(token) {}
 
@@ -112,6 +118,7 @@ namespace MobileGL::MG_State::GLState {
         std::atomic<Uint64> m_sharedClocks[static_cast<SizeT>(SharedClock::Count)] = {};
         std::atomic<Uint32> m_attachedContexts{0};
         Uint64 m_token = 0;
+        SyncMap m_syncObjects;
         UnorderedMap<Uint, SharedPtr<BufferObject>> m_bufferObjects;
         IndexGenerator<Uint> m_bufferNames{1024, 1};
         UnorderedMap<GLuint, SharedPtr<ITextureObject>> m_textureObjects;

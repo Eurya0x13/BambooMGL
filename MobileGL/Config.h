@@ -14,11 +14,12 @@ namespace MobileGL::MG_Config {
     inline const String ProjectName = "MobileGL";
     inline const String CoreName = "MobileGL Core";
     inline const String CoreVendor = "MobileGL-Dev (BZLZHH, Swung0x48, Tungsten)";
-    inline const Version CoreVersion = {26, 11, 0, "-alpha.1", VersionType::Unstable};
+    inline const Version CoreVersion = {26, 11, 0, "-dev", VersionType::Development};
     inline const VersionStringFormatAttrib DefaultVersionStringFormatAttrib = {2, 2, 0, true, true};
     inline const Uint64 CacheVersion = 0;
 
     extern BackendType ActiveBackendType;
+    extern Bool AutoSelectBackend;
 
     // Tri-state override for device-specific quirks: Auto lets the detected device decide,
     // ForceOn/ForceOff bypass the detection in either direction. ForceOn only bypasses the
@@ -66,6 +67,14 @@ namespace MobileGL::MG_Config {
     //   - DISPLAY: X11 session variable, not MobileGL configuration.
     //   - MOBILEGL_LOG_FILE_PATH: log-file init runs before MG_ConfigLoader::Init
     //     (see MG_Util/Debug/Log.cpp).
+#ifdef _WIN32
+    inline constexpr Bool DefaultBatchTextureUploads = true;
+    inline constexpr Bool DefaultDisableUnpackRing = true;
+#else
+    inline constexpr Bool DefaultBatchTextureUploads = false;
+    inline constexpr Bool DefaultDisableUnpackRing = false;
+#endif
+
     struct FeaturesTable {
         // MOBILEGL_DISABLE_TIMERQUERY: do not advertise or use GPU timer queries.
         Bool DisableTimerQuery = false;
@@ -256,11 +265,10 @@ namespace MobileGL::MG_Config {
         // per-draw glBufferSubData path instead of the persistent-mapped ring allocator
         // (negative control / driver-bug escape hatch).
         Bool EsprytDisableUboRing = false;
-        // MOBILEGL_ESPRYT_DISABLE_UNPACK_RING: force DirectGLES texture uploads back to
-        // glTexSubImage from the client pointer instead of staging them through the
-        // persistent-mapped unpack-PBO ring (negative control / driver-bug escape
-        // hatch).
-        Bool EsprytDisableUnpackRing = false;
+        // MOBILEGL_ESPRYT_DISABLE_UNPACK_RING uses client pointers for texture uploads.
+        // Batched updates use a CPU staging page when the unpack ring is disabled.
+        Bool EsprytDisableUnpackRing = DefaultDisableUnpackRing;
+        Bool EsprytBatchTextureUploads = DefaultBatchTextureUploads;
         // MOBILEGL_ESPRYT_DISABLE_UPLOAD_RING: force DirectGLES app buffer updates
         // (glBufferSubData / map flushes) back to the immediate driver upload instead
         // of queueing them for the staged-copy flush through the persistent-mapped

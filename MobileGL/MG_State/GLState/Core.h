@@ -872,5 +872,6 @@ namespace MobileGL {
         // bit) and MOBILEGL_RELAXED_SEMANTICS is off; no current context, legacy version
         // requests, and the compatibility bit all relax.
         Bool IsRelaxedSemanticsActive();
+        Bool CurrentContextNotifiesReset();
     } // namespace MG_State
 } // namespace MobileGL

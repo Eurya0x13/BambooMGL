@@ -1104,7 +1104,7 @@ namespace MobileGL::MG_Record {
             // band - at most a reply slot - rather than the whole read, and it is freed before
             // this returns: R-11's rule one level out, nothing here outlives the call.
             Vector<Uint8> bounce;
-            Bool pboSynced = false;
+            if (pbo && !pbo->SyncGpuWrites()) return;
             ForEachReadbackBand(
                 static_cast<Uint64>(width), static_cast<Uint64>(height), plan, [&](const ReadbackBand& band) {
                     // ONE tight-size function for production AND the control (M3 / codex 10a): the
@@ -1152,10 +1152,6 @@ namespace MobileGL::MG_Record {
                         // pixels is an offset, never a host pointer. Upload only the requested
                         // rows so PACK padding and untouched bytes survive; the offsets are the
                         // overflow-checked layout's, the same numbers the range check accepted.
-                        if (!pboSynced) {
-                            pbo->SyncGpuWrites();
-                            pboSynced = true;
-                        }
                         const Uint64 bandRowBytes = band.Columns * bytesPerPixel;
                         for (Uint64 row = 0; row < band.Rows; ++row) {
                             pbo->UploadSubData({bounce.data() + row * bandRowBytes, static_cast<SizeT>(bandRowBytes)},

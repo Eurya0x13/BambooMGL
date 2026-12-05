@@ -90,7 +90,7 @@ namespace MobileGL::MG_Pipe {
     inline Bool MGPipeReadBufferShadow(const SharedPtr<MG_State::GLState::BufferObject>& buffer, Uint64 offset,
                                        SizeT size, void* destination) {
         if (!buffer || offset > buffer->GetSize() || size > buffer->GetSize() - offset) return false;
-        buffer->SyncGpuWrites();
+        if (!buffer->SyncGpuWrites()) return false;
         buffer->DownloadSubData(destination, static_cast<SizeT>(offset), size);
         return true;
     }

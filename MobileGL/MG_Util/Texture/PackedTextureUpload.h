@@ -13,195 +13,117 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+#include <string_view>
 
 namespace MobileGL::MG_Util::PackedTextureUpload {
-    // A small RGBA8 page bounds both temporary storage and the packing search.
-    constexpr int PageSide = 128;
-    constexpr std::size_t MaxRegions = 32;
+    constexpr int PageSide = 512;
     constexpr std::size_t BytesPerTexel = 4;
+#ifdef __ANDROID__
+    constexpr int BatchAreaLimit = PageSide * PageSide;
+#else
+    constexpr int BatchAreaLimit = 256 * 256;
+#endif
+
+    inline bool BatchingEnabled(std::string_view renderer, bool preference) {
+        if (renderer.starts_with("Software WebRender")) return false;
+        return renderer.starts_with("Mali-G") || preference;
+    }
 
     struct Region {
         const std::uint8_t* source;
         std::size_t sourcePitch;
         int level, x, y, width, height;
+        std::uint32_t destination = 0;
     };
 
-    struct Point {
+    struct Copy {
+        Region region;
         int x, y;
     };
 
-    struct Batch {
-        std::array<Region, MaxRegions> regions;
-        std::array<Point, MaxRegions> offsets;
-        std::size_t count = 0;
-        int width = 0;
-        int height = 0;
+    inline bool CanBatch(int width, int height, int areaLimit = BatchAreaLimit) {
+        return width > 0 && height > 0 && width <= PageSide && height <= PageSide && width * height < areaLimit;
+    }
 
-        std::size_t ByteSize() const { return BytesPerTexel * width * height; }
+    struct Page {
+        std::vector<Copy> copies;
+        int width = 0, height = 0;
+
+        void Write(std::uint8_t* pixels, std::size_t texelBytes = BytesPerTexel) const {
+            // Only these rectangles can be copied out of the private staging texture.
+            const auto pitch = PageSide * texelBytes;
+            for (const auto& copy : copies) {
+                auto* dest = pixels + copy.y * pitch + copy.x * texelBytes;
+                for (int y = 0; y < copy.region.height; ++y) {
+                    std::memcpy(dest + y * pitch, copy.region.source + y * copy.region.sourcePitch,
+                                copy.region.width * texelBytes);
+                }
+            }
+        }
     };
 
-    struct DirectUploadCost {
-        std::uint64_t bytes = 0;
-        std::size_t calls = 0;
-    };
-
-    struct LayoutCache {
-        struct Size {
-            int width, height;
-        };
-
-        struct Page {
-            std::array<Point, MaxRegions> offsets;
-            int width = 0;
-            int height = 0;
-        } page;
-
-        std::array<Size, MaxRegions> inputSizes;
-        std::array<std::size_t, MaxRegions> order;
-        std::size_t count = 0;
-    };
-
-    namespace Detail {
-        struct Rect {
+    class Plan {
+        struct Space {
+            std::size_t page;
             int x, y, width, height;
-            int Area() const { return width * height; }
         };
-
-        // Best-area-fit guillotine packing. Splitting on the shorter remainder
-        // leaves the larger free rectangle available for the next sprite.
-        inline bool TryWidth(const LayoutCache& layout, int width, LayoutCache::Page& result) {
-            std::array<Rect, MaxRegions + 1> free;
-            std::size_t freeCount = 1;
-            free[0] = {0, 0, width, PageSide};
-            int usedWidth = 0, usedHeight = 0;
-
-            for (std::size_t i = 0; i < layout.count; ++i) {
-                const auto& region = layout.inputSizes[layout.order[i]];
-                std::size_t best = freeCount;
-                for (std::size_t j = 0; j < freeCount; ++j) {
-                    const Rect& rect = free[j];
-                    if (region.width <= rect.width && region.height <= rect.height &&
-                        (best == freeCount || rect.Area() < free[best].Area())) {
-                        best = j;
-                    }
-                }
-                if (best == freeCount) return false;
-
-                const Rect rect = free[best];
-                free[best] = free[--freeCount];
-                result.offsets[i] = {rect.x, rect.y};
-                usedWidth = std::max(usedWidth, rect.x + region.width);
-                usedHeight = std::max(usedHeight, rect.y + region.height);
-
-                const int right = rect.width - region.width;
-                const int below = rect.height - region.height;
-                if (right > 0) {
-                    free[freeCount++] = {rect.x + region.width, rect.y, right,
-                                         right <= below ? region.height : rect.height};
-                }
-                if (below > 0) {
-                    free[freeCount++] = {rect.x, rect.y + region.height, right <= below ? rect.width : region.width,
-                                         below};
-                }
-            }
-
-            result.width = usedWidth;
-            result.height = usedHeight;
-            return true;
+        std::array<std::vector<Space>, 3> bins;
+        static int Bin(int w, int h) {
+            const int side = std::min(w, h);
+            return side >= 32 ? 2 : side >= 16 ? 1 : 0;
+        }
+        void Keep(Space space) {
+            if (space.width && space.height) bins[Bin(space.width, space.height)].push_back(space);
         }
 
-        inline void FindLayout(const Batch& batch, int widest, LayoutCache& layout) {
-            layout.count = batch.count;
-            layout.page.width = 0;
-            layout.page.height = 0;
-            for (std::size_t i = 0; i < batch.count; ++i) {
-                layout.inputSizes[i] = {batch.regions[i].width, batch.regions[i].height};
-                layout.order[i] = i;
+        Space Allocate(int width, int height) {
+            // Round subsequent allocations to reduce fragmentation. The first item in a fresh
+            // page can use its exact extent because it has no neighboring allocations.
+            const int roundedWidth = (width + 7) & ~7, roundedHeight = (height + 7) & ~7;
+            Space space{pages.size(), 0, 0, PageSide, PageSide};
+            for (std::size_t i = Bin(roundedWidth, roundedHeight); i < bins.size(); ++i) {
+                auto& bin = bins[i];
+                auto fit = std::find_if(bin.begin(), bin.end(), [&](const Space& r) {
+                    return r.width >= roundedWidth && r.height >= roundedHeight;
+                });
+                if (fit == bin.end()) continue;
+                space = *fit;
+                *fit = bin.back();
+                bin.pop_back();
+                width = roundedWidth;
+                height = roundedHeight;
+                break;
             }
-            std::sort(layout.order.begin(), layout.order.begin() + layout.count, [&](std::size_t a, std::size_t b) {
-                const auto& left = layout.inputSizes[a];
-                const auto& right = layout.inputSizes[b];
-                const int leftArea = left.width * left.height;
-                const int rightArea = right.width * right.height;
-                if (leftArea != rightArea) return leftArea > rightArea;
-                return std::max(left.width, left.height) > std::max(right.width, right.height);
-            });
-
-            int width = 1;
-            while (width < widest)
-                width *= 2;
-            LayoutCache::Page candidate;
-            for (; width <= PageSide; width *= 2) {
-                if (!TryWidth(layout, width, candidate)) continue;
-                if (layout.page.width > 0 &&
-                    candidate.width * candidate.height >= layout.page.width * layout.page.height) {
-                    continue;
-                }
-                std::copy_n(candidate.offsets.begin(), batch.count, layout.page.offsets.begin());
-                layout.page.width = candidate.width;
-                layout.page.height = candidate.height;
-            }
-        }
-    } // namespace Detail
-
-    inline bool Pack(Batch& batch, DirectUploadCost direct, LayoutCache* cache = nullptr) {
-        batch.width = 0;
-        batch.height = 0;
-        if (batch.count < 2 || batch.count > batch.regions.size()) return false;
-
-        LayoutCache scratch;
-        LayoutCache& layout = cache ? *cache : scratch;
-        bool reuse = layout.count == batch.count;
-        int widest = 1, dirtyTexels = 0;
-        std::size_t mipBindings = 0;
-        for (std::size_t i = 0; i < batch.count; ++i) {
-            const Region& region = batch.regions[i];
-            if (region.source == nullptr || region.width <= 0 || region.width > PageSide || region.height <= 0 ||
-                region.height > PageSide) {
-                return false;
-            }
-            widest = std::max(widest, region.width);
-            dirtyTexels += region.width * region.height;
-            if (i == 0 || region.level != batch.regions[i - 1].level) ++mipBindings;
-            reuse = reuse && layout.inputSizes[i].width == region.width && layout.inputSizes[i].height == region.height;
-        }
-        if (dirtyTexels > PageSide * PageSide) return false;
-
-        // Compare staged upload bytes and copy payload with the actual direct upload plan.
-        // Budget one staging upload, one command per region, and one target binding per mip group.
-        // The byte-equivalent cost leaves room for extra driver calls and CPU staging work.
-        constexpr std::uint64_t ExtraCommandCostBytes = 512;
-        constexpr std::uint64_t MinimumSavingsBytes = 2 * 1024;
-        const std::size_t packedCalls = 1 + batch.count + mipBindings;
-        const std::size_t extraCalls = packedCalls - std::min(packedCalls, direct.calls);
-        const std::uint64_t copyBytes = dirtyTexels * BytesPerTexel;
-        const std::uint64_t reservedBytes = copyBytes + extraCalls * ExtraCommandCostBytes + MinimumSavingsBytes;
-        if (direct.bytes < copyBytes + reservedBytes) return false;
-
-        if (!reuse) Detail::FindLayout(batch, widest, layout);
-        const auto& page = layout.page;
-        if (page.width == 0 || direct.bytes < BytesPerTexel * page.width * page.height + reservedBytes) {
-            return false;
+            if (space.page == pages.size()) pages.emplace_back();
+            const int right = space.width - width, below = space.height - height;
+            const bool extendRight = right * height > below * width;
+            Keep({space.page, space.x + width, space.y, right, extendRight ? space.height : height});
+            Keep({space.page, space.x, space.y + height, extendRight ? width : space.width, below});
+            return space;
         }
 
-        // Map placements back to the input order so regions of the same mip stay together.
-        for (std::size_t i = 0; i < batch.count; ++i)
-            batch.offsets[layout.order[i]] = page.offsets[i];
-        batch.width = page.width;
-        batch.height = page.height;
-        return true;
-    }
+    public:
+        std::vector<Page> pages;
+        std::vector<Region> direct;
+        // In client-memory mode a large eligible item can use its own source rows
+        // for the staging texture, without copying them into a CPU page first.
+        std::vector<Region> standalone;
 
-    inline void WritePage(const Batch& batch, std::uint8_t* page) {
-        std::memset(page, 0, batch.ByteSize());
-        const std::size_t pitch = batch.width * BytesPerTexel;
-        for (std::size_t i = 0; i < batch.count; ++i) {
-            const Region& region = batch.regions[i];
-            const Point offset = batch.offsets[i];
-            auto* dest = page + offset.y * pitch + offset.x * BytesPerTexel;
-            for (int y = 0; y < region.height; ++y) {
-                std::memcpy(dest + y * pitch, region.source + y * region.sourcePitch, region.width * BytesPerTexel);
+        void Add(const Region& region, bool usePbo, int areaLimit = BatchAreaLimit) {
+            if (!CanBatch(region.width, region.height, areaLimit)) {
+                direct.push_back(region);
+                return;
             }
+            if (!usePbo && region.width * region.height > PageSide * PageSide / 2) {
+                standalone.push_back(region);
+                return;
+            }
+            const auto space = Allocate(region.width, region.height);
+            auto& page = pages[space.page];
+            page.copies.push_back({region, space.x, space.y});
+            page.width = std::max(page.width, space.x + region.width);
+            page.height = std::max(page.height, space.y + region.height);
         }
-    }
+    };
 } // namespace MobileGL::MG_Util::PackedTextureUpload

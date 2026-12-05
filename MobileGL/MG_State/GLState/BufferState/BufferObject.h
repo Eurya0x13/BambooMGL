@@ -104,7 +104,7 @@ namespace MobileGL {
             // the caller is about to replace that store (a respecification) and passes
             // false - landing them there would copy a whole mapped range into storage
             // being handed back on the next line.
-            void ReleaseMemory(Bool landStagedWrites = true);
+            Bool ReleaseMemory(Bool landStagedWrites = true);
             void FlushMemoryRange(SizeT offset, SizeT length);
 
             // Pushes the persistently-mapped write range to the backend; called by
@@ -140,7 +140,7 @@ namespace MobileGL {
             void MarkGpuWrittenInChannelOrder();
             // Refreshes the shadow from the backend when a GPU write is outstanding. Called
             // from every path that reads the shadow on the app's behalf.
-            void SyncGpuWrites();
+            Bool SyncGpuWrites();
 
             // ---- P5 b1: the two things a split build has to do that a monolith does not ---
             //
@@ -213,6 +213,7 @@ namespace MobileGL {
             // coherent persistent map): reads/writes hit GPU memory and no per-write
             // backend transfer op is dispatched.
             Bool IsBackendPersistentMapped() const;
+            Bool HasLostMapping() const;
             Flags<BufferMappingAccessBit> GetMappingAccess() const;
             GLbitfield GetStorageFlags() const;
             Uint GetExternalIndex() const;
@@ -236,6 +237,10 @@ namespace MobileGL {
             Bool HasDefinedContent() const;
 
         private:
+            // Switch a revoked borrowed mapping to newly allocated, undefined shadow storage.
+            void CheckResidentStorage() const;
+            Bool TryAdoptResidentStorage(Bool trackedMap = false);
+
             // Sizes the store for a (re)definition, renewing an adopted GPU-resident
             // mapping across it. See the definition for why the renewal is not optional.
             void RedefineStorage(SizeT size);
@@ -267,22 +272,25 @@ namespace MobileGL {
             BufferUsage m_usage = BufferUsage::StaticDraw;
             // Owns the buffer's bytes (CPU shadow or backend persistent GPU map) and
             // the backend GPU resource. All data access goes through it.
-            PipeResource m_resource;
+            mutable PipeResource m_resource;
+            mutable Bool m_mappingLost = false;
             Bool m_isMapped;
             Flags<BufferMappingAccessBit> m_mappingAccess;
             Bool m_isImmutableStorage = false;
             GLbitfield m_storageFlags = 0;
             Uint64 m_changeSerial = 0;
             // See HasDefinedContent().
-            Bool m_hasDefinedContent = true;
+            mutable Bool m_hasDefinedContent = true;
             // Set by MarkGpuWritten, cleared by SyncGpuWrites once the shadow is refreshed -
             // and, in a split build, cleared by WritebackFromBackend instead, because there
             // the answer arrives later than the request. See SyncGpuWrites' definition.
-            Bool m_gpuWritePending = false;
+            mutable Bool m_gpuWritePending = false;
             // The command seq the latest GPU-write mark was taken after. A monotonic record
             // seq, never a count of writebacks: only a writeback produced by a LATER record
             // can retire the mark (WritebackFromBackend).
             Uint64 m_gpuWriteMarkSeq = 0;
+            // End of the contiguous prefix delivered during the current synchronous readback.
+            SizeT m_readbackVisibleEnd = 0;
             // The last value of MGPResourceDesc::HasLiveHostWrites this object published.
             // Behind the option so the pull build's layout - and therefore every inlined
             // constructor and accessor in it - does not move (G1).
@@ -304,9 +312,9 @@ namespace MobileGL {
         // fence issued after them (coherent maps; a non-coherent map adds a
         // CLIENT_MAPPED_BUFFER_BARRIER_BIT barrier before that fence). The pointer such a map
         // hands out is the frontend shadow, which nothing else pulls the GPU's bytes into, so
-        // these two waits refresh every live persistent read map that has a GPU write
+        // these two waits refresh each persistent read map in the current share group with a GPU write
         // outstanding. A CLIENT_MAPPED_BUFFER_BARRIER_BIT barrier refreshes them too, for an
         // application that reads after some other wait instead of a fence.
-        void SyncPersistentReadMapsFromGpu();
+        Bool SyncPersistentReadMapsFromGpu();
     } // namespace MG_State::GLState
 } // namespace MobileGL

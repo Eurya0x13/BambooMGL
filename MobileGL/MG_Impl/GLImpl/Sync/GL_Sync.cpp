@@ -7,7 +7,11 @@
 // End of Source File Header
 
 #include "GL_Sync.h"
-#include <MG_Backend/BackendFunctions.h>
+#include <MG_Backend/BackendObject.h>
+#include <MG_Impl/EGLImpl/EGLImpl.h>
+#include <chrono>
+#include <optional>
+#include <thread>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_Impl/Pipe/PipeFill.h>
@@ -19,26 +23,54 @@
 
 namespace MobileGL::MG_Impl::GLImpl {
     namespace {
-        // Frontend sync object: wraps an optional backend fence handle. A null
-        // backend handle (backend has no fence support, or could not create a
-        // fence at call time) keeps the legacy always-signaled behavior.
-        struct SyncObject {
-            MG_Backend::BackendSyncHandle backendHandle = nullptr;
-            GLenum condition = GL_SYNC_GPU_COMMANDS_COMPLETE;
-            GLbitfield flags = 0;
-        };
-
-        // Sync calls may arrive from any thread (launchers migrate the context
-        // across JVM threads), so the live-object registry is mutex-guarded.
-        // Entries left at process shutdown are simply dropped; their backend
-        // handles die with the backend.
+        using ShareGroup = MG_State::GLState::ShareGroupState;
+        using SyncObject = ShareGroup::SyncObject;
         std::mutex g_syncObjectsMutex;
-        UnorderedMap<GLsync, SyncObject*> g_liveSyncObjects;
+        Vector<WeakPtr<ShareGroup>> g_syncGroups;
 
-        SyncObject* FindSyncObject(GLsync sync) {
+        SharedPtr<SyncObject> FindSyncObject(GLsync sync) {
+            if (!MG_State::pGLContext) return nullptr;
             const std::lock_guard<std::mutex> lock(g_syncObjectsMutex);
-            const auto it = g_liveSyncObjects.find(sync);
-            return it != g_liveSyncObjects.end() ? it->second : nullptr;
+            const auto& objects = MG_State::pGLContext->GetShareGroup()->SyncObjects();
+            const auto it = objects.find(sync);
+            return it != objects.end() ? it->second : nullptr;
+        }
+
+        using CommandScope = std::optional<EGLImpl::GLStreamScope>;
+        GLenum WaitForBackend(CommandScope& commands, MG_Backend::BackendSyncHandle handle, GLbitfield flags,
+                              GLuint64 timeout) {
+            const auto wait = MG_Backend::gBackendFunctionsTable.GL.ClientWaitSync;
+            if (!wait || !handle) return GL_ALREADY_SIGNALED;
+            MGP_FILL(ClientWaitSync);
+            constexpr GLuint64 quantum = 1000000; // nanoseconds
+            if (timeout <= quantum) return wait(handle, flags, timeout);
+            if (auto* backend = MG_Backend::pActiveBackendObject.get()) {
+                if (auto native = backend->GetNativeClientFence(handle); native.Handle && native.Wait) {
+                    commands.reset();
+                    const GLenum result = native.Wait(native.Handle, flags, timeout);
+                    commands.emplace();
+                    return result;
+                }
+            }
+            // The command stream and some backends need the current binding throughout each call.
+            // Bound each wait, then let other contexts submit the work this fence may depend on.
+            using Clock = std::chrono::steady_clock;
+            using Ns = std::chrono::nanoseconds;
+            const auto start = Clock::now();
+            auto remaining = [&] {
+                const auto elapsed =
+                    static_cast<GLuint64>(std::chrono::duration_cast<Ns>(Clock::now() - start).count());
+                return timeout - std::min(timeout, elapsed);
+            };
+            for (;;) {
+                const GLuint64 slice = std::min(quantum, remaining());
+                const GLenum result = wait(handle, flags, slice);
+                if (result != GL_TIMEOUT_EXPIRED || !remaining()) return result;
+                flags = 0;
+                commands.reset();
+                std::this_thread::sleep_for(Ns(std::min(quantum, remaining())));
+                commands.emplace();
+            }
         }
     } // namespace
 
@@ -59,19 +91,28 @@ namespace MobileGL::MG_Impl::GLImpl {
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "flags must be zero."));
             return nullptr;
         }
-        auto* syncObject = new SyncObject;
-        syncObject->condition = condition;
-        syncObject->flags = flags;
-        // P5b: FenceSync is now a class-B emitter under split. Its server sink keeps the
-        // backend's optional/null-native fallback; the client must reach the wire first.
-        // This is the same pointer expression MGL_BACKEND_SLOT_PTR_LOCAL had in a pull build.
-        if (const auto backendFenceSync = MG_Backend::gBackendFunctionsTable.GL.FenceSync) {
+        if (!MG_State::pGLContext) return nullptr;
+        auto syncObject = MakeShared<SyncObject>();
+        const auto& gl = MG_Backend::gBackendFunctionsTable.GL;
+        if (gl.FenceSync) {
             MGP_FILL(FenceSync);
-            syncObject->backendHandle = backendFenceSync();
+            if (auto handle = gl.FenceSync()) {
+                syncObject->BackendHandle = SharedPtr<void>(handle, [release = gl.DeleteSync](void* native) {
+                    if (release) {
+                        MGP_FILL(DeleteSync);
+                        release(native);
+                    }
+                });
+            }
         }
-        const GLsync handle = reinterpret_cast<GLsync>(syncObject);
+        const GLsync handle = reinterpret_cast<GLsync>(syncObject.get());
         const std::lock_guard<std::mutex> lock(g_syncObjectsMutex);
-        g_liveSyncObjects[handle] = syncObject;
+        const auto& group = MG_State::pGLContext->GetShareGroup();
+        if (group->SyncObjects().empty()) {
+            std::erase_if(g_syncGroups, [&](const auto& weak) { return weak.expired() || weak.lock() == group; });
+            g_syncGroups.emplace_back(group);
+        }
+        group->SyncObjects().emplace(handle, Move(syncObject));
         return handle;
     }
 
@@ -80,6 +121,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     GLenum ClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+        CommandScope commands(std::in_place);
         // GL 4.6 core 4.1.1: GL_SYNC_FLUSH_COMMANDS_BIT is the only bit this call accepts, and
         // any other bit is INVALID_VALUE. Silently ignoring the stray bits used to make a caller
         // that passed, say, GL_SYNC_GPU_COMMANDS_COMPLETE by mistake think it had asked for a
@@ -91,7 +133,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "flags must be zero or GL_SYNC_FLUSH_COMMANDS_BIT."));
             return GL_WAIT_FAILED;
         }
-        const auto* syncObject = FindSyncObject(sync);
+        const auto syncObject = FindSyncObject(sync);
         if (!syncObject) {
             // The spec pairs the GL_WAIT_FAILED return with a recorded INVALID_VALUE; returning
             // the enum alone left glGetError() clean and the failure indistinguishable from a
@@ -101,17 +143,12 @@ namespace MobileGL::MG_Impl::GLImpl {
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "sync is not the name of a sync object."));
             return GL_WAIT_FAILED;
         }
-        const auto backendClientWaitSync = MG_Backend::gBackendFunctionsTable.GL.ClientWaitSync;
-        GLenum result = GL_ALREADY_SIGNALED; // legacy always-signaled fallback
-        if (backendClientWaitSync && syncObject->backendHandle) {
-            MGP_FILL(ClientWaitSync);
-            result = backendClientWaitSync(syncObject->backendHandle, flags, timeout);
-        }
+        const GLenum result = WaitForBackend(commands, syncObject->BackendHandle.get(), flags, timeout);
         // A satisfied wait is the point at which GPU writes issued before the fence become
         // visible through a persistent read map (GL 4.6 core 7.13), and its pointer is the
         // frontend shadow, which only an explicit pull refreshes.
         if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) {
-            MG_State::GLState::SyncPersistentReadMapsFromGpu();
+            if (!MG_State::GLState::SyncPersistentReadMapsFromGpu()) return GL_WAIT_FAILED;
         }
         return result;
     }
@@ -129,7 +166,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "flags must be zero and timeout must be GL_TIMEOUT_IGNORED."));
             return;
         }
-        const auto* syncObject = FindSyncObject(sync);
+        const auto syncObject = FindSyncObject(sync);
         if (!syncObject) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidValue,
@@ -137,9 +174,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         const auto backendWaitSync = MG_Backend::gBackendFunctionsTable.GL.WaitSync;
-        if (backendWaitSync && syncObject->backendHandle) {
+        if (backendWaitSync && syncObject->BackendHandle.get()) {
             MGP_FILL(WaitSync);
-            backendWaitSync(syncObject->backendHandle, flags, timeout);
+            backendWaitSync(syncObject->BackendHandle.get(), flags, timeout);
         }
     }
 
@@ -147,22 +184,22 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (sync == nullptr) {
             return; // glDeleteSync(0) is silently ignored
         }
-        SyncObject* syncObject = nullptr;
+        SharedPtr<SyncObject> syncObject;
         {
             const std::lock_guard<std::mutex> lock(g_syncObjectsMutex);
-            const auto it = g_liveSyncObjects.find(sync);
-            if (it == g_liveSyncObjects.end()) {
-                return;
+            if (!MG_State::pGLContext) return;
+            auto& objects = MG_State::pGLContext->GetShareGroup()->SyncObjects();
+            const auto it = objects.find(sync);
+            if (it != objects.end()) {
+                syncObject = Move(it->second);
+                objects.erase(it);
             }
-            syncObject = it->second;
-            g_liveSyncObjects.erase(it);
         }
-        const auto backendDeleteSync = MG_Backend::gBackendFunctionsTable.GL.DeleteSync;
-        if (backendDeleteSync && syncObject->backendHandle) {
-            MGP_FILL(DeleteSync);
-            backendDeleteSync(syncObject->backendHandle);
+        if (!syncObject) {
+            MG_State::pGLContext->RecordError(
+                ErrorCode::InvalidValue,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "Unknown sync object."));
         }
-        delete syncObject;
     }
 
     void GetSynciv(GLsync sync, GLenum pname, GLsizei bufSize, GLsizei* length, GLint* values) {
@@ -177,7 +214,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "bufSize must not be negative."));
             return;
         }
-        const auto* syncObject = FindSyncObject(sync);
+        const auto syncObject = FindSyncObject(sync);
         if (!syncObject) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidValue,
@@ -196,16 +233,16 @@ namespace MobileGL::MG_Impl::GLImpl {
         case GL_SYNC_STATUS: {
             const auto backendGetSyncStatus = MG_Backend::gBackendFunctionsTable.GL.GetSyncStatus;
             MGP_FILL(GetSyncStatus);
-            const Bool signaled =
-                !backendGetSyncStatus || !syncObject->backendHandle || backendGetSyncStatus(syncObject->backendHandle);
+            const Bool signaled = !backendGetSyncStatus || !syncObject->BackendHandle.get() ||
+                                  backendGetSyncStatus(syncObject->BackendHandle.get());
             value = signaled ? GL_SIGNALED : GL_UNSIGNALED;
             break;
         }
         case GL_SYNC_CONDITION:
-            value = static_cast<GLint>(syncObject->condition);
+            value = GL_SYNC_GPU_COMMANDS_COMPLETE;
             break;
         case GL_SYNC_FLAGS:
-            value = static_cast<GLint>(syncObject->flags);
+            value = 0;
             break;
         default:
             MG_State::pGLContext->RecordError(
@@ -228,32 +265,13 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DestroyAllSyncObjects() {
-        // Detach the registry under the lock, release outside it. Entries the app
-        // already deleted were erased by DeleteSync, so nothing here double-frees;
-        // a DeleteSync racing this sweep finds an empty registry and returns. A
-        // thread still blocked inside ClientWaitSync/GetSynciv during teardown
-        // holds a raw SyncObject* these deletes invalidate - the same undefined
-        // race an app-driven DeleteSync already has.
-        UnorderedMap<GLsync, SyncObject*> orphans;
+        Vector<ShareGroup::SyncMap> orphans;
         {
             const std::lock_guard<std::mutex> lock(g_syncObjectsMutex);
-            orphans.swap(g_liveSyncObjects);
-        }
-        if (orphans.empty()) {
-            return;
-        }
-        // Both backends' DeleteSync only free the heap wrapper once their GL
-        // context/renderer is gone (generation/current-thread guards), so this is
-        // safe after the backend has released its EGL resources - but not after
-        // the function table itself is cleared.
-        const auto backendDeleteSync = MG_Backend::gBackendFunctionsTable.GL.DeleteSync;
-        for (const auto& [_, syncObject] : orphans) {
-            if (backendDeleteSync && syncObject->backendHandle) {
-                MGP_FILL(DeleteSync);
-                backendDeleteSync(syncObject->backendHandle);
+            for (auto& weak : g_syncGroups) {
+                if (auto group = weak.lock()) orphans.emplace_back().swap(group->SyncObjects());
             }
-            delete syncObject;
+            g_syncGroups.clear();
         }
-        MGLOG_D("DestroyAllSyncObjects: reclaimed %zu sync object(s) the app left undeleted", orphans.size());
     }
 } // namespace MobileGL::MG_Impl::GLImpl

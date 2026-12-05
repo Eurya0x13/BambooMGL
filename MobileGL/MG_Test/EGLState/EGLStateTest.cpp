@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include <gtest/gtest.h>
+#include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_State/GLState/Core.h>
 #include <EGL/eglext.h>
@@ -131,8 +132,11 @@ TEST(EGLStateProfile, CompatibilityProfileRequiresExplicitCompatBit) {
                                     EGL_CONTEXT_OPENGL_PROFILE_MASK,
                                     EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
                                     EGL_NONE};
+    const auto previousAPI = fixture->State.GetBoundAPI();
+    fixture->State.SetBoundAPI(EGL_OPENGL_API);
     const auto compatContext =
         fixture->State.CreateContext(fixture->Display, fixture->Config, EGL_NO_CONTEXT, compatAttribs);
+    fixture->State.SetBoundAPI(previousAPI);
     ASSERT_NE(compatContext, EGL_NO_CONTEXT);
     EXPECT_TRUE(fixture->State.MakeCurrent(fixture->Display, fixture->Surface, fixture->Surface, compatContext));
     EXPECT_TRUE(fixture->State.IsCurrentContextOpenGLCompatibilityProfile());
@@ -624,6 +628,28 @@ TEST(EGLStateRobustness, ResetNotificationStrategyIsRecordedValidatedAndMatchedA
     EXPECT_EQ(strategyOf(sharedRobust), EGL_LOSE_CONTEXT_ON_RESET);
     const auto sharedPlain = state.CreateContext(fixture->Display, fixture->Config, fixture->Context, noReset);
     EXPECT_NE(sharedPlain, EGL_NO_CONTEXT);
+}
+
+TEST(EGLStateRobustness, HidesGlResetExtensionsWhenUnavailable) {
+    using MobileGL::MG_Impl::GLImpl::ClientSideExtensionList;
+    const auto& extensions = ClientSideExtensionList(true, false, false, false, false);
+    ASSERT_EQ(extensions.size(), 1u);
+    EXPECT_STREQ(extensions.front(), "GL_OES_EGL_image");
+}
+
+TEST(EGLStateRobustness, RejectsResetNotificationWhenUnavailable) {
+    auto fixture = CreateFixture();
+    auto& state = fixture->State;
+    for (const EGLint attribute :
+         {EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT}) {
+        const EGLint lose[] = {attribute, EGL_LOSE_CONTEXT_ON_RESET, EGL_NONE};
+        EXPECT_EQ(state.CreateContext(fixture->Display, fixture->Config, EGL_NO_CONTEXT, lose, false, false),
+                  EGL_NO_CONTEXT);
+        EXPECT_EQ(state.ConsumeError(), EGL_BAD_MATCH);
+    }
+    const EGLint plain[] = {EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_NO_RESET_NOTIFICATION, EGL_NONE};
+    EXPECT_NE(state.CreateContext(fixture->Display, fixture->Config, EGL_NO_CONTEXT, plain, false, false),
+              EGL_NO_CONTEXT);
 }
 
 TEST(EGLStateRobustness, RobustAccessIsARequestAndNeverAGLContextFlagByItself) {

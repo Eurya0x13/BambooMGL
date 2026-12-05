@@ -480,6 +480,7 @@ set(SOURCE_FILES
     MobileGL/MG_Impl/GLImpl/RenderState/GL_RenderState.cpp
     MobileGL/MG_Impl/GLImpl/Framebuffer/Validators.cpp
     MobileGL/MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.cpp
+    MobileGL/MG_Impl/GLImpl/Framebuffer/GL_FramebufferMultiview.cpp
     MobileGL/MG_Impl/GLImpl/Program/GL_Program.cpp
     MobileGL/MG_Impl/GLImpl/Program/GL_ShaderObjectsARB.cpp
     MobileGL/MG_Impl/GLImpl/Program/ProgramInterface.cpp
@@ -515,7 +516,6 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/DirectGLESContext.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESCopy.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESDraw.cpp
-    MobileGL/MG_Backend/DirectGLES/DirectGLESPackedUpload.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESReadback.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESSharedImage.cpp
     MobileGL/MG_Backend/DirectGLES/DirectGLESState.cpp
@@ -529,6 +529,7 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/ManagersPrograms.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersSamplers.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersTextureSync.cpp
+    MobileGL/MG_Backend/DirectGLES/PackedTextureUploader.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersTextures.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersVertexArrays.cpp
     MobileGL/MG_Backend/DirectGLES/MultiDraw.cpp
@@ -657,6 +658,7 @@ list(APPEND SOURCE_FILES
     MobileGL/MG_Pipe/MGPipeRenderStateSpans.cpp
     MobileGL/MG_Pipe/PipeApply.cpp
     MobileGL/MG_Pipe/PipeDeviceLossKnobs.cpp
+    MobileGL/MG_Pipe/PipeResidentBuffer.cpp
     MobileGL/MG_Impl/Pipe/SlotAllocator.cpp
     # P4a's contract: the reflection-archive serializer over ProgramArtifacts.h's
     # VisitFields tables. Push-only for the same G1 reason as the three above - in
@@ -804,6 +806,7 @@ if (ANDROID)
     list(APPEND SOURCE_FILES
         MobileGL/MG_Util/SelfTest/DriverPostJni.cpp
         MobileGL/MG_Util/SelfTest/DriverBenchJni.cpp
+        MobileGL/AndroidTestScenes.cpp
     )
     if (MOBILEGL_BUILD_DISAGGREGATED)
         # P12 (on-screen server window): the APK's MobileGLDisplayActivity - the in-process

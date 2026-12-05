@@ -70,7 +70,51 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     } // namespace
 #endif
 
-    void VulkanRenderer::CreateInstance() {
+    namespace {
+        Bool IsHardwareDevice(VkInstance instance, VkPhysicalDevice device,
+                              const VkPhysicalDeviceProperties& properties) {
+            if (properties.apiVersion < VK_API_VERSION_1_1 || properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+                return false;
+            }
+            if (properties.apiVersion >= VK_API_VERSION_1_2) {
+                VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                VkPhysicalDeviceProperties2 extended{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+                const auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                    vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+                if (!getProperties2) return false;
+                getProperties2(device, &extended);
+                if (driver.driverID == VK_DRIVER_ID_GOOGLE_SWIFTSHADER || driver.driverID == VK_DRIVER_ID_MESA_LLVMPIPE)
+                    return false;
+            }
+            return true;
+        }
+    } // namespace
+
+    Bool VulkanRenderer::ProbeDefaultBackend() {
+        VulkanRenderer probe(NativeWindowType{});
+        probe.m_deviceProbe = true;
+        probe.m_config.EnableValidationLayers = false;
+        try {
+            // The application has not chosen a surface yet. Verify the pbuffer route so
+            // the process-wide choice also works for applications that never open a window.
+            probe.CreateInstance(false);
+#if !defined(VK_USE_PLATFORM_METAL_EXT)
+            if (!probe.CreateSurface()) return false;
+#endif
+            probe.PickPhysicalDevice();
+            probe.CreateLogicalDeviceAndQueues();
+            probe.CreateAllocator();
+            probe.CreateCommandPool();
+            MGLOG_I("DirectVulkan: startup probe passed on %s", probe.m_physicalDevice.properties.deviceName);
+            return true;
+        }
+        catch (const RuntimeError& error) {
+            MGLOG_I("DirectVulkan: startup probe declined: %s", error.what());
+            return false;
+        }
+    }
+
+    void VulkanRenderer::CreateInstance(Bool windowSurface) {
 #if defined(VK_USE_PLATFORM_METAL_EXT)
         // MoltenVK snapshots its configuration when the loader first discovers the ICD. Set
         // this before instance-extension enumeration, while preserving an explicit user value.
@@ -88,7 +132,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             MGLOG_I("    %s (r.%u)", extension.extensionName, extension.specVersion);
         }
 
-        Bool validationLayerAvailable = CheckValidationLayerSupport();
+        Bool validationLayerAvailable = !m_deviceProbe && CheckValidationLayerSupport();
         MGLOG_I("Validation layers %s.", validationLayerAvailable ? "available" : "not available");
         MGLOG_I("Validation layers %s.", m_config.EnableValidationLayers ? "requested" : "not requested");
 
@@ -136,7 +180,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
         // Extensions
         Vector<const char*> exts = {VK_KHR_SURFACE_EXTENSION_NAME};
-        if (!m_window) {
+        if (!windowSurface) {
 #ifdef VK_USE_PLATFORM_METAL_EXT
             exts.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
 #elif defined VK_USE_PLATFORM_ANDROID_KHR
@@ -166,6 +210,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             // reported as one below - never papered over with a window.
             m_headlessSurfaceSupported = IsExtensionSupported(m_extensions, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
             if (!m_headlessSurfaceSupported) {
+                if (m_deviceProbe) throw RuntimeError("VK_EXT_headless_surface is unavailable");
                 MGLOG_F("%s is not available from this Vulkan loader, so an offscreen (pbuffer) DirectVulkan "
                         "surface cannot be created. Refusing to substitute a window: offscreen surfaces must not "
                         "depend on a window system. Install an ICD that implements it (lavapipe does).",
@@ -214,10 +259,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
         for (const char* ext : exts) {
             if (!IsExtensionSupported(m_extensions, ext)) {
-                MGLOG_E("Required Vulkan instance extension not found: %s", ext);
+                throw RuntimeError(format("Required Vulkan instance extension not found: {}", ext));
             }
-            MOBILEGL_ASSERT(IsExtensionSupported(m_extensions, ext), "Required Vulkan instance extension not found: %s",
-                            ext);
         }
 
         instanceInfo.enabledExtensionCount = exts.size();
@@ -238,7 +281,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
         instanceInfo.pNext = instanceCreatePNext;
 
-        VK_VERIFY(vkCreateInstance(&instanceInfo, nullptr, &m_instance), "vkCreateInstance failed");
+        const VkResult result = vkCreateInstance(&instanceInfo, nullptr, &m_instance);
+        if (result != VK_SUCCESS) throw RuntimeError(format("vkCreateInstance failed ({})", static_cast<Int>(result)));
 
         if (debugUtilsAvailable) {
             VK_VERIFY(SetupDebugMessenger());
@@ -319,8 +363,11 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     void VulkanRenderer::PickPhysicalDevice() {
         Uint32 deviceCount = 0;
-        VK_VERIFY(vkEnumeratePhysicalDevices(m_instance, &deviceCount, nullptr));
+        if (vkEnumeratePhysicalDevices(m_instance, &deviceCount, nullptr) != VK_SUCCESS) {
+            throw RuntimeError("vkEnumeratePhysicalDevices failed");
+        }
         if (deviceCount == 0) {
+            if (m_deviceProbe) throw RuntimeError("No Vulkan physical devices available");
             // A real, reachable configuration, not a broken invariant: an instance can be
             // created from ICDs that load perfectly and then expose no device at all - a
             // GPU-less machine with the vendor ICDs installed (RADV/ANV/NVK on a CI runner)
@@ -346,29 +393,26 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // actually written.
         const VkResult enumerateResult = vkEnumeratePhysicalDevices(m_instance, &deviceCount, devices.data());
         if (enumerateResult != VK_SUCCESS && enumerateResult != VK_INCOMPLETE) {
-            VK_VERIFY(enumerateResult, "vkEnumeratePhysicalDevices failed");
+            throw RuntimeError(format("vkEnumeratePhysicalDevices failed ({})", static_cast<Int>(enumerateResult)));
         }
         devices.resize(deviceCount);
         if (devices.empty()) {
             MGLOG_F("vkEnumeratePhysicalDevices reported devices and then wrote none");
             throw RuntimeError("No Vulkan physical devices available for DirectVulkan");
         }
-        for (Int i = 0; i < deviceCount; i++) {
-            if (GetMoreCapablePhysicalDevice(devices[i], m_surface, m_physicalDevice, m_physicalDevice))
+        const Bool requireHardware = m_deviceProbe || MG_Config::AutoSelectBackend;
+        for (Uint32 i = 0; i < deviceCount; ++i) {
+            if (GetMoreCapablePhysicalDevice(devices[i], m_surface, m_physicalDevice, m_physicalDevice,
+                                             requireHardware))
                 MGLOG_I("Picked physical device %d.", i);
         }
 
-        if (m_physicalDevice.handle == VK_NULL_HANDLE) {
-            m_physicalDevice.handle = devices[0];
-            vkGetPhysicalDeviceProperties(devices[0], &m_physicalDevice.properties);
-            MGLOG_I("No suitable physical device picked yet, defaulting to device 0.");
-            MGLOG_W("No graphics queue found on physical device. Picking a device that doesn't do graphics?");
-        }
+        if (!m_physicalDevice.IsComplete()) throw RuntimeError("No suitable DirectVulkan physical device");
     }
 
     Bool VulkanRenderer::GetMoreCapablePhysicalDevice(VkPhysicalDevice newVkDevice, VkSurfaceKHR surface,
                                                       const PhysicalDevice& otherDevice,
-                                                      PhysicalDevice& outBetterDevice) {
+                                                      PhysicalDevice& outBetterDevice, Bool requireHardware) {
         const auto deviceTypeToStr = [](VkPhysicalDeviceType type) {
             switch (type) {
             case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
@@ -396,6 +440,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 VK_VERSION_MINOR(apiVersion), VK_VERSION_PATCH(apiVersion),
                 deviceTypeToStr(deviceProperties.deviceType));
 
+        if (requireHardware && !IsHardwareDevice(m_instance, newVkDevice, deviceProperties)) return false;
+
         // Check device extensions (including swapchain extension)
         Bool deviceExtSupported = IsNecessaryDeviceExtensionSupported(newVkDevice);
         if (!deviceExtSupported) {
@@ -406,16 +452,21 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         }
 
         // Check swapchain capabilities
-        auto swapchainCapabilities = SwapchainObject::GetSwapchainCapabilities(newVkDevice, surface);
-        if (!swapchainCapabilities.IsComplete()) {
-            outBetterDevice = otherDevice;
-            MGLOG_I("    Ignored physical device. (Reason: Swapchain capabilities not met)");
-            return false;
+        if (surface) {
+            const auto caps = SwapchainObject::GetSwapchainCapabilities(newVkDevice, surface);
+            constexpr auto requiredUsage = SwapchainObject::RequiredImageUsage;
+            if (!caps.IsComplete() ||
+                (requireHardware && (caps.capabilities.supportedUsageFlags & requiredUsage) != requiredUsage)) {
+                MGLOG_I("    Ignored physical device. (Reason: Swapchain capabilities not met)");
+                return false;
+            }
         }
 
         // Check queue families
         Vector<VkQueueFamilyProperties> queueFamilies = GetQueueFamilyFromPhysicalDevice(newVkDevice);
-        newDevice.queueFamilies.graphicsFamily = GetQueueFamilyIndex(queueFamilies, VK_QUEUE_GRAPHICS_BIT);
+        VkQueueFlags queueFlags = VK_QUEUE_GRAPHICS_BIT;
+        if (requireHardware) queueFlags |= VK_QUEUE_COMPUTE_BIT;
+        newDevice.queueFamilies.graphicsFamily = GetQueueFamilyIndex(queueFamilies, queueFlags);
         if (newDevice.queueFamilies.graphicsFamily == -1) {
             outBetterDevice = otherDevice;
             MGLOG_I("    Ignored physical device. (Reason: No graphics queue family)");
@@ -423,7 +474,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         }
 
         newDevice.queueFamilies.presentFamily =
-            GetPresentQueueFamilyIndex(newDevice, surface, queueFamilies, newDevice.queueFamilies.graphicsFamily);
+            surface
+                ? GetPresentQueueFamilyIndex(newDevice, surface, queueFamilies, newDevice.queueFamilies.graphicsFamily)
+                : newDevice.queueFamilies.graphicsFamily;
         if (newDevice.queueFamilies.presentFamily == -1) {
             outBetterDevice = otherDevice;
             MGLOG_I("    Ignored physical device. (Reason: No present queue family)");
@@ -866,12 +919,10 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
         VkPhysicalDeviceIndexTypeUint8Features indexTypeUint8Features{};
         indexTypeUint8Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES;
-        if (indexTypeUint8ExtensionName != nullptr) {
+        if (indexTypeUint8ExtensionName != nullptr && getPhysicalDeviceFeatures2 != nullptr) {
             VkPhysicalDeviceFeatures2 featureQuery{};
             featureQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             featureQuery.pNext = &indexTypeUint8Features;
-            MOBILEGL_ASSERT(getPhysicalDeviceFeatures2 != nullptr,
-                            "CreateLogicalDeviceAndQueues: vkGetPhysicalDeviceFeatures2 is unavailable");
             getPhysicalDeviceFeatures2(m_physicalDevice.handle, &featureQuery);
             if (indexTypeUint8Features.indexTypeUint8 == VK_TRUE) {
                 if (!IsExtensionAlreadyEnabled(enabledDeviceExtensions, indexTypeUint8ExtensionName)) {
@@ -912,6 +963,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         if (!m_shaderDrawParametersFeatureEnabled) {
             MGLOG_W("shaderDrawParameters is unavailable; shaders using gl_DrawID/gl_BaseInstance will not work");
         }
+        ChainMultiviewFeature(getPhysicalDeviceFeatures2, getPhysicalDeviceProperties2, deviceCreateInfo);
 
         // primitiveTopologyListRestart lets primitive restart work on *list* topologies (strip/fan
         // restart needs no feature). Optional; enabled via VK_EXT_primitive_topology_list_restart.
@@ -1444,7 +1496,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 deviceFeatures.drawIndirectFirstInstance ? "true" : "false",
                 deviceFeatures.multiDrawIndirect ? "true" : "false",
                 m_shaderDrawParametersFeatureEnabled ? "true" : "false");
-        VK_VERIFY(vkCreateDevice(m_physicalDevice.handle, &deviceCreateInfo, nullptr, &m_device), "vkCreateDevice");
+        const VkResult result = vkCreateDevice(m_physicalDevice.handle, &deviceCreateInfo, nullptr, &m_device);
+        if (result != VK_SUCCESS) throw RuntimeError(format("vkCreateDevice failed ({})", static_cast<Int>(result)));
+        if (m_deviceProbe) return;
 
         if (wireDepthResolveEnabled) {
             m_wireCreateRenderPass2 = reinterpret_cast<PFN_vkCreateRenderPass2>(
@@ -1977,7 +2031,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         allocatorInfo.pVulkanFunctions = &vulkanFunctions;
         allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_0;
 
-        VK_VERIFY(vmaCreateAllocator(&allocatorInfo, &m_allocator), "vmaCreateAllocator");
+        const VkResult result = vmaCreateAllocator(&allocatorInfo, &m_allocator);
+        if (result != VK_SUCCESS)
+            throw RuntimeError(format("vmaCreateAllocator failed ({})", static_cast<Int>(result)));
     }
 
     void VulkanRenderer::DestroyAllocator() {
@@ -2014,7 +2070,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         VkCommandPoolCreateInfo createInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         createInfo.queueFamilyIndex = m_physicalDevice.queueFamilies.graphicsFamily;
-        VK_VERIFY(vkCreateCommandPool(m_device, &createInfo, nullptr, &m_commandPool));
+        const VkResult result = vkCreateCommandPool(m_device, &createInfo, nullptr, &m_commandPool);
+        if (result != VK_SUCCESS)
+            throw RuntimeError(format("vkCreateCommandPool failed ({})", static_cast<Int>(result)));
         MGLOG_I("Command pool created");
     }
 
@@ -2108,6 +2166,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             auto* createHeadlessSurface = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
                 vkGetInstanceProcAddr(m_instance, "vkCreateHeadlessSurfaceEXT"));
             if (!m_headlessSurfaceSupported || createHeadlessSurface == nullptr) {
+                if (m_deviceProbe) return false;
                 MGLOG_F("vkCreateHeadlessSurfaceEXT is unavailable (%s reported as %s) while creating an "
                         "offscreen DirectVulkan surface",
                         VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME,
@@ -2115,9 +2174,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 throw RuntimeError("vkCreateHeadlessSurfaceEXT is unavailable for an offscreen DirectVulkan surface");
             }
             VkHeadlessSurfaceCreateInfoEXT sci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-            VK_VERIFY(createHeadlessSurface(m_instance, &sci, nullptr, &m_surface),
-                      "vkCreateHeadlessSurfaceEXT failed");
-            return true;
+            return createHeadlessSurface(m_instance, &sci, nullptr, &m_surface) == VK_SUCCESS;
 #else
             auto* createHeadlessSurface = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
                 vkGetInstanceProcAddr(m_instance, "vkCreateHeadlessSurfaceEXT"));
@@ -2130,9 +2187,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 throw RuntimeError("vkCreateHeadlessSurfaceEXT is unavailable for an offscreen DirectVulkan surface");
             }
             VkHeadlessSurfaceCreateInfoEXT sci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-            VK_VERIFY(createHeadlessSurface(m_instance, &sci, nullptr, &m_surface),
-                      "vkCreateHeadlessSurfaceEXT failed");
-            return true;
+            return createHeadlessSurface(m_instance, &sci, nullptr, &m_surface) == VK_SUCCESS;
 #endif
         }
 #if defined VK_USE_PLATFORM_ANDROID_KHR
@@ -2231,10 +2286,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         return queueFamilies;
     }
 
-    Int VulkanRenderer::GetQueueFamilyIndex(const Vector<VkQueueFamilyProperties>& queueFamilies,
-                                            VkQueueFlagBits flag) {
+    Int VulkanRenderer::GetQueueFamilyIndex(const Vector<VkQueueFamilyProperties>& queueFamilies, VkQueueFlags flags) {
         for (Uint32 i = 0; i < queueFamilies.size(); i++) {
-            if (queueFamilies[i].queueFlags & flag) {
+            if (queueFamilies[i].queueCount != 0 && (queueFamilies[i].queueFlags & flags) == flags) {
                 return i;
             }
         }
@@ -2274,7 +2328,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         Vector<VkExtensionProperties> extensions;
         for (Uint32 attempt = 0; attempt < 8; ++attempt) {
             Uint32 extensionCount = 0;
-            VK_VERIFY(vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr));
+            if (vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr) != VK_SUCCESS) {
+                throw RuntimeError("vkEnumerateInstanceExtensionProperties failed");
+            }
             extensions.resize(extensionCount);
             if (extensionCount == 0) {
                 return extensions;
@@ -2285,8 +2341,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 return extensions;
             }
             if (result != VK_INCOMPLETE) {
-                VK_VERIFY(result, "vkEnumerateInstanceExtensionProperties failed");
-                return extensions;
+                throw RuntimeError(
+                    format("vkEnumerateInstanceExtensionProperties failed ({})", static_cast<Int>(result)));
             }
             MGLOG_I("vkEnumerateInstanceExtensionProperties returned VK_INCOMPLETE (the loader's list grew "
                     "mid-enumeration); re-enumerating");
@@ -2298,9 +2354,15 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     Vector<VkExtensionProperties> VulkanRenderer::EnumerateDeviceExtensions(VkPhysicalDevice device) {
         Uint32 extensionCount = 0;
-        VK_VERIFY(vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, nullptr));
+        if (vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, nullptr) != VK_SUCCESS) {
+            throw RuntimeError("vkEnumerateDeviceExtensionProperties failed");
+        }
         Vector<VkExtensionProperties> extensions(extensionCount);
-        VK_VERIFY(vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, extensions.data()));
+        if (extensionCount != 0 &&
+            vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, extensions.data()) != VK_SUCCESS) {
+            throw RuntimeError("vkEnumerateDeviceExtensionProperties failed");
+        }
+        extensions.resize(extensionCount);
         return extensions;
     }
 
@@ -2333,6 +2395,39 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         }
         MGLOG_I("Enabled optional device extension: %s", extensionName);
         return true;
+    }
+
+    // Multiview for GL_OVR_multiview, on a Vulkan 1.1 device that has it and at least the two views
+    // GL requires. Only the base feature: GL refuses a multiview draw with a geometry or
+    // tessellation stage, so their multiview features are never needed.
+    void VulkanRenderer::ChainMultiviewFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeatures2,
+                                               PFN_vkGetPhysicalDeviceProperties2 getProperties2,
+                                               VkDeviceCreateInfo& deviceCreateInfo) {
+        m_multiviewViewCount = 0;
+        m_multiviewFeatures = {};
+        m_multiviewFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+        if (m_physicalDevice.properties.apiVersion < VK_API_VERSION_1_1 || getFeatures2 == nullptr ||
+            getProperties2 == nullptr)
+            return;
+        VkPhysicalDeviceFeatures2 featureQuery{};
+        featureQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        featureQuery.pNext = &m_multiviewFeatures;
+        getFeatures2(m_physicalDevice.handle, &featureQuery);
+        VkPhysicalDeviceMultiviewProperties multiviewProperties{};
+        multiviewProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+        VkPhysicalDeviceProperties2 propertyQuery{};
+        propertyQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        propertyQuery.pNext = &multiviewProperties;
+        getProperties2(m_physicalDevice.handle, &propertyQuery);
+        const Bool usable = m_multiviewFeatures.multiview == VK_TRUE && multiviewProperties.maxMultiviewViewCount >= 2;
+        MGLOG_I("Multiview (GL_OVR_multiview): %s, maxMultiviewViewCount %u", usable ? "enabled" : "unavailable",
+                multiviewProperties.maxMultiviewViewCount);
+        if (!usable) return;
+        m_multiviewFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+        m_multiviewFeatures.multiviewGeometryShader = VK_FALSE;
+        m_multiviewFeatures.multiviewTessellationShader = VK_FALSE;
+        deviceCreateInfo.pNext = &m_multiviewFeatures;
+        m_multiviewViewCount = std::min<Uint32>(multiviewProperties.maxMultiviewViewCount, 32u);
     }
 
     void VulkanRenderer::ResolveOptionalDeviceExtensions(const Vector<VkExtensionProperties>& availableExtensions,

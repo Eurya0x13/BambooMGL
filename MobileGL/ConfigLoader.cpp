@@ -29,6 +29,7 @@ namespace MobileGL::MG_Config {
     // Zero/default-initialized at static-init time (all fields have constexpr-friendly
     // defaults), so it is safe to read even if MG_ConfigLoader::Init has not run yet.
     FeaturesTable Features;
+    Bool AutoSelectBackend = false;
 #if MOBILEGL_BUILD_DISAGGREGATED
     // Same contract, and for the same reason: MG_Backend::Init() reads Transport, and a
     // build order that put it before MG_ConfigLoader::Init() must see Monolith rather than
@@ -244,9 +245,9 @@ namespace MobileGL::MG_ConfigLoader {
         return lowered != "false";
     }
 
-    inline Bool QueryEnvFlag(const String& key) {
+    inline Bool QueryEnvFlag(const String& key, Bool fallback = false) {
         auto it = acceptedEnvVariablesMap->find(key);
-        return it != acceptedEnvVariablesMap->end() && IsTruthyValue(it->second);
+        return it != acceptedEnvVariablesMap->end() ? IsTruthyValue(it->second) : fallback;
     }
 
     // Quirk overrides are tri-state: an unset variable keeps device auto-detection, a truthy
@@ -405,7 +406,10 @@ namespace MobileGL::MG_ConfigLoader {
         features.ClipDistanceEmulation = QueryEnvQuirkOverride("MOBILEGL_CLIP_DISTANCE_EMULATION");
         features.CoherentAsFlush = QueryEnvFlag("MOBILEGL_COHERENT_AS_FLUSH");
         features.EsprytDisableUboRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UBO_RING");
-        features.EsprytDisableUnpackRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UNPACK_RING");
+        features.EsprytDisableUnpackRing =
+            QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UNPACK_RING", MG_Config::DefaultDisableUnpackRing);
+        features.EsprytBatchTextureUploads =
+            QueryEnvFlag("MOBILEGL_ESPRYT_BATCH_TEXTURE_UPLOADS", MG_Config::DefaultBatchTextureUploads);
         features.EsprytDisableUploadRing = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_UPLOAD_RING");
         features.EsprytDisableInvalidateFlush = QueryEnvFlag("MOBILEGL_ESPRYT_DISABLE_INVALIDATE_FLUSH");
         features.DisableLargeBufferAdoption = QueryEnvFlag("MOBILEGL_DISABLE_LARGE_BUFFER_ADOPTION");
@@ -461,16 +465,21 @@ namespace MobileGL::MG_ConfigLoader {
 
     inline void InitBackendType() {
         String backendTypeStr;
-        QueryEnvVariable("MOBILEGL_BACKEND_TYPE", backendTypeStr, "DirectGLES");
+        constexpr const char* key = "MOBILEGL_BACKEND_TYPE";
+        const auto configured = acceptedEnvVariablesMap->find(key);
+        MG_Config::AutoSelectBackend = configured == acceptedEnvVariablesMap->end();
+        if (!MG_Config::AutoSelectBackend) backendTypeStr = configured->second;
 #if defined(__ANDROID__)
         // An Android app that hosts the library sets the environment itself, before the library
         // loads; the debug property is how a developer picks the backend for such a process
         // without rebuilding it (`adb shell setprop debug.mobilegl.backend DirectVulkan`).
         char property[PROP_VALUE_MAX] = {};
-        if (__system_property_get("debug.mobilegl.backend", property) > 0) {
+        if (!QueryEnvFlag("MOBILEGL_TEST_BACKEND_ENV_PRIORITY") &&
+            __system_property_get("debug.mobilegl.backend", property) > 0) {
             MGLOG_I("Config: debug.mobilegl.backend=%s overrides MOBILEGL_BACKEND_TYPE=%s", property,
                     backendTypeStr.c_str());
             backendTypeStr = property;
+            MG_Config::AutoSelectBackend = false;
         }
 #endif
 #define ENTRY(backendType)                                                                                             \
@@ -479,6 +488,10 @@ namespace MobileGL::MG_ConfigLoader {
         MGLOG_I("Config: Active backend type set to " #backendType);                                                   \
         return;                                                                                                        \
     }
+        if (MG_Config::AutoSelectBackend) {
+            MG_Config::ActiveBackendType = BackendType::DirectGLES;
+            return;
+        }
         ENTRY(DirectGLES)
         ENTRY(DirectVulkan)
         ENTRY(Unknown)
