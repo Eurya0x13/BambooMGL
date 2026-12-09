@@ -1052,6 +1052,8 @@ namespace MobileGL::MG_Pipe {
         // stays dirty and stays on the list, which is the safe direction.
         //
         // Returns the bytes that went on the wire, for the per-draw payload histogram.
+        Bool HasPendingDrain() const { return !m_drain.empty(); }
+
         Uint64 DrainTextureSubData(GLContext& ctx) {
             (void)ctx;
             // THE EARLY-OUT, before anything is hashed or resolved: with nothing dirty this is

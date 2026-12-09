@@ -880,33 +880,41 @@ namespace MobileGL {
 
             // -------------------- Pixel Store --------------------
             void RenderState::SetPixelStoreParam(PixelStoreParam param, Int value) {
-#define SET_PIXEL_STORE_PARAM(paramNameHead, paramNameTail, val)                                                       \
-    case PixelStoreParam::paramNameHead##paramNameTail:                                                                \
-        if (m_pixelStore##paramNameHead##Parameters.paramNameTail == (val)) break;                                     \
-        m_pixelStore##paramNameHead##Parameters.paramNameTail = (val);                                                 \
+#define SET_PIXEL_STORE_PACK_PARAM(paramNameTail, val)                                                                 \
+    case PixelStoreParam::Pack##paramNameTail:                                                                         \
+        if (m_pixelStorePackParameters.paramNameTail == (val)) break;                                                  \
+        m_pixelStorePackParameters.paramNameTail = (val);                                                              \
+        ++m_pixelStorePackVersion;                                                                                     \
+        break;
+#define SET_PIXEL_STORE_UNPACK_PARAM(paramNameTail, val)                                                               \
+    case PixelStoreParam::Unpack##paramNameTail:                                                                       \
+        if (m_pixelStoreUnpackParameters.paramNameTail == (val)) break;                                                \
+        m_pixelStoreUnpackParameters.paramNameTail = (val);                                                            \
         break;
 
                 switch (param) {
-                    SET_PIXEL_STORE_PARAM(Pack, Alignment, value);
-                    SET_PIXEL_STORE_PARAM(Pack, RowLength, value);
-                    SET_PIXEL_STORE_PARAM(Pack, ImageHeight, value);
-                    SET_PIXEL_STORE_PARAM(Pack, SkipPixels, value);
-                    SET_PIXEL_STORE_PARAM(Pack, SkipRows, value);
-                    SET_PIXEL_STORE_PARAM(Pack, SkipImages, value);
-                    SET_PIXEL_STORE_PARAM(Pack, SwapBytes, value != 0);
-                    SET_PIXEL_STORE_PARAM(Pack, LSBFirst, value != 0);
-                    SET_PIXEL_STORE_PARAM(Unpack, Alignment, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, RowLength, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, ImageHeight, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, SkipPixels, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, SkipRows, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, SkipImages, value);
-                    SET_PIXEL_STORE_PARAM(Unpack, SwapBytes, value != 0);
-                    SET_PIXEL_STORE_PARAM(Unpack, LSBFirst, value != 0);
+                    SET_PIXEL_STORE_PACK_PARAM(Alignment, value);
+                    SET_PIXEL_STORE_PACK_PARAM(RowLength, value);
+                    SET_PIXEL_STORE_PACK_PARAM(ImageHeight, value);
+                    SET_PIXEL_STORE_PACK_PARAM(SkipPixels, value);
+                    SET_PIXEL_STORE_PACK_PARAM(SkipRows, value);
+                    SET_PIXEL_STORE_PACK_PARAM(SkipImages, value);
+                    SET_PIXEL_STORE_PACK_PARAM(SwapBytes, value != 0);
+                    SET_PIXEL_STORE_PACK_PARAM(LSBFirst, value != 0);
+                    SET_PIXEL_STORE_UNPACK_PARAM(Alignment, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(RowLength, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(ImageHeight, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(SkipPixels, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(SkipRows, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(SkipImages, value);
+                    SET_PIXEL_STORE_UNPACK_PARAM(SwapBytes, value != 0);
+                    SET_PIXEL_STORE_UNPACK_PARAM(LSBFirst, value != 0);
                 default:
                     MOBILEGL_ASSERT(false, "Invalid PixelStoreParam enum: %d", static_cast<int>(param));
                     return;
                 }
+#undef SET_PIXEL_STORE_PACK_PARAM
+#undef SET_PIXEL_STORE_UNPACK_PARAM
             }
 
             Int RenderState::GetPixelStoreParam(PixelStoreParam param) const {

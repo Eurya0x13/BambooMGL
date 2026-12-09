@@ -144,6 +144,7 @@ namespace MobileGL {
                 void SetPixelStoreParam(PixelStoreParam param, Int value);
                 Int GetPixelStoreParam(PixelStoreParam param) const;
                 PixelStoreParameters GetPixelStoreParameters(Bool isUnpack) const;
+                Uint64 GetPixelStorePackVersion() const { return m_pixelStorePackVersion; }
 
                 // Cull Face
                 void SetCullFaceMode(CullFaceMode mode);
@@ -186,6 +187,7 @@ namespace MobileGL {
                 // Pixel Store
                 PixelStoreParameters m_pixelStorePackParameters{};
                 PixelStoreParameters m_pixelStoreUnpackParameters{};
+                Uint64 m_pixelStorePackVersion = 0;
             };
         } // namespace GLState
     } // namespace MG_State

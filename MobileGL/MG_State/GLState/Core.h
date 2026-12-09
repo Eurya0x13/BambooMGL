@@ -438,6 +438,7 @@ namespace MobileGL {
                 void SetPixelStoreParam(PixelStoreParam param, Int value);
                 Int GetPixelStoreParam(PixelStoreParam param) const;
                 PixelStoreParameters GetPixelStoreParameters(Bool isUnpack) const;
+                Uint64 GetPixelStorePackVersion() const { return m_renderState.GetPixelStorePackVersion(); }
                 void SetCullFaceMode(CullFaceMode mode);
                 CullFaceMode GetCullFaceMode() const;
                 void SetFrontFaceMode(FrontFaceMode mode);

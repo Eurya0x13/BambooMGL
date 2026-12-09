@@ -139,10 +139,11 @@ namespace MobileGL::MG_Pipe {
             // The four object pins: assigned only when the object moved, so the residual fill of
             // every draw does not pay a reference-count increment and decrement for a pointer it
             // already holds (P14: one of these moves per Minecraft draw, the other three rarely).
-            case F::GetBoundVertexArray:
-                if (dst.m_boundVertexArray != ctx.GetBoundVertexArray())
-                    dst.m_boundVertexArray = ctx.GetBoundVertexArray();
+            case F::GetBoundVertexArray: {
+                const auto& vao = ctx.GetBoundVertexArray();
+                if (dst.m_boundVertexArray != vao) dst.m_boundVertexArray = vao;
                 break;
+            }
             case F::GetBufferBindingSlot:
                 // Every global target has a slot; Index stays null - GLContext resolves it
                 // through the bound VAO's element-buffer slot (Core.cpp), a derivation no
@@ -253,13 +254,17 @@ namespace MobileGL::MG_Pipe {
             case F::GetPrimitiveRestartIndex:
                 dst.m_primitiveRestartIndex = ctx.GetPrimitiveRestartIndex();
                 break;
-            case F::GetProgramForDispatch:
-                if (dst.m_programForDispatch != ctx.GetProgramForDispatch())
-                    dst.m_programForDispatch = ctx.GetProgramForDispatch();
+            case F::GetProgramForDispatch: {
+                const auto& prog = ctx.GetProgramForDispatch();
+                if (dst.m_programForDispatch != prog) dst.m_programForDispatch = prog;
                 break;
-            case F::GetProgramForDraw:
-                if (dst.m_programForDraw != ctx.GetProgramForDraw()) dst.m_programForDraw = ctx.GetProgramForDraw();
+            }
+            case F::GetProgramForDraw: {
+                const auto& cur = ctx.GetCurrentProgram();
+                const auto& prog = (cur && !cur->IsSpirvPending()) ? cur : ctx.GetProgramForDraw();
+                if (dst.m_programForDraw != prog) dst.m_programForDraw = prog;
                 break;
+            }
             case F::GetProvokingVertexMode:
                 dst.m_provokingVertexMode = ctx.GetProvokingVertexMode();
                 break;
@@ -298,10 +303,11 @@ namespace MobileGL::MG_Pipe {
             case F::GetTransformFeedbackPausedPrimitiveCounter:
                 dst.m_transformFeedbackPausedPrimitiveCounter = ctx.GetTransformFeedbackPausedPrimitiveCounter();
                 break;
-            case F::GetTransformFeedbackProgram:
-                if (dst.m_transformFeedbackProgram != ctx.GetTransformFeedbackProgram())
-                    dst.m_transformFeedbackProgram = ctx.GetTransformFeedbackProgram();
+            case F::GetTransformFeedbackProgram: {
+                const auto& prog = ctx.GetTransformFeedbackProgram();
+                if (dst.m_transformFeedbackProgram != prog) dst.m_transformFeedbackProgram = prog;
                 break;
+            }
             case F::GetViewport:
                 dst.m_viewport = ctx.GetViewport();
                 break;
@@ -346,6 +352,48 @@ namespace MobileGL::MG_Pipe {
             case F::RecordError:
             case F::kFieldCount:
                 break;
+            }
+        }
+
+        static inline void CopyFastDynamicFields(PipeInputs& dst, GLContext& ctx, Uint8 fastMask, Uint32 dirty,
+                                                 Uint8 forceBits) {
+            if ((fastMask & (1u << 0)) != 0 &&
+                ((forceBits & (1u << 0)) != 0 || (dirty & MGPipeDirtyBit(MGPipeDirty::NewVertexElements)) != 0)) {
+                const auto& vao = ctx.GetBoundVertexArray();
+                if (dst.m_boundVertexArray != vao) dst.m_boundVertexArray = vao;
+            }
+            if ((fastMask & (1u << 1)) != 0) {
+                const auto& cur = ctx.GetCurrentProgram();
+                if ((forceBits & (1u << 1)) != 0 ||
+                    (dirty & (MGPipeDirtyBit(MGPipeDirty::NewShader) | MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) |
+                              MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants))) != 0 ||
+                    !cur) {
+                    const auto& prog = (cur && !cur->IsSpirvPending()) ? cur : ctx.GetProgramForDraw();
+                    if (dst.m_programForDraw != prog) dst.m_programForDraw = prog;
+                }
+            }
+            if ((fastMask & (1u << 2)) != 0 &&
+                ((forceBits & (1u << 2)) != 0 || (dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplers)) != 0)) {
+                dst.m_samplingResolutionGeneration = ctx.GetSamplingResolutionGeneration();
+            }
+            if ((fastMask & (1u << 3)) != 0 &&
+                ((forceBits & (1u << 3)) != 0 ||
+                 (dirty & (MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewSamplers) |
+                           MGPipeDirtyBit(MGPipeDirty::NewShaderImages))) != 0)) {
+                dst.m_textureBindGeneration = ctx.GetTextureBindGeneration();
+            }
+            if ((fastMask & (1u << 4)) != 0) {
+                const Uint xfbName = ctx.GetBoundTransformFeedbackName();
+                if (dst.m_boundTransformFeedbackName != xfbName) dst.m_boundTransformFeedbackName = xfbName;
+            }
+            if ((fastMask & (1u << 5)) != 0) {
+                const Uint64 paused = ctx.GetTransformFeedbackPausedPrimitiveCounter();
+                if (dst.m_transformFeedbackPausedPrimitiveCounter != paused)
+                    dst.m_transformFeedbackPausedPrimitiveCounter = paused;
+            }
+            if ((fastMask & (1u << 6)) != 0) {
+                const auto& tfProg = ctx.GetTransformFeedbackProgram();
+                if (dst.m_transformFeedbackProgram.get() != tfProg.get()) dst.m_transformFeedbackProgram = tfProg;
             }
         }
 
@@ -1201,8 +1249,13 @@ namespace MobileGL::MG_Pipe {
     // fill only for UNBARRIERED records); an unbarriered apply may not read it at all, and
     // §3.3's detector is what says so by name. Clearing the stamps as well would trade that
     // named abort for the poison Fatal, which names the field but not the rule it broke.
+    namespace {
+        void InvalidateResidualInvariantCache();
+    } // namespace
+
     void MGPipeReleaseResidualFillPins() {
         MGPipeFillAccess::ReleaseObjectPins(MGPipeClientInputs());
+        InvalidateResidualInvariantCache();
     }
 
     // P5e (ra), CONTRACT-P5E §2.5. Declared in PipeMutation.h; see there for why it is not a
@@ -2471,21 +2524,51 @@ namespace MobileGL::MG_Pipe {
                       "this is a build break standing in for a device SIGSEGV. Retire the row in "
                       "the phase that stops the backend reading a frontend object (P7/P8)");
 
+        constexpr Bool IsContextInvariantResidualField(MGPipeInputField field) {
+            switch (field) {
+            case MGPipeInputField::GetBufferBindingSlot:
+            case MGPipeInputField::GetBufferBindingPoint:
+            case MGPipeInputField::GetFramebufferBindingSlot:
+            case MGPipeInputField::GetImageTextureBinding:
+            case MGPipeInputField::GetTextureUnitObject:
+            case MGPipeInputField::GetTextureContextId:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        constexpr Uint8 FastDynamicResidualBit(MGPipeInputField field) {
+            switch (field) {
+            case MGPipeInputField::GetBoundVertexArray:
+                return 1u << 0;
+            case MGPipeInputField::GetProgramForDraw:
+                return 1u << 1;
+            case MGPipeInputField::GetSamplingResolutionGeneration:
+                return 1u << 2;
+            case MGPipeInputField::GetTextureBindGeneration:
+                return 1u << 3;
+            case MGPipeInputField::GetBoundTransformFeedbackName:
+                return 1u << 4;
+            case MGPipeInputField::GetTransformFeedbackPausedPrimitiveCounter:
+                return 1u << 5;
+            case MGPipeInputField::GetTransformFeedbackProgram:
+                return 1u << 6;
+            default:
+                return 0u;
+            }
+        }
+
         struct ResidualFillPlan {
             Bool Valid = false;
             Uint64 PushMask = 0;
             Bool ApplierDerives = false;
             Bool ContextValuesWireLive = false;
             Bool P4aConsumer = false;
+            const MGPipeResourceOps* ConsumerOps = nullptr;
+            Uint32 LiveDirtyMask = 0;
             Uint64 CapsGeneration = 0;
-            // One bit per FIELD - not per verb class. The class mask is applied at the walk
-            // exactly as it always was, so "does this verb read this field" stays the walk's
-            // business and this stays a statement about EMISSION alone.
             MGPipeFieldMask Supplied{};
-            // P14: the walk itself, per verb class, built with Supplied: the non-sticky fields the
-            // class reads (bit 7 set = copy it, clear = the emitted call supplies it), and the
-            // sticky ones. The walk then visits only the ~47 fields a draw reads instead of testing
-            // all 63 against three masks per verb.
             static constexpr Uint8 kCopy = 0x80;
             static_assert(kMGPipeInputFieldCount < kCopy, "field indices must leave the copy bit free");
             static constexpr SizeT kClasses = static_cast<SizeT>(MGPipeVerbClass::kClassCount);
@@ -2493,25 +2576,25 @@ namespace MobileGL::MG_Pipe {
             Array<Uint8, kClasses> WalkCount{};
             Array<Array<Uint8, kMGPipeInputFieldCount>, kClasses> Sticky{};
             Array<Uint8, kClasses> StickyCount{};
-            // The walk's copy entries alone, in walk order (~11 of a draw's ~47): the copy loop
-            // visits only these, and the stamp loop runs apart over the whole walk.
-            Array<Array<Uint8, kMGPipeInputFieldCount>, kClasses> Copy{};
-            Array<Uint8, kClasses> CopyCount{};
+            Array<Array<Uint8, kMGPipeInputFieldCount>, kClasses> InvariantCopy{};
+            Array<Uint8, kClasses> InvariantCopyCount{};
+            Array<Uint8, kClasses> FastDynamicMask{};
+            Array<Array<Uint8, kMGPipeInputFieldCount>, kClasses> DynamicCopy{};
+            Array<Uint8, kClasses> DynamicCopyCount{};
+            PipeInputs* InvariantInputs = nullptr;
+            const GLContext* InvariantCtx = nullptr;
+            Uint64 InvariantContextId = 0;
+            Uint32 InvariantClassMask = 0;
+            Uint8 PendingForceDynamicMask = 0x7Fu;
         };
         ResidualFillPlan g_fillPlan;
 
+        void InvalidateResidualInvariantCache() {
+            g_fillPlan.InvariantClassMask = 0;
+            g_fillPlan.PendingForceDynamicMask = 0x7Fu;
+        }
+
         MGPipeFieldMask SuppliedFieldMask(Uint64 pushMask, Bool applierDerives, Bool contextValuesWireLive) {
-            // THE CONSUMER SIGNAL IS READ ONLY WHERE THE WALK BELOW COULD REACH IT, and that
-            // guard is not a micro-optimization - it is what keeps R-8's DIAGNOSTIC COUNTERS
-            // where they were (P5d r3 package C review, minor 2). In the conjunction below
-            // P4aFamilyHasItsConsumer sits AFTER `(pushMask & subsystem) != 0`, and it answers a
-            // constant `true` for every subsystem outside the P4a families - so at a mask that
-            // carries no P4a bit NO field reaches the caps mirror at all. Asking it here anyway
-            // would have moved CapsMirror::ServerConsumes' refusal count and its one-shot
-            // MGLOG_W at exactly the hand-picked A/B lanes (and the bring-up window, CallMask 0)
-            // where the baseline never touched the mirror, which is the opposite direction from
-            // the one this change is supposed to move them in. The key stays COMPLETE because
-            // pushMask is itself in the key: a mask that gains a P4a bit re-keys on the mask.
             const Bool p4aConsumer =
                 (pushMask & kMGPipeP4aFamilySubsystems) != 0 && P4aFamilyHasItsConsumer(kMGPipeP4aFamilySubsystems);
             if (g_fillPlan.Valid && g_fillPlan.PushMask == pushMask && g_fillPlan.ApplierDerives == applierDerives &&
@@ -2527,25 +2610,8 @@ namespace MobileGL::MG_Pipe {
             MGPipeFieldMask built{};
             for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
                 const auto field = static_cast<MGPipeInputField>(i);
-                // A field a P2 call now supplies is not pulled again - that second pull is exactly
-                // the cost P2 exists to remove. THE STAMP IS UNCHANGED either way: a stamp says
-                // "this verb published this field", which is as true of an emitted field as of a
-                // copied one, and withholding it would abort every backend read of the very fields
-                // the migration just took over. The stamp is still written at the walk; only the
-                // QUESTION moved up here.
                 const MGPipeFieldEmitter emitter = kMGPipeFieldEmittedBy[i];
                 const Uint64 subsystem = SubsystemForEmitter(emitter);
-                // P4aFamilyHasItsConsumer and P4aFamilyDependenciesAreSet are in this conjunction
-                // for the reason they are in `wants()`: "supplied" means A CALL WENT OUT CARRYING
-                // THIS FIELD, and on a backend with no consumer - or at a mask that leaves one of
-                // the family's D-K2 dependency bits clear - no P4a call went out at all, so
-                // withholding the pull here would leave the field unfilled at the very verb that
-                // reads it.
-                //
-                // AND THE LAST CONJUNCT IS P5c rv's (CONTRACT-P5C.md 5.3): set_context_values has
-                // NO PRODUCER without a live wire (its emission is transport-gated at the validate
-                // point), so its eight fields keep being pulled under monolith - G1's byte-for-byte
-                // rule - and are skipped only when the record really crosses.
                 const Bool supplied =
                     subsystem != 0 && (subsystem & kMGPipeWiredSubsystems) != 0 && (pushMask & subsystem) != 0 &&
                     P4aFamilyHasItsConsumer(subsystem) && P4aFamilyDependenciesAreSet(subsystem, pushMask) &&
@@ -2553,23 +2619,28 @@ namespace MobileGL::MG_Pipe {
                     (emitter != MGPipeFieldEmitter::SetContextValues || contextValuesWireLive);
                 if (supplied) built.Words[i / 64] |= (Uint64{1} << (i % 64));
             }
-            // PUBLISHED IN ONE ASSIGNMENT, after the walk - see the paragraph above the struct.
             g_fillPlan.Valid = true;
             g_fillPlan.PushMask = pushMask;
             g_fillPlan.ApplierDerives = applierDerives;
             g_fillPlan.ContextValuesWireLive = contextValuesWireLive;
             g_fillPlan.P4aConsumer = p4aConsumer;
+            g_fillPlan.ConsumerOps = MGPipeGetResourceOps();
+            g_fillPlan.LiveDirtyMask = ComputeLiveDirtyBits(pushMask);
 #if MOBILEGL_BUILD_DISAGGREGATED
             g_fillPlan.CapsGeneration = MG_Config::Transport != MG_Config::TransportMode::Monolith
                                             ? MG_Remote::Client::CapsMirrorInstance().Generation()
                                             : 0;
 #endif
             g_fillPlan.Supplied = built;
+            g_fillPlan.InvariantClassMask = 0;
+            g_fillPlan.PendingForceDynamicMask = 0x7Fu;
             for (SizeT c = 0; c < ResidualFillPlan::kClasses; ++c) {
                 const MGPipeFieldMask& classMask = kMGPipeClassFieldMask[c];
                 Uint8 walk = 0;
                 Uint8 sticky = 0;
-                Uint8 copy = 0;
+                Uint8 invCopy = 0;
+                Uint8 dynCopy = 0;
+                Uint8 fastMask = 0;
                 for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
                     const auto field = static_cast<MGPipeInputField>(i);
                     if (!MGPipeFieldMaskHas(classMask, field)) continue;
@@ -2579,13 +2650,40 @@ namespace MobileGL::MG_Pipe {
                     }
                     const Bool copied = !MGPipeFieldMaskHas(built, field);
                     g_fillPlan.Walk[c][walk++] = static_cast<Uint8>(i | (copied ? ResidualFillPlan::kCopy : 0));
-                    if (copied) g_fillPlan.Copy[c][copy++] = static_cast<Uint8>(i);
+                    if (copied) {
+                        if (IsContextInvariantResidualField(field)) {
+                            g_fillPlan.InvariantCopy[c][invCopy++] = static_cast<Uint8>(i);
+                        } else if (const Uint8 bit = FastDynamicResidualBit(field); bit != 0) {
+                            fastMask |= bit;
+                        } else {
+                            g_fillPlan.DynamicCopy[c][dynCopy++] = static_cast<Uint8>(i);
+                        }
+                    }
                 }
                 g_fillPlan.WalkCount[c] = walk;
-                g_fillPlan.CopyCount[c] = copy;
+                g_fillPlan.InvariantCopyCount[c] = invCopy;
+                g_fillPlan.FastDynamicMask[c] = fastMask;
+                g_fillPlan.DynamicCopyCount[c] = dynCopy;
                 g_fillPlan.StickyCount[c] = sticky;
             }
             return built;
+        }
+
+        inline Uint32 EnsureFillPlanAndLiveDirtyMask(Uint64 pushMask, Bool contextValuesWireLive) {
+#if MOBILEGL_BUILD_DISAGGREGATED
+            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
+                (void)SuppliedFieldMask(pushMask, ApplierDerivesRenderStateFields(), contextValuesWireLive);
+                return LiveDirtyBits(pushMask);
+            }
+#endif
+            const MGPipeResourceOps* consumer = MGPipeGetResourceOps();
+            if (!g_fillPlan.Valid || g_fillPlan.PushMask != pushMask ||
+                g_fillPlan.ContextValuesWireLive != contextValuesWireLive || g_fillPlan.ConsumerOps != consumer) {
+                (void)SuppliedFieldMask(pushMask, ApplierDerivesRenderStateFields(), contextValuesWireLive);
+                g_fillPlan.LiveDirtyMask = ComputeLiveDirtyBits(pushMask);
+                g_fillPlan.ConsumerOps = consumer;
+            }
+            return g_fillPlan.LiveDirtyMask;
         }
 
         // set_pixel_pack_state. PACK only, deliberately: nothing on the far side of the
@@ -2798,6 +2896,15 @@ namespace MobileGL::MG_Pipe {
                    MGPipeFieldMaskHas(mask, MGPipeInputField::GetBoundTransformFeedbackLifetimeId) ||
                    MGPipeFieldMaskHas(mask, MGPipeInputField::GetTransformFeedbackCapturedVertices);
         }
+
+        constexpr Array<Bool, static_cast<SizeT>(MGPipeVerbClass::kClassCount)> MakeVerbClassReadsContextValues() {
+            Array<Bool, static_cast<SizeT>(MGPipeVerbClass::kClassCount)> table{};
+            for (SizeT c = 0; c < table.size(); ++c) {
+                table[c] = VerbMaskReadsContextValues(kMGPipeClassFieldMask[c]);
+            }
+            return table;
+        }
+        constexpr auto kVerbClassReadsContextValues = MakeVerbClassReadsContextValues();
 
         // The residual block is the ONE emission whose gate names a subsystem constant
         // directly instead of going through MGPipeSubsystemForDirty, and the reason is that
@@ -3129,7 +3236,7 @@ namespace MobileGL::MG_Pipe {
         // binding-point family and asks bit 13's OWN consumer bit rather than the resource
         // family's. It answers true for every subsystem but bit 13, so nothing that emitted
         // before P5e changes.
-        const Uint32 liveDirty = LiveDirtyBits(pushMask) & dirty;
+        const Uint32 liveDirty = EnsureFillPlanAndLiveDirtyMask(pushMask, contextValuesWireLive) & dirty;
         const auto wants = [&](MGPipeDirty bit) { return (liveDirty & MGPipeDirtyBit(bit)) != 0; };
         Uint64 payloadBytes = 0;
 
@@ -3209,156 +3316,113 @@ namespace MobileGL::MG_Pipe {
         // mask as its third condition, which is what makes the sentence true rather than
         // merely intended - and this whole block is dead until the packages that own the
         // emitters land. Placing it here, once, is what keeps those packages out of this file.
-        if (wants(MGPipeDirty::NewFramebuffer)) {
-            payloadBytes += EmitFramebufferState(*ctx);
+        if (liveDirty != 0) {
+            if (wants(MGPipeDirty::NewFramebuffer)) {
+                payloadBytes += EmitFramebufferState(*ctx);
+            }
+            if (wants(MGPipeDirty::NewShader) || wants(MGPipeDirty::NewShaderBindings)) {
+                payloadBytes += EmitShaderState(*ctx);
+            }
         }
-        if (wants(MGPipeDirty::NewShader) || wants(MGPipeDirty::NewShaderBindings)) {
-            payloadBytes += EmitShaderState(*ctx);
-        }
-        // The texture drain has no dirty bit over it (see its definition); it is gated on the
-        // subsystem bit, on this build having wired the family at all, on a backend having
-        // registered the consumer and on D-K2's dependency bits for the family being set, which
-        // is the same quadruple `wants()` applies to every other emission. The last two are the
-        // whole of ID-39 and of S-3 on the path where they mattered most: the drain is what
-        // clears a level's dirty flags on acceptance, so a drain that ran against an applier no
-        // backend reads is exactly how Magma lost its texel uploads, and a drain that ran at a
-        // mask whose bit 11 or bit 7 is clear is how Espryt lost them at 0x7ff and 0x5ff.
-        if ((pushMask & kMGPipeSubsystemTextureResources) != 0 &&
+        if (MGPipeTextureEmitterInstance().HasPendingDrain() && (pushMask & kMGPipeSubsystemTextureResources) != 0 &&
             (kMGPipeWiredSubsystems & kMGPipeSubsystemTextureResources) != 0 &&
             P4aFamilyHasItsConsumer(kMGPipeSubsystemTextureResources) &&
             P4aFamilyDependenciesAreSet(kMGPipeSubsystemTextureResources, pushMask)) {
             payloadBytes += DrainTextureSubData(*ctx);
         }
-        if (wants(MGPipeDirty::NewSamplerViews)) {
-            payloadBytes += EmitSamplerViews(*ctx);
+        if (liveDirty != 0) {
+            if (wants(MGPipeDirty::NewSamplerViews)) {
+                payloadBytes += EmitSamplerViews(*ctx);
+            }
+            if (wants(MGPipeDirty::NewSamplers)) {
+                payloadBytes += EmitSamplerStates(*ctx);
+            }
+            if (wants(MGPipeDirty::NewShaderImages)) {
+                payloadBytes += EmitShaderImages(*ctx);
+            }
+            if (wants(MGPipeDirty::NewGlobalConstants)) {
+                payloadBytes += EmitGlobalConstants(*ctx);
+            }
+            if (wants(MGPipeDirty::NewConstBuffers)) {
+                payloadBytes += EmitConstBuffers(*ctx);
+            }
+            if (wants(MGPipeDirty::NewShaderBuffers)) {
+                payloadBytes += EmitShaderBuffers(*ctx);
+            }
+            if (wants(MGPipeDirty::NewPipelineState) || wants(MGPipeDirty::NewRenderState)) {
+                payloadBytes += EmitRenderState(*ctx, dirty, tracker.FreshlyPrimed());
+            }
+            if (wants(MGPipeDirty::NewPixelPack)) {
+                payloadBytes += EmitPixelPackState(*ctx);
+            }
+            if (wants(MGPipeDirty::NewPatchState)) {
+                payloadBytes += EmitPatchState(*ctx);
+            }
+            if (wants(MGPipeDirty::NewVertexAttribDefaults)) {
+                payloadBytes += EmitVertexAttribDefaults(*ctx, tracker.FreshlyPrimed());
+            }
         }
-        if (wants(MGPipeDirty::NewSamplers)) {
-            payloadBytes += EmitSamplerStates(*ctx);
-        }
-        if (wants(MGPipeDirty::NewShaderImages)) {
-            payloadBytes += EmitShaderImages(*ctx);
-        }
-        if (wants(MGPipeDirty::NewGlobalConstants)) {
-            payloadBytes += EmitGlobalConstants(*ctx);
-        }
-
-        // P5e's segment (sb, §5.6): the indexed buffer binding points, AFTER the program
-        // segment for the same "code organization, not a contract" reason ARCHITECTURE.md 5.4
-        // gives for P4a's order - all of a verb's set_*/bind_* complete before the verb, and
-        // the server resolves a point against its own descriptor at its sync point. It reads
-        // better here because the uniform window is what the program's block bindings INDEX
-        // (DirectGLES.cpp's UBO loop), so the two records that describe a draw's uniform
-        // buffers stand together.
-        //
-        // NOTHING FOR BIT 17: set_stream_output_targets stays unemitted for the whole of P5e
-        // (§5.7). The bit is still computed, counted and mapped onto this subsystem, so an
-        // operator clearing bit 13 gets the whole family's frontend walk back.
-        if (wants(MGPipeDirty::NewConstBuffers)) {
-            payloadBytes += EmitConstBuffers(*ctx);
-        }
-        if (wants(MGPipeDirty::NewShaderBuffers)) {
-            payloadBytes += EmitShaderBuffers(*ctx);
-        }
-
-        if (wants(MGPipeDirty::NewPipelineState) || wants(MGPipeDirty::NewRenderState)) {
-            payloadBytes += EmitRenderState(*ctx, dirty, tracker.FreshlyPrimed());
-        }
-        if (wants(MGPipeDirty::NewPixelPack)) {
-            payloadBytes += EmitPixelPackState(*ctx);
-        }
-        if (wants(MGPipeDirty::NewPatchState)) {
-            payloadBytes += EmitPatchState(*ctx);
-        }
-        if (wants(MGPipeDirty::NewVertexAttribDefaults)) {
-            payloadBytes += EmitVertexAttribDefaults(*ctx, tracker.FreshlyPrimed());
-        }
-
-        // P5c rv (CONTRACT-P5C.md §5.3): the residual-value record, emitted when any covered
-        // value moved. THE GATE IS THE SUBSYSTEM BIT PLUS THE WIRE BEING LIVE - the family has
-        // no dirty bit (NoDirtyBitOwnsTheResidualSubsystem) and no P4a consumer predicate (it
-        // is not one of the four families), and the "did anything move" question is the
-        // whole-record hash inside EmitContextValues. The class-mask test skips the build for
-        // verbs that read none of the eight fields.
+        const SizeT planClass = static_cast<SizeT>(verbClass);
         if (contextValuesWireLive && (pushMask & kMGPipeSubsystemResidualValues) != 0 &&
-            VerbMaskReadsContextValues(mask)) {
+            kVerbClassReadsContextValues[planClass]) {
             payloadBytes += EmitContextValues(*ctx);
         }
-
-        // P3a's vertex segment, in the order the design fixes: vertex elements, then the
-        // vertex buffers that fill them, then the index binding. All three are LIVE now (m1):
-        // bits 5 / 9 / 10 map onto kMGPipeSubsystemVertexInput in Tracker.h's MGPipeSubsystemForDirty and
-        // all three emitters have bodies, so `wants()` answers true whenever bit 8 is in the push
-        // mask - which the phase default 0x1ff sets, on every backend. The sentence that used
-        // to stand here ("all three still resolve to false today - their dirty bits map to no
-        // subsystem") was the contract commit's and stopped being true when the client landed.
-        if (wants(MGPipeDirty::NewVertexElements)) {
-            payloadBytes += EmitVertexElements(*ctx);
+        if (liveDirty != 0) {
+            if (wants(MGPipeDirty::NewVertexElements)) {
+                payloadBytes += EmitVertexElements(*ctx);
+            }
+            if (wants(MGPipeDirty::NewVertexBuffers)) {
+                payloadBytes += EmitVertexBuffers(*ctx);
+            }
+            if (wants(MGPipeDirty::NewIndexBuffer)) {
+                payloadBytes += EmitIndexBuffer(*ctx);
+            }
         }
-        if (wants(MGPipeDirty::NewVertexBuffers)) {
-            payloadBytes += EmitVertexBuffers(*ctx);
-        }
-        if (wants(MGPipeDirty::NewIndexBuffer)) {
-            payloadBytes += EmitIndexBuffer(*ctx);
-        }
-        // CONSUMED, so the next verb starts from zero. The tracker's bit-9 shutter read it
-        // above and EmitVertexBuffers put it on the wire; leaving it set would give the next
-        // draw the previous draw's fetch shift, which is the exact defect the explicit field
-        // exists to remove.
         tracker.ClearPendingBaseInstance();
 
-        // ---- step 4: the residual fill, for what an emitted call did NOT supply ----
-        // THE SUPPLIED QUESTION IS ASKED ONCE PER ENVIRONMENT, NOT ONCE PER FIELD PER VERB
-        // (SuppliedFieldMask above, P5d r3 package C): the conjunction it used to spell inline
-        // here reads nothing about the verb, so it is a memo keyed on the four process facts it
-        // does read. The two halves of P5c rv's gate still read the ONE `contextValuesWireLive`
-        // computed at the top of this function - it is the memo's key AND its argument - so they
-        // cannot disagree about who supplies the eight value-class fields.
-        //
-        // P5e (ra, §3.1): AND IT DOES NOT RUN AT ALL FOR AN UNBARRIERED RECORD. Every write
-        // below - the CopyField and the FilledGen stamp alike - is a GL-thread write into a
-        // block the apply thread is about to read without this thread being parked, which is
-        // exactly what rule F forbids. The server does not go without an answer: it stamps its
-        // own boundary and §3.3's detector turns any field it still needs from here into
-        // Fatal{UnmigratedPipeInput, "<field>@<verb>"} by name, which is what makes the strict
-        // lane a gate rather than a count.
 #if MOBILEGL_BUILD_DISAGGREGATED
-        // P5e (ra2): PHASE 2 OF THE BLOCK WRITE, AND IT NEEDS ITS OWN WAIT. Everything between
-        // the phase-1 wait and here PUBLISHED RECORDS - the fourteen emitters above - and the
-        // apply thread reads gPipeInputs while it applies them. So the window the fill opened at
-        // the top of this function was closed again by this function's own emissions, and the
-        // 63-field walk below would run straight into it. Same call, same arm, same no-op
-        // everywhere run-ahead is not armed; the guard beside it is what turns a missing one
-        // into a named abort rather than a torn read.
         if (fillOwed) {
             QuiesceApplierBeforeFill("MGPipeValidateForVerb/residual");
             MG_Remote::Client::ClientSession::RefusePipeInputsTouchWhileApplierOwnsIt("MGPipeValidateForVerb/residual",
                                                                                       /*isBarrieredFill=*/true);
         }
 #endif
-        const Bool applierDerives = ApplierDerivesRenderStateFields();
-        // BY VALUE, NOT BY REFERENCE: the memo's storage is rebuilt in place when the key moves,
-        // and the walk below holds this across 63 iterations.
-        (void)SuppliedFieldMask(pushMask, applierDerives, contextValuesWireLive);
-        // The plan the call above just validated (or rebuilt) for this key: the class's fields in
-        // index order, sticky ones apart - the same visits, in the same order, as testing all 63.
-        const SizeT planClass = static_cast<SizeT>(verbClass);
         (void)mask;
 #if MOBILEGL_PIPE_POISON
         for (SizeT k = 0; fillOwed && k < g_fillPlan.StickyCount[planClass]; ++k) {
-            // Stamped once by the first fill that sees a live context; fresh through the
-            // Sticky -> FilledGen != 0 branch of MGPipeInputFieldIsFresh from then on.
             const SizeT i = g_fillPlan.Sticky[planClass][k];
             if (filled.FilledGen[i] == 0) filled.FilledGen[i] = 1;
         }
 #endif
         if (fillOwed) {
-            // The copies first, then the stamps: no copy reads a stamp, so splitting the one walk
-            // into two loops changes nothing but the cost (the stamp loop no longer reloads its
-            // bounds and the omission pair around an out-of-line CopyField per entry).
-            const Uint8* const copies = g_fillPlan.Copy[planClass].data();
-            const SizeT copyCount = g_fillPlan.CopyCount[planClass];
-            for (SizeT k = 0; k < copyCount; ++k) {
-                MGPipeFillAccess::CopyField(inputs, *ctx, static_cast<MGPipeInputField>(copies[k]));
+            const Uint64 ctxId = ctx->GetTextureContextId();
+            const Uint32 classBit = Uint32{1} << static_cast<Uint32>(planClass);
+            const Bool contextMoved = tracker.FreshlyPrimed() || g_fillPlan.InvariantInputs != &inputs ||
+                                      g_fillPlan.InvariantCtx != ctx || g_fillPlan.InvariantContextId != ctxId;
+            if (contextMoved) {
+                g_fillPlan.InvariantInputs = &inputs;
+                g_fillPlan.InvariantCtx = ctx;
+                g_fillPlan.InvariantContextId = ctxId;
+                g_fillPlan.InvariantClassMask = 0;
+                g_fillPlan.PendingForceDynamicMask = 0x7Fu;
+            }
+            if ((g_fillPlan.InvariantClassMask & classBit) == 0) {
+                const Uint8* const invCopies = g_fillPlan.InvariantCopy[planClass].data();
+                const SizeT invCount = g_fillPlan.InvariantCopyCount[planClass];
+                for (SizeT k = 0; k < invCount; ++k) {
+                    MGPipeFillAccess::CopyField(inputs, *ctx, static_cast<MGPipeInputField>(invCopies[k]));
+                }
+                g_fillPlan.InvariantClassMask |= classBit;
+            }
+            if (const Uint8 fastMask = g_fillPlan.FastDynamicMask[planClass]; fastMask != 0) {
+                MGPipeFillAccess::CopyFastDynamicFields(inputs, *ctx, fastMask, dirty,
+                                                        g_fillPlan.PendingForceDynamicMask & fastMask);
+                g_fillPlan.PendingForceDynamicMask &= static_cast<Uint8>(~fastMask);
+            }
+            const Uint8* const dynCopies = g_fillPlan.DynamicCopy[planClass].data();
+            const SizeT dynCount = g_fillPlan.DynamicCopyCount[planClass];
+            for (SizeT k = 0; k < dynCount; ++k) {
+                MGPipeFillAccess::CopyField(inputs, *ctx, static_cast<MGPipeInputField>(dynCopies[k]));
             }
 #if MOBILEGL_PIPE_POISON
             const Uint8* const walk = g_fillPlan.Walk[planClass].data();
@@ -3413,6 +3477,7 @@ namespace MobileGL::MG_Pipe {
         PublicationLatch().ForgetAll();
         MGPipeResourceTrackerInstance().ForgetPublication();
         MGPipeReleaseResidualFillPins();
+        InvalidateResidualInvariantCache();
         MGPipeDrainDeferredDestroys();
         MGPipeTrackerInstance().Reset();
         // The texture emitter's records and its owed uploads belong to the ended server; its

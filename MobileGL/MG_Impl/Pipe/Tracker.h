@@ -259,82 +259,108 @@ namespace MobileGL::MG_Pipe {
                 m_contextId = ctx.GetTextureContextId();
             }
             const Bool wasPrimed = m_primed;
+            Uint32 dirty = 0;
 
-            Uint64 now[kMGPipeDirtyCount];
-            const RenderStateParameters& render = ctx.GetRenderStateParameters();
-
-            // ---- bits 0..1: the two Uint16 render-state counters, widened HERE ----
-            now[Index(MGPipeDirty::NewRenderState)] =
+            const Uint64 renderVer =
                 m_renderStateVersion.Observe(static_cast<Uint16>(ctx.GetRenderStateParametersVersion()));
-            now[Index(MGPipeDirty::NewPipelineState)] =
-                m_pipelineStateVersion.Observe(static_cast<Uint16>(ctx.GetPipelineStateVersion()));
-
-            // ---- bit 4 and the value-class bits 5..8 ----
-            now[Index(MGPipeDirty::NewVertexAttribDefaults)] = ctx.GetAnyVertexAttribDefaultGeneration();
+            if (!m_primed || renderVer != m_lastRenderVer) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewRenderState);
+                m_lastRenderVer = renderVer;
+            }
+            const Uint64 pipeVer = m_pipelineStateVersion.Observe(static_cast<Uint16>(ctx.GetPipelineStateVersion()));
+            if (!m_primed || pipeVer != m_lastPipeVer) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewPipelineState);
+                m_lastPipeVer = pipeVer;
+            }
+            const Uint64 attribDefGen = ctx.GetAnyVertexAttribDefaultGeneration();
+            if (!m_primed || attribDefGen != m_lastAttribDefGen) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexAttribDefaults);
+                m_lastAttribDefGen = attribDefGen;
+            }
 
             const auto& vao = ctx.GetBoundVertexArray();
             const Uint64 vaoLifetime = vao ? vao->GetLifetimeId() : 0;
             const Uint32 vaoConfig = vao ? vao->GetConfigVersion() : 0;
             const Bool vaoChanged = !m_primed || vaoLifetime != m_lastVaoLifetime || vaoConfig != m_lastVaoConfig;
-            const Uint64 vaoIdentity = vao ? MGPipeMixShutter(vaoLifetime, vaoConfig) : 0;
-            now[Index(MGPipeDirty::NewVertexElements)] = vaoIdentity;
+            if (vaoChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
+                         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
+                m_lastVaoLifetime = vaoLifetime;
+                m_lastVaoConfig = vaoConfig;
+            }
 
-            // Reads plain version counters, never GetProgramForDraw(): that joins a pending
-            // link, and the tracker must not force a compile. The source is the program in use
-            // or, when there is none (glUseProgram(0) with a separable pipeline bound), the bound
-            // pipeline's stage programs' {lifetime id, link version}, the pairs
-            // ComputeDrawProgramSignature() packs, so bit 6 fires exactly when the composite
-            // changes. The pipeline name is mixed in because two pipelines with the same stages
-            // cache separate composites. Known gap: a deleted pipeline name regenerated onto the
-            // same stages is not seen, since ProgramPipelineObject has no lifetime id to mix in.
+            const Uint64 vaoAttrGen = ctx.GetAnyVaoAttributeGeneration();
+            if (!m_primed || vaoChanged || vaoAttrGen != m_lastVaoAttrGen ||
+                m_pendingBaseInstance != m_lastBaseInstance) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers);
+                m_lastVaoAttrGen = vaoAttrGen;
+                m_lastBaseInstance = m_pendingBaseInstance;
+            }
+
+            if (vao) {
+                const auto& indexSlot = vao->GetIndexBufferBindingSlot();
+                const Uint64 indexSlotVer = m_indexSlotVersion.Observe(indexSlot.GetVersion());
+                if (vaoChanged) {
+                    m_lastIndexSlotVer = indexSlotVer;
+                    m_lastIndexObjKnown = false;
+                } else {
+                    const auto& indexObject = indexSlot.GetBoundObject();
+                    const Uint64 indexObjLifetime = indexObject ? indexObject->GetLifetimeId() : 0;
+                    if (!m_primed || indexSlotVer != m_lastIndexSlotVer ||
+                        (m_lastIndexObjKnown && indexObjLifetime != m_lastIndexObjLifetime)) {
+                        dirty |= MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
+                    }
+                    m_lastIndexSlotVer = indexSlotVer;
+                    m_lastIndexObjLifetime = indexObjLifetime;
+                    m_lastIndexObjKnown = true;
+                }
+            } else if (!m_primed || vaoChanged) {
+                m_lastIndexSlotVer = 0;
+                m_lastIndexObjLifetime = 0;
+                m_lastIndexObjKnown = true;
+            }
+
             const auto& program = ctx.GetCurrentProgram();
-            Uint64 shader = 0;
-            Uint64 bindings = 0;
-            Uint64 constants = 0;
-            Uint64 programImages = 0;
-            // THE PROGRAM INPUT OF THE PROGRAM-RESOLVED VIEW SET (P4a fable seam F-1).
-            // set_sampler_views is resolved for the program in use (SamplerEmit.h: the sampler
-            // uniform's TYPE picks which of a unit's targets is the view) and the emitter
-            // memoises that resolution on (lifetime id, link version, backend state version). A
-            // shutter that read only the texture generations therefore missed a glUseProgram:
-            // `glBindTexture x N; glUseProgram(P1); draw; glUseProgram(P2); draw` moved nothing
-            // bit 12 read, so the view set stayed P1's - and E's record epoch, keyed on the two
-            // set serials, then never rebuilt the texture sync list for P2 either. This value is
-            // that memo key, and bit 12 mixes it in below: over-firing costs one re-resolution
-            // the set-hash suppressor absorbs, under-firing left the record describing the
-            // previous program's units.
-            Uint64 opaqueUnits = 0;
+            Bool shaderChanged = false;
+            Bool opaqueUnitsChanged = false;
+            Bool programImagesChanged = false;
             if (program) {
-                shader = MGPipeMixShutter(program->GetLifetimeId(), program->GetLinkVersion());
-                bindings = MGPipeMixShutter(MGPipeMixShutter(MGPipeMixShutter(program->GetImageUnitVersion(),
-                                                                              program->GetBackendStateVersion()),
-                                                             program->GetBlockBindingVersion()),
-                                            program->GetUniformWriteSetVersion());
-                constants = MGPipeMixShutter(program->GetLifetimeId(), program->GetUBOContentVersion());
-                // THE IDENTITY IS MIXED IN (P4a fable seam F-2), exactly as the pipeline arm
-                // below mixes stageLinks into its half: the counter alone is a per-program
-                // number two programs routinely share - 0 == 0 for any pair that never moved an
-                // image unit through glUniform1i, and 0 == 0 against no program at all - so a
-                // glUseProgram between them fired nothing, set_shader_images' window stayed the
-                // previous program's, and a program whose only image is a BUFFER image (E's
-                // SD-4: nothing else moves between the bind and the dispatch) never reached the
-                // record at all.
-                programImages = MGPipeMixShutter(shader, program->GetImageUnitVersion());
-                opaqueUnits = MGPipeMixShutter(shader, program->GetBackendStateVersion());
+                const Uint64 progId = program->GetLifetimeId();
+                const Uint64 progLink = program->GetLinkVersion();
+                const Uint64 progImage = program->GetImageUnitVersion();
+                const Uint64 progBackend = program->GetBackendStateVersion();
+                const Uint64 progBlock = program->GetBlockBindingVersion();
+                const Uint64 progWrite = program->GetUniformWriteSetVersion();
+                const Uint64 progUbo = program->GetUBOContentVersion();
+                if (!m_primed || !m_lastProgramValid || progId != m_lastProgId || progLink != m_lastProgLink) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
+                    shaderChanged = true;
+                    opaqueUnitsChanged = true;
+                    programImagesChanged = true;
+                }
+                if (!m_primed || !m_lastProgramValid || progImage != m_lastProgImage ||
+                    progBackend != m_lastProgBackend || progBlock != m_lastProgBlock || progWrite != m_lastProgWrite) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBindings);
+                    if (progBackend != m_lastProgBackend) opaqueUnitsChanged = true;
+                    if (progImage != m_lastProgImage) programImagesChanged = true;
+                }
+                if (!m_primed || !m_lastProgramValid || progId != m_lastProgId || progUbo != m_lastProgUbo) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
+                }
+                if (!m_lastProgramValid || shaderChanged || progImage != m_lastProgImage ||
+                    progBackend != m_lastProgBackend || progBlock != m_lastProgBlock || progWrite != m_lastProgWrite ||
+                    progUbo != m_lastProgUbo) {
+                    m_lastProgramValid = true;
+                    m_lastProgId = progId;
+                    m_lastProgLink = progLink;
+                    m_lastProgImage = progImage;
+                    m_lastProgBackend = progBackend;
+                    m_lastProgBlock = progBlock;
+                    m_lastProgWrite = progWrite;
+                    m_lastProgUbo = progUbo;
+                }
             } else if (const auto& pipeline = ctx.GetBoundProgramPipeline(); pipeline) {
                 using Pipeline = MG_State::GLState::ProgramPipelineObject;
-                // THE FIELDS ARE READ DIRECTLY RATHER THAN THROUGH THE TWO FUNCTIONS THAT
-                // ALREADY PACK THEM, and that is a gate constraint, not a preference. Calling
-                // ComputeDrawProgramSignature() / ComputeUniformMirrorVersions() would say
-                // "the same pairs the composite cache and the uniform-mirror gate compare"
-                // far better than this loop does - but gen_pipe_dirty_surface.py derives a
-                // shutter by following each accessor to the member it returns, and both of
-                // those build a LOCAL array and return that, which it cannot place. A shutter
-                // naming them is UNRESOLVED, and then every DirtySurface.def row that names
-                // bits 6, 7, 8 or 14 loses its verdict - including the derivation that is the
-                // only mechanism able to catch the next under-fire here. So the pairs are
-                // spelled out, and the two static_asserts below are what say they must stay in
-                // step with the functions they mirror.
                 static_assert(sizeof(Pipeline::DrawProgramSignature) ==
                                   2 * Pipeline::kGraphicsStageCount * sizeof(Uint64),
                               "bit 6 reads the {lifetimeId, linkVersion} pair per graphics "
@@ -343,21 +369,9 @@ namespace MobileGL::MG_Pipe {
                                   2 * Pipeline::kGraphicsStageCount * sizeof(Uint64),
                               "bits 7 and 8 read the four counters per graphics stage that "
                               "ComputeUniformMirrorVersions packs");
-
-                // Bit 6 is the pipeline identity plus the composite cache key. Bits 7 and 8
-                // add the stage programs' own state (glUniform* reaches the active program,
-                // glProgramUniform* and the block-binding calls a named one), which reaches
-                // the composite only through RefreshCompositeUniforms. Bit 14 reads the image
-                // unit version, a separate counter because Espryt bakes image units into the
-                // ESSL it generates (see ProgramObject). stageLinks is mixed into all of them:
-                // a rebuilt composite is a new ProgramObject with no uniforms or backend state
-                // and must not inherit the old one's bindings, constants or image units.
                 Uint64 stageLinks = static_cast<Uint64>(ctx.GetBoundProgramPipelineName());
                 Uint64 stageState = 0;
                 Uint64 stageImages = 0;
-                // The per-stage sampler/image unit assignments alone (glUniform1i on a stage
-                // program's sampler moves its backend state version and reaches the composite
-                // through the uniform mirror), for bit 12's program input below.
                 Uint64 stageOpaque = 0;
                 for (SizeT stage = 0; stage < Pipeline::kGraphicsStageCount; ++stage) {
                     const auto& staged = pipeline->GetStageProgram(static_cast<ShaderStage>(stage));
@@ -372,160 +386,107 @@ namespace MobileGL::MG_Pipe {
                     stageImages = MGPipeMixShutter(stageImages, staged->GetImageUnitVersion());
                     stageOpaque = MGPipeMixShutter(stageOpaque, staged->GetBackendStateVersion());
                 }
-                shader = stageLinks;
                 stageState = MGPipeMixShutter(stageLinks, stageState);
-                bindings = MGPipeMixShutter(stageState, stageImages);
-                constants = stageState;
-                programImages = MGPipeMixShutter(stageLinks, stageImages);
-                opaqueUnits = MGPipeMixShutter(stageLinks, stageOpaque);
+                const Uint64 pipeBindings = MGPipeMixShutter(stageState, stageImages);
+                const Uint64 pipeProgImages = MGPipeMixShutter(stageLinks, stageImages);
+                const Uint64 pipeOpaque = MGPipeMixShutter(stageLinks, stageOpaque);
+                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || stageLinks != m_lastShader) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
+                    shaderChanged = true;
+                }
+                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeBindings != m_lastBindings) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBindings);
+                }
+                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || stageState != m_lastConstants) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
+                }
+                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeProgImages != m_lastProgramImages) {
+                    programImagesChanged = true;
+                }
+                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeOpaque != m_lastOpaqueUnits) {
+                    opaqueUnitsChanged = true;
+                }
+                m_lastProgramValid = false;
+                m_lastPipelineValid = true;
+                m_lastShader = stageLinks;
+                m_lastBindings = pipeBindings;
+                m_lastConstants = stageState;
+                m_lastProgramImages = pipeProgImages;
+                m_lastOpaqueUnits = pipeOpaque;
+            } else {
+                if (!m_primed || m_lastProgramValid || m_lastPipelineValid) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader) | MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) |
+                             MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
+                    shaderChanged = true;
+                    opaqueUnitsChanged = true;
+                    programImagesChanged = true;
+                    m_lastProgramValid = false;
+                    m_lastPipelineValid = false;
+                }
             }
-            now[Index(MGPipeDirty::NewShader)] = shader;
-            now[Index(MGPipeDirty::NewShaderBindings)] = bindings;
-            now[Index(MGPipeDirty::NewGlobalConstants)] = constants;
 
-            // Every field of an emitted record must change only through setters that move an
-            // input of the emitting bit's shutter, or be emitted unconditionally at its setter
-            // (resource_*, set_texture_params). DirtySurface.def cannot check derived fields,
-            // so the record-field -> setter -> shutter table for bits 6-8 and 11-14 is kept by
-            // hand in ARCHITECTURE.md §5.2.2; add a row there when a record gains a field.
+            const Uint64 fbAttach = ctx.GetAnyFramebufferAttachmentGeneration();
+            const Uint64 fbDraw =
+                m_framebufferBind.Observe(ctx.GetFramebufferBindingSlot(FramebufferTarget::Draw).GetVersion());
+            const Uint64 fbRead =
+                m_readFramebufferBind.Observe(ctx.GetFramebufferBindingSlot(FramebufferTarget::Read).GetVersion());
+            if (!m_primed || fbAttach != m_lastFbAttach || fbDraw != m_lastFbDraw || fbRead != m_lastFbRead) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewFramebuffer);
+                m_lastFbAttach = fbAttach;
+                m_lastFbDraw = fbDraw;
+                m_lastFbRead = fbRead;
+            }
 
-            // ---- the object-class bits 9..17 ----
             const Uint64 textureContent = ctx.GetAnyTextureContentGeneration();
             const Uint64 textureParams = ctx.GetAnyTextureParamsGeneration();
-            // P5e (sb): the buffer CONTENT aggregate is no longer read here at all. It was
-            // bits 15/16/17's whole shutter and it answered the wrong question for every one of
-            // them (see those bits below); the aggregate itself stays, because
-            // MGPipeAggregate::BufferChange is still one of the six the walk reports and a
-            // counter with no reader is a different removal from a shutter with a better input.
-
-            // Bit 9. The VAO attribute aggregate mixed with the bound VAO's identity is
-            // already exact for the SET - it is bumped by all three Bump*Version functions,
-            // which are the only writers of an attribute's format, buffer or enable state -
-            // and a driver-id re-mint that moves no client counter is caught server-side by
-            // the backend's own id generation.
-            //
-            // THE PENDING BASE INSTANCE IS MIXED IN, and this is a deviation from the design
-            // note that said "keep the shutter" (recorded in client-v1.md): the draw's
-            // baseInstance is now an EXPLICIT field of set_vertex_buffers and a
-            // ContentHash input, and it moves neither the attribute aggregate nor the VAO
-            // identity. Without it here, a draw whose only change is its base instance would
-            // never reach the emitter at all and the server would keep the previous fetch
-            // shift - which is the same silently-wrong-geometry the backend's
-            // baseInstanceDirty flag exists to prevent, one level further out. It fires
-            // extra only on the draws that actually carry one.
-            now[Index(MGPipeDirty::NewVertexBuffers)] = MGPipeMixShutter(
-                MGPipeMixShutter(ctx.GetAnyVaoAttributeGeneration(), vaoIdentity), m_pendingBaseInstance);
-            // Bit 10, NARROWED (P3a, D-I). It used to mix the whole buffer-CONTENT aggregate
-            // with the VAO identity and therefore fired on any buffer write anywhere; what
-            // it guards is one binding slot, so it now reads that slot's own version and the
-            // identity of what is bound to it. The version is a WRAPPING Uint16 bumped only
-            // on a real change, so it goes through the widened counter at this boundary; the
-            // bound object's lifetime id joins it because identity is what closes the wrap
-            // hole. The VAO identity stays in the mix because the element slot BELONGS to
-            // the bound VAO - switching VAOs switches slots.
-            Uint64 indexShutter = 0;
-            if (vao) {
-                const auto& indexSlot = vao->GetIndexBufferBindingSlot();
-                const auto& indexObject = indexSlot.GetBoundObject();
-                indexShutter = MGPipeMixShutter(m_indexSlotVersion.Observe(indexSlot.GetVersion()),
-                                                indexObject ? indexObject->GetLifetimeId() : 0);
+            const Uint64 textureBind = ctx.GetTextureBindGeneration();
+            const Uint64 samplingRes = ctx.GetSamplingResolutionGeneration();
+            const Bool texContentChanged = !m_primed || textureContent != m_lastTexContent;
+            const Bool texParamsChanged = !m_primed || textureParams != m_lastTexParams;
+            const Bool texBindChanged = !m_primed || textureBind != m_lastTexBind;
+            const Bool samplingResChanged = !m_primed || samplingRes != m_lastSamplingRes;
+            if (texContentChanged || texParamsChanged || texBindChanged || opaqueUnitsChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplerViews);
             }
-            now[Index(MGPipeDirty::NewIndexBuffer)] = MGPipeMixShutter(vaoIdentity, indexShutter);
-            // Bit 11 reads the draw and the read binding-slot versions, since the record is
-            // emitted per bound target. It inlines each attachment's format, target, extent,
-            // samples and completeness, so a storage redefinition of an attached object must fire
-            // it too: TextureObjectBase's and RenderbufferObject's PipePublishDescriptor bump the
-            // attachment aggregate (an unattached object over-fires once). The texture-content
-            // aggregate stays out; it would rebuild the record on every glTexSubImage*. Do not
-            // narrow this onto m_attachmentVersions: FramebufferObject::SetDrawBuffer bumps the
-            // version of the value written, not of the index.
-            now[Index(MGPipeDirty::NewFramebuffer)] = MGPipeMixShutter(
-                MGPipeMixShutter(
-                    ctx.GetAnyFramebufferAttachmentGeneration(),
-                    m_framebufferBind.Observe(ctx.GetFramebufferBindingSlot(FramebufferTarget::Draw).GetVersion())),
-                m_readFramebufferBind.Observe(ctx.GetFramebufferBindingSlot(FramebufferTarget::Read).GetVersion()));
-            // Bit 12 reads FOUR things (F-1): the two texture aggregates, the bind generation
-            // and the program input computed above. The params aggregate is here because
-            // SamplerEmit.h drops a unit's view to null when SamplesAsIncompleteTexture says so,
-            // and that predicate reads the effective sampler's filters - a glTexParameteri(
-            // MIN_FILTER) that completes a texture fired bit 13 and not this one, so the entry
-            // stayed null. The program input is here because the set is resolved FOR THE
-            // PROGRAM IN USE, and a glUseProgram alone moved nothing this shutter read.
-            now[Index(MGPipeDirty::NewSamplerViews)] = MGPipeMixShutter(
-                MGPipeMixShutter(MGPipeMixShutter(textureContent, textureParams), ctx.GetTextureBindGeneration()),
-                opaqueUnits);
-            // Bit 13 mixes in the texture bind generation because glBindSampler moves only that
-            // one (through NoteTextureUnitTouched and TextureUnit::SetSamplerObject); the
-            // sampling-resolution generation moves only on parameter changes. A texture bind can
-            // change the applied sampler too, when the unit has no sampler object. Mixing it in,
-            // rather than gating the emitter on bit 12, keeps the per-bit fire tallies meaningful;
-            // the extra fires are absorbed by the emitter's set-hash suppressor. A missed fire
-            // here means wrong filtering, since bind_sampler_states has no pulled fallback.
-            now[Index(MGPipeDirty::NewSamplers)] = MGPipeMixShutter(
-                MGPipeMixShutter(textureParams, ctx.GetSamplingResolutionGeneration()), ctx.GetTextureBindGeneration());
-            now[Index(MGPipeDirty::NewShaderImages)] =
-                MGPipeMixShutter(MGPipeMixShutter(MGPipeMixShutter(textureContent, textureParams), programImages),
-                                 ctx.GetTextureBindGeneration());
-            // Bits 15-17 read the buffer bind-point generations that glBindBufferBase/Range move
-            // (BufferState::NoteBindPointChanged), not the buffer content aggregate: the records
-            // carry {handle, offset, size}, a base binding's size travels as kMGPipeWholeBuffer
-            // and is resolved by the server at use, and content is the resource records' job.
-            // Bit 15 mixes in the program identity (`shader`) because the uniform window is
-            // indexed by the program's block bindings. Bit 16 covers storage and atomic-counter
-            // points, which are emitted together. Bit 17 adds the transform-feedback generation
-            // (capture points latch at Begin) and has no emitter.
-            now[Index(MGPipeDirty::NewConstBuffers)] =
-                MGPipeMixShutter(ctx.GetBufferBindPointGeneration(BufferTarget::Uniform), shader);
-            now[Index(MGPipeDirty::NewShaderBuffers)] =
-                MGPipeMixShutter(ctx.GetBufferBindPointGeneration(BufferTarget::ShaderStorage),
-                                 ctx.GetBufferBindPointGeneration(BufferTarget::AtomicCounter));
-            now[Index(MGPipeDirty::NewSoTargets)] =
-                MGPipeMixShutter(ctx.GetBufferBindPointGeneration(BufferTarget::TransformFeedback),
-                                 ctx.GetTransformFeedbackGeneration());
-
-            Uint32 dirty = 0;
-            for (SizeT i = 0; i < kMGPipeDirtyCount; ++i) {
-                // Bits 2 and 3 are handled below: they are BitwiseEqual shutters, not
-                // counters, so they have no entry in `now`.
-                if (i == Index(MGPipeDirty::NewPixelPack) || i == Index(MGPipeDirty::NewPatchState)) {
-                    continue;
-                }
-                if (!m_primed || now[i] != m_lastPushed[i]) dirty |= Uint32{1} << static_cast<Uint32>(i);
-                m_lastPushed[i] = now[i];
+            if (texParamsChanged || samplingResChanged || texBindChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplers);
+            }
+            if (texContentChanged || texParamsChanged || texBindChanged || programImagesChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
+            }
+            if (texContentChanged || texParamsChanged || texBindChanged || samplingResChanged) {
+                m_lastTexContent = textureContent;
+                m_lastTexParams = textureParams;
+                m_lastTexBind = textureBind;
+                m_lastSamplingRes = samplingRes;
             }
 
-            // The lifetime/configuration pair is an identity, not a content hash.
-            // hash_combine collides readily for nearby integer pairs; missing a
-            // VAO bind can pair the old layout with the new VAO's buffer window.
-            // Revalidate all three vertex families on an exact pair change. Their
-            // own emitters still suppress unchanged records.
-            if (vaoChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
-                         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
+            const Uint64 uboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::Uniform);
+            if (!m_primed || uboBindGen != m_lastUboBindGen || shaderChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewConstBuffers);
+                m_lastUboBindGen = uboBindGen;
             }
-            m_lastVaoLifetime = vaoLifetime;
-            m_lastVaoConfig = vaoConfig;
-            // A redundant bind of the default texture can grow the unit window
-            // without changing either binding or sampling generations. Both sets
-            // must still publish that new prefix, including its null samplers.
+            const Uint64 ssboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::ShaderStorage);
+            const Uint64 acboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::AtomicCounter);
+            if (!m_primed || ssboBindGen != m_lastSsboBindGen || acboBindGen != m_lastAcboBindGen) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers);
+                m_lastSsboBindGen = ssboBindGen;
+                m_lastAcboBindGen = acboBindGen;
+            }
+            const Uint64 xfbBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::TransformFeedback);
+            const Uint64 xfbGen = ctx.GetTransformFeedbackGeneration();
+            if (!m_primed || xfbBindGen != m_lastXfbBindGen || xfbGen != m_lastXfbGen) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
+                m_lastXfbBindGen = xfbBindGen;
+                m_lastXfbGen = xfbGen;
+            }
+
             const Int maxTextureUnit = ctx.GetMaxTouchedTextureUnit();
             if (!m_primed || maxTextureUnit != m_lastMaxTextureUnit) {
                 dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewSamplers);
+                m_lastMaxTextureUnit = maxTextureUnit;
             }
-            m_lastMaxTextureUnit = maxTextureUnit;
 
-            // ---- bits 11..14 across contexts: the share clocks (C8) ----
-            // The aggregates bits 11-14 read are this context's, and a texture, renderbuffer or
-            // sampler changed through a SIBLING context bumps only the sibling's - so with nothing
-            // done here A's walk after B's glTexParameteri / glTexImage2D / glRenderbufferStorage
-            // fired none of the four and A recorded the stale framebuffer, view and sampler sets.
-            // The group keeps a twin of each aggregate, and each bit fires here on exactly the
-            // twins of what its own shutter reads above. An exact compare rather than one more
-            // MGPipeMixShutter for vaoChanged's reason: the four are small neighboring counters.
-            // A single-context group skips the clocks behind one relaxed load; the first walk
-            // after a second context joins may fire the four once, which is the safe direction.
-            // The program bits need nothing of this: a program is a group object too, but its
-            // versions are read off the object itself, which every context sees move.
             const auto& group = *ctx.GetShareGroup();
             if (group.HasSeveralContexts()) {
                 using SharedClock = MG_State::GLState::ShareGroupState::SharedClock;
@@ -548,26 +509,28 @@ namespace MobileGL::MG_Pipe {
                 m_lastSharedClocks = clocks;
             }
 
-            // ---- bit 2: the PACK half of the pixel store, BitwiseEqual ----
-            const PixelStoreParameters pack = ctx.GetPixelStoreParameters(false);
-            if (!m_primed || std::memcmp(&pack, &m_pack, sizeof(pack)) != 0) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewPixelPack);
-                m_pack = pack;
+            const Uint64 packVersion = ctx.GetPixelStorePackVersion();
+            if (!m_primed || packVersion != m_lastPackVersion) {
+                const PixelStoreParameters pack = ctx.GetPixelStoreParameters(false);
+                if (!m_primed || std::memcmp(&pack, &m_pack, sizeof(pack)) != 0) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewPixelPack);
+                    m_pack = pack;
+                }
+                m_lastPackVersion = packVersion;
             }
 
-            // ---- bit 3: the patch trio, BitwiseEqual, and NaN IS LEGAL ----
-            // A NaN outer level is a legal glPatchParameterfv value and must compare equal to
-            // itself (ARCHITECTURE.md 5.2). Float equality says it is not; memcmp says it is,
-            // which is the whole reason this is a byte compare.
-            PatchTrio patch{};
-            patch.PatchVertices = render.PatchVertices;
-            for (SizeT i = 0; i < 4; ++i)
-                patch.Outer[i] = render.PatchDefaultOuterLevel[i];
-            for (SizeT i = 0; i < 2; ++i)
-                patch.Inner[i] = render.PatchDefaultInnerLevel[i];
-            if (!m_primed || std::memcmp(&patch, &m_patch, sizeof(patch)) != 0) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewPatchState);
-                m_patch = patch;
+            if (!m_primed || (dirty & MGPipeDirtyBit(MGPipeDirty::NewRenderState)) != 0) {
+                const RenderStateParameters& render = ctx.GetRenderStateParameters();
+                PatchTrio patch{};
+                patch.PatchVertices = render.PatchVertices;
+                for (SizeT i = 0; i < 4; ++i)
+                    patch.Outer[i] = render.PatchDefaultOuterLevel[i];
+                for (SizeT i = 0; i < 2; ++i)
+                    patch.Inner[i] = render.PatchDefaultInnerLevel[i];
+                if (!m_primed || std::memcmp(&patch, &m_patch, sizeof(patch)) != 0) {
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewPatchState);
+                    m_patch = patch;
+                }
             }
 
             m_primed = true;
@@ -600,9 +563,15 @@ namespace MobileGL::MG_Pipe {
         // verb that consumes it (PipeFill.cpp's step 3, and its no-context early return) and
         // by MGPipeLeaveVerb, which is where a per-call argument belongs.
         void Reset() {
-            std::memset(m_lastPushed, 0, sizeof(m_lastPushed));
+            m_lastRenderVer = 0;
+            m_lastPipeVer = 0;
+            m_lastAttribDefGen = 0;
             m_lastVaoLifetime = 0;
             m_lastVaoConfig = 0;
+            m_lastIndexObjKnown = false;
+            m_lastProgramValid = false;
+            m_lastPipelineValid = false;
+            m_lastPackVersion = ~Uint64{0};
             m_lastMaxTextureUnit = -1;
             m_lastSharedClocks = SharedClocks{};
             m_renderStateVersion.Reset();
@@ -690,9 +659,27 @@ namespace MobileGL::MG_Pipe {
             Uint64 SamplingResolution;
         };
 
-        Uint64 m_lastPushed[kMGPipeDirtyCount]{};
+        Uint64 m_lastRenderVer = 0;
+        Uint64 m_lastPipeVer = 0;
+        Uint64 m_lastAttribDefGen = 0;
         Uint64 m_lastVaoLifetime = 0;
         Uint32 m_lastVaoConfig = 0;
+        Bool m_lastIndexObjKnown = false;
+        Bool m_lastProgramValid = false;
+        Bool m_lastPipelineValid = false;
+        Uint64 m_lastProgId = 0, m_lastProgLink = 0, m_lastProgImage = 0, m_lastProgBackend = 0;
+        Uint64 m_lastProgBlock = 0, m_lastProgWrite = 0, m_lastProgUbo = 0;
+        Uint64 m_lastShader = 0, m_lastBindings = 0, m_lastConstants = 0;
+        Uint64 m_lastProgramImages = 0, m_lastOpaqueUnits = 0;
+        Uint64 m_lastVaoAttrGen = 0;
+        Uint32 m_lastBaseInstance = 0;
+        Uint64 m_lastIndexSlotVer = 0, m_lastIndexObjLifetime = 0;
+        Uint64 m_lastFbAttach = 0, m_lastFbDraw = 0, m_lastFbRead = 0;
+        Uint64 m_lastTexContent = 0, m_lastTexParams = 0, m_lastTexBind = 0, m_lastSamplingRes = 0;
+        Uint64 m_lastUboBindGen = 0;
+        Uint64 m_lastSsboBindGen = 0, m_lastAcboBindGen = 0;
+        Uint64 m_lastXfbBindGen = 0, m_lastXfbGen = 0;
+        Uint64 m_lastPackVersion = ~Uint64{0};
         Int m_lastMaxTextureUnit = -1;
         SharedClocks m_lastSharedClocks{};
         MGPipeWidenedCounter m_renderStateVersion;
