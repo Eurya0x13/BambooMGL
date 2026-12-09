@@ -1749,7 +1749,10 @@ namespace MobileGL::MG_Pipe {
         //   - advance: the clearing is itself announced, no stamped value can ever recur, and
         //     the first compare after the switch is a mismatch, which is the safe direction.
         ++MGPipeApplier().VertexBuffersSerial;
+        MGPipeApplier().VertexBuffersOriginSerial = 0;
+        MGPipeApplier().VertexBuffersContentHash = 0;
         ++MGPipeApplier().IndexBufferSerial;
+        MGPipeApplier().IndexBufferOriginSerial = 0;
         // P5c (rv): a make-current is a fresh server, and the two shutter serials are what the
         // PipeInputs texture-shutter accessors answer with - so both ADVANCE here, for the
         // serials' own reason: a counter that restarts walks back through values already
@@ -1839,7 +1842,10 @@ namespace MobileGL::MG_Pipe {
         MGPipeApplier().VertexElementsCsos.clear();
         MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
         ++MGPipeApplier().VertexBuffersSerial;
+        MGPipeApplier().VertexBuffersOriginSerial = 0;
+        MGPipeApplier().VertexBuffersContentHash = 0;
         ++MGPipeApplier().IndexBufferSerial;
+        MGPipeApplier().IndexBufferOriginSerial = 0;
         // P5c (rv): same rule for the shutter serials - the served context is going away, and
         // a memo that outlives it must not match a value these have already answered with.
         ++MGPipeApplier().TextureShutterSerial;
@@ -2721,6 +2727,8 @@ namespace MobileGL::MG_Pipe {
         // its mirror of them at the same create.
         record.StoredBuffersValid = false;
         record.StoredIndexValid = false;
+        record.StoredBuffersOriginSerial = 0;
+        record.StoredIndexOriginSerial = 0;
         // Serial 0 means "never created", so the first create of an identity lands on 1 and a
         // backend twin that has synced nothing can never accidentally match a live record.
         ++record.ContentSerial;
@@ -2748,17 +2756,24 @@ namespace MobileGL::MG_Pipe {
         // The window copy and the serial bumps are the two applies' own (the kept set passed
         // their gates when it arrived); only the store-back into this same record is skipped.
         auto& applier = MGPipeApplier();
-        if (record->StoredBuffersValid) {
+        if (record->StoredBuffersValid && (record->StoredBuffersOriginSerial == 0 ||
+                                           applier.VertexBuffersOriginSerial != record->StoredBuffersOriginSerial)) {
             const MGPVertexBuffers& header = record->StoredBuffersHeader;
-            for (Uint32 i = 0; i < header.Count; ++i)
-                applier.VertexBuffers[header.Start + i] = record->StoredBuffers[i];
+            if (header.Count != 0) {
+                std::memcpy(applier.VertexBuffers.data() + header.Start, record->StoredBuffers.data(),
+                            static_cast<SizeT>(header.Count) * sizeof(MGPVertexBuffer));
+            }
             applier.VertexBufferStart = header.Start;
             applier.VertexBufferCount = header.Count;
             applier.VertexFetchBaseInstance = header.BaseInstance;
+            applier.VertexBuffersOriginSerial = record->StoredBuffersOriginSerial;
+            applier.VertexBuffersContentHash = header.ContentHash;
             ++applier.VertexBuffersSerial;
         }
-        if (record->StoredIndexValid) {
+        if (record->StoredIndexValid && (record->StoredIndexOriginSerial == 0 ||
+                                         applier.IndexBufferOriginSerial != record->StoredIndexOriginSerial)) {
             applier.IndexBuffer = record->StoredIndex;
+            applier.IndexBufferOriginSerial = record->StoredIndexOriginSerial;
             ++applier.IndexBufferSerial;
         }
     }
@@ -2807,38 +2822,26 @@ namespace MobileGL::MG_Pipe {
             return;
         }
 
-        // Copied into the window the record declares and nowhere else. The entries outside it
-        // are not cleared: this record is "the last set as received", and a set that names
-        // four entries has said nothing about the rest.
-        for (Uint32 i = 0; i < hdr.Count; ++i) {
-            MGPipeApplier().VertexBuffers[hdr.Start + i] = tail[i];
+        auto& applier = MGPipeApplier();
+        if (hdr.Count != 0) {
+            std::memcpy(applier.VertexBuffers.data() + hdr.Start, tail,
+                        static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
         }
-        MGPipeApplier().VertexBufferStart = hdr.Start;
-        MGPipeApplier().VertexBufferCount = hdr.Count;
-
-        // THE RAW VALUE IS STORED, NOT A RESOLVED SHIFT, and the resolution is one step
-        // further out on purpose. Whether the fetch shift has to be emulated at all is a
-        // BACKEND CAPABILITY - a device with native base-instance support does it in hardware
-        // and shifts nothing - and emulation is server-owned, so the answer belongs to the
-        // backend arm that computes the per-attribute byte shift out of this value and each
-        // attribute's own stride and divisor. This applier is below MG_Backend and may not ask
-        // the question; storing the raw value keeps the one answer in the one place that can
-        // give it.
-        //
-        // The client sends it once per SET rather than per entry, and it is a ContentHash
-        // input: set_vertex_buffers is suppressed on an unchanged hash, so a base instance
-        // that moved while the buffer set did not would otherwise never arrive and the server
-        // would keep the previous shift.
-        MGPipeApplier().VertexFetchBaseInstance = hdr.BaseInstance;
-        ++MGPipeApplier().VertexBuffersSerial;
-        // Kept by the bound array (MGPipeVertexElementsRecord's P14 note). A re-apply from the
-        // bind writes back what it read, which is harmless.
-        if (MGPipeVertexElementsRecord* bound = FindVertexElements(MGPipeApplier().BoundVertexElements)) {
+        applier.VertexBufferStart = hdr.Start;
+        applier.VertexBufferCount = hdr.Count;
+        applier.VertexFetchBaseInstance = hdr.BaseInstance;
+        ++applier.VertexBuffersSerial;
+        applier.VertexBuffersOriginSerial = applier.VertexBuffersSerial;
+        applier.VertexBuffersContentHash = hdr.ContentHash;
+        if (MGPipeVertexElementsRecord* bound = FindVertexElements(applier.BoundVertexElements)) {
             bound->StoredBuffersValid = hdr.Start == 0 && hdr.Count <= kMGPipeVaoStoredVertexBuffers;
             if (bound->StoredBuffersValid) {
                 bound->StoredBuffersHeader = hdr;
-                for (Uint32 i = 0; i < hdr.Count; ++i)
-                    bound->StoredBuffers[i] = tail[i];
+                bound->StoredBuffersOriginSerial = applier.VertexBuffersOriginSerial;
+                if (hdr.Count != 0) {
+                    std::memcpy(bound->StoredBuffers.data(), tail,
+                                static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
+                }
             }
         }
     }
@@ -2854,11 +2857,14 @@ namespace MobileGL::MG_Pipe {
         //   - it is an INDEPENDENT call and NOT a subset of the vertex-elements configuration
         //     (D5): a rebind of the index slot must move this serial without touching the
         //     configuration's, which is exactly what the backend's two separate compares need.
-        MGPipeApplier().IndexBuffer = record;
-        ++MGPipeApplier().IndexBufferSerial;
+        auto& applier = MGPipeApplier();
+        applier.IndexBuffer = record;
+        ++applier.IndexBufferSerial;
+        applier.IndexBufferOriginSerial = applier.IndexBufferSerial;
         // Kept by the bound array (MGPipeVertexElementsRecord's P14 note).
-        if (MGPipeVertexElementsRecord* bound = FindVertexElements(MGPipeApplier().BoundVertexElements)) {
+        if (MGPipeVertexElementsRecord* bound = FindVertexElements(applier.BoundVertexElements)) {
             bound->StoredIndex = record;
+            bound->StoredIndexOriginSerial = applier.IndexBufferOriginSerial;
             bound->StoredIndexValid = true;
         }
     }

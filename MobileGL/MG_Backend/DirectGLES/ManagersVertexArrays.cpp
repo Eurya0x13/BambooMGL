@@ -755,6 +755,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 m_syncedElementsHandle = st.BoundVertexElements;
                 m_syncedElementsSerial = rec->ContentSerial;
                 m_syncedVertexBuffersSerial = st.VertexBuffersSerial;
+                m_syncedVertexBuffersOriginSerial = st.VertexBuffersOriginSerial;
+                m_syncedBuffersHash = st.VertexBuffersContentHash;
                 m_hasSyncedElements = true;
                 // The window this walk emitted, for AdoptUnchangedBufferSets.
                 m_syncedBufferStart = st.VertexBufferStart;
@@ -774,33 +776,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_syncedBufferIdGeneration = currentBufferIdGeneration;
         }
 
-        void BackendVertexArrayObject::AdoptUnchangedBufferSets(const MG_Pipe::MGPipeApplierState& st) {
-            if (!m_hasSyncedElements || m_syncedContextSerial != st.ContextSerial) return;
-            if (m_syncedBuffersValid && m_syncedVertexBuffersSerial != st.VertexBuffersSerial &&
-                st.VertexBufferStart == m_syncedBufferStart &&
-                st.VertexFetchBaseInstance == m_syncedBufferBaseInstance &&
-                std::min<Uint32>(st.VertexBufferCount, MG_Pipe::kMGPipeMaxVertexAttribs - st.VertexBufferStart) ==
+        void BackendVertexArrayObject::AdoptUnchangedBufferSetsSlow(const MG_Pipe::MGPipeApplierState& st) {
+            if (st.VertexBufferStart != m_syncedBufferStart ||
+                st.VertexFetchBaseInstance != m_syncedBufferBaseInstance ||
+                std::min<Uint32>(st.VertexBufferCount, MG_Pipe::kMGPipeMaxVertexAttribs - st.VertexBufferStart) !=
                     m_syncedBufferCount) {
-                Bool same = true;
-                for (Uint32 i = 0; same && i < m_syncedBufferCount; ++i) {
-                    const auto& a = m_syncedBuffers[i];
-                    const auto& b = st.VertexBuffers[m_syncedBufferStart + i];
-                    same = a.Res == b.Res && a.Offset == b.Offset && a.Stride == b.Stride && a.Divisor == b.Divisor &&
-                           a.BindingIndex == b.BindingIndex;
-                }
-                if (same) {
-                    if (m_resolvedDrawBuffers.valid &&
-                        m_resolvedDrawBuffers.buffersSerial == m_syncedVertexBuffersSerial)
-                        m_resolvedDrawBuffers.buffersSerial = st.VertexBuffersSerial;
-                    m_syncedVertexBuffersSerial = st.VertexBuffersSerial;
+                return;
+            }
+            for (Uint32 i = 0; i < m_syncedBufferCount; ++i) {
+                const auto& a = m_syncedBuffers[i];
+                const auto& b = st.VertexBuffers[m_syncedBufferStart + i];
+                if (a.Res != b.Res || a.Offset != b.Offset || a.Stride != b.Stride || a.Divisor != b.Divisor ||
+                    a.BindingIndex != b.BindingIndex) {
+                    return;
                 }
             }
-            if (m_syncedIndexValid && m_syncedIndexSerial != st.IndexBufferSerial &&
-                m_syncedIndexRes == st.IndexBuffer.Res) {
-                if (m_resolvedDrawBuffers.iboSerial == m_syncedIndexSerial)
-                    m_resolvedDrawBuffers.iboSerial = st.IndexBufferSerial;
-                m_syncedIndexSerial = st.IndexBufferSerial;
-            }
+            if (m_resolvedDrawBuffers.valid && m_resolvedDrawBuffers.buffersSerial == m_syncedVertexBuffersSerial)
+                m_resolvedDrawBuffers.buffersSerial = st.VertexBuffersSerial;
+            m_syncedVertexBuffersSerial = st.VertexBuffersSerial;
+            m_syncedVertexBuffersOriginSerial = st.VertexBuffersOriginSerial;
+            if (st.VertexBuffersContentHash != 0) m_syncedBuffersHash = st.VertexBuffersContentHash;
         }
 
         void BackendVertexArrayObject::SyncClientSideAttributesForDrawArrays(

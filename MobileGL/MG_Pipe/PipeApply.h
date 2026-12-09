@@ -443,28 +443,21 @@ namespace MobileGL::MG_Pipe {
     struct MGPipeVertexElementsRecord {
         Uint32 Gen = 0;
         Bool Live = false;
-        Uint32 AttributeCount = 0;
-        Uint32 BindingPointCount = 0;
-        Array<MGPVertexAttribWire, kMGPipeMaxVertexAttribs> Attributes{};
-        Array<MGPVertexBindingPointWire, kMGPipeMaxVertexAttribs> BindingPoints{};
-        // Server-owned MGGen, ++ on every create_vertex_elements applied to this handle -
-        // including a RE-create on the same handle, which is how a configuration change
-        // travels (the handle is minted per frontend VAO and Gen moves only on slot reuse).
-        Uint64 ContentSerial = 0;
-        // P14: THE ARRAY'S OWN BUFFER AND ELEMENT BINDINGS, as GL keeps them on the vertex array
-        // object. The last set_vertex_buffers (window starting at 0, at most
-        // kMGPipeVaoStoredVertexBuffers entries) and the last set_index_buffer applied while this
-        // record was bound are kept here, and bind_vertex_elements re-applies them, exactly as if
-        // the two records had arrived again - so a client switching between arrays whose
-        // bindings did not move sends the bind alone. create_vertex_elements on the handle drops
-        // both (the client drops its mirror at the same create), so a kept set never outlives the
-        // configuration it was sent for. The client's mirror (VertexInputEmit.h) only ever
-        // believes a kept set the server also keeps; where it is unsure it re-sends.
         Bool StoredBuffersValid = false;
         Bool StoredIndexValid = false;
+        Uint32 AttributeCount = 0;
+        Uint32 BindingPointCount = 0;
+        // Server-owned serial bumped on every create_vertex_elements applied to this handle.
+        Uint64 ContentSerial = 0;
+        Uint64 StoredBuffersOriginSerial = 0;
+        Uint64 StoredIndexOriginSerial = 0;
         MGPVertexBuffers StoredBuffersHeader{};
-        Array<MGPVertexBuffer, kMGPipeVaoStoredVertexBuffers> StoredBuffers{};
         MGPIndexBuffer StoredIndex{};
+        // Stored per-VAO bindings kept ahead of the cold attribute/binding-point tables so
+        // bind_vertex_elements hits contiguous cache lines.
+        Array<MGPVertexBuffer, kMGPipeVaoStoredVertexBuffers> StoredBuffers{};
+        Array<MGPVertexAttribWire, kMGPipeMaxVertexAttribs> Attributes{};
+        Array<MGPVertexBindingPointWire, kMGPipeMaxVertexAttribs> BindingPoints{};
         // P14: a backend's own derivation from this record (Magma's resolved vertex input
         // layout), opaque here. It lives and dies with the record - a re-created or recycled
         // record starts without it - and the backend keys it on ContentSerial plus the inputs it
@@ -628,12 +621,17 @@ namespace MobileGL::MG_Pipe {
         // switch, and the identity patch that used to close that hole is exactly what D-G4
         // deletes on the twin's side.
         Uint64 VertexBuffersSerial = 0;
+        // Origin serial of the set_vertex_buffers call that produced the active window, preserved
+        // across bind_vertex_elements restores so an unchanged VAO twin can adopt in O(1).
+        Uint64 VertexBuffersOriginSerial = 0;
+        Uint64 VertexBuffersContentHash = 0;
 
         // The last set_index_buffer. Independent of the vertex-elements configuration by
         // design (D5): the index slot is not part of a VAO's configuration version.
         MGPIndexBuffer IndexBuffer{};
         // Advanced, never zeroed, for VertexBuffersSerial's reason.
         Uint64 IndexBufferSerial = 0;
+        Uint64 IndexBufferOriginSerial = 0;
 
         // Every map_persistent EMISSION, i.e. every acquisition attempt - mint OR decline -
         // because every one of them needs an answer from the resource owner. In monolith the

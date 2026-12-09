@@ -1242,7 +1242,29 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // window value for value, take the new serials as already synced (and carry the
             // resolved-buffers memo along) instead of re-emitting a driver VAO that already holds
             // exactly that. Only within the applier context the twin last synced against.
-            void AdoptUnchangedBufferSets(const MG_Pipe::MGPipeApplierState& st);
+            // Inline fast path for adopting unchanged VAO buffer sets on the hot header; falls
+            // back to field-by-field comparison only when origin serials differ and hashes match.
+            inline void AdoptUnchangedBufferSets(const MG_Pipe::MGPipeApplierState& st) {
+                if (!m_hasSyncedElements || m_syncedContextSerial != st.ContextSerial) return;
+                if (m_syncedBuffersValid && m_syncedVertexBuffersSerial != st.VertexBuffersSerial) {
+                    if (st.VertexBuffersOriginSerial != 0 &&
+                        st.VertexBuffersOriginSerial == m_syncedVertexBuffersOriginSerial) {
+                        if (m_resolvedDrawBuffers.valid &&
+                            m_resolvedDrawBuffers.buffersSerial == m_syncedVertexBuffersSerial)
+                            m_resolvedDrawBuffers.buffersSerial = st.VertexBuffersSerial;
+                        m_syncedVertexBuffersSerial = st.VertexBuffersSerial;
+                    } else if (st.VertexBuffersContentHash == 0 || m_syncedBuffersHash == 0 ||
+                               st.VertexBuffersContentHash == m_syncedBuffersHash) {
+                        AdoptUnchangedBufferSetsSlow(st);
+                    }
+                }
+                if (m_syncedIndexValid && m_syncedIndexSerial != st.IndexBufferSerial &&
+                    m_syncedIndexRes == st.IndexBuffer.Res) {
+                    if (m_resolvedDrawBuffers.iboSerial == m_syncedIndexSerial)
+                        m_resolvedDrawBuffers.iboSerial = st.IndexBufferSerial;
+                    m_syncedIndexSerial = st.IndexBufferSerial;
+                }
+            }
             void SyncClientSideAttributesForDrawArrays(
                 const SharedPtr<MG_State::GLState::VertexArrayObject>& stateVAOObject, GLint first, GLsizei count,
                 Uint32 fetchBaseInstance = 0);
@@ -1305,40 +1327,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Bool valid = false;
                 Uint32 configVersion = 0;
                 Uint count = 0;
-                Array<Entry, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> entries;
-                MG_State::GLState::BufferObject* iboFrontend = nullptr;
-                BufferImpl::GLESBufferResource* iboResource = nullptr;
-                // P3a re-key of the memo's validity key: on the handle arm the frontend VAO's
-                // wrapping configuration version is replaced by the bound vertex-elements CSO
-                // (identity AND its server-owned content serial) plus the vertex-buffer set's
-                // own serial - three monotone Uint64s and a {slot, gen}, no wrap and no
-                // identity patch. The IBO entry keeps its separate key for the same reason it
-                // always had one: the index slot is not part of the configuration (D5).
                 MG_Pipe::MGPipeHandle elementsHandle = MG_Pipe::kMGPipeNullHandle;
                 Uint64 elementsSerial = 0;
                 Uint64 buffersSerial = 0;
-                MG_Pipe::MGPipeHandle iboHandle = MG_Pipe::kMGPipeNullHandle;
-                // P5e (vi), CONTRACT-P5E §5.1: the index slot's own server-owned serial, and
-                // the reason it has to join the identity compare is the one D5 gives for the
-                // slot version - the ELEMENT BUFFER IS NOT PART OF THE CONFIGURATION. The
-                // legacy and push-monolith arms re-read the frontend slot on every indexed
-                // draw and so notice a rebind for free; the record arm reads nothing, so
-                // "the applier was told about this index buffer again" has to be a value in
-                // the key. A rebind of the SAME handle still moves IndexBufferSerial
-                // (MGPipeApplySetIndexBuffer bumps unconditionally), which is exactly the
-                // case an identity-only compare would call a hit: a client that respecified
-                // the store behind an unchanged {slot, gen} re-emits set_index_buffer and
-                // this is what re-opens the ensure.
-                Uint64 iboSerial = 0;
-                // Buffer-mutation epoch (BufferImpl::CurrentBufferMutationEpoch) at which
-                // the LAST probe pass found every entry / the IBO clean; 0 = not stamped
-                // (epochs start at 1). While a stamp matches the pre-pass epoch read, the
-                // probes are skipped outright: any path that can dirty ANY buffer bumps
-                // the epoch (the exhaustive site list lives at the epoch declaration).
-                // The IBO stamp is only trusted together with the bound-object identity
-                // compare - the VAO's index slot can rebind with no epoch or config move.
                 Uint64 vboCleanEpoch = 0;
+                MG_Pipe::MGPipeHandle iboHandle = MG_Pipe::kMGPipeNullHandle;
+                Uint64 iboSerial = 0;
                 Uint64 iboCleanEpoch = 0;
+                BufferImpl::GLESBufferResource* iboResource = nullptr;
+                MG_State::GLState::BufferObject* iboFrontend = nullptr;
+                Array<Entry, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> entries;
             };
             ResolvedDrawBuffers& GetResolvedDrawBuffersMemo() { return m_resolvedDrawBuffers; }
 
@@ -1423,70 +1421,39 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 SizeT elementCount = 0;
             };
 
-            ResolvedDrawBuffers m_resolvedDrawBuffers;
-            PendingAttribValueMask m_pendingAttribValueMask;
+            void AdoptUnchangedBufferSetsSlow(const MG_Pipe::MGPipeApplierState& st);
+
+            // Hot per-draw state packed together in the first cache lines so AdoptUnchangedBufferSets,
+            // SyncVaoAttributeBuffersByRecord, SyncToBackendFromApplier, and Bind avoid scattered misses.
             Uint m_backendVAOId = 0;
-            Uint64 m_nativeContextSerial = 0;
-            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_clientAttributeBufferIds;
-            // Scratch stores for the buffer-backed GL_DOUBLE narrowing and BGRA swizzle. Deliberately separate
-            // from m_clientAttributeBufferIds: that one holds the per-draw upload of a
-            // CLIENT-MEMORY array, and an attribute index can carry both shapes over its life.
-            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_convertedAttributeBufferIds;
-            Array<ConvertedAttributeStream, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>
-                m_convertedAttributeStreams;
-            // True while at least one attribute of this VAO is fed by a converted stream. Such a
-            // stream is derived from buffer CONTENT, which no VAO version covers, so the config
-            // version early-out in SyncToBackend must not be trusted while it is set.
+            Bool m_hasSyncedElements = false;
+            Bool m_syncedBuffersValid = false;
+            Bool m_syncedIndexValid = false;
             Bool m_hasConvertedAttribute = false;
-            Uint32 m_disabledEnabledAttribMask = 0;
+            Bool m_lastWalkWasPlain = false;
             Bool m_isInitialized = false;
-            // ---- what replaces them on the handle arm (D-G4) ---------------------------
-            // The bound vertex-elements CSO this twin last emitted, and the applier's
-            // server-owned content serial for it. Together they replace
-            // m_hasSyncedConfigVersion + m_syncedConfigVersion AND the whole per-attribute
-            // version array: the applier's stored Attributes[] IS what was last pushed, so a
-            // per-attribute compare has nothing left to prove and the walk re-emits.
+            Uint64 m_syncedContextSerial = 0;
             MG_Pipe::MGPipeHandle m_syncedElementsHandle = MG_Pipe::kMGPipeNullHandle;
             Uint64 m_syncedElementsSerial = 0;
-            Bool m_hasSyncedElements = false;
-            // The vertex-buffer set's own serial. Not in D-G4's table, and it has to be here:
-            // set_vertex_buffers is an independent call carrying the buffer identities, the
-            // offsets and the divisors this twin BAKES into the driver VAO, so a set that
-            // moved while the format did not must still re-emit them.
             Uint64 m_syncedVertexBuffersSerial = 0;
-            // Replaces m_syncedIndexBufferVersion (a wrapping Uint16) AND
-            // m_syncedIndexBufferObject (the raw identity patch that closed its wrap hole):
-            // one monotone Uint64, no wrap, nothing to patch. This is the Track H re-key
-            // ARCHITECTURE.md 9.5 counts.
+            Uint64 m_syncedVertexBuffersOriginSerial = 0;
+            Uint64 m_syncedBuffersHash = 0;
             Uint64 m_syncedIndexSerial = 0;
-            // Byte shift baked into the instanced arrays' offsets by the baseInstance emulation:
-            // draw state, not VAO state, kept because the next sync has to correct what was EMITTED.
-            Uint32 m_syncedFetchBaseInstance = 0;
-            // The integer arrays last issued with the other signedness (HeldIntegerRetype).
-            Uint32 m_syncedRetypeMask = 0;
-            // BufferImpl::g_bufferBackendIdGeneration as of this twin's last emit. A
-            // mismatch means some live buffer's driver id was re-minted since; the ids
-            // baked into the driver VAO's attribute/element bindings may be dead even
-            // though every frontend version matches, so the next sync re-emits them all.
+            MG_Pipe::MGPipeHandle m_syncedIndexRes = MG_Pipe::kMGPipeNullHandle;
             Uint64 m_syncedBufferIdGeneration = 0;
-            // P14: the last attribute walk sent every enabled attribute down the plain pointer
-            // path, so the driver VAO's enable flags are exactly the configuration's and a walk
-            // for a moved buffer set alone may skip them (SyncToBackendFromApplier).
-            Bool m_lastWalkWasPlain = false;
-            // P14: the vertex-buffer window and element buffer as last emitted into the driver
-            // VAO, for AdoptUnchangedBufferSets. Handles are {slot, gen}, never reused.
-            Array<MG_Pipe::MGPVertexBuffer, MG_Pipe::kMGPipeMaxVertexAttribs> m_syncedBuffers{};
+            Uint32 m_syncedFetchBaseInstance = 0;
+            Uint32 m_syncedRetypeMask = 0;
+            Uint32 m_disabledEnabledAttribMask = 0;
             Uint32 m_syncedBufferStart = 0, m_syncedBufferCount = 0, m_syncedBufferBaseInstance = 0;
-            Bool m_syncedBuffersValid = false;
-            // P15: WHAT THIS TWIN'S DRIVER VAO HOLDS, as the walk last set it. The walk re-emits
-            // a whole configuration whenever its record moves, and most of it equals what the
-            // driver VAO already has: on FCL MC 1.21.5, about 2870 of 3700 host calls a frame were
-            // enable/disable/divisor re-sets. The shadow lets the walk emit only differences. It
-            // is valid from creation (a new VAO is all-disabled with divisor 0). Anything that
-            // writes the VAO behind the walk (client-memory uploads, the fp64 narrowing, the
-            // binding-API zero stride, the BGRA swizzle) forgets the affected part. Pointer
-            // entries name driver buffer ids, so they also go when g_bufferBackendIdGeneration
-            // moves: an id can be re-minted.
+            PendingAttribValueMask m_pendingAttribValueMask;
+            ResolvedDrawBuffers m_resolvedDrawBuffers;
+
+            // Cold state touched only on VAO creation, teardown, format changes, or conversion paths.
+            Uint64 m_nativeContextSerial = 0;
+            Uint32 m_hostEnabledMask = 0;
+            Uint32 m_hostEnabledKnownMask = ~0u;
+            Uint32 m_hostDivisorKnownMask = ~0u;
+            Uint64 m_hostPointerBufferGeneration = 0;
             struct HostAttribPointer {
                 Uint bufferId = 0;
                 Int32 size = 0;
@@ -1495,18 +1462,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 SizeT offset = 0;
                 Bool normalized = false, integer = false, valid = false;
             };
-            Uint32 m_hostEnabledMask = 0;
-            Uint32 m_hostEnabledKnownMask = ~0u;
-            Array<Uint32, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostDivisor{};
-            Uint32 m_hostDivisorKnownMask = ~0u;
-            Array<HostAttribPointer, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostPointer{};
-            Uint64 m_hostPointerBufferGeneration = 0;
             void HostSetEnabled(Uint index, Bool enabled);
             void HostSetDivisor(Uint index, Uint32 divisor);
             void HostForgetAll();
-            MG_Pipe::MGPipeHandle m_syncedIndexRes = MG_Pipe::kMGPipeNullHandle;
-            Bool m_syncedIndexValid = false;
-            Uint64 m_syncedContextSerial = 0;
+            Array<MG_Pipe::MGPVertexBuffer, MG_Pipe::kMGPipeMaxVertexAttribs> m_syncedBuffers{};
+            Array<Uint32, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostDivisor{};
+            Array<HostAttribPointer, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostPointer{};
+            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_clientAttributeBufferIds;
+            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_convertedAttributeBufferIds;
+            Array<ConvertedAttributeStream, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>
+                m_convertedAttributeStreams;
         };
 
         extern TwinRegistry<MG_State::GLState::VertexArrayObject, BackendVertexArrayObject,
