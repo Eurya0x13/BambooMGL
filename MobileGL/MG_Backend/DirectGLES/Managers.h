@@ -711,7 +711,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // repairs toward clean). A non-persistent map (draws on it are GL errors
         // the frontend rejects) sets IsMapped without an op; persistent maps reach
         // AcquirePersistentMap or (FLUSH_EXPLICIT) publish only via FlushMappedRange.
+        inline constexpr Uint8 kBufferDrawRoleVertex = 1u << 0;
+        inline constexpr Uint8 kBufferDrawRoleIndex = 1u << 1;
+        inline constexpr Uint8 kBufferDrawRoleUniform = 1u << 2;
+        inline constexpr Uint8 kBufferDrawRoleAll =
+            kBufferDrawRoleVertex | kBufferDrawRoleIndex | kBufferDrawRoleUniform;
+
         Uint64 CurrentBufferMutationEpoch();
+        Uint64 CurrentVertexBufferMutationEpoch();
+        Uint64 CurrentIndexBufferMutationEpoch();
+        Uint64 CurrentUniformBufferMutationEpoch();
         void BumpBufferMutationEpoch();
         // P5e (vi), CONTRACT-P5E §5.1's first pin: how many bumps came from a thread other than
         // the apply thread WHILE an apply thread was running, under a live transport. The
@@ -793,6 +802,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             };
             Vector<PendingResidentWrite> pendingResidentWrites;
             mutable std::mutex pendingMutex;
+            // Mirrors whether any mutex-guarded pending state may exist, letting draw-clean
+            // probes skip pendingMutex on steady-state buffers.
+            mutable std::atomic<Bool> hasPendingWork{true};
+            // Sticky bitmask of draw roles (vertex/index/uniform) this resource has entered, so
+            // mutations bump only the role epochs that may hold a clean stamp for it.
+            std::atomic<Uint8> drawRoleMask{0};
             // Buffer-mutation epoch (see CurrentBufferMutationEpoch) at which this
             // resource last probed IsBufferDrawClean == true, 0 = never (epochs start
             // at 1). Written only on the draw thread; per-draw resource consumers
@@ -1040,6 +1055,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // MGPipeResourceRecord::HasLiveHostWrites - the field that will carry it - is pinned
         // false and the probe still has to ask the object. It retires with P5. See the long note
         // at the definition; passing null means "no live map", not "unknown".
+        Bool IsBufferDrawCleanResolved(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource);
         Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
                                        const MG_State::GLState::BufferObject* frontend);
         GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res);

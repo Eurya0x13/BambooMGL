@@ -29,6 +29,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         //
         // The IBO half lives in SyncNeccessaryBuffers beside the legacy one, for the reason it
         // always did: the index slot is not part of the configuration (D5).
+        inline Bool MarkBufferDrawRole(GLESBufferResource* resource, Uint8 role) {
+            if (!resource) return false;
+            if ((resource->drawRoleMask.load(std::memory_order_relaxed) & role) != 0) return false;
+            resource->drawRoleMask.fetch_or(role, std::memory_order_release);
+            return true;
+        }
+
         void SyncVaoAttributeBuffersByRecord(VertexArrayImpl::BackendVertexArrayObject::ResolvedDrawBuffers* memo,
                                              Uint64 bufferEpoch) {
             const auto& st = MG_Pipe::MGPipeApplier();
@@ -53,21 +60,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 memo->elementsSerial == elementsSerial && memo->buffersSerial == buffersSerial) {
                 if (memo->vboCleanEpoch != bufferEpoch) {
                     Bool allClean = true;
+                    Bool roleAdded = false;
                     for (Uint i = 0; i < memo->count; ++i) {
                         auto& entry = memo->entries[i];
-                        // nullptr, not entry.frontend: the frontend question inside
-                        // IsBufferDrawCleanByHandle is monolith-only already
-                        // (askTheObjectWhetherItIsMapped), and a raw client address held across
-                        // records is precisely what §4.4 stops the apply thread dereferencing.
+                        if (MarkBufferDrawRole(entry.resource, kBufferDrawRoleVertex)) roleAdded = true;
                         if (IsBufferDrawCleanByHandle(entry.handle, entry.resource, nullptr)) continue;
                         allClean = false;
-                        // Re-ensured BY HANDLE. The legacy repair went back through the memoed
-                        // attribute index to re-read attrib.Buffer; here the entry already
-                        // names the resource the record named, so the repair needs nothing the
-                        // walk did not already have.
                         entry.resource = EnsureBufferResourceForHandle(entry.handle);
+                        if (MarkBufferDrawRole(entry.resource, kBufferDrawRoleVertex)) roleAdded = true;
                     }
-                    memo->vboCleanEpoch = allClean ? bufferEpoch : 0;
+                    memo->vboCleanEpoch = (allClean && !roleAdded) ? bufferEpoch : 0;
                 }
                 return;
             }
@@ -80,14 +82,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             DrawVertexBufferRequest requests[MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS];
             const Uint syncedBufferCount = ResolveDrawVertexBuffersFromRecord(
                 st, requests, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS);
+            Bool allClean = true;
+            Bool roleAdded = false;
             for (Uint i = 0; i < syncedBufferCount; ++i) {
                 auto* resource = EnsureBufferResourceForHandle(requests[i].Res);
+                if (MarkBufferDrawRole(resource, kBufferDrawRoleVertex)) roleAdded = true;
+                if (!IsBufferDrawCleanResolved(requests[i].Res, resource)) allClean = false;
                 if (memo) {
                     auto& entry = memo->entries[i];
-                    // Explicitly cleared rather than left as whatever the previous build of
-                    // this memo stored: nothing on this arm may dereference it, and a stale
-                    // address that merely happens never to be read is the kind of thing a
-                    // later reader takes for a live one.
                     entry.frontend = nullptr;
                     entry.attribIndex = static_cast<Uint8>(requests[i].BindingIndex);
                     entry.resource = resource;
@@ -100,8 +102,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 memo->elementsSerial = elementsSerial;
                 memo->buffersSerial = buffersSerial;
                 memo->valid = memoKeyIsMeaningful;
-                // Rebuilt via the ensure, not probed clean: the next probe pass stamps it.
-                memo->vboCleanEpoch = 0;
+                memo->vboCleanEpoch = (allClean && !roleAdded) ? bufferEpoch : 0;
             }
         }
 
@@ -139,45 +140,34 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // enumeration at CurrentBufferMutationEpoch's declaration in Managers.h),
             // so the probes themselves are skipped. A mid-pass bump lands after this
             // read, makes the stamp stale, and re-runs the probes next draw.
-            const Uint64 bufferEpoch = CurrentBufferMutationEpoch();
+            const Uint64 vboEpoch = CurrentVertexBufferMutationEpoch();
             auto* memo = vaoTwin ? &vaoTwin->GetResolvedDrawBuffersMemo() : nullptr;
             const Uint32 configVersion = vaoConfigVersion;
-            SyncVaoAttributeBuffersByRecord(memo, bufferEpoch);
+            SyncVaoAttributeBuffersByRecord(memo, vboEpoch);
 
-            // IBO, memoed by bound-object identity (its slot version is not covered by
-            // the config version). A stale identity hit is impossible in effect: the
-            // clean probe re-validates the resource against the LIVE bound object.
             if (includeIBO) {
-                // P5e (vi), CONTRACT-P5E §5.1: the index buffer is st.IndexBuffer.Res and the
-                // "has it moved" question is st.IndexBufferSerial. The identity compare stays -
-                // it always did, because the index slot is outside the configuration version
-                // (D5) - but it now compares a handle the RECORD named instead of a frontend
-                // address the slot was probed for, and the serial joins it because this arm has
-                // no live slot to re-read: see ResolvedDrawBuffers::iboSerial in Managers.h.
-                //
-                // A null Res is "no element buffer bound" and is a no-op here exactly as the
-                // absent `possibleIBO` is below: SyncToBackendFromApplier is what binds
-                // GL_ELEMENT_ARRAY_BUFFER back to 0 for such a draw, and it keys on the same
-                // serial.
+                const Uint64 iboEpoch = CurrentIndexBufferMutationEpoch();
                 const DrawIndexBufferRequest request = ResolveDrawIndexBufferFromRecord(MG_Pipe::MGPipeApplier());
                 const MG_Pipe::MGPipeHandle iboHandle = request.Res;
                 const Uint64 iboSerial = request.Serial;
                 if (!MG_Pipe::MGPipeHandleIsNull(iboHandle)) {
                     const Bool identityHolds =
                         memo != nullptr && memo->iboHandle == iboHandle && memo->iboSerial == iboSerial;
-                    if (identityHolds && memo->iboCleanEpoch == bufferEpoch) {
+                    if (identityHolds && memo->iboCleanEpoch == iboEpoch) {
                         // probed fully clean at this epoch; nothing can have dirtied it
                     } else if (identityHolds && IsBufferDrawCleanByHandle(iboHandle, memo->iboResource, nullptr)) {
-                        memo->iboCleanEpoch = bufferEpoch;
+                        const Bool roleAdded = MarkBufferDrawRole(memo->iboResource, kBufferDrawRoleIndex);
+                        memo->iboCleanEpoch = roleAdded ? 0 : iboEpoch;
                     } else {
                         auto* resource = EnsureBufferResourceForHandle(iboHandle);
+                        const Bool roleAdded = MarkBufferDrawRole(resource, kBufferDrawRoleIndex);
                         if (memo) {
                             memo->iboHandle = iboHandle;
                             memo->iboSerial = iboSerial;
                             memo->iboFrontend = nullptr; // see Entry::frontend's note
                             memo->iboResource = resource;
-                            // Repaired, not probed clean: stamp on the next clean probe.
-                            memo->iboCleanEpoch = 0;
+                            memo->iboCleanEpoch =
+                                (!roleAdded && IsBufferDrawCleanResolved(iboHandle, resource)) ? iboEpoch : 0;
                         }
                     }
                 }
@@ -1501,7 +1491,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // Pre-loop epoch read; the per-resource drawCleanEpoch stamps below
                     // follow the same stamp-the-pre-read-value rule as the VAO memo
                     // (Managers.h documents the contract and the mutation-site list).
-                    const Uint64 bufferEpoch = uboCount > 0 ? BufferImpl::CurrentBufferMutationEpoch() : 0;
+                    const Uint64 bufferEpoch = uboCount > 0 ? BufferImpl::CurrentUniformBufferMutationEpoch() : 0;
                     Uint lastUBOBinding = 0; // binding 0 is reserved for the global UBO
                     for (Int i = 0; i < uboCount; ++i) {
                         ++lastUBOBinding;
@@ -1541,11 +1531,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         // short-circuit is unchanged; it was never the point read.
                         auto* backendResource = BufferImpl::FindBufferResourceForHandle(entry.Res);
                         if (!backendResource || backendResource->drawCleanEpoch != bufferEpoch) {
-                            if (backendResource &&
-                                BufferImpl::IsBufferDrawCleanByHandle(entry.Res, backendResource, nullptr)) {
-                                backendResource->drawCleanEpoch = bufferEpoch;
+                            if (backendResource && BufferImpl::IsBufferDrawCleanResolved(entry.Res, backendResource)) {
+                                const Bool roleAdded =
+                                    BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
+                                backendResource->drawCleanEpoch = roleAdded ? 0 : bufferEpoch;
                             } else {
                                 backendResource = BufferImpl::EnsureBufferResourceForHandle(entry.Res);
+                                const Bool roleAdded =
+                                    BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
+                                if (backendResource && !roleAdded &&
+                                    BufferImpl::IsBufferDrawCleanResolved(entry.Res, backendResource)) {
+                                    backendResource->drawCleanEpoch = bufferEpoch;
+                                }
                             }
                         }
                         if (backendResource && backendResource->id != 0) {

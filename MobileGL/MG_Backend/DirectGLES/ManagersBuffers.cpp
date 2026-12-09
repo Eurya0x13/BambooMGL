@@ -42,6 +42,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // reads; the release-bump-AFTER-mutation / acquire-read-BEFORE-probes
             // pairing makes a stamp taken against stale state impossible to consume.
             std::atomic<Uint64> g_bufferMutationEpoch{1};
+            std::atomic<Uint64> g_vertexBufferMutationEpoch{1};
+            std::atomic<Uint64> g_indexBufferMutationEpoch{1};
+            std::atomic<Uint64> g_uniformBufferMutationEpoch{1};
+
+            void BumpBufferMutationEpochForRoles(Uint8 roles);
 
             // Defined next to the indexed-binding shadow below; forward-declared so
             // every glDeleteBuffers site in this namespace can scrub stale shadow
@@ -260,6 +265,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource.pendingRespecify = false;
                     resource.pendingRanges.clear();
                     resource.pendingResidentWrites.clear();
+                    resource.hasPendingWork.store(false, std::memory_order_release);
                 }
                 resource.syncedChangeSerial = syncedSerial;
                 // A GROWN store keeps its indexed bindings, and BindBufferBaseCached skips a
@@ -453,6 +459,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (resource.pendingRanges.empty()) return;
                 ranges = std::move(resource.pendingRanges);
                 resource.pendingRanges.clear();
+                if (!resource.pendingRespecify && resource.storageInitialized &&
+                    resource.pendingResidentWrites.empty()) {
+                    resource.hasPendingWork.store(false, std::memory_order_release);
+                }
             }
             // No shadow to read from: only reachable on the handle arm, where the base
             // arrives with the call, and only for a resource that queued a range before any
@@ -616,12 +626,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
+            if (!resource.hasPendingWork.load(std::memory_order_acquire)) return;
             Vector<GLESBufferResource::PendingResidentWrite> writes;
             {
                 const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                 if (resource.pendingResidentWrites.empty()) return;
                 writes = std::move(resource.pendingResidentWrites);
                 resource.pendingResidentWrites.clear();
+                if (resource.persistentMapped && resource.persistentPtr != nullptr) {
+                    resource.hasPendingWork.store(false, std::memory_order_release);
+                }
             }
             const SizeT limit = resource.storageSize;
             const Bool ringUsable = UploadRingUsableNow();
@@ -776,6 +790,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource->pendingRespecify = true;
                     resource->pendingRanges.clear();
                     resource->pendingResidentWrites.clear();
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 if (!CanTouchGLNow() || resource->id == 0 || resource->contextGeneration != g_bufferContextGeneration) {
@@ -783,6 +798,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource->pendingRespecify = true;
                     resource->pendingRanges.clear();
                     resource->pendingResidentWrites.clear();
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 if (desc.Width == 0) {
@@ -792,6 +808,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource->pendingRespecify = false;
                     resource->pendingRanges.clear();
                     resource->pendingResidentWrites.clear();
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 // Same orphaning rule, expressed on the descriptor: a NULL-data respecify has
@@ -833,6 +850,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         write.offset = offset;
                         const auto* source = static_cast<const Uint8*>(bytes);
                         write.bytes.assign(source, source + size);
+                        resource->hasPendingWork.store(true, std::memory_order_release);
                     }
                     resource->syncedChangeSerial = ResourceSerialOf(res);
                     return;
@@ -873,6 +891,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         write.offset = offset;
                         const auto* source = static_cast<const Uint8*>(bytes);
                         write.bytes.assign(source, source + size);
+                        resource->hasPendingWork.store(true, std::memory_order_release);
                     }
                     if (resource != nullptr) resource->serverGpuWritten = true;
                     return;
@@ -905,6 +924,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     !StorageMatchesSize(*resource, ResourceWidthOf(res))) {
                     const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                     resource->pendingRanges.Add({offset, offset + size});
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 // The adopted zero-copy store already HAS the bytes; a driver upload here would
@@ -922,6 +942,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // merged ranges through the upload ring.
                 const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                 resource->pendingRanges.Add({offset, offset + size});
+                resource->hasPendingWork.store(true, std::memory_order_release);
             }
 
             void Ops_H_ResidentSubData(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record,
@@ -942,6 +963,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 write.offset = offset;
                 const auto* source = static_cast<const Uint8*>(bytes);
                 write.bytes.assign(source, source + size);
+                resource->hasPendingWork.store(true, std::memory_order_release);
             }
 
             void Ops_H_FlushRange(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPFlushRange& record, const void* bytes) {
@@ -968,6 +990,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     !StorageMatchesSize(*resource, ResourceWidthOf(res))) {
                     const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                     resource->pendingRanges.Add({start, end});
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 if (resource->persistentMapped && resource->persistentPtr) {
@@ -977,6 +1000,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (!MG_Config::Features.EsprytDisableUploadRing) {
                     const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                     resource->pendingRanges.Add({start, end});
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return;
                 }
                 // The kill-switch arm, and it reads the application's REAL flags per call -
@@ -1144,6 +1168,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                  resource->id);
                     resource->persistentMapped = false;
                     resource->persistentPtr = nullptr;
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                     return nullptr;
                 }
                 resource->persistentPtr = ptr;
@@ -1165,6 +1190,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                     resource->pendingRanges.clear();
                     resource->pendingResidentWrites.clear();
+                    resource->hasPendingWork.store(false, std::memory_order_release);
                 }
                 resource->syncedChangeSerial = ResourceSerialOf(res);
                 return ptr;
@@ -1182,39 +1208,45 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // The epoch-tracking wrappers, duplicated for this table - same contract as the
             // seven above, including AcquirePersistentMap's bump EVEN ON DECLINE (the client
             // still enters a persistent map the per-draw probes must start seeing).
+            Uint8 RolesOfHandle(MG_Pipe::MGPipeHandle res) {
+                const auto* twin = FindBufferResourceForHandle(res);
+                return twin != nullptr ? twin->drawRoleMask.load(std::memory_order_acquire) : 0u;
+            }
+
             void Ops_H_RespecifyTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc,
                                         const void* initialBytes) {
                 Ops_H_Respecify(res, desc, initialBytes);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
             }
             void Ops_H_SubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record, const void* bytes) {
                 Ops_H_SubData(res, record, bytes);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
             }
             void Ops_H_ResidentSubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record,
                                               const void* bytes) {
                 Ops_H_ResidentSubData(res, record, bytes);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
             }
             void Ops_H_FlushRangeTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPFlushRange& record,
                                          const void* bytes) {
                 Ops_H_FlushRange(res, record, bytes);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
             }
             Bool Ops_H_ReadbackTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPReadback& record) {
                 if (!Ops_H_Readback(res, record)) return false;
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
                 return true;
             }
             void Ops_H_DestroyTracked(MG_Pipe::MGPipeHandle res) {
+                const Uint8 roles = RolesOfHandle(res);
                 Ops_H_Destroy(res);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(roles);
             }
             void* Ops_H_MapPersistentTracked(MG_Pipe::MGPipeHandle res, Uint64 size, const void* seedBytes) {
                 void* result = Ops_H_MapPersistent(res, size, seedBytes);
                 // Bump even on decline: the client still enters a persistent map the per-draw
                 // probes must start seeing.
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
                 return result;
             }
 
@@ -1346,6 +1378,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                 resource.pendingRanges.clear();
                 resource.pendingResidentWrites.clear();
+                resource.hasPendingWork.store(false, std::memory_order_release);
             }
 
             Bool Ops_H_ImportExternal(MG_Pipe::MGPipeHandle res, void* ahb, Uint64 size) {
@@ -1393,7 +1426,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             Bool Ops_H_ImportExternalTracked(MG_Pipe::MGPipeHandle res, void* ahb, Uint64 size) {
                 const Bool imported = Ops_H_ImportExternal(res, ahb, size);
-                BumpBufferMutationEpoch();
+                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
                 return imported;
             }
 
@@ -1814,6 +1847,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_bufferMutationEpoch.load(std::memory_order_acquire);
         }
 
+        Uint64 CurrentVertexBufferMutationEpoch() {
+            return g_vertexBufferMutationEpoch.load(std::memory_order_acquire);
+        }
+
+        Uint64 CurrentIndexBufferMutationEpoch() {
+            return g_indexBufferMutationEpoch.load(std::memory_order_acquire);
+        }
+
+        Uint64 CurrentUniformBufferMutationEpoch() {
+            return g_uniformBufferMutationEpoch.load(std::memory_order_acquire);
+        }
+
 #if MOBILEGL_BUILD_DISAGGREGATED
         namespace {
             // P5e (vi): how many times BumpBufferMutationEpoch ran off the apply thread while
@@ -1827,61 +1872,43 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 #endif
 
-        void BumpBufferMutationEpoch() {
+        namespace {
+            void BumpBufferMutationEpochForRoles(Uint8 roles) {
 #if MOBILEGL_BUILD_DISAGGREGATED
-            // P5e (vi), CONTRACT-P5E §5.1's first pin (scout S1 R2, BRIEF-P5E's open question 2):
-            // "does any GL-THREAD path bump this under a transport". PINNED HERE RATHER THAN
-            // ARGUED, because the argument is the kind that is true until someone adds a caller.
-            //
-            // It matters because this counter is the ONE non-serial input left in the record
-            // arm's clean gate: SyncVaoAttributeBuffersByRecord stamps the pre-pass value and
-            // skips every IsBufferDrawCleanByHandle probe while the stamp holds. A bump from the
-            // GL thread would make that stamp a cross-thread read of a value the applier never
-            // observed - the memo would go on reading clean over buffers the client had just
-            // dirtied - and under run-ahead the client is a frame ahead, so the window is a
-            // frame wide rather than a record wide.
-            //
-            // THE MEASURED ANSWER, and it is not the clean "no" the scout expected: there is
-            // EXACTLY ONE class of non-apply-thread bump under a transport, and it happens
-            // BEFORE THERE IS AN APPLY THREAD AT ALL. BackendObject_DirectGLES::Initialize()
-            // runs on the app thread by design ("the backend object is BUILT on the app thread
-            // while its context is never OWNED by it", ServerLoop.h) and calls
-            // RegisterBufferBackendOps(), whose last act is a bump. An unguarded refusal aborts
-            // the whole split lane in EGL bring-up, which is how this was found rather than
-            // reasoned.
-            //
-            // That class is harmless and the apply-thread key tells it apart from the one that
-            // would not be: with g_applyThreadKey == 0 no record has been applied, so no twin
-            // exists, so no memo holds a stamp for the bump to slide under.
-            //
-            // WHAT IS COUNTED AND WHAT IS FATAL, and why they are not the same thing. Every
-            // bump taken off the apply thread WHILE ONE IS RUNNING is counted and named once,
-            // and is Fatal UNDER THE STRICT LANE - which is where this phase's pins live, and
-            // which is the lane the answer is claimed for. It is not Fatal by default because
-            // the unit fixtures that drive the production op tables directly
-            // (StagedShadowProductionTest / ServerLoopTest, which register the real tables and
-            // call them from the test thread beside a started loop) are the server role without
-            // being the apply thread, and taking those down would be this pin policing a
-            // fixture rather than the draw path.
-            const Uint64 applyThreadKey = MG_Remote::Server::Detail::g_applyThreadKey.load(std::memory_order_relaxed);
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith && applyThreadKey != 0 &&
-                !MG_Remote::Server::ServerLoop::OnApplyThread()) {
-                g_bufferMutationEpochBumpsOffTheApplyThread.fetch_add(1, std::memory_order_relaxed);
-                if (MG_Config::Ipc.StrictErrors) {
-                    MGLOG_F("MGPipe: Fatal{RoleViolation, \"CurrentBufferMutationEpoch\"} - the "
-                            "buffer-mutation epoch was bumped off the apply thread while an apply "
-                            "thread was running, with a live transport. The draw-path memos stamp "
-                            "this counter and skip their clean probes while the stamp holds "
-                            "(CONTRACT-P5E §5.1), so a producer on the client's thread means the "
-                            "backend is reachable from a thread that owns none of this state");
-                    std::abort();
+                const Uint64 applyThreadKey =
+                    MG_Remote::Server::Detail::g_applyThreadKey.load(std::memory_order_relaxed);
+                if (MG_Config::Transport != MG_Config::TransportMode::Monolith && applyThreadKey != 0 &&
+                    !MG_Remote::Server::ServerLoop::OnApplyThread()) {
+                    g_bufferMutationEpochBumpsOffTheApplyThread.fetch_add(1, std::memory_order_relaxed);
+                    if (MG_Config::Ipc.StrictErrors) {
+                        MGLOG_F("MGPipe: Fatal{RoleViolation, \"CurrentBufferMutationEpoch\"} - the "
+                                "buffer-mutation epoch was bumped off the apply thread while an apply "
+                                "thread was running, with a live transport. The draw-path memos stamp "
+                                "this counter and skip their clean probes while the stamp holds "
+                                "(CONTRACT-P5E §5.1), so a producer on the client's thread means the "
+                                "backend is reachable from a thread that owns none of this state");
+                        std::abort();
+                    }
+                    MGLOG_E_ONCE("MGPipe: the buffer-mutation epoch was bumped off the apply thread "
+                                 "with a live transport (CONTRACT-P5E §5.1's pin). Run the strict lane "
+                                 "to make this fatal at the producer");
                 }
-                MGLOG_E_ONCE("MGPipe: the buffer-mutation epoch was bumped off the apply thread "
-                             "with a live transport (CONTRACT-P5E §5.1's pin). Run the strict lane "
-                             "to make this fatal at the producer");
-            }
 #endif
-            g_bufferMutationEpoch.fetch_add(1, std::memory_order_release);
+                if (roles & kBufferDrawRoleVertex) {
+                    g_vertexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
+                }
+                if (roles & kBufferDrawRoleIndex) {
+                    g_indexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
+                }
+                if (roles & kBufferDrawRoleUniform) {
+                    g_uniformBufferMutationEpoch.fetch_add(1, std::memory_order_release);
+                }
+                g_bufferMutationEpoch.fetch_add(1, std::memory_order_release);
+            }
+        } // namespace
+
+        void BumpBufferMutationEpoch() {
+            BumpBufferMutationEpochForRoles(kBufferDrawRoleAll);
         }
 
         // The seventh slot table. A process-lifetime global, like the other six, so it links
@@ -2003,6 +2030,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // a new session's backend registers on its own thread while another session's
             // apply thread is already running - which the pin would otherwise read as a
             // client-thread producer and, under the strict lane, abort the server for.
+            g_vertexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
+            g_indexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
+            g_uniformBufferMutationEpoch.fetch_add(1, std::memory_order_release);
             g_bufferMutationEpoch.fetch_add(1, std::memory_order_release);
         }
 
@@ -2030,6 +2060,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 resource.persistentMapped = false;
                 resource.persistentPtr = nullptr;
                 resource.pendingResidentWrites.clear();
+                resource.hasPendingWork.store(true, std::memory_order_release);
             }
 
             void RetireBufferTwin(MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
@@ -2037,6 +2068,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 MGL_SERVER_STAGED_DROP(*twin);
                 twin->hostBytes = nullptr;
                 twin->storageInitialized = false;
+                twin->hasPendingWork.store(true, std::memory_order_release);
                 // Session teardown can still have a live native share group. Follow the
                 // normal driver-deletion and import-retirement paths in that case.
                 if (twin->id != 0 || twin->externalAhb != nullptr)
@@ -2204,42 +2236,42 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // reached again and the frame drew the last uploaded bytes with no diagnostic anywhere.
         // The frontend read retires the moment P5 gives HasLiveHostWrites a producer, and it is
         // the last frontend read in this function.
-        Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
-                                       const MG_State::GLState::BufferObject* frontend) {
+        Bool IsBufferDrawCleanResolved(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource) {
             if (!resource) return false;
-            const auto* twin = g_backendBufferResources.FindByHandle(res);
-            if (twin == nullptr || twin->get() != resource) return false;
             if (resource->contextGeneration != g_bufferContextGeneration) return false;
             if (resource->id == 0) return false;
+            if (!resource->hasPendingWork.load(std::memory_order_acquire)) {
+                if (resource->persistentMapped) return true;
+                const auto* record = ResourceRecordOf(res);
+                if (record == nullptr || record->HasLiveHostWrites) return false;
+                if (resource->storageSize != static_cast<SizeT>(record->Desc.Width)) return false;
+                return resource->syncedChangeSerial.load(std::memory_order_acquire) == record->Serial;
+            }
             const std::lock_guard<std::mutex> lock(resource->pendingMutex);
             if (resource->persistentMapped) {
-                return resource->persistentPtr != nullptr && resource->pendingResidentWrites.empty();
+                const Bool clean = resource->persistentPtr != nullptr && resource->pendingResidentWrites.empty();
+                if (clean) resource->hasPendingWork.store(false, std::memory_order_release);
+                return clean;
+            }
+            if (resource->pendingRespecify || !resource->storageInitialized) return false;
+            if (!resource->pendingRanges.empty()) return false;
+            if (resource->pendingResidentWrites.empty()) {
+                resource->hasPendingWork.store(false, std::memory_order_release);
             }
             const auto* record = ResourceRecordOf(res);
             if (record == nullptr) return false;
             if (record->HasLiveHostWrites) return false;
-            // THE LAST FRONTEND READ IN THIS FUNCTION, AND P5 b1 RETIRES IT - under split
-            // only, because that is the only build where it is both wrong and replaceable.
-            //
-            // It asked the object whether it was mapped because HasLiveHostWrites was pinned
-            // false and an emulated persistent map mutates the shadow with no call, no serial
-            // and no epoch; answering from the record alone made such a buffer read
-            // draw-CLEAN forever, SyncPersistentMappedRange was never reached again, and the
-            // frame drew the last uploaded bytes with no diagnostic
-            // (MG_Test/SanityTest.cpp's DirectGLESBufferDrawProbe is exactly that case).
-            //
-            // TWO THINGS REPLACE IT AND BOTH HAD TO LAND FIRST: the record now carries the map
-            // state (the line above, from MGPSubData::HasLiveHostWrites), and the client
-            // pushes the mapped span by block at every validate point, so the serial moves for
-            // a write the application made with no API call. Under a spawn there is no object
-            // on this side to ask, which is why this was never going to stay a choice.
-            //
-            // A null object is the "no frontend to ask" case and is treated as "not mapped",
-            // which is what the record already says.
-            if (resource->pendingRespecify || !resource->storageInitialized) return false;
-            if (!resource->pendingRanges.empty()) return false;
             if (resource->storageSize != static_cast<SizeT>(record->Desc.Width)) return false;
             return resource->syncedChangeSerial.load(std::memory_order_acquire) == record->Serial;
+        }
+
+        Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
+                                       const MG_State::GLState::BufferObject* frontend) {
+            (void)frontend;
+            if (!resource) return false;
+            const auto* twin = g_backendBufferResources.FindByHandle(res);
+            if (twin == nullptr || twin->get() != resource) return false;
+            return IsBufferDrawCleanResolved(res, resource);
         }
 
         GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res) {
@@ -2254,12 +2286,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 resource->storageInitialized = false;
                 resource->storageSize = 0;
                 resource->pendingRespecify = true;
+                resource->hasPendingWork.store(true, std::memory_order_release);
                 resource->pendingRanges.clear();
                 resource->pendingResidentWrites.clear();
                 resource->contextGeneration = g_bufferContextGeneration;
                 resource->persistentMapped = false;
                 resource->persistentPtr = nullptr;
                 resource->immutableStorage = false;
+                resource->hasPendingWork.store(true, std::memory_order_release);
             }
 
             if (resource->id == 0) {
@@ -2301,6 +2335,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 resource->storageInitialized = false;
                 resource->storageSize = 0;
                 resource->pendingRespecify = true;
+                resource->hasPendingWork.store(true, std::memory_order_release);
             }
 
             // Zero-copy coherent persistent buffer: nothing to (re)upload at draw time.
@@ -2352,6 +2387,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         const std::lock_guard<std::mutex> lock(resource->pendingMutex);
                         resource->pendingRanges.clear();
                         resource->pendingResidentWrites.clear();
+                        resource->hasPendingWork.store(false, std::memory_order_release);
                     }
                     resource->syncedChangeSerial = ResourceSerialOf(res);
                 } else {
@@ -2364,6 +2400,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                     resource->storageInitialized = false;
                     resource->pendingRespecify = true;
+                    resource->hasPendingWork.store(true, std::memory_order_release);
                 }
             }
 
