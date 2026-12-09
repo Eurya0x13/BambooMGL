@@ -155,6 +155,7 @@ namespace MobileGL::MG_State::GLState {
         // that would re-enter this function.
         const SharedPtr<ProgramSpirvTask> pending = Move(m_pendingSpirv);
         m_pendingSpirv.reset();
+        m_hasPendingSpirv = false;
 
         pending->Wait();
         if (pending->IsComplete()) {
@@ -373,6 +374,7 @@ namespace MobileGL::MG_State::GLState {
         if (m_pendingSpirv) {
             m_pendingSpirv->Cancel();
             m_pendingSpirv.reset();
+            m_hasPendingSpirv = false;
             // Buffered writes belong to the link that is being abandoned. A relink resets
             // every uniform to its initial value anyway (GL 4.6 core 7.6), and the other two
             // callers are destruction and glProgramBinary's mandated failure, so there is
@@ -595,6 +597,7 @@ namespace MobileGL::MG_State::GLState {
         if (m_shaders.empty()) {
             // This IS the last link now, and it consumed nothing.
             m_linkedShaderSnapshot.clear();
+            m_linkedStageMask = 0;
             m_artifacts.infoLog = "No shader objects are attached to program.";
             MGLOG_E("ProgramObject %u: Link failed - no shader objects attached.", m_externalIndex);
             return;
@@ -654,6 +657,7 @@ namespace MobileGL::MG_State::GLState {
         deps.reserve(m_shaders.size());
         task->in.shaders.reserve(m_shaders.size());
         m_linkedShaderSnapshot.clear();
+        m_linkedStageMask = 0;
         m_linkedShaderSnapshot.reserve(m_shaders.size());
         for (const auto& shader : m_shaders) {
             // A pipeline composite pins the (source, node) each stage program's LAST link
@@ -678,6 +682,7 @@ namespace MobileGL::MG_State::GLState {
             // What "as last linked" will mean for this program from now on - the pipeline
             // composite cache rebuilds from exactly this set (GetProgramForDraw).
             m_linkedShaderSnapshot.push_back({shader, sourcePtr, node});
+            m_linkedStageMask |= LinkedStageBit(shader->GetShaderStage());
         }
 
         // Phase B of the same link: SPIR-V generation, spirv-opt and the global-UBO routing
@@ -687,6 +692,7 @@ namespace MobileGL::MG_State::GLState {
         auto spirvTask = MakeShared<ProgramSpirvTask>();
         m_pendingLink = task;
         m_pendingSpirv = spirvTask;
+        m_hasPendingSpirv = true;
 
         // Flag off - or glMaxShaderCompilerThreadsKHR(0), see AsyncShaderCompileActive():
         // byte-identical to the synchronous implementation. RunInline() executes the same

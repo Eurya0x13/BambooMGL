@@ -26,6 +26,9 @@ namespace MobileGL {
                 Bool ValidateName(Uint index) const;
                 Bool ValidateVertexArrayObject(Uint index) const;
                 const SharedPtr<VertexArrayObject>& GetBoundVertexArray();
+                Bool IsBoundVertexArrayDefault() const {
+                    return m_boundDetached ? m_boundDetached->GetExternalIndex() == 0 : m_boundIndex == 0;
+                }
                 Vector<SharedPtr<VertexArrayObject>>& GetAllVertexArrays();
 
                 // P2 brief D4: "did the attribute configuration of ANY vertex array move".

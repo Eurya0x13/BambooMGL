@@ -494,10 +494,6 @@ namespace MobileGL::MG_State {
             }
         }
 
-        const SharedPtr<ProgramObject>& GLContext::GetCurrentProgram() {
-            return m_currentProgram;
-        }
-
         // Copies every default-block uniform value `source` holds into the same-named uniform of
         // `destination`, by name and by location.
         //

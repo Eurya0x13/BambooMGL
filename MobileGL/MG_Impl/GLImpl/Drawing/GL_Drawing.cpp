@@ -289,26 +289,21 @@ namespace MobileGL::MG_Impl::GLImpl {
         MG_State::pGLContext->AddTransformFeedbackAccountedCaptureDraw();
     }
 
+    constexpr Uint16 kAcceptedPrimitiveModeMask =
+        static_cast<Uint16>((1u << GL_POINTS) | (1u << GL_LINES) | (1u << GL_LINE_LOOP) | (1u << GL_LINE_STRIP) |
+                            (1u << GL_TRIANGLES) | (1u << GL_TRIANGLE_STRIP) | (1u << GL_TRIANGLE_FAN) |
+                            (1u << GL_LINES_ADJACENCY) | (1u << GL_LINE_STRIP_ADJACENCY) |
+                            (1u << GL_TRIANGLES_ADJACENCY) | (1u << GL_TRIANGLE_STRIP_ADJACENCY) | (1u << GL_PATCHES));
+    constexpr Uint16 kAcceptedNonPatchPrimitiveModeMask =
+        static_cast<Uint16>(kAcceptedPrimitiveModeMask & ~(1u << GL_PATCHES));
+    constexpr Uint32 kPrimitiveRestrictingStageMask =
+        MG_State::GLState::ProgramObject::LinkedStageBit(ShaderStage::TessEval) |
+        MG_State::GLState::ProgramObject::LinkedStageBit(ShaderStage::Geometry);
+
     // Every primitive mode a draw command accepts (GL 4.6 core table 10.1, plus
     // GL_PATCHES for the tessellation pipeline). Anything else is GL_INVALID_ENUM.
     static Bool IsAcceptedPrimitiveMode(GLenum mode) {
-        switch (mode) {
-        case GL_POINTS:
-        case GL_LINES:
-        case GL_LINE_LOOP:
-        case GL_LINE_STRIP:
-        case GL_LINES_ADJACENCY:
-        case GL_LINE_STRIP_ADJACENCY:
-        case GL_TRIANGLES:
-        case GL_TRIANGLE_STRIP:
-        case GL_TRIANGLE_FAN:
-        case GL_TRIANGLES_ADJACENCY:
-        case GL_TRIANGLE_STRIP_ADJACENCY:
-        case GL_PATCHES:
-            return true;
-        default:
-            return false;
-        }
+        return mode <= GL_PATCHES && ((kAcceptedPrimitiveModeMask >> mode) & 1u) != 0;
     }
 
     // The `mode` INVALID_ENUM in isolation, so a draw entry point can raise it BEFORE any of the
@@ -326,7 +321,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         return false;
     }
 
-    static Bool ValidatePrimitiveModeForBackend(const char* functionName, GLenum mode) {
+    static Bool ValidatePrimitiveModeForBackendSlow(const char* functionName, GLenum mode) {
         if (!ValidatePrimitiveModeEnum(functionName, mode)) {
             return false;
         }
@@ -439,51 +434,60 @@ namespace MobileGL::MG_Impl::GLImpl {
         // what is captured is the tessellator's output primitive, and the draw mode
         // can only ever be GL_PATCHES. A paused span is exempt: it captures nothing,
         // so there is nothing for the mode to be incompatible with (GL 4.6 core 13.2.3).
-        const auto& feedbackProgram = MG_State::pGLContext->GetTransformFeedbackProgram();
-        // Both stage tests are asked of the last link, for the same reason as the two guards
-        // above: what relocates the constraint is a stage the program actually RUNS, and an
-        // attach that has not been linked in yet gives it none.
-        const Bool feedbackModeIsProgramDriven =
-            feedbackProgram && (feedbackProgram->HasLinkedShaderStage(ShaderStage::Geometry) ||
-                                feedbackProgram->HasLinkedShaderStage(ShaderStage::TessEval));
-        if (MG_State::pGLContext->IsTransformFeedbackActive() && !MG_State::pGLContext->IsTransformFeedbackPaused() &&
-            !feedbackModeIsProgramDriven) {
-            const GLenum feedbackMode = MG_State::pGLContext->GetTransformFeedbackPrimitiveMode();
-            Bool compatible = false;
-            switch (feedbackMode) {
-            case GL_POINTS:
-                compatible = mode == GL_POINTS;
-                break;
-            // The adjacency modes belong here too (GL 4.6 core table 13.1, ES 3.2 table 12.1).
-            // This arm is only reached when the program has NO geometry or tessellation
-            // evaluation stage, and without a geometry stage the adjacent vertices are simply
-            // ignored (GL 4.6 core 10.1) - the primitive assembled IS a plain line or triangle,
-            // so the combination is legal and must capture. Omitting them raised a spurious
-            // GL_INVALID_OPERATION and dropped the draw entirely, leaving the capture buffer
-            // with its pre-draw bytes. The geometry-stage input table above already carries the
-            // same four arms; this is the second table catching up with it.
-            case GL_LINES:
-                compatible = mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP ||
-                             mode == GL_LINES_ADJACENCY || mode == GL_LINE_STRIP_ADJACENCY;
-                break;
-            case GL_TRIANGLES:
-                compatible = mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN ||
-                             mode == GL_TRIANGLES_ADJACENCY || mode == GL_TRIANGLE_STRIP_ADJACENCY;
-                break;
-            default:
-                break;
-            }
-            if (!compatible) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidOperation,
-                    MakeUnique<GenericErrorInfo>(
-                        "MG_Impl/GLImpl", functionName,
-                        "Primitive mode is incompatible with the active transform feedback primitive mode."));
-                return false;
+        if (MG_State::pGLContext->IsTransformFeedbackActive() && !MG_State::pGLContext->IsTransformFeedbackPaused()) {
+            const auto& feedbackProgram = MG_State::pGLContext->GetTransformFeedbackProgram();
+            const Bool feedbackModeIsProgramDriven =
+                feedbackProgram && (feedbackProgram->GetLinkedStageMask() & kPrimitiveRestrictingStageMask) != 0;
+            if (!feedbackModeIsProgramDriven) {
+                const GLenum feedbackMode = MG_State::pGLContext->GetTransformFeedbackPrimitiveMode();
+                Bool compatible = false;
+                switch (feedbackMode) {
+                case GL_POINTS:
+                    compatible = mode == GL_POINTS;
+                    break;
+                case GL_LINES:
+                    compatible = mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP ||
+                                 mode == GL_LINES_ADJACENCY || mode == GL_LINE_STRIP_ADJACENCY;
+                    break;
+                case GL_TRIANGLES:
+                    compatible = mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN ||
+                                 mode == GL_TRIANGLES_ADJACENCY || mode == GL_TRIANGLE_STRIP_ADJACENCY;
+                    break;
+                default:
+                    break;
+                }
+                if (!compatible) {
+                    MG_State::pGLContext->RecordError(
+                        ErrorCode::InvalidOperation,
+                        MakeUnique<GenericErrorInfo>(
+                            "MG_Impl/GLImpl", functionName,
+                            "Primitive mode is incompatible with the active transform feedback primitive mode."));
+                    return false;
+                }
             }
         }
 
         return true;
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#endif
+    static inline Bool ValidatePrimitiveModeForBackend(const char* functionName, GLenum mode) {
+        if (mode <= GL_TRIANGLE_STRIP_ADJACENCY && ((kAcceptedNonPatchPrimitiveModeMask >> mode) & 1u) != 0 &&
+            MG_Backend::pActiveBackendObject) {
+            auto* ctx = MG_State::pGLContext.get();
+            if ((!ctx->IsBoundVertexArrayDefault() || MG_State::IsRelaxedSemanticsActive()) &&
+                !ctx->IsTransformFeedbackActive()) {
+                const auto& currentProgram = ctx->GetCurrentProgram();
+                if (currentProgram ? (!currentProgram->IsSpirvPending() &&
+                                      (currentProgram->GetLinkedStageMask() & kPrimitiveRestrictingStageMask) == 0)
+                                   : ctx->GetBoundProgramPipelineName() == 0) {
+                    return true;
+                }
+            }
+        }
+        return ValidatePrimitiveModeForBackendSlow(functionName, mode);
     }
 
     // Byte size of the command structures the indirect draws read (GL 4.6 core 10.3.10).

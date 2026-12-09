@@ -165,6 +165,7 @@ namespace MobileGL {
                 Bool ValidateVertexArrayName(Uint index) const;
                 Bool ValidateVertexArrayObject(Uint index) const;
                 const SharedPtr<VertexArrayObject>& GetBoundVertexArray();
+                Bool IsBoundVertexArrayDefault() const { return m_vertexArrayState.IsBoundVertexArrayDefault(); }
                 void SetCurrentVertexAttributeFloat(Uint index, const Array<Float, 4>& value);
                 void SetCurrentVertexAttributeInt(Uint index, const Array<Int32, 4>& value);
                 void SetCurrentVertexAttributeUint(Uint index, const Array<Uint32, 4>& value);
@@ -241,7 +242,7 @@ namespace MobileGL {
                     return Group().Programs().GetShaderCompileAdoptionMap();
                 }
                 void UseProgram(Uint program);
-                const SharedPtr<ProgramObject>& GetCurrentProgram();
+                const SharedPtr<ProgramObject>& GetCurrentProgram() { return m_currentProgram; }
                 // What a DRAW executes: the program in use, or - when there is none - the bound
                 // pipeline's GRAPHICS stages composited into one program. A pipeline's compute
                 // stage is never part of that composite; ask GetProgramForDispatch for it.

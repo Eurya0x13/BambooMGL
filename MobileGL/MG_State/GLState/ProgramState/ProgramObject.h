@@ -116,11 +116,14 @@ namespace MobileGL::MG_State::GLState {
         // directions. A draw-time stage test that reads the live list therefore starts rejecting
         // draws GL requires to execute, against an executable that does not carry the stage at
         // all - and stays wrong until the application happens to relink.
-        Bool HasLinkedShaderStage(ShaderStage stage) const {
-            return std::any_of(
-                m_linkedShaderSnapshot.begin(), m_linkedShaderSnapshot.end(),
-                [stage](const LinkedShaderRef& ref) { return ref.shader && ref.shader->GetShaderStage() == stage; });
+        static constexpr Uint32 LinkedStageBit(ShaderStage stage) {
+            const Int index = static_cast<Int>(stage);
+            return (index >= 0 && index < static_cast<Int>(ShaderStage::ShaderStageCount))
+                       ? (Uint32{1} << static_cast<Uint32>(index))
+                       : 0u;
         }
+        Bool HasLinkedShaderStage(ShaderStage stage) const { return (m_linkedStageMask & LinkedStageBit(stage)) != 0; }
+        Uint32 GetLinkedStageMask() const { return m_linkedStageMask; }
         // HasLinkedShaderStage without the default fragment shader Link() adds to a vertex-only
         // program on a backend that cannot run one (AddDefaultFragmentShaderIfMissing; its shader
         // object has no name). That stage is MobileGL's, not the application's, so it is not one
@@ -833,7 +836,7 @@ namespace MobileGL::MG_State::GLState {
         // The OPAQUE branch of glUniform* is deliberately not buffered - a sampler unit is
         // phase-A state (uniformSamplerOrImageUnitIndex), so glUniform1i(samplerLoc, unit)
         // right after a link stays a zero-join operation, which is exactly what Iris does.
-        Bool IsSpirvPending() const { return m_pendingSpirv != nullptr; }
+        Bool IsSpirvPending() const { return m_hasPendingSpirv; }
         // Records one write. Returns false if it declined to buffer - the caller must then
         // perform the write directly (which joins). Declining is the pressure valve for an
         // application that writes megabytes of uniforms into a single pending window.
@@ -1372,6 +1375,7 @@ namespace MobileGL::MG_State::GLState {
         // Same inline/out-of-line split as the phase-A gate, for the same reason: the five
         // getters behind this one include the per-draw uniform upload path.
         void EnsureSpirvJoined() const {
+            if (!m_hasPendingSpirv) return;
             if (m_pendingLink) JoinPendingLink();
             if (m_pendingSpirv) JoinPendingSpirv();
         }
@@ -1432,9 +1436,19 @@ namespace MobileGL::MG_State::GLState {
         // (BumpLinkObservableVersions in Link()'s prologue and glProgramBinary's
         // failure path) - the link BODY, which stage 4 moves to a worker, never
         // writes them.
+        // Hot per-draw fields packed into the first cache line for ValidatePrimitiveModeForBackend
+        // and MGPipeTracker::Update.
         const Uint m_externalIndex = 0;
+        Uint32 m_linkedStageMask = 0;
         const Uint64 m_lifetimeId = 0;
         mutable Uint64 m_pipeHandleHint = 0;
+        mutable Uint32 m_linkVersion = 0;
+        mutable Uint32 m_backendStateVersion = 0;
+        Uint32 m_imageUnitVersion = 0;
+        Uint32 m_blockBindingVersion = 0;
+        Uint32 m_uniformWriteSetVersion = 0;
+        mutable Uint32 m_uboContentVersion = 0;
+        mutable Bool m_hasPendingSpirv = false;
         // The attach lists are mutated only in Link()'s GL-thread prologue, which is why
         // glGetAttachedShaders / GL_ATTACHED_SHADERS / the orphan-shader sweep need no join.
         Vector<SharedPtr<ShaderObject>> m_shaders;
@@ -1473,18 +1487,7 @@ namespace MobileGL::MG_State::GLState {
         // it is a latch and not just m_separable. Outside LinkArtifacts on purpose: a relink
         // clears the write SET, but a program that was separable is still separable after it.
         Bool m_tracksUniformWrites = false;
-        // Generation counters that must NOT be reset by a link, for the same reason the memo
-        // versions above are not: a reader compares them for INEQUALITY, so a reset could make
-        // a stale cache compare equal to a fresh program. See their getters.
-        Uint32 m_uniformWriteSetVersion = 0;
-        Uint32 m_imageUnitVersion = 0;
         Bool m_validateStatus = true;
-        // Mutable, like m_artifacts and for the same reason: publishing a pending link is a
-        // READ-side operation (the first gated getter is what pulls the result in), and the
-        // publish has to bump these. Still GL-thread-only - a worker never touches them.
-        mutable Uint32 m_backendStateVersion = 0;
-        // Interface-block binding generation; see GetBlockBindingVersion.
-        Uint32 m_blockBindingVersion = 0;
 
         // Backend-owned content-hash memo (see GetBackendHashMemo): valid only while
         // m_backendStateVersion matches. Several slots, not one: a backend may resolve the same
@@ -1500,10 +1503,8 @@ namespace MobileGL::MG_State::GLState {
         mutable Array<BackendHashMemoSlot, kBackendHashMemoSlotCount> m_backendHashMemoSlots{};
         mutable SizeT m_backendHashMemoNextSlot = 0;
         mutable Uint32 m_backendHashMemoVersion = ~0u;
-        mutable Uint32 m_uboContentVersion = 0;
         mutable Uint32 m_uboDirtyBegin = 0;
         mutable Uint32 m_uboDirtyEnd = ~Uint32{0};
-        mutable Uint32 m_linkVersion = 0;
 
         // ---- Link OUTPUT ----
         // Written by the link and by the post-link setters GL allows (glUniform1i's sampler
