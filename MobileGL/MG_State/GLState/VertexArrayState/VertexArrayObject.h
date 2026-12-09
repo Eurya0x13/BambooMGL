@@ -67,7 +67,45 @@ namespace MobileGL {
                 // That is not hypothetical: it is what let a transform-feedback capture
                 // fetch a destroyed VAO's vertex buffer slice (see the VaoDrawMemo key in
                 // DirectVulkan's VulkanRenderer).
+                static constexpr SizeT kPipeMemoBuffers = 8;
+                struct PipeMemoBuffer {
+                    Uint32 ResSlot = 0;
+                    Uint32 ResGen = 0;
+                    Uint64 Offset = 0;
+                    Uint32 Stride = 0;
+                    Uint32 Divisor = 0;
+                    Uint32 BindingIndex = 0;
+                    Uint32 Pad0 = 0;
+                };
+                // Hot per-VAO pipe vertex-input memo embedded directly in the VAO so
+                // switching VAOs avoids probing a separate hash table.
+                struct PipeMemo {
+                    Uint64 SlotEpoch = 0;
+                    Uint32 ElementsSlot = 0;
+                    Uint32 ElementsGen = 0;
+                    Uint64 IndexLifetimeId = 0;
+                    Uint32 IndexSlot = 0;
+                    Uint32 IndexGen = 0;
+                    Uint64 StoredBuffersHash = 0;
+                    Uint32 StoredIndexSlot = 0;
+                    Uint32 StoredIndexGen = 0;
+                    Uint32 ConfigVersion = 0;
+                    Uint32 BufferCount = 0;
+                    Uint32 HashBaseInstance = 0;
+                    Bool BuffersValid = false;
+                    Bool HashValid = false;
+                    Bool StoredBuffersValid = false;
+                    Bool StoredIndexValid = false;
+                    Uint64 Hash = 0;
+                    Uint64 TrackerEpoch = ~Uint64{0};
+                    Uint64 IndexTrackerEpoch = ~Uint64{0};
+                };
+
                 Uint64 GetLifetimeId() const { return m_lifetimeId; }
+                PipeMemo& PipeVertexInputMemo() const { return m_pipeMemo; }
+                Array<PipeMemoBuffer, kPipeMemoBuffers>& PipeVertexInputMemoBuffers() const {
+                    return m_pipeMemoBuffers;
+                }
 
                 void SetAttributeDivisor(Uint index, Uint divisor);
                 Uint GetAttributeDivisor(Uint index) const;
@@ -133,11 +171,14 @@ namespace MobileGL {
                 static Uint64 AllocateLifetimeId();
 
                 const Uint m_externalIndex = 0;
+                Uint32 m_configVersion = 0;
                 const Uint64 m_lifetimeId = AllocateLifetimeId();
+                Uint32 m_elementsVersion = 0;
+                BindingSlot<BufferObject> m_indexBufferBindingSlot;
+                mutable PipeMemo m_pipeMemo{};
+
                 Array<VertexAttribute, MAX_VERTEX_ATTRIBS> m_attributes;
                 Array<VertexAttributeVersion, MAX_VERTEX_ATTRIBS> m_attributeVersions;
-                BindingSlot<BufferObject> m_indexBufferBindingSlot;
-
                 Array<VertexBufferBindingPoint, MAX_VERTEX_ATTRIB_BINDINGS> m_bindingPoints;
                 Array<Uint, MAX_VERTEX_ATTRIBS> m_attributeBindingIndex = MakeIdentityAttributeBindings();
                 Array<Uint, MAX_VERTEX_ATTRIBS> m_attributeRelativeOffset = {};
@@ -145,9 +186,7 @@ namespace MobileGL {
                 // ARB_vertex_attrib_binding API; only such attributes are re-resolved, so the
                 // classic glVertexAttribPointer path keeps its exact historical behavior.
                 Array<Bool, MAX_VERTEX_ATTRIBS> m_attributeUsesBindingModel = {};
-
-                Uint32 m_configVersion = 0;
-                Uint32 m_elementsVersion = 0;
+                mutable Array<PipeMemoBuffer, kPipeMemoBuffers> m_pipeMemoBuffers{};
             };
         } // namespace GLState
     } // namespace MG_State

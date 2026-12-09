@@ -144,9 +144,11 @@ namespace MobileGL::MG_Pipe {
             // The VAO's handle is the allocator's for the object's whole life (only an allocator
             // reset forgets it), so it is resolved once per VAO rather than per draw (VaoMemo).
             VaoMemo& memo = MemoFor(*vao);
-            if (MGPipeHandleIsNull(memo.ElementsHandle))
-                memo.ElementsHandle = MGPipeSlots().Acquire(MGPipeKind::VertexElementsCso, lifetimeId);
-            const MGPipeHandle handle = memo.ElementsHandle;
+            MGPipeHandle handle = UnpackHandle(memo.ElementsSlot, memo.ElementsGen);
+            if (MGPipeHandleIsNull(handle)) {
+                handle = MGPipeSlots().Acquire(MGPipeKind::VertexElementsCso, lifetimeId);
+                PackHandle(handle, memo.ElementsSlot, memo.ElementsGen);
+            }
             const SizeT slot = handle.Slot;
             if (slot >= m_latch.size()) m_latch.resize(slot + 1);
             Latch& latch = m_latch[slot];
@@ -189,7 +191,7 @@ namespace MobileGL::MG_Pipe {
                 else
                     suppressor.Invalidate(MGPipeSuppressorSlot::SetVertexBuffers);
                 m_serverIndexKnown = memo.StoredIndexValid;
-                m_serverIndexRes = memo.StoredIndexRes;
+                m_serverIndexRes = UnpackHandle(memo.StoredIndexSlot, memo.StoredIndexGen);
             }
             return bytes;
         }
@@ -213,23 +215,27 @@ namespace MobileGL::MG_Pipe {
             // a Minecraft frame binds hundreds of chunk VAOs. Not for client-memory arrays, whose
             // entries the draw itself supplies.
             VaoMemo* memo = vao && ownedClientBuffers == nullptr ? &MemoFor(*vao) : nullptr;
+            MGPipeResourceTracker& resourceTracker = MGPipeResourceTrackerInstance();
+            const Uint64 trackerEpoch = resourceTracker.ResetEpoch();
             Bool memoHit = false;
+            Bool entriesCopied = false;
             if (memo != nullptr && memo->BuffersValid && memo->ConfigVersion == vao->GetConfigVersion()) {
                 memoHit = true;
                 count = memo->BufferCount;
-                for (SizeT i = 0; i < count; ++i) {
-                    m_entries[i] = memo->Buffers[i];
-                    MGPipeResourceTrackerInstance().NoteBoundAs(m_entries[i].Res, BufferTarget::Vertex);
+                if (memo->TrackerEpoch != trackerEpoch) {
+                    const auto& stored = vao->PipeVertexInputMemoBuffers();
+                    for (SizeT i = 0; i < count; ++i) {
+                        resourceTracker.NoteBoundAs(UnpackHandle(stored[i].ResSlot, stored[i].ResGen),
+                                                    BufferTarget::Vertex);
+                    }
+                    memo->TrackerEpoch = trackerEpoch;
                 }
             } else if (vao) {
+                entriesCopied = true;
                 Bool memoizable = memo != nullptr;
                 for (SizeT i = 0; i < kAttribs; ++i) {
                     if (vao->GetAttribute(static_cast<Uint>(i)).Enabled) count = static_cast<Uint32>(i) + 1;
                 }
-                // P15: interleaved attributes share one buffer (FCL MC 1.21.5: every chunk draw
-                // re-points ~4 attributes at the next chunk's buffer), so the previous attribute's
-                // answer is reused for the same object - one lookup and one sticky-bit note per
-                // buffer instead of per attribute. Scoped to this loop: same object, same handle.
                 const MG_State::GLState::BufferObject* lastBuffer = nullptr;
                 MGPipeHandle lastHandle = kMGPipeNullHandle;
                 for (SizeT i = 0; i < count; ++i) {
@@ -252,17 +258,8 @@ namespace MobileGL::MG_Pipe {
                     if (ownedClientBuffers != nullptr && attrib.Enabled && !attrib.Buffer) {
                         entry.Res = (*ownedClientBuffers)[i];
                     }
-                    // D-A3's sticky mask, ORed HERE rather than only sampled at a storage op.
-                    // This is the bit that survives the DSA idiom: a buffer defined through
-                    // glNamedBuffer* may never be bound at any resource emission, but a draw
-                    // that fetches from it resolves it right here, on the GL thread, at every
-                    // draw. Sticky, so one draw is enough for the rest of its life.
-                    if (!sameBuffer) MGPipeResourceTrackerInstance().NoteBoundAs(entry.Res, BufferTarget::Vertex);
-                    // The attribute's own byte offset lives in MGPVertexAttribWire::Offset,
-                    // so the entry's is the BINDING's, which the frontend already folded in.
+                    if (!sameBuffer) resourceTracker.NoteBoundAs(entry.Res, BufferTarget::Vertex);
                     entry.Offset = 0;
-                    // Signed on the frontend, unsigned on the wire, and a negative one would
-                    // arrive as a ~4 GiB fetch distance rather than as an error.
                     MOBILEGL_ASSERT(attrib.Stride >= 0, "a resolved vertex stride is never negative (%d)",
                                     attrib.Stride);
                     entry.Stride = static_cast<Uint32>(attrib.Stride);
@@ -275,17 +272,25 @@ namespace MobileGL::MG_Pipe {
                     memo->BuffersValid = memoizable && count <= kVaoMemoBuffers;
                     memo->ConfigVersion = vao->GetConfigVersion();
                     memo->BufferCount = count;
-                    for (SizeT i = 0; i < count && i < kVaoMemoBuffers; ++i)
-                        memo->Buffers[i] = m_entries[i];
+                    memo->TrackerEpoch = trackerEpoch;
+                    if (memo->BuffersValid) {
+                        auto& stored = vao->PipeVertexInputMemoBuffers();
+                        static_assert(sizeof(VertexArrayObject::PipeMemoBuffer) == sizeof(MGPVertexBuffer),
+                                      "PipeMemoBuffer must match MGPVertexBuffer wire layout");
+                        std::memcpy(stored.data(), m_entries.data(), count * sizeof(MGPVertexBuffer));
+                    }
                 }
             }
 
-            // The set's hash is a function of the entries and the base instance, so a memoised set
-            // keeps the one it was hashed with for as long as the base instance is the same.
             Uint64 hash = 0;
             if (memoHit && memo->HashValid && memo->HashBaseInstance == baseInstance) {
                 hash = memo->Hash;
             } else {
+                if (memoHit && !entriesCopied) {
+                    const auto& stored = vao->PipeVertexInputMemoBuffers();
+                    std::memcpy(m_entries.data(), stored.data(), count * sizeof(MGPVertexBuffer));
+                    entriesCopied = true;
+                }
                 hash = MGPipeVertexBufferSetContentHash(m_entries.data(), 0, count, baseInstance);
                 if (memo != nullptr && memo->BuffersValid) {
                     memo->Hash = hash;
@@ -295,6 +300,10 @@ namespace MobileGL::MG_Pipe {
             }
             if (!MGPipeSetHashSuppressorInstance().ShouldEmit(MGPipeSuppressorSlot::SetVertexBuffers, hash)) {
                 return 0;
+            }
+            if (!entriesCopied && memoHit) {
+                const auto& stored = vao->PipeVertexInputMemoBuffers();
+                std::memcpy(m_entries.data(), stored.data(), count * sizeof(MGPVertexBuffer));
             }
             m_lastBuffers = MGPVertexBuffers{};
             m_lastBuffers.Start = 0;
@@ -310,7 +319,7 @@ namespace MobileGL::MG_Pipe {
             // client-array set is the array's too, but it names private buffers, so the mirror
             // forgets rather than remembers it.
             if (vao && vao->GetLifetimeId() == m_boundLifetimeId) {
-                VaoMemo& bound = MemoFor(*vao);
+                VaoMemo& bound = memo != nullptr ? *memo : MemoFor(*vao);
                 bound.StoredBuffersValid = ownedClientBuffers == nullptr && count <= kMGPipeVaoStoredVertexBuffers;
                 bound.StoredBuffersHash = hash;
             }
@@ -326,21 +335,27 @@ namespace MobileGL::MG_Pipe {
         Uint64 EmitIndexBuffer(GLContext& ctx) {
             const auto& vao = ctx.GetBoundVertexArray();
             m_lastIndex = MGPIndexBuffer{};
+            VaoMemo* memo = nullptr;
             if (vao) {
                 if (const auto& bound = vao->GetIndexBufferBindingSlot().GetBoundObject()) {
                     // Per VAO, keyed on the element buffer's own lifetime id (VaoMemo).
-                    VaoMemo& memo = MemoFor(*vao);
-                    if (memo.IndexLifetimeId != bound->GetLifetimeId() || MGPipeHandleIsNull(memo.IndexHandle)) {
-                        memo.IndexLifetimeId = bound->GetLifetimeId();
-                        memo.IndexHandle = MGPipeSlots().Acquire(MGPipeKind::Buffer, memo.IndexLifetimeId);
+                    memo = &MemoFor(*vao);
+                    MGPipeResourceTracker& resourceTracker = MGPipeResourceTrackerInstance();
+                    const Uint64 trackerEpoch = resourceTracker.ResetEpoch();
+                    const Uint64 boundLifetimeId = bound->GetLifetimeId();
+                    MGPipeHandle indexHandle = UnpackHandle(memo->IndexSlot, memo->IndexGen);
+                    if (memo->IndexLifetimeId != boundLifetimeId || MGPipeHandleIsNull(indexHandle)) {
+                        memo->IndexLifetimeId = boundLifetimeId;
+                        indexHandle =
+                            MGPipeSlots().AcquireHinted(MGPipeKind::Buffer, boundLifetimeId, bound->PipeHandleHint());
+                        PackHandle(indexHandle, memo->IndexSlot, memo->IndexGen);
+                        memo->IndexTrackerEpoch = ~Uint64{0};
                     }
-                    m_lastIndex.Res = memo.IndexHandle;
-                    // The INDEX|ELEMENT_ARRAY bind bits. ELEMENT_ARRAY's D-B7 reader
-                    // (kCapNeedsHostIndexBytes) is RESERVED (P8-F) and was never built.
-                    // Noted at every draw for RefreshBindMask's reason: an EBO defined through
-                    // DSA and unbound before its last respecify would otherwise never publish
-                    // it, and getting that bit wrong is invisible in monolith.
-                    MGPipeResourceTrackerInstance().NoteBoundAs(m_lastIndex.Res, BufferTarget::Index);
+                    m_lastIndex.Res = indexHandle;
+                    if (memo->IndexTrackerEpoch != trackerEpoch) {
+                        resourceTracker.NoteBoundAs(m_lastIndex.Res, BufferTarget::Index);
+                        memo->IndexTrackerEpoch = trackerEpoch;
+                    }
                 }
             }
             // P14: the server already holds this binding - re-applied by the bind from the
@@ -351,9 +366,9 @@ namespace MobileGL::MG_Pipe {
             m_serverIndexKnown = true;
             m_serverIndexRes = m_lastIndex.Res;
             if (vao && vao->GetLifetimeId() == m_boundLifetimeId) {
-                VaoMemo& bound = MemoFor(*vao);
+                VaoMemo& bound = memo != nullptr ? *memo : MemoFor(*vao);
                 bound.StoredIndexValid = true;
-                bound.StoredIndexRes = m_lastIndex.Res;
+                PackHandle(m_lastIndex.Res, bound.StoredIndexSlot, bound.StoredIndexGen);
             }
             return sizeof(MGPIndexBuffer);
         }
@@ -368,7 +383,8 @@ namespace MobileGL::MG_Pipe {
         }
         MGPipeHandle KnownIndexHandle(const VertexArrayObject& vao, Uint64 indexLifetimeId) {
             const VaoMemo& memo = MemoFor(vao);
-            return memo.IndexLifetimeId == indexLifetimeId ? memo.IndexHandle : kMGPipeNullHandle;
+            return memo.IndexLifetimeId == indexLifetimeId ? UnpackHandle(memo.IndexSlot, memo.IndexGen)
+                                                           : kMGPipeNullHandle;
         }
 
         // A set_index_buffer this emitter did not send (OwnedDrawInputs' private element
@@ -456,104 +472,30 @@ namespace MobileGL::MG_Pipe {
         // whose ids spread well past any fixed table. The handles and entries it keeps change no
         // record; the kept-binding mirror below does decide what is sent, and is only ever
         // believed when the server provably holds the same.
-        static constexpr SizeT kVaoMemoBuffers = 8;
-        struct VaoMemo {
-            Uint64 LifetimeId = 0;
-            Uint64 SlotEpoch = 0;
-            MGPipeHandle ElementsHandle = kMGPipeNullHandle;
-            Uint64 IndexLifetimeId = 0;
-            MGPipeHandle IndexHandle = kMGPipeNullHandle;
-            Bool BuffersValid = false;
-            Uint32 ConfigVersion = 0;
-            Uint32 BufferCount = 0;
-            Bool HashValid = false;
-            Uint32 HashBaseInstance = 0;
-            Uint64 Hash = 0;
-            Array<MGPVertexBuffer, kVaoMemoBuffers> Buffers{};
-            // The mirror of what the applier's record for this array keeps (PipeApply.h's
-            // MGPipeVertexElementsRecord): valid only while the server provably keeps exactly
-            // this. A memo entry taken over by another array starts invalid, which only costs a
-            // re-send.
-            Bool StoredBuffersValid = false;
-            Uint64 StoredBuffersHash = 0;
-            Bool StoredIndexValid = false;
-            MGPipeHandle StoredIndexRes = kMGPipeNullHandle;
-        };
-        // What the server's index binding is, when known (P14).
+        static constexpr SizeT kVaoMemoBuffers = VertexArrayObject::kPipeMemoBuffers;
+        using VaoMemo = VertexArrayObject::PipeMemo;
+        static inline MGPipeHandle UnpackHandle(Uint32 slot, Uint32 gen) { return MGPipeHandle{slot, gen}; }
+        static inline void PackHandle(MGPipeHandle h, Uint32& slot, Uint32& gen) {
+            slot = h.Slot;
+            gen = h.Gen;
+        }
         Bool m_serverIndexKnown = false;
         MGPipeHandle m_serverIndexRes = kMGPipeNullHandle;
-        // The returned reference stays valid until the next MemoFor of a DIFFERENT array (an
-        // insert may grow the table) or ForgetVao.
-        VaoMemo& MemoFor(const VertexArrayObject& vao) {
-            const Uint64 lifetimeId = vao.GetLifetimeId();
+        // Return the memo embedded directly inside the VAO, resetting it only after a slot
+        // allocator reset.
+        static inline VaoMemo& MemoFor(const VertexArrayObject& vao) {
+            VaoMemo& memo = vao.PipeVertexInputMemo();
             const Uint64 epoch = MGPipeSlots().ResetEpoch();
-            // Keep recent slots in the emitter across array switches. Collisions, growth and
-            // erasure can stale a hint, so check the lifetime and epoch before using it.
-            SizeT& hint = m_vaoMemoHints[lifetimeId & (m_vaoMemoHints.size() - 1)];
-            if (hint < m_vaoMemo.size() && m_vaoMemo[hint].LifetimeId == lifetimeId &&
-                m_vaoMemo[hint].SlotEpoch == epoch)
-                return m_vaoMemo[hint];
-            if (m_vaoMemo.empty() || (m_vaoMemoUsed + 1) * 2 > m_vaoMemo.size()) GrowVaoMemo();
-            const SizeT mask = m_vaoMemo.size() - 1;
-            SizeT i = VaoMemoHome(lifetimeId, mask);
-            while (m_vaoMemo[i].LifetimeId != 0 && m_vaoMemo[i].LifetimeId != lifetimeId)
-                i = (i + 1) & mask;
-            VaoMemo& memo = m_vaoMemo[i];
-            hint = i;
-            if (memo.LifetimeId == 0) ++m_vaoMemoUsed;
-            if (memo.LifetimeId != lifetimeId || memo.SlotEpoch != epoch) {
+            if (memo.SlotEpoch != epoch) {
                 memo = VaoMemo{};
-                memo.LifetimeId = lifetimeId;
                 memo.SlotEpoch = epoch;
             }
             return memo;
         }
-        static SizeT VaoMemoHome(Uint64 lifetimeId, SizeT mask) {
-            return static_cast<SizeT>((lifetimeId * 0x9E3779B97F4A7C15ull) >> 32) & mask;
-        }
-        void GrowVaoMemo() {
-            Vector<VaoMemo> old;
-            old.swap(m_vaoMemo);
-            m_vaoMemo.resize(old.empty() ? 1024 : old.size() * 2);
-            m_vaoMemoUsed = 0;
-            const SizeT mask = m_vaoMemo.size() - 1;
-            for (const VaoMemo& entry : old) {
-                if (entry.LifetimeId == 0) continue;
-                SizeT i = VaoMemoHome(entry.LifetimeId, mask);
-                while (m_vaoMemo[i].LifetimeId != 0)
-                    i = (i + 1) & mask;
-                m_vaoMemo[i] = entry;
-                ++m_vaoMemoUsed;
-            }
-        }
-        Vector<VaoMemo> m_vaoMemo;
-        SizeT m_vaoMemoUsed = 0;
-        Array<SizeT, 256> m_vaoMemoHints{};
 
     public:
-        // The VAO died (MGPipeEmitVertexElementsDestroyAndFree): its entry goes, by backward-shift
-        // deletion so every other entry stays reachable from its home.
-        void ForgetVao(Uint64 lifetimeId) {
-            if (m_vaoMemo.empty() || lifetimeId == 0) return;
-            const SizeT mask = m_vaoMemo.size() - 1;
-            SizeT i = VaoMemoHome(lifetimeId, mask);
-            while (m_vaoMemo[i].LifetimeId != lifetimeId) {
-                if (m_vaoMemo[i].LifetimeId == 0) return;
-                i = (i + 1) & mask;
-            }
-            SizeT hole = i;
-            for (SizeT j = (hole + 1) & mask; m_vaoMemo[j].LifetimeId != 0; j = (j + 1) & mask) {
-                const SizeT home = VaoMemoHome(m_vaoMemo[j].LifetimeId, mask);
-                // Move j into the hole when its home is not strictly inside (hole, j].
-                const Bool between = hole <= j ? (home > hole && home <= j) : (home > hole || home <= j);
-                if (!between) {
-                    m_vaoMemo[hole] = m_vaoMemo[j];
-                    hole = j;
-                }
-            }
-            m_vaoMemo[hole] = VaoMemo{};
-            --m_vaoMemoUsed;
-        }
+        // The memo is owned by VertexArrayObject and dies with it.
+        void ForgetVao(Uint64) {}
 
     private:
         struct Latch {

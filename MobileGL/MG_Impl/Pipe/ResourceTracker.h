@@ -411,11 +411,14 @@ namespace MobileGL::MG_Pipe {
         // has no re-publication path on a fresh context; a second resource_create would move the
         // record's Serial for nothing. Per-context latches live in the emitters instead, such as
         // MGPipeVertexInputEmitter::Reset(), which the fresh-context path calls.
+        Uint64 ResetEpoch() const { return m_resetEpoch; }
+
         void ResetForTest() {
             m_bySlot.clear();
             m_bindEpoch = 0;
             m_lastDesc = MGPResourceDesc{};
             m_creates = m_respecifies = m_destroys = m_mapPersistents = 0;
+            ++m_resetEpoch;
         }
 
     private:
@@ -470,6 +473,7 @@ namespace MobileGL::MG_Pipe {
 
         Vector<Entry> m_bySlot;
         Uint64 m_bindEpoch = 0;
+        Uint64 m_resetEpoch = 0;
         MGPResourceDesc m_lastDesc{};
         Uint64 m_creates = 0;
         Uint64 m_respecifies = 0;
