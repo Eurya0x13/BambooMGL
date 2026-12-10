@@ -1,4 +1,4 @@
-<h1 align="center">MobileGL</h1>
+<h1 align="center">BambooMGL</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Language-C%2B%2B-00599c?style=flat&logo=c%2B%2B" alt="C++">
@@ -7,10 +7,10 @@
 </p>
 
 <p align="center"><em>
-A desktop OpenGL implementation
+A desktop OpenGL implementation for BambooLauncher
 </em></p>
 
-MobileGL is a *free* and *open-source* project that implements a desktop **OpenGL** API. The goal is to provide a complete desktop OpenGL implementation with a state management layer and multi-backend support.
+BambooMGL is a downstream implementation based on [MobileGL](https://github.com/MobileGL-Dev/MobileGL), maintained for [BambooLauncher](https://github.com/Eurya0x13/BambooLauncher). It carries the upstream desktop **OpenGL** API and focuses on renderer integration, compatibility, and performance for games run by BambooLauncher.
 
 > [!NOTE]
 >
@@ -20,13 +20,11 @@ For end-user setup (building, installing, configuring and troubleshooting on And
 
 ## Project positioning
 
-MobileGL is an implementation of a desktop OpenGL library. It aims to provide:
+BambooMGL provides a desktop OpenGL implementation and translation layer:
 
 * Full OpenGL state management.
 * A front-end that exposes OpenGL functions.
 * Multiple independent backend implementations, where each backend targets a specific graphics API and remains fully isolated from others.
-
-This project is intended as an implementation/translation layer.
 
 ## Key components
 
