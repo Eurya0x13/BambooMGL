@@ -52,12 +52,14 @@ namespace MobileGL::MG_State::GLState {
     }
 
     // Buffer
-    const SharedPtr<BufferObject>& ShareGroupState::GetBufferObject(Uint index) {
+    const SharedPtr<BufferObject>& ShareGroupState::GetBufferObject(Uint index) const {
+        static const SharedPtr<BufferObject> nullBufferObject;
+        if (index < DenseBufferLimit) return index < m_denseBuffers.size() ? m_denseBuffers[index] : nullBufferObject;
+
         auto it = m_bufferObjects.find(index);
         if (it != m_bufferObjects.end()) {
             return it->second;
         }
-        static SharedPtr<BufferObject> nullBufferObject = nullptr;
         return nullBufferObject;
     }
 
@@ -67,7 +69,8 @@ namespace MobileGL::MG_State::GLState {
     }
 
     const SharedPtr<BufferObject>& ShareGroupState::CreateBufferObject(Uint index) {
-        auto& bufferObj = m_bufferObjects[index];
+        if (index < DenseBufferLimit && index >= m_denseBuffers.size()) m_denseBuffers.resize(std::bit_ceil(index + 1));
+        auto& bufferObj = index < DenseBufferLimit ? m_denseBuffers[index] : m_bufferObjects[index];
         if (!bufferObj) {
             bufferObj = MakeShared<BufferObject>(index);
         }
@@ -76,7 +79,10 @@ namespace MobileGL::MG_State::GLState {
 
     void ShareGroupState::MarkBufferObjectForDeletion(Uint index) {
         if (m_bufferNames.IsValid(index)) {
-            m_bufferObjects.erase(index);
+            if (index >= DenseBufferLimit)
+                m_bufferObjects.erase(index);
+            else if (index < m_denseBuffers.size())
+                m_denseBuffers[index].reset();
             m_bufferNames.Delete(index);
         }
     }
@@ -86,7 +92,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     Bool ShareGroupState::ValidateBufferObject(Uint index) const {
-        return m_bufferObjects.find(index) != m_bufferObjects.end();
+        return GetBufferObject(index) != nullptr;
     }
 
     // Texture

@@ -8,6 +8,7 @@
 // End of Source File Header
 
 #include "GL_VertexArray.h"
+#include <MG_Backend/IndexedDrawBatch.h>
 #include "Validators.h"
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Impl/GLImpl/Buffer/Validators.h>
@@ -91,7 +92,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         static bool TryGetVertexAttribute(GLuint index, const MG_State::GLState::VertexAttribute** outAttr) {
             if (!VertexArrayImpl::ValidateVertexAttributeIndex(index)) return false;
 
-            auto& vao = MG_State::pGLContext->GetBoundVertexArray();
+            auto* vao = MG_State::pGLContext->GetBoundVertexArrayRaw();
             if (!vao) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidOperation,
@@ -170,8 +171,8 @@ namespace MobileGL::MG_Impl::GLImpl {
             return true;
         }
 
-        static SharedPtr<MG_State::GLState::VertexArrayObject> GetBoundVertexArrayOrError(const char* funcName) {
-            auto& vao = MG_State::pGLContext->GetBoundVertexArray();
+        static MG_State::GLState::VertexArrayObject* GetBoundVertexArrayOrError(const char* funcName) {
+            auto* vao = MG_State::pGLContext->GetBoundVertexArrayRaw();
             if (!vao) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidOperation,
@@ -188,7 +189,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // never returns null and the rule has to be spelled out - behind the same gate the VAO-0
         // draw rule already uses (MOBILEGL_RELAXED_SEMANTICS, plus "the context never asked for
         // a core profile"), so applications that legitimately run relaxed keep working.
-        static SharedPtr<MG_State::GLState::VertexArrayObject> GetBoundVertexArrayForBindingApi(const char* funcName) {
+        static MG_State::GLState::VertexArrayObject* GetBoundVertexArrayForBindingApi(const char* funcName) {
             auto vao = GetBoundVertexArrayOrError(funcName);
             if (!vao) return nullptr;
             if (vao->GetExternalIndex() == 0 && !MG_State::IsRelaxedSemanticsActive()) {
@@ -250,17 +251,15 @@ namespace MobileGL::MG_Impl::GLImpl {
         return MG_State::pGLContext->GetVertexArrayObject(vaobj);
     }
 
-    SharedPtr<MG_State::GLState::BufferObject> GetVertexArrayBufferObject_State(GLuint buffer, const char* caller) {
-        if (!BufferImpl::ValidateBufferName(buffer, true)) return nullptr;
-        if (buffer == 0) return nullptr;
-
-        auto& bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
-        if (!bufferObject) {
+    static const SharedPtr<MG_State::GLState::BufferObject>& GetVertexArrayBufferObject_State(GLuint buffer,
+                                                                                              const char* caller) {
+        const auto& bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
+        if (bufferObject || buffer == 0) return bufferObject;
+        if (BufferImpl::ValidateBufferName(buffer, true)) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", caller,
                                              std::format("Buffer object {} does not exist.", buffer)));
-            return nullptr;
         }
         return bufferObject;
     }
@@ -438,14 +437,14 @@ namespace MobileGL::MG_Impl::GLImpl {
     void VertexArrayElementBuffer_State(GLuint vaobj, GLuint buffer) {
         auto vao = GetNamedVertexArrayObject_State(vaobj, "VertexArrayElementBuffer_State");
         if (!vao) return;
-        auto bufferObject = GetVertexArrayBufferObject_State(buffer, "VertexArrayElementBuffer_State");
+        const auto& bufferObject = GetVertexArrayBufferObject_State(buffer, "VertexArrayElementBuffer_State");
         if (buffer != 0 && !bufferObject) return;
         vao->GetIndexBufferBindingSlot().Bind(bufferObject);
     }
 
-    static void VertexBufferBinding_State(const SharedPtr<MG_State::GLState::VertexArrayObject>& vao,
-                                          GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride,
-                                          const char* caller) {
+    static void VertexBufferBinding_State(MG_State::GLState::VertexArrayObject* vao, GLuint bindingindex, GLuint buffer,
+                                          GLintptr offset, GLsizei stride, const char* caller,
+                                          Bool incremental = false) {
         if (!ValidateVertexBindingIndex(bindingindex, caller)) return;
         if (offset < 0 || stride < 0) {
             MG_State::pGLContext->RecordError(
@@ -459,17 +458,20 @@ namespace MobileGL::MG_Impl::GLImpl {
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", caller, "stride exceeds GL_MAX_VERTEX_ATTRIB_STRIDE."));
             return;
         }
-        auto bufferObject = GetVertexArrayBufferObject_State(buffer, caller);
+        const auto& bufferObject = GetVertexArrayBufferObject_State(buffer, caller);
         if (buffer != 0 && !bufferObject) return;
 
         vao->SetBindingBuffer(bindingindex, bufferObject, static_cast<SizeT>(offset), stride);
+        if (incremental)
+            BambooMGL_Backend::IndexedDrawBatch::NoteVertexArrayBindings(vao->GetLifetimeId(),
+                                                                         Uint32{1} << bindingindex, false);
     }
 
     void VertexArrayVertexBuffer_State(GLuint vaobj, GLuint bindingindex, GLuint buffer, GLintptr offset,
                                        GLsizei stride) {
         auto vao = GetNamedVertexArrayObject_State(vaobj, "VertexArrayVertexBuffer_State");
         if (!vao) return;
-        VertexBufferBinding_State(vao, bindingindex, buffer, offset, stride, "VertexArrayVertexBuffer_State");
+        VertexBufferBinding_State(vao.get(), bindingindex, buffer, offset, stride, "VertexArrayVertexBuffer_State");
     }
 
     void VertexArrayVertexBuffers_State(GLuint vaobj, GLuint first, GLsizei count, const GLuint* buffers,
@@ -479,17 +481,17 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateVertexBindingRange(first, count, "VertexArrayVertexBuffers_State")) return;
         for (GLsizei i = 0; i < count; ++i) {
             if (!buffers) {
-                VertexBufferBinding_State(vao, first + i, 0, 0, 16, "VertexArrayVertexBuffers_State");
+                VertexBufferBinding_State(vao.get(), first + i, 0, 0, 16, "VertexArrayVertexBuffers_State");
             } else {
-                VertexBufferBinding_State(vao, first + i, buffers[i], offsets ? offsets[i] : 0,
+                VertexBufferBinding_State(vao.get(), first + i, buffers[i], offsets ? offsets[i] : 0,
                                           strides ? strides[i] : 16, "VertexArrayVertexBuffers_State");
             }
         }
     }
 
-    static void VertexAttribFormatSeparate_State(const SharedPtr<MG_State::GLState::VertexArrayObject>& vao,
-                                                 GLuint attribindex, GLint size, GLenum type, GLboolean normalized,
-                                                 GLuint relativeoffset, Bool isInteger, const char* caller) {
+    static void VertexAttribFormatSeparate_State(MG_State::GLState::VertexArrayObject* vao, GLuint attribindex,
+                                                 GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset,
+                                                 Bool isInteger, const char* caller) {
         static_cast<void>(caller);
         if (!VertexArrayImpl::ValidateVertexAttributeIndex(attribindex)) return;
 
@@ -523,8 +525,8 @@ namespace MobileGL::MG_Impl::GLImpl {
     // gets (DemoteFloat64Pass) - loudly, once, naming the cost. The matching startup POST row is in
     // MG_Util/SelfTest/DriverPost.cpp; the draw-side narrowing is DirectGLES/Managers.cpp and, on
     // DirectVulkan, VertexInputStateFactory's Float64 case.
-    static void VertexAttribLFormatSeparate_State(const SharedPtr<MG_State::GLState::VertexArrayObject>& vao,
-                                                  GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+    static void VertexAttribLFormatSeparate_State(MG_State::GLState::VertexArrayObject* vao, GLuint attribindex,
+                                                  GLint size, GLenum type, GLuint relativeoffset) {
         if (!VertexArrayImpl::ValidateVertexAttributeIndex(attribindex)) return;
         if (!VertexArrayImpl::ValidateVertexAttribLFormat(attribindex, size, type)) return;
         if (!VertexArrayImpl::ValidateVertexAttribRelativeOffset(relativeoffset)) return;
@@ -548,7 +550,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                        GLuint relativeoffset) {
         auto vao = GetNamedVertexArrayObject_State(vaobj, "VertexArrayAttribFormat_State");
         if (!vao) return;
-        VertexAttribFormatSeparate_State(vao, attribindex, size, type, normalized, relativeoffset, false,
+        VertexAttribFormatSeparate_State(vao.get(), attribindex, size, type, normalized, relativeoffset, false,
                                          "VertexArrayAttribFormat_State");
     }
 
@@ -556,7 +558,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                         GLuint relativeoffset) {
         auto vao = GetNamedVertexArrayObject_State(vaobj, "VertexArrayAttribIFormat_State");
         if (!vao) return;
-        VertexAttribFormatSeparate_State(vao, attribindex, size, type, GL_FALSE, relativeoffset, true,
+        VertexAttribFormatSeparate_State(vao.get(), attribindex, size, type, GL_FALSE, relativeoffset, true,
                                          "VertexArrayAttribIFormat_State");
     }
 
@@ -1354,7 +1356,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     void BindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride) {
         auto vao = GetBoundVertexArrayForBindingApi("BindVertexBuffer");
         if (!vao) return;
-        VertexBufferBinding_State(vao, bindingindex, buffer, offset, stride, "BindVertexBuffer");
+        VertexBufferBinding_State(vao, bindingindex, buffer, offset, stride, "BindVertexBuffer", true);
     }
 
     void BindVertexBuffers(GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets,
@@ -1395,7 +1397,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     void VertexArrayAttribLFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
         auto vao = GetNamedVertexArrayObject_State(vaobj, "VertexArrayAttribLFormat");
         if (!vao) return;
-        VertexAttribLFormatSeparate_State(vao, attribindex, size, type, relativeoffset);
+        VertexAttribLFormatSeparate_State(vao.get(), attribindex, size, type, relativeoffset);
     }
 
     void VertexAttribBinding(GLuint attribindex, GLuint bindingindex) {

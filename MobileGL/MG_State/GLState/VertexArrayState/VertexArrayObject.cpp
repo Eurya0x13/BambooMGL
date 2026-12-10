@@ -123,7 +123,7 @@ namespace MobileGL::MG_State::GLState {
         m_attributeRelativeOffset[index] = 0;
 
         auto& binding = m_bindingPoints[index];
-        binding.Buffer = buffer;
+        if (binding.Buffer.get() != buffer.get()) binding.Buffer = buffer;
         binding.Offset = offset;
         binding.Stride = effectiveStride;
         binding.Divisor = m_attributes[index].Divisor;
@@ -145,14 +145,6 @@ namespace MobileGL::MG_State::GLState {
         BumpAttributeBufferVersion(index, presenceChanged);
     }
 
-    BindingSlot<BufferObject>& VertexArrayObject::GetIndexBufferBindingSlot() {
-        return m_indexBufferBindingSlot;
-    }
-
-    const BindingSlot<BufferObject>& VertexArrayObject::GetIndexBufferBindingSlot() const {
-        return m_indexBufferBindingSlot;
-    }
-
     const VertexAttribute& VertexArrayObject::GetAttribute(Uint index) const {
         static VertexAttribute emptyAttr;
         if (index >= MAX_VERTEX_ATTRIBS) return emptyAttr;
@@ -161,10 +153,6 @@ namespace MobileGL::MG_State::GLState {
 
     const Array<VertexAttribute, VertexArrayObject::MAX_VERTEX_ATTRIBS>& VertexArrayObject::GetAllAttributes() const {
         return m_attributes;
-    }
-
-    Uint VertexArrayObject::GetExternalIndex() const {
-        return m_externalIndex;
     }
 
     void VertexArrayObject::SetAttributeDivisor(Uint index, Uint divisor) {
@@ -248,7 +236,7 @@ namespace MobileGL::MG_State::GLState {
         if (bindingIndex >= MAX_VERTEX_ATTRIB_BINDINGS) return;
 
         auto& binding = m_bindingPoints[bindingIndex];
-        binding.Buffer = buffer;
+        if (binding.Buffer.get() != buffer.get()) binding.Buffer = buffer;
         binding.Offset = offset;
         binding.Stride = stride;
 

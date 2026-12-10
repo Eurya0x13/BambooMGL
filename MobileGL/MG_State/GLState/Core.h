@@ -122,7 +122,7 @@ namespace MobileGL {
                 Bool ValidateVertexArrayName(Uint index) const;
                 Bool ValidateVertexArrayObject(Uint index) const;
                 const SharedPtr<VertexArrayObject>& GetBoundVertexArray();
-                const VertexArrayObject* GetBoundVertexArrayRaw() const {
+                VertexArrayObject* GetBoundVertexArrayRaw() const {
                     return m_vertexArrayState.GetBoundVertexArrayRaw();
                 }
                 Bool IsBoundVertexArrayDefault() const { return m_vertexArrayState.IsBoundVertexArrayDefault(); }
@@ -715,6 +715,9 @@ namespace MobileGL {
             friend struct CurrentGLContextOwner;
             GLState::GLContext* m_context = nullptr;
         };
+#if defined(__GNUC__)
+        [[gnu::visibility("hidden")]]
+#endif
         extern constinit thread_local CurrentGLContextSlot pGLContext;
 
         // The fallback pGLContext starts at and an EGL release edge restores to: the process's

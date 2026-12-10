@@ -52,13 +52,13 @@ namespace MobileGL {
                 void MirrorPointerIntoBinding(Uint index, const SharedPtr<BufferObject>& buffer, SizeT offset,
                                               int effectiveStride);
 
-                BindingSlot<BufferObject>& GetIndexBufferBindingSlot();
-                const BindingSlot<BufferObject>& GetIndexBufferBindingSlot() const;
+                BindingSlot<BufferObject>& GetIndexBufferBindingSlot() { return m_indexBufferBindingSlot; }
+                const BindingSlot<BufferObject>& GetIndexBufferBindingSlot() const { return m_indexBufferBindingSlot; }
 
                 const VertexAttribute& GetAttribute(Uint index) const;
                 const Array<VertexAttribute, MAX_VERTEX_ATTRIBS>& GetAllAttributes() const;
 
-                Uint GetExternalIndex() const;
+                Uint GetExternalIndex() const { return m_externalIndex; }
 
                 // Globally-unique, never-reused id for THIS object's lifetime - the same
                 // contract as ProgramObject::GetLifetimeId(), and needed for the same
@@ -107,29 +107,20 @@ namespace MobileGL {
 
                 // Aggregate of every per-attribute version bump; lets backends detect
                 // "any vertex-input state changed" with one compare.
-                Uint32 GetConfigVersion() const { return m_configVersion; }
+                Uint64 GetConfigVersion() const { return m_configVersion; }
 
-                // The backend owns the twin. Its destruction generation guards this borrowed pointer.
+                // The frontend VAO owns each twin for the lifetime of its native context.
                 struct NativeIndexedDraw {
                     void* Twin = nullptr;
                     Uint64 ProgramLifetime = 0;
                     Uint64 IndexLifetime = 0;
-                    static constexpr SizeT MaxVertexBuffers = 4;
-                    struct BufferStamp {
-                        SharedPtr<const std::atomic<Uint32>> Generation;
-                        Uint32 Value = 0;
-                    };
-                    Array<BufferStamp, MaxVertexBuffers + 1> Buffers{};
-                    Uint64 BufferInvalidationGeneration = 0;
-                    Uint8 BufferCount = 0;
-                    Uint64 BufferIdGeneration = 0;
-                    Uint64 TwinDestructionGeneration = 0;
+                    Uint64 VertexMutationEpoch = 0;
+                    Uint64 IndexMutationEpoch = 0;
                     Uint64 NativeContext = 0;
                     Uint64 BindingRevision = 0;
+                    Uint64 ConfigVersion = 0;
                     Uint32 ContextGeneration = 0;
-                    Uint32 ConfigVersion = 0;
                     Uint32 ProgramLinkVersion = 0;
-                    Uint16 IndexSlotVersion = 0;
                 };
                 NativeIndexedDraw& GetNativeIndexedDraw() const { return m_nativeIndexedDraw; }
                 // P15: moves with every bump EXCEPT a buffer change that keeps the attribute's
@@ -163,14 +154,14 @@ namespace MobileGL {
                 static Uint64 AllocateLifetimeId();
 
                 const Uint m_externalIndex = 0;
-                const Bool m_generatedName = false;
-                Uint32 m_configVersion = 0;
-                const Uint64 m_lifetimeId = AllocateLifetimeId();
-                Uint32 m_elementsVersion = 0;
-                BindingSlot<BufferObject> m_indexBufferBindingSlot;
-                mutable SharedPtr<void> m_backendVertexArrays;
                 Uint32 m_clientAttributeMask = 0;
+                const Uint64 m_lifetimeId = AllocateLifetimeId();
+                Uint64 m_configVersion = 0;
+                const Bool m_generatedName = false;
+                BindingSlot<BufferObject> m_indexBufferBindingSlot;
                 mutable NativeIndexedDraw m_nativeIndexedDraw{};
+                Uint32 m_elementsVersion = 0;
+                mutable SharedPtr<void> m_backendVertexArrays;
 
                 Array<VertexAttribute, MAX_VERTEX_ATTRIBS> m_attributes;
                 Array<VertexAttributeVersion, MAX_VERTEX_ATTRIBS> m_attributeVersions;

@@ -200,16 +200,19 @@ namespace MobileGL {
         explicit BindingSlot(TargetEnum target) : m_target(target) {}
         // Reports whether the binding actually changed, so callers can keep change-driven
         // bookkeeping (e.g. the texture bind generation) quiet on redundant re-binds.
-        Bool Bind(SharedPtr<ObjectType> object) {
-            if (m_boundObject == object) return false;
+        Bool Bind(const SharedPtr<ObjectType>& object) {
+            if (m_boundObject.get() == object.get()) return false;
 
-            m_boundObject = Move(object);
-            ++m_version;
+            m_boundObject = object;
+            BumpVersion();
             return true;
         }
         SharedPtr<ObjectType> const& GetBoundObject() const noexcept { return m_boundObject; }
         TargetEnum GetTarget() const { return m_target; }
         Uint16 GetVersion() const { return m_version; }
+
+    protected:
+        void BumpVersion() { ++m_version; }
 
     private:
         TargetEnum m_target;
@@ -243,14 +246,14 @@ namespace MobileGL {
         Bool HasExplicitRange() const { return m_hasExplicitRange; }
 
         void SetRange(const Range1D& range, Bool hasExplicitRange = true) {
+            if (m_range.start == range.start && m_range.end == range.end && m_hasExplicitRange == hasExplicitRange)
+                return;
             m_range = range;
             m_hasExplicitRange = hasExplicitRange;
+            this->BumpVersion();
         }
 
-        void ClearRange() {
-            m_range = Range1D();
-            m_hasExplicitRange = false;
-        }
+        void ClearRange() { SetRange(Range1D{}, false); }
 
     private:
         Range1D m_range;

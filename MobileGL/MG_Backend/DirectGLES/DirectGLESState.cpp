@@ -800,7 +800,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace RenderStateImpl
 
     namespace PrgramImpl {
-        thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram = nullptr;
 
         static void ResolveFragColorBroadcastCount() {
             const auto* draw = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw);
@@ -828,7 +827,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
-            g_currentDrawBackendProgram = nullptr;
+            DirectGLESHotTls().currentDrawProgram = nullptr;
             if (!program || !program->GetLinkStatus() || !program->GetSpirvStatus()) {
                 g_GLESFuncs.glUseProgram(0);
                 g_lastUsedBackendProgramId = 0;
@@ -855,7 +854,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                 MG_State::pGLContext->GetPatchDefaultInnerLevel())))) {
                 twin->Sync(*program);
             }
-            g_currentDrawBackendProgram = twin;
+            DirectGLESHotTls().currentDrawProgram = twin;
             return twin;
         }
     } // namespace PrgramImpl

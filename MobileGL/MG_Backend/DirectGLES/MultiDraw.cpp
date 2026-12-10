@@ -7,7 +7,7 @@
 // End of Source File Header
 
 #include "MultiDraw.h"
-#include "Managers.h"
+#include "DirectGLESInternal.h"
 #include <MG_State/GLState/Core.h>
 #include <cstdlib>
 #include <cstring>
@@ -495,14 +495,24 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
         Bool RunBaseVertexLoop(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices,
                                GLsizei drawcount, const GLint* basevertex, Bool feedDrawID, Bool feedBaseVertex) {
             if (!SupportsTier(GLESMultiDrawMode::BaseVertex)) return false;
-            for (GLsizei i = 0; i < drawcount; ++i) {
-                if (count[i] <= 0) continue;
-                if (feedDrawID) SetCurrentDrawID(static_cast<Uint32>(i));
-                if (feedBaseVertex) SetCurrentBaseVertex(basevertex ? basevertex[i] : 0);
-                ForEachViewportRoutingPass([&] {
-                    g_GLESFuncs.glDrawElementsBaseVertex(mode, count[i], type, indices[i],
-                                                         basevertex ? basevertex[i] : 0);
-                });
+            auto drawLoop = [&](auto&& issue) {
+                for (GLsizei i = 0; i < drawcount; ++i) {
+                    if (count[i] <= 0) continue;
+                    if (feedDrawID) SetCurrentDrawID(static_cast<Uint32>(i));
+                    if (feedBaseVertex) SetCurrentBaseVertex(basevertex ? basevertex[i] : 0);
+                    issue([&] {
+                        g_GLESFuncs.glDrawElementsBaseVertex(mode, count[i], type, indices[i],
+                                                             basevertex ? basevertex[i] : 0);
+                    });
+                }
+            };
+            auto* program = g_anyProgramRoutesViewportIndex ? GetCurrentBackendProgram() : nullptr;
+            if (program && program->RoutesViewportIndex()) {
+                // Replay each sub-draw in order when viewport passes can overlap.
+                drawLoop([](auto&& draw) { ForEachViewportRoutingPass(draw); });
+            } else {
+                TextureImpl::NoteDrawTextureReads();
+                drawLoop([](auto&& draw) { draw(); });
             }
             if (feedDrawID) SetCurrentDrawID(0);
             if (feedBaseVertex) SetCurrentBaseVertex(0);

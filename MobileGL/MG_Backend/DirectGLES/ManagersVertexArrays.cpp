@@ -140,12 +140,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
-        thread_local const ClientBuffers* drawClientBuffers = nullptr;
-        thread_local Buffer* drawClientIndices = nullptr;
-        thread_local Uint32 drawBaseInstance = 0;
 
         Buffer* BoundIndexBuffer() {
-            if (drawClientIndices) return drawClientIndices;
+            if (auto* clientIndices = DirectGLESHotTls().clientIndices) return clientIndices;
             const auto* context = MG_State::pGLContext.get();
             const auto* vao = context ? context->GetBoundVertexArrayRaw() : nullptr;
             return vao ? vao->GetIndexBufferBindingSlot().GetBoundObject().get() : nullptr;
@@ -219,10 +216,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        std::atomic<Uint64> g_vaoTwinDestructionGeneration{0};
-
         BackendVertexArrayObject::~BackendVertexArrayObject() {
-            g_vaoTwinDestructionGeneration.fetch_add(1, std::memory_order_relaxed);
             ReleaseDriverObjects(false);
         }
 
@@ -325,7 +319,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool BackendVertexArrayObject::SyncSeparateBindings(const Frontend& vao, Uint32 baseInstance,
                                                             Uint32 retypeMask) {
             const auto& caps = g_GLESCapabilities;
-            if (!caps.SupportsVertexBinding || drawClientBuffers) return false;
+            if (!caps.SupportsVertexBinding || DirectGLESHotTls().clientVertices) return false;
             const auto& attributes = vao.GetAllAttributes();
             for (Uint i = 0; i < attributes.size(); ++i) {
                 const auto& attribute = attributes[i];
@@ -389,6 +383,51 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (previous.divisor != point.Divisor) g_GLESFuncs.glVertexBindingDivisor(binding, point.Divisor);
                 previous = {buffer->id, offset, point.Stride, point.Divisor};
             }
+            m_activeSeparateBindings = updatedBindings;
+            return true;
+        }
+
+        Bool BackendVertexArrayObject::SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings,
+                                                           const Buffer* changedIndex) {
+            if (!m_separate || !CanBindForNativeIndexedDraw() || vao.UsesClientAttributes()) return false;
+            auto* index = BufferImpl::FindBufferResource(changedIndex);
+            if (changedIndex && (!BufferImpl::IsBufferDrawClean(changedIndex, index) || index->persistentMapped))
+                return false;
+
+            changedBindings &= m_activeSeparateBindings;
+            Array<BufferImpl::GLESBufferResource*, Frontend::MAX_VERTEX_ATTRIB_BINDINGS> resources;
+            for (Uint32 remaining = changedBindings; remaining; remaining &= remaining - 1) {
+                const Uint binding = std::countr_zero(remaining);
+                const auto& point = vao.GetBindingPoint(binding);
+                auto* resource = BufferImpl::FindBufferResource(point.Buffer.get());
+                if (!BufferImpl::IsBufferDrawClean(point.Buffer.get(), resource) || resource->persistentMapped ||
+                    point.Stride < 0 || static_cast<Uint>(point.Stride) > g_GLESCapabilities.MaxVertexBindingStride ||
+                    point.Offset > static_cast<SizeT>(std::numeric_limits<GLintptr>::max()))
+                    return false;
+                resources[binding] = resource;
+            }
+
+            Bind();
+            for (Uint32 remaining = changedBindings; remaining; remaining &= remaining - 1) {
+                const Uint binding = std::countr_zero(remaining);
+                const auto& point = vao.GetBindingPoint(binding);
+                auto& resource = *resources[binding];
+                auto& previous = m_bindings[binding];
+                if (previous.id != resource.id || previous.offset != point.Offset || previous.stride != point.Stride)
+                    g_GLESFuncs.glBindVertexBuffer(binding, resource.id, point.Offset, point.Stride);
+                previous = {resource.id, point.Offset, point.Stride, point.Divisor};
+                if (!(resource.drawRoleMask.load(std::memory_order_relaxed) & BufferImpl::kBufferDrawRoleVertex))
+                    resource.drawRoleMask.fetch_or(BufferImpl::kBufferDrawRoleVertex, std::memory_order_release);
+            }
+            if (index) {
+                if (m_indexId != index->id) BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, index->id);
+                m_indexId = index->id;
+                if (!(index->drawRoleMask.load(std::memory_order_relaxed) & BufferImpl::kBufferDrawRoleIndex))
+                    index->drawRoleMask.fetch_or(BufferImpl::kBufferDrawRoleIndex, std::memory_order_release);
+            }
+            if (m_configVersion != vao.GetConfigVersion() || index) m_resolvedDrawBuffers.valid = false;
+            m_configVersion = vao.GetConfigVersion();
+            ++m_nativeBindingRevision;
             return true;
         }
 
@@ -397,9 +436,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const Uint64 idGeneration = BufferImpl::g_bufferBackendIdGeneration;
             const auto* indexResource = BufferImpl::FindBufferResource(index);
             const Uint indexId = indexResource ? indexResource->id : 0;
-            const Uint32 config = vao.GetConfigVersion();
+            const Uint64 config = vao.GetConfigVersion();
             const Uint32 retype = HeldIntegerRetype(m_retypeMask, plan);
-            const Bool client = drawClientBuffers || drawClientIndices;
+            const auto& tls = DirectGLESHotTls();
+            const Bool client = tls.clientVertices || tls.clientIndices;
             const Bool arraysDirty = !m_synced || config != m_configVersion || m_conversion || m_client || client ||
                                      idGeneration != m_bufferIdGeneration || retype != m_retypeMask ||
                                      baseInstance != m_baseInstance;
@@ -421,7 +461,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     for (Uint i = 0; i < attributes.size(); ++i) {
                         const auto& attribute = attributes[i];
                         Buffer* buffer = attribute.Buffer.get();
-                        if (!buffer && drawClientBuffers) buffer = (*drawClientBuffers)[i];
+                        if (!buffer && tls.clientVertices) buffer = (*tls.clientVertices)[i];
                         const auto* resource = BufferImpl::FindBufferResource(buffer);
                         Bool enabled = i < static_cast<Uint>(g_GLESCapabilities.MaxVertexAttribs) &&
                                        attribute.Enabled && resource && resource->id;

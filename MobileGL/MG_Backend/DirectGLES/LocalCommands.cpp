@@ -70,29 +70,30 @@ namespace BambooMGL_Backend::DirectGLES {
                 if (clientIndices && inputs.Counts[0] > 0)
                     clientIndexBytes = static_cast<Uint64>(inputs.Counts[0]) * inputs.IndexSize;
             }
-            const auto previousBase = std::exchange(Native::VertexArrayImpl::drawBaseInstance, inputs.BaseInstance);
+            auto& tls = Native::DirectGLESHotTls();
+            const auto previousBase = std::exchange(tls.drawBaseInstance, inputs.BaseInstance);
             // Resolve earlier GPU writes before marking this draw's potential writes.
             if (hasClientVertices || clientIndexBytes) {
                 OwnedDrawInputs owned(context);
                 if (!owned.Prepare(inputs, hasClientVertices, clientIndices, clientIndexBytes)) {
                     DrawInputError(caller);
-                    Native::VertexArrayImpl::drawBaseInstance = previousBase;
+                    tls.drawBaseInstance = previousBase;
                     return;
                 }
-                auto& vertices = Native::VertexArrayImpl::drawClientBuffers;
-                auto& elements = Native::VertexArrayImpl::drawClientIndices;
+                auto& vertices = tls.clientVertices;
+                auto& elements = tls.clientIndices;
                 const auto* oldVertices = std::exchange(vertices, hasClientVertices ? &owned.VertexBuffers() : nullptr);
                 auto* oldElements = std::exchange(elements, owned.IndexBuffer());
                 issue(clientIndexBytes != 0);
                 MarkGpuWritesForDraw();
                 vertices = oldVertices;
                 elements = oldElements;
-                Native::VertexArrayImpl::drawBaseInstance = previousBase;
+                tls.drawBaseInstance = previousBase;
                 return;
             }
             issue(false);
             MarkGpuWritesForDraw();
-            Native::VertexArrayImpl::drawBaseInstance = previousBase;
+            tls.drawBaseInstance = previousBase;
         }
 
         template <typename Issue>
@@ -114,10 +115,11 @@ namespace BambooMGL_Backend::DirectGLES {
             BeforeDraw();
             const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
             if (vao && vao->GetIndexBufferBindingSlot().GetBoundObject() && !vao->UsesClientAttributes()) {
-                const auto previousBase = std::exchange(Native::VertexArrayImpl::drawBaseInstance, baseInstance);
+                auto& tls = Native::DirectGLESHotTls();
+                const auto previousBase = std::exchange(tls.drawBaseInstance, baseInstance);
                 issue(indices);
                 MarkGpuWritesForDraw();
-                Native::VertexArrayImpl::drawBaseInstance = previousBase;
+                tls.drawBaseInstance = previousBase;
                 return;
             }
             ClientDrawInputs inputs{};
@@ -354,7 +356,7 @@ namespace BambooMGL_Backend::DirectGLES {
         void ClearNamed(const Framebuffer& fbo, Clear&& clear) {
             BeforeReadOnlyCommand();
             const Native::ScopedFramebufferBinding restore(/*saveRead=*/true, /*saveDraw=*/true);
-            auto& named = Native::FramebufferImpl::g_namedDrawFramebuffer;
+            auto& named = Native::DirectGLESHotTls().namedDrawFramebuffer;
             const auto* previous = std::exchange(named, &fbo);
             clear();
             named = previous;

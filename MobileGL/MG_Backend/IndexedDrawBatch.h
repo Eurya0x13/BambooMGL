@@ -14,16 +14,31 @@
 namespace BambooMGL_Backend::IndexedDrawBatch {
     inline bool enabled = true;
 
+    struct BindingChanges {
+        MobileGL::Uint64 vertexArray = 0;
+        MobileGL::Uint32 vertices = 0;
+        bool indices = false;
+        bool uniforms = false;
+
+        bool Any() const { return vertices || indices || uniforms; }
+    };
+
     struct State {
+        BindingChanges bindingChanges;
+        // Optional diagnostics for a scoped test or profiler.
+        MobileGL::Uint64* incrementalDrawCount = nullptr;
         MobileGL::Uint64 commandEpoch = 1;
         bool nativeBindingsReady = false;
         bool canRememberBindings = false;
-        using NativeDraw = bool (*)(void*, GLenum, GLsizei, GLenum, const void*, GLint);
+        using NativeDraw = bool (*)(State&, GLenum, GLsizei, GLenum, const void*, GLint);
         std::recursive_mutex* commandMutex = nullptr;
         NativeDraw tryNativeDraw = nullptr;
         void* nativeDrawState = nullptr;
     };
-    inline thread_local State indexedDraw;
+#if defined(__GNUC__)
+    [[gnu::visibility("hidden")]]
+#endif
+    inline constinit thread_local State indexedDraw;
 
     // EGL command mutex guards the process-wide owner. The TLS token is never dereferenced.
     inline const void* commandOwner = nullptr;
@@ -31,18 +46,36 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
         return &indexedDraw;
     }
 
-    inline bool TryDraw(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
-        auto& batch = indexedDraw;
+    inline bool TryDraw(State& batch, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
         return mode <= GL_TRIANGLE_FAN && count > 0 && batch.nativeBindingsReady && batch.tryNativeDraw &&
-               batch.tryNativeDraw(batch.nativeDrawState, mode, count, type, indices, baseVertex);
+               batch.tryNativeDraw(batch, mode, count, type, indices, baseVertex);
     }
 
     inline void Invalidate() {
         if (!enabled) return;
-        ++indexedDraw.commandEpoch;
-        indexedDraw.nativeBindingsReady = false;
-        indexedDraw.canRememberBindings = false;
+        auto& batch = indexedDraw;
+        ++batch.commandEpoch;
+        batch.bindingChanges = {};
+        batch.nativeBindingsReady = false;
+        batch.canRememberBindings = false;
         commandOwner = nullptr;
-        indexedDraw.tryNativeDraw = nullptr;
+        batch.tryNativeDraw = nullptr;
+    }
+    inline void NoteVertexArrayBindings(MobileGL::Uint64 vao, MobileGL::Uint32 vertices, bool indices) {
+        auto& batch = indexedDraw;
+        if (!batch.nativeBindingsReady) return;
+        auto& changes = batch.bindingChanges;
+        if (changes.vertexArray && changes.vertexArray != vao) {
+            Invalidate();
+            return;
+        }
+        changes.vertexArray = vao;
+        changes.vertices |= vertices;
+        changes.indices |= indices;
+    }
+
+    inline void NoteUniformBinding() {
+        auto& batch = indexedDraw;
+        if (batch.nativeBindingsReady) batch.bindingChanges.uniforms = true;
     }
 } // namespace BambooMGL_Backend::IndexedDrawBatch

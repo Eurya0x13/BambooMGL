@@ -40,6 +40,7 @@
 
 #include "../Harness/HeadlessGL.h"
 #include <MG_Backend/DirectGLES/ManagersInternal.h>
+#include <MG_Backend/IndexedDrawBatch.h>
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -234,6 +235,127 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
         EXPECT_EQ(hooks.indexBindings, 6u);
         glDeleteBuffers(2, extra);
     }
+
+#if !defined(__ANDROID__)
+    // The desktop integration target links the library's internal batch state directly.
+    TEST_F(IndexedDrawFamilyScenario, OneVaoUpdatesResidentVertexIndexAndUniformRanges) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        ASSERT_TRUE(Batch::enabled);
+
+        std::string error;
+        const GLuint program = CompileProgram(kVertexSource, R"(#version 330 core
+layout(std140) uniform Chunk { vec4 color; };
+out vec4 outColor;
+void main() { outColor = color; }
+)",
+                                              &error);
+        ASSERT_NE(program, 0u) << error;
+        GLint alignment = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignment);
+        ASSERT_GT(alignment, 0);
+        const GLsizeiptr spacing = std::max(alignment, 16);
+        const float green[] = {0, 1, 0, 1};
+        const float red[] = {1, 0, 0, 1};
+        GLuint buffers[3]{};
+        glGenBuffers(3, buffers);
+        glBindBuffer(GL_UNIFORM_BUFFER, buffers[2]);
+        glBufferData(GL_UNIFORM_BUFFER, spacing * 2, nullptr, GL_STATIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(green), green);
+        glBufferSubData(GL_UNIFORM_BUFFER, spacing, sizeof(red), red);
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kVertices), kVertices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+        const std::uint16_t rightIndices[] = {2, 3, 4, 4, 5, 2};
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(rightIndices), rightIndices, GL_STATIC_DRAW);
+
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+        BindDefaultFramebuffer();
+        glViewport(0, 0, Gl().Width(), Gl().Height());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        ClearTo(0, 0, 1, 1);
+        glUseProgram(program);
+
+        auto bind = [&](bool right) {
+            const GLintptr offset = right ? 2 * sizeof(Vertex) : 0;
+            glBindVertexBuffer(0, right ? buffers[0] : m_vbo, offset, sizeof(Vertex));
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, right ? buffers[1] : m_ebo);
+            glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], right ? spacing : 0, sizeof(green));
+        };
+        auto draw = [&](bool right) {
+            bind(right);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        };
+
+        // Create both native buffer stores before measuring clean binding changes.
+        draw(true);
+        draw(false);
+        ASSERT_EQ(FirstGLError(), GL_NO_ERROR);
+        draw(false);
+
+        struct Count {
+            MobileGL::Uint64 hits = 0;
+            Count() { Batch::indexedDraw.incrementalDrawCount = &hits; }
+            ~Count() { Batch::indexedDraw.incrementalDrawCount = nullptr; }
+        } count;
+        constexpr int draws = 256;
+        for (int i = 0; i < draws; ++i) {
+            draw((i & 1) == 0);
+        }
+        RecordProperty("incremental_hits", std::to_string(count.hits));
+        RecordProperty("measured_draws", draws);
+        EXPECT_GT(count.hits, draws * 0.95);
+        const auto image = ReadPixels(Gl().Width(), Gl().Height());
+        ExpectRight(image, "red", "indexed VAO and UBO range switch");
+        ExpectLeft(image, "green", "indexed VAO and UBO range switch");
+
+        // Each mutation must refuse the incremental draw and use the new state.
+        auto expectFallback = [&](auto mutate, const char* label) {
+            draw(true);
+            ASSERT_EQ(Batch::indexedDraw.nativeBindingsReady, true);
+            const auto warmed = count.hits;
+            mutate();
+            draw(true);
+            EXPECT_EQ(count.hits, warmed) << label;
+            EXPECT_EQ(FirstGLError(), GL_NO_ERROR) << label;
+        };
+
+        expectFallback(
+            [&] {
+                glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+                glBufferSubData(GL_ARRAY_BUFFER, 4 * sizeof(Vertex), 4 * sizeof(Vertex), kVertices);
+            },
+            "VBO content");
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "red", "updated VBO");
+
+        expectFallback([&] { glVertexAttribFormat(0, 3, GL_FLOAT, GL_FALSE, 0); }, "VAO format");
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "red", "updated vertex format");
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+
+        expectFallback([&] { glUseProgram(m_program); }, "program");
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "green", "replacement program");
+
+        GLuint framebuffer = 0;
+        GLuint color = 0;
+        glGenFramebuffers(1, &framebuffer);
+        glGenRenderbuffers(1, &color);
+        glBindRenderbuffer(GL_RENDERBUFFER, color);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, Gl().Width(), Gl().Height());
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        expectFallback([&] { glBindFramebuffer(GL_FRAMEBUFFER, framebuffer); }, "framebuffer");
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "green", "replacement framebuffer");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &framebuffer);
+        glDeleteRenderbuffers(1, &color);
+        glDeleteBuffers(3, buffers);
+        glDeleteProgram(program);
+    }
+
+#endif
 
     // The census's own first blocker for every Minecraft trace: an element-buffer glDrawElements.
     // The byte offset selects the RIGHT quad, so an offset that crossed as 0 (or not at all)

@@ -29,7 +29,8 @@
 namespace {
     consteval bool KeepsIndexedDrawBatch(std::string_view name) {
         return name == "DrawElements" || name == "DrawElementsBaseVertex" || name == "BindVertexArray" ||
-               name == "Uniform3f" || name == "Uniform3fv";
+               name == "Uniform3f" || name == "Uniform3fv" || name == "BindVertexBuffer" ||
+               name == "BindBuffer" || name == "BindBufferRange";
     }
 }
 
@@ -119,7 +120,17 @@ DECLARE_GL_FUNCTION_HEAD(void, DetachShader, GLuint program, GLuint shader) DECL
 DECLARE_GL_FUNCTION_HEAD(void, Disable, GLenum cap) DECLARE_GL_FUNCTION_END_NO_RETURN(void, Disable, cap)
 DECLARE_GL_FUNCTION_HEAD(void, DisableVertexAttribArray, GLuint index) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DisableVertexAttribArray, index)
 DECLARE_GL_FUNCTION_HEAD(void, DrawArrays, GLenum mode, GLint first, GLsizei count) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawArrays, mode, first, count)
-DECLARE_GL_FUNCTION_HEAD(void, DrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawElements, mode, count, type, indices)
+DECLARE_GL_FUNCTION_HEAD(void, DrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices)
+#ifdef TRACY_ENABLE
+    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
+#endif
+    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
+    namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+    auto& state = batch::indexedDraw;
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope scope(state, true);
+    if (!batch::TryDraw(state, mode, count, type, indices, 0))
+        MobileGL::MG_Impl::GLImpl::DrawElementsWithValidation(mode, count, type, indices);
+}
 DECLARE_GL_FUNCTION_HEAD(void, Enable, GLenum cap) DECLARE_GL_FUNCTION_END_NO_RETURN(void, Enable, cap)
 DECLARE_GL_FUNCTION_HEAD(void, EnableVertexAttribArray, GLuint index) DECLARE_GL_FUNCTION_END_NO_RETURN(void, EnableVertexAttribArray, index)
 MOBILEGL_GL_API void glFinish() {
@@ -441,7 +452,17 @@ DECLARE_GL_FUNCTION_HEAD(void, BlendFuncSeparatei, GLuint buf, GLenum srcRGB, GL
 DECLARE_GL_FUNCTION_HEAD(void, BlendFuncSeparateiARB, GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) DECLARE_GL_FUNCTION_END_NO_RETURN(void, BlendFuncSeparatei, buf, srcRGB, dstRGB, srcAlpha, dstAlpha)
 DECLARE_GL_FUNCTION_HEAD(void, ColorMaski, GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a) DECLARE_GL_FUNCTION_END_NO_RETURN(void, ColorMaski, index, r, g, b, a)
 DECLARE_GL_FUNCTION_HEAD(GLboolean, IsEnabledi, GLenum target, GLuint index) DECLARE_GL_FUNCTION_END(GLboolean, IsEnabledi, target, index)
-DECLARE_GL_FUNCTION_HEAD(void, DrawElementsBaseVertex, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawElementsBaseVertex, mode, count, type, indices, basevertex)
+DECLARE_GL_FUNCTION_HEAD(void, DrawElementsBaseVertex, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex)
+#ifdef TRACY_ENABLE
+    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
+#endif
+    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
+    namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+    auto& state = batch::indexedDraw;
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope scope(state, true);
+    if (!batch::TryDraw(state, mode, count, type, indices, basevertex))
+        MobileGL::MG_Impl::GLImpl::DrawElementsBaseVertexWithValidation(mode, count, type, indices, basevertex);
+}
 DECLARE_GL_FUNCTION_HEAD(void, DrawRangeElementsBaseVertex, GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices, GLint basevertex) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawRangeElementsBaseVertex, mode, start, end, count, type, indices, basevertex)
 DECLARE_GL_FUNCTION_HEAD(void, DrawElementsInstancedBaseVertex, GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount, GLint basevertex) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawElementsInstancedBaseVertex, mode, count, type, indices, instancecount, basevertex)
 DECLARE_GL_FUNCTION_HEAD(void, FramebufferTexture, GLenum target, GLenum attachment, GLuint texture, GLint level) DECLARE_GL_FUNCTION_END_NO_RETURN(void, FramebufferTexture, target, attachment, texture, level)

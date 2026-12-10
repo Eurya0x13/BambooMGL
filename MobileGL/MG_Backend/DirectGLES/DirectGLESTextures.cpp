@@ -14,7 +14,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     namespace TextureImpl {
         namespace {
             PerNativeContext<DrawTextureReads> g_drawTextureReads;
-            thread_local DrawTextureSyncKeys g_preparedTextureBindings;
         } // namespace
 
         void NoteDrawTextureFramebuffer(Uint framebuffer) {
@@ -36,7 +35,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void NoteDrawTextureReads() {
             if (CurrentNativeContextSerial() == 0) return;
             auto& reads = g_drawTextureReads.Current();
-            const auto& keys = g_preparedTextureBindings;
+            const auto& keys = DirectGLESHotTls().preparedTextureBindings;
             if (!reads.NeedsSamplerWalk(keys.contextId, keys.sampledSerial)) return;
             for (const auto& binding : keys.sampledTextures) {
                 const auto& owner = binding.texture->GetViewStorageOwner();
@@ -213,7 +212,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             keys.sampledTextures = memo.textures;
             keys.imageUnits = memo.images;
             keys.sampledSerial = memo.serial;
-            g_preparedTextureBindings = keys;
+            DirectGLESHotTls().preparedTextureBindings = keys;
             return keys;
         }
 

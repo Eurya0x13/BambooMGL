@@ -195,6 +195,8 @@ namespace MobileGL {
             mutable SharedPtr<MG_Backend::DirectGLES::FramebufferImpl::BackendFramebufferObject> m_backend;
             static Uint64 AllocateLifetimeId();
 
+            Bool ComputeCompleteness() const;
+            void SetAttachment(FramebufferAttachmentType type, FramebufferAttachmentObject attachment);
             void BumpAttachmentVersion(FramebufferAttachmentType type);
 
             const Uint m_externalIndex = 0;
@@ -213,6 +215,10 @@ namespace MobileGL {
 
             // This version will bump when draw/read buffer changes (by `glDrawBuffer(s)`/`glReadBuffer`)
             Uint64 m_objectVersion = 0;
+            Uint m_multiviewAttachmentCount = 0;
+            mutable Uint64 m_cachedCompleteVersion = ~Uint64{0};
+            mutable Uint64 m_cachedCompleteSharedVersion = 0;
+            mutable Bool m_cachedComplete = false;
         };
 
     } // namespace MG_State::GLState

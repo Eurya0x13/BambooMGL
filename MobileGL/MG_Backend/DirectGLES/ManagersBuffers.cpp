@@ -549,13 +549,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 resource.pendingRanges.clear();
                 resource.pendingResidentWrites.clear();
                 resource.hasPendingWork.store(true, std::memory_order_release);
-                resource.InvalidateNativeIndexedDraws();
+                const auto roles = resource.drawRoleMask.load(std::memory_order_relaxed);
+                if (roles) {
+                    resource.drawMutationSerial.fetch_add(1, std::memory_order_release);
+                    BumpBufferMutationEpochForRoles(roles);
+                }
             }
 
             void DeleteBufferId(GLESBufferResource& resource) {
                 if (!resource.id) return;
                 NoteBufferIdDeleted(resource.id);
                 ++g_bufferBackendIdGeneration;
+                const auto roles = resource.drawRoleMask.load(std::memory_order_relaxed);
+                if (roles) {
+                    // Native draw memos track the resources they actually fetch.
+                    resource.drawMutationSerial.fetch_add(1, std::memory_order_release);
+                    BumpBufferMutationEpochForRoles(roles);
+                }
                 g_GLESFuncs.glDeleteBuffers(1, &resource.id);
                 resource.id = 0;
             }
@@ -564,6 +574,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 auto& resource = static_cast<GLESBufferResource&>(*base);
                 LiveBuffers().erase(&resource);
                 RevokeMap(resource);
+                const auto roles = resource.drawRoleMask.load(std::memory_order_relaxed);
+                if (roles) BumpBufferMutationEpochForRoles(roles);
                 if (resource.contextGeneration != g_bufferContextGeneration || !resource.id) return;
                 if (CanTouchGLNow() && resource.owner == BufferOwner()) {
                     if (IsPoolable(resource))
@@ -592,7 +604,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
 
             void NoteBufferMutation(GLESBufferResource& resource) {
-                resource.InvalidateNativeIndexedDraws();
+                resource.drawMutationSerial.fetch_add(1, std::memory_order_release);
                 BumpBufferMutationEpochForRoles(resource.drawRoleMask.load(std::memory_order_relaxed));
             }
 
@@ -764,14 +776,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
-        std::atomic<Uint64> g_unscopedBufferMutationGeneration{0};
-
-        GLESBufferResource::~GLESBufferResource() {
-            InvalidateNativeIndexedDraws();
-        }
-
         void BumpBufferMutationEpoch() {
-            g_unscopedBufferMutationGeneration.fetch_add(1, std::memory_order_release);
             BumpBufferMutationEpochForRoles(kBufferDrawRoleAll);
         }
 

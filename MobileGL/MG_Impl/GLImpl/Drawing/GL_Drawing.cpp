@@ -1185,7 +1185,13 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
-        if (BambooMGL_Backend::IndexedDrawBatch::TryDraw(mode, count, type, indices, basevertex)) return;
+        namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+        if (batch::TryDraw(batch::indexedDraw, mode, count, type, indices, basevertex)) return;
+        DrawElementsBaseVertexWithValidation(mode, count, type, indices, basevertex);
+    }
+
+    void DrawElementsBaseVertexWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                              GLint basevertex) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
@@ -1250,7 +1256,12 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-        if (BambooMGL_Backend::IndexedDrawBatch::TryDraw(mode, count, type, indices, 0)) return;
+        namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+        if (batch::TryDraw(batch::indexedDraw, mode, count, type, indices, 0)) return;
+        DrawElementsWithValidation(mode, count, type, indices);
+    }
+
+    void DrawElementsWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;

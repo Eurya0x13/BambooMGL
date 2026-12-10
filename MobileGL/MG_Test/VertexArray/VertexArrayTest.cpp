@@ -375,7 +375,8 @@ TEST_F(VertexArrayTest, ElementsVersionIgnoresABufferOnlySwapAndTracksEverything
     vao->SetBindingBuffer(0, vboA, 0, 12);
     vao->EnableAttribute(0);
 
-    Uint32 config = vao->GetConfigVersion(), elements = vao->GetElementsVersion();
+    Uint64 config = vao->GetConfigVersion();
+    Uint32 elements = vao->GetElementsVersion();
     const auto expectMoved = [&](Bool configMoves, Bool elementsMove, const char* what) {
         EXPECT_EQ(vao->GetConfigVersion() != config, configMoves) << what;
         EXPECT_EQ(vao->GetElementsVersion() != elements, elementsMove) << what;

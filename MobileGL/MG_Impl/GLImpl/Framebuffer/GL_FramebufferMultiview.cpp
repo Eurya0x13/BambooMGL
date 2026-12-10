@@ -148,13 +148,12 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     Bool ValidateMultiviewDraw(const MG_State::GLState::ProgramObject& program, const char* functionName) {
-        // Without backend multiview no framebuffer can be multiview, so a single-view program
-        // needs no framebuffer walk on every draw.
-        if (program.GetMultiviewViewCount() == 1 && !IsMultiviewSupported_State()) return true;
-        const auto& drawFramebuffer =
-            MG_State::pGLContext->GetFramebufferBindingSlot(FramebufferTarget::Draw).GetBoundObject();
-        const Int framebufferViews = drawFramebuffer ? drawFramebuffer->GetViewCount() : 1;
+        auto& context = *MG_State::pGLContext;
+        const auto* framebuffer = context.GetFramebufferBindingSlot(FramebufferTarget::Draw).GetBoundObject().get();
         const Int programViews = program.GetMultiviewViewCount();
+        const Bool multiview = framebuffer && framebuffer->IsMultiview();
+        if (programViews == 1 && !multiview) return true;
+        const Int framebufferViews = multiview ? framebuffer->GetViewCount() : 1;
         // GL_OVR_multiview 11.1.3.11 / 16.X: the program's num_views (1 without the qualifier)
         // must be the draw framebuffer's view count.
         if (framebufferViews != programViews) {
@@ -163,7 +162,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              programViews, framebufferViews));
             return false;
         }
-        if (!drawFramebuffer || !drawFramebuffer->IsMultiview()) return true;
+        if (!multiview) return true;
         // A multiview draw framebuffer takes no geometry or tessellation stage and no active,
         // unpaused transform feedback.
         if (program.HasLinkedShaderStage(ShaderStage::Geometry) ||
@@ -173,7 +172,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                  "A multiview draw cannot run a geometry or tessellation stage.");
             return false;
         }
-        if (MG_State::pGLContext->IsTransformFeedbackActive() && !MG_State::pGLContext->IsTransformFeedbackPaused()) {
+        if (context.IsTransformFeedbackActive() && !context.IsTransformFeedbackPaused()) {
             RecordMultiviewError(ErrorCode::InvalidOperation, functionName,
                                  "A multiview draw cannot capture transform feedback.");
             return false;

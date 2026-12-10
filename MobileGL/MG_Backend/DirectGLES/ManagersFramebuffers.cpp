@@ -88,10 +88,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return *twin;
         }
 
-        thread_local const FramebufferObject* g_namedDrawFramebuffer = nullptr;
 
         const FramebufferObject* BoundFramebuffer(FramebufferTarget target) {
-            if (target == FramebufferTarget::Draw && g_namedDrawFramebuffer) return g_namedDrawFramebuffer;
+            if (target == FramebufferTarget::Draw) {
+                if (const auto* named = DirectGLESHotTls().namedDrawFramebuffer) return named;
+            }
             return MG_State::pGLContext->GetFramebufferBindingSlot(target).GetBoundObject().get();
         }
 

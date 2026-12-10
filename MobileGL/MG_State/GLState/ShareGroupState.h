@@ -41,7 +41,7 @@ namespace MobileGL::MG_State::GLState {
         Uint64 GetToken() const { return m_token; }
 
         // Buffer
-        const SharedPtr<BufferObject>& GetBufferObject(Uint index);
+        const SharedPtr<BufferObject>& GetBufferObject(Uint index) const;
         void GenerateBufferNames(Uint number, Vector<Uint>& buffers);
         const SharedPtr<BufferObject>& CreateBufferObject(Uint index);
         void MarkBufferObjectForDeletion(Uint index);
@@ -117,6 +117,8 @@ namespace MobileGL::MG_State::GLState {
         std::atomic<Uint32> m_attachedContexts{0};
         Uint64 m_token = 0;
         SyncMap m_syncObjects;
+        static constexpr Uint DenseBufferLimit = 1u << 16;
+        Vector<SharedPtr<BufferObject>> m_denseBuffers;
         UnorderedMap<Uint, SharedPtr<BufferObject>> m_bufferObjects;
         IndexGenerator<Uint> m_bufferNames{1024, 1};
         UnorderedMap<GLuint, SharedPtr<ITextureObject>> m_textureObjects;

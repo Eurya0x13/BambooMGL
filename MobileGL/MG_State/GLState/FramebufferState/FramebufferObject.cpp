@@ -151,19 +151,23 @@ namespace MobileGL::MG_State::GLState {
     void FramebufferObject::AttachTexture(FramebufferAttachmentType type, const SharedPtr<ITextureObject>& texture,
                                           TextureUploadTarget textureUploadTarget, int level, int layer, Bool layered,
                                           int numViews) {
-        m_attachmentObjects[static_cast<SizeT>(type)] =
-            FramebufferAttachmentObject(texture, textureUploadTarget, level, layer, layered, numViews);
-        BumpAttachmentVersion(type);
+        SetAttachment(type, FramebufferAttachmentObject(texture, textureUploadTarget, level, layer, layered, numViews));
     }
 
     void FramebufferObject::AttachRenderbuffer(FramebufferAttachmentType type,
                                                const SharedPtr<RenderbufferObject>& renderbuffer) {
-        m_attachmentObjects[static_cast<SizeT>(type)] = FramebufferAttachmentObject(renderbuffer);
-        BumpAttachmentVersion(type);
+        SetAttachment(type, FramebufferAttachmentObject(renderbuffer));
     }
 
     void FramebufferObject::Detach(FramebufferAttachmentType type) {
-        m_attachmentObjects[static_cast<SizeT>(type)] = FramebufferAttachmentObject(false);
+        SetAttachment(type, FramebufferAttachmentObject(false));
+    }
+
+    void FramebufferObject::SetAttachment(FramebufferAttachmentType type, FramebufferAttachmentObject attachment) {
+        auto& current = m_attachmentObjects[static_cast<SizeT>(type)];
+        if (current.IsValid() && current.IsTexture() && current.IsMultiview()) --m_multiviewAttachmentCount;
+        if (attachment.IsValid() && attachment.IsTexture() && attachment.IsMultiview()) ++m_multiviewAttachmentCount;
+        current = std::move(attachment);
         BumpAttachmentVersion(type);
     }
 
@@ -193,6 +197,19 @@ namespace MobileGL::MG_State::GLState {
     }
 
     Bool FramebufferObject::CheckCompleteness() const {
+        const auto* context = pGLContext.get();
+        if (!context || IsDefaultFramebuffer()) return ComputeCompleteness();
+        const Uint64 sharedVersion =
+            context->GetShareGroup()->ReadSharedClock(ShareGroupState::SharedClock::FramebufferAttachment);
+        if (m_cachedCompleteVersion != m_objectVersion || m_cachedCompleteSharedVersion != sharedVersion) {
+            m_cachedComplete = ComputeCompleteness();
+            m_cachedCompleteVersion = m_objectVersion;
+            m_cachedCompleteSharedVersion = sharedVersion;
+        }
+        return m_cachedComplete;
+    }
+
+    Bool FramebufferObject::ComputeCompleteness() const {
         if (m_attachmentObjects.empty()) {
             return false;
         }
@@ -238,10 +255,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     Bool FramebufferObject::IsMultiview() const {
-        for (const auto& attachment : m_attachmentObjects) {
-            if (attachment.IsValid() && attachment.IsTexture() && attachment.IsMultiview()) return true;
-        }
-        return false;
+        return m_multiviewAttachmentCount != 0;
     }
 
     Int FramebufferObject::GetViewCount() const {

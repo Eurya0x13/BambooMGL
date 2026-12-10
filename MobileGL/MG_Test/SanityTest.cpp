@@ -2121,7 +2121,7 @@ TEST(DirectGLESBackendFramebuffer, DestructorDeletesIdAndScrubsBindingShadow) {
     EXPECT_EQ(FramebufferImpl::CurrentFramebufferBinding(MobileGL::FramebufferTarget::Draw), 0u);
 
     // A successor context can reuse the same name for its own framebuffer.
-    auto& boundSerial = t_nativeContextThread.BoundSerial;
+    auto& boundSerial = DirectGLESHotTls().context.BoundSerial;
     const auto previousSerial = boundSerial;
     boundSerial = 1;
     auto oldFBO = MobileGL::MakeShared<FramebufferImpl::BackendFramebufferObject>(framebuffer);

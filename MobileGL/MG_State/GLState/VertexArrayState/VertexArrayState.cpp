@@ -23,7 +23,8 @@ namespace MobileGL::MG_State::GLState {
         m_indexGenerator.Insert(0);
         auto defaultVAO = MakeShared<VertexArrayObject>(0);
         m_vertexArrays.push_back(defaultVAO);
-        m_boundIndex = 0;
+        m_boundVertexArrayRaw = defaultVAO.get();
+        m_namedVertexArrays.push_back(nullptr);
     }
 
     const SharedPtr<VertexArrayObject>& VertexArrayState::GetVertexArrayObject(Uint index) {
@@ -41,19 +42,8 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void VertexArrayState::Bind(Uint index) {
-        // Per-draw-batch hot path (Blaze3D-style renderers rebind a different VAO before
-        // every draw): store only the slot index - no SharedPtr copy, no refcount atomics.
-        // The bound object's lifetime is guaranteed by its slot (see the invariant note on
-        // m_boundIndex in the header).
-        if (m_boundDetached) [[unlikely]] {
-            // A cold path displaced the previously bound object out of its slot; this Bind
-            // supersedes it, exactly like the old SharedPtr member being overwritten.
-            m_boundDetached = nullptr;
-        }
-        // Match the previous semantics exactly: binding an out-of-range name, or a name
-        // whose slot holds no object, left the old SharedPtr member null - resolve that
-        // NOW, so a slot created later does not silently become bound.
-        m_boundIndex = (index < m_vertexArrays.size() && m_vertexArrays[index] != nullptr) ? index : kUnboundIndex;
+        m_boundDetached.reset();
+        m_boundVertexArrayRaw = index < m_vertexArrays.size() ? m_vertexArrays[index].get() : nullptr;
     }
 
     const SharedPtr<VertexArrayObject>& VertexArrayState::CreateVertexArrayObject(Uint index) {
@@ -61,9 +51,10 @@ namespace MobileGL::MG_State::GLState {
             // power-of-2 reallocation
             m_vertexArrays.reserve(std::bit_ceil(index + 1));
             m_vertexArrays.resize(index + 1, nullptr);
+            m_namedVertexArrays.resize(index + 1, nullptr);
         }
         auto& vao = m_vertexArrays[index];
-        if (index == m_boundIndex && vao != nullptr && !m_boundDetached) {
+        if (vao && vao.get() == m_boundVertexArrayRaw) {
             // Replacing the bound slot's live object: keep the OLD object alive and bound
             // (that is what the previous SharedPtr member provided) until the next Bind.
             // Unreachable through the GL entry points today - bind-time creation only fills
@@ -72,19 +63,14 @@ namespace MobileGL::MG_State::GLState {
             m_boundDetached = std::move(vao);
         }
         vao = MakeShared<VertexArrayObject>(index, m_indexGenerator.IsValid(index));
+        m_namedVertexArrays[index] = vao->HasGeneratedName() ? vao.get() : nullptr;
         return vao;
     }
 
     void VertexArrayState::MarkVertexArrayForDeletion(Uint index) {
         if (m_indexGenerator.IsValid(index)) {
-            // "Deleting the bound VAO rebinds the default VAO" needs the same answer the old
-            // SharedPtr compare gave: either the live bound slot is the one being deleted, or
-            // the bound object is a detached one that carries this external index.
-            const Bool deletingBound = m_boundDetached ? m_boundDetached->GetExternalIndex() == index
-                                                       : (m_boundIndex == index && m_boundIndex != kUnboundIndex);
-            if (deletingBound) {
-                m_boundDetached = nullptr;
-                m_boundIndex = 0; // the default VAO's slot always exists
+            if (m_boundVertexArrayRaw && m_boundVertexArrayRaw->GetExternalIndex() == index) {
+                m_boundDetached.reset();
                 if (index == 0) {
                     // Deleting slot 0 while it is bound (unreachable via the GL entry
                     // points, which filter name 0): the old SharedPtr member kept the
@@ -92,9 +78,11 @@ namespace MobileGL::MG_State::GLState {
                     // to preserve that.
                     m_boundDetached = m_vertexArrays[0];
                 }
+                m_boundVertexArrayRaw = m_vertexArrays[0].get();
             }
 
             if (ValidateVertexArrayObject(index)) {
+                m_namedVertexArrays[index] = nullptr;
                 m_vertexArrays[index] = nullptr;
             }
 
@@ -118,13 +106,7 @@ namespace MobileGL::MG_State::GLState {
         if (m_boundDetached) [[unlikely]] {
             return m_boundDetached;
         }
-        if (m_boundIndex < m_vertexArrays.size()) {
-            return m_vertexArrays[m_boundIndex];
-        }
-        return kNullVertexArrayObject;
-    }
-
-    Vector<SharedPtr<VertexArrayObject>>& VertexArrayState::GetAllVertexArrays() {
-        return m_vertexArrays;
+        return m_boundVertexArrayRaw ? m_vertexArrays[m_boundVertexArrayRaw->GetExternalIndex()]
+                                     : kNullVertexArrayObject;
     }
 } // namespace MobileGL::MG_State::GLState

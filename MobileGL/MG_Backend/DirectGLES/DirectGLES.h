@@ -8,6 +8,8 @@
 
 #pragma once
 #include <Includes.h>
+#include <span>
+#include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
 #include <MG_Backend/BackendObject.h>
 #include <MG_State/GLState/FramebufferState/FramebufferObject.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
@@ -17,6 +19,12 @@
 #define CallAndCheck(operation)                                                                                        \
     MGLOG_D("Call GLES func: %s", #operation);                                                                         \
     operation Utils::CheckGLESError();
+
+namespace MobileGL::MG_State::GLState {
+    class GLContext;
+    class ProgramObject;
+    class PersistentMapTracker;
+} // namespace MobileGL::MG_State::GLState
 
 namespace MobileGL::MG_Backend::DirectGLES {
     // Re-establishes the frontend texture-unit bindings on the native ES context.
@@ -310,9 +318,107 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // One entry per PerNativeContext instance slot (instances sharing a slot evict each other).
         CacheEntry Cache[kCacheEntries]{};
     };
-    inline constinit thread_local NativeContextThreadState t_nativeContextThread;
+    struct NativeContextTuple;
+    namespace PrgramImpl {
+        class BackendProgramObjectImpl;
+    } // namespace PrgramImpl
+    namespace BufferImpl {
+        struct PersistentRing;
+    } // namespace BufferImpl
+
+    struct NativeThreadState {
+        Bool forcedValid = false;
+        Uint64 forcedSession = 0;
+        Uint64 forcedToken = 0;
+        Uint64 monolithToken = 0;
+        Uint64 monolithShareGroup = 0;
+        NativeContextTuple* activeTuple = nullptr;
+        Uint64 activeEpoch = 0;
+        Uint64 activeSession = 0;
+        Uint64 activeToken = 0;
+        EGLContext boundContext = EGL_NO_CONTEXT;
+        EGLSurface boundDraw = EGL_NO_SURFACE;
+        // QueryCurrentSurfaceSize's memo (P15): the last answer, good while the session, the
+        // registry epoch and the surface-size epoch all hold.
+        Bool sizeMemoValid = false;
+        Uint64 sizeMemoSession = 0, sizeMemoToken = 0, sizeMemoRegistryEpoch = 0, sizeMemoSizeEpoch = 0;
+        Int sizeMemoWidth = 0, sizeMemoHeight = 0;
+    };
+
+    namespace TextureImpl {
+        // The frontend texture-state keys the per-draw texture stages
+        // (SyncNeccessaryTextures, then BindCurrentTextures) both consume. Captured
+        // ONCE per draw/dispatch preparation and passed to both: nothing between the
+        // two stages can move any of these - only frontend GL entry points mutate
+        // them, and none run inside a backend preparation (the FBO/program syncs in
+        // between only read frontend state). The no-arg wrappers keep capturing at
+        // the call for every non-draw call site (Clear, readbacks).
+        struct SampledTextureBinding {
+            Uint unit;
+            MG_State::GLState::ITextureObject* texture;
+        };
+
+        struct DrawTextureSyncKeys {
+            Uint64 contextId = 0;
+            Uint64 samplingGeneration = 0;
+            Uint64 unitBindingsEpoch = 0;
+            std::span<const SampledTextureBinding> sampledTextures;
+            std::span<const Uint> imageUnits;
+            Uint64 sampledSerial = 0;
+            Int maxTouchedUnit = -1;
+        };
+    } // namespace TextureImpl
+
+    struct PreparedIndexedDraw {
+        Uint64 context = 0;
+        Uint64 frame = 0;
+        Uint64 buffers = 0;
+        Uint64 vertexBufferEpoch = 0;
+        Uint64 indexBufferEpoch = 0;
+        Uint contextGeneration = 0;
+        MG_State::GLState::GLContext* frontendContext = nullptr;
+        MG_State::GLState::ProgramObject* frontendProgram = nullptr;
+        PrgramImpl::BackendProgramObjectImpl* backendProgram = nullptr;
+        MG_State::GLState::PersistentMapTracker* persistentMaps = nullptr;
+        const void* uboData = nullptr;
+        Uint64 frontendProgramLifetime = 0;
+        Uint32 frontendLinkVersion = 0;
+        Uint32 uniformWriteSetVersion = 0;
+        Uint globalUboSize = 0;
+        SizeT globalUboBindSize = 0;
+        BufferImpl::PersistentRing* globalUboRing = nullptr;
+        Uint32 uboVersion = 0;
+        Bool hasGpuWriteTargets = false;
+    };
+
+    namespace VertexArrayImpl {
+        using ClientBuffers =
+            Array<MG_State::GLState::BufferObject*, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>;
+    } // namespace VertexArrayImpl
+
+    struct DirectGLESHotThreadState {
+        NativeContextThreadState context;
+        NativeThreadState native;
+        PrgramImpl::BackendProgramObjectImpl* currentDrawProgram = nullptr;
+        const VertexArrayImpl::ClientBuffers* clientVertices = nullptr;
+        MG_State::GLState::BufferObject* clientIndices = nullptr;
+        Uint32 drawBaseInstance = 0;
+        const MG_State::GLState::FramebufferObject* namedDrawFramebuffer = nullptr;
+        PreparedIndexedDraw preparedIndexedDraw;
+        TextureImpl::DrawTextureSyncKeys preparedTextureBindings;
+    };
+
+#if defined(__GNUC__)
+    [[gnu::visibility("hidden")]]
+#endif
+    extern constinit thread_local DirectGLESHotThreadState g_directGLESHotThreadState;
+
+    inline DirectGLESHotThreadState& DirectGLESHotTls() {
+        return g_directGLESHotThreadState;
+    }
+
     inline Uint64 CurrentNativeContextSerial() {
-        return t_nativeContextThread.BoundSerial;
+        return DirectGLESHotTls().context.BoundSerial;
     }
 
     class PerNativeContextBase {
@@ -342,7 +448,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     class PerNativeContext final : public PerNativeContextBase {
     public:
         T& Current() {
-            NativeContextThreadState& thread = t_nativeContextThread;
+            NativeContextThreadState& thread = DirectGLESHotTls().context;
             const Uint64 serial = thread.BoundSerial;
             // The draw path asks for the same entry over and over from one thread: a one-entry
             // thread-local cache per instance, invalidated by any drop anywhere (rare) and by an

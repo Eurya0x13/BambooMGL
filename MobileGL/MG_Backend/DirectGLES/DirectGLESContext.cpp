@@ -76,7 +76,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     std::atomic<NativeContextKeyResolver> g_nativeContextKeyResolver{nullptr};
-    thread_local NativeThreadState t_native;
+    constinit thread_local DirectGLESHotThreadState g_directGLESHotThreadState;
 
     void SetNativeContextKeyResolver(NativeContextKeyResolver resolver) {
         g_nativeContextKeyResolver.store(resolver, std::memory_order_release);
@@ -97,15 +97,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         outKey->SessionKey = 0;
         outKey->ShareGroupKey = 0;
         const TwinKeyResolver resolver = g_twinKeyResolver.load(std::memory_order_acquire);
-        if (t_native.monolithShareGroup != 0) {
-            outKey->ShareGroupKey = t_native.monolithShareGroup;
+        if (DirectGLESHotTls().native.monolithShareGroup != 0) {
+            outKey->ShareGroupKey = DirectGLESHotTls().native.monolithShareGroup;
             return true;
         }
         return resolver != nullptr && resolver(outKey);
     }
 
     Uint64 SetMonolithObjectShareGroup(Uint64 shareGroup) {
-        return std::exchange(t_native.monolithShareGroup, shareGroup);
+        return std::exchange(DirectGLESHotTls().native.monolithShareGroup, shareGroup);
     }
 
     Uint64 CurrentNativeObjectNamespaceSerial() {
@@ -116,7 +116,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Uint64 CurrentNativeSessionKey() {
         Uint64 session = 0;
         Uint64 token = 0;
-        ResolveNativeKey(session, token);
+        ResolveNativeKey(DirectGLESHotTls().native, session, token);
         return session;
     }
 
@@ -188,10 +188,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // single-context world, and every existing fixture - resolves to its token-0 tuple and gets
     // exactly the one native context it always had.
     NativeContextTuple& ActiveNativeContext() {
-        NativeThreadState& tls = t_native;
+        NativeThreadState& tls = DirectGLESHotTls().native;
         Uint64 session = 0;
         Uint64 token = 0;
-        ResolveNativeKey(session, token);
+        ResolveNativeKey(tls, session, token);
         const Uint64 epoch = g_nativeRegistryEpoch.load(std::memory_order_acquire);
         if (tls.activeTuple != nullptr && tls.activeEpoch == epoch && tls.activeSession == session &&
             tls.activeToken == token) {
@@ -213,10 +213,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             (void)AcquireNativeSession(session);
             g_nativeRegistryEpoch.fetch_add(1, std::memory_order_acq_rel);
         }
-        t_native.activeTuple = found;
-        t_native.activeEpoch = g_nativeRegistryEpoch.load(std::memory_order_acquire);
-        t_native.activeSession = session;
-        t_native.activeToken = token;
+        tls.activeTuple = found;
+        tls.activeEpoch = g_nativeRegistryEpoch.load(std::memory_order_acquire);
+        tls.activeSession = session;
+        tls.activeToken = token;
         return *found;
     }
 
@@ -252,12 +252,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void ForceNativeContextKeyForTesting(Uint64 sessionKey, Uint64 contextToken) {
-        t_native.forcedSession = sessionKey;
-        t_native.forcedToken = contextToken;
-        t_native.forcedValid = true;
+        DirectGLESHotTls().native.forcedSession = sessionKey;
+        DirectGLESHotTls().native.forcedToken = contextToken;
+        DirectGLESHotTls().native.forcedValid = true;
         // The cache is keyed on the effective key, so drop it rather than let a stale entry answer.
-        t_native.activeTuple = nullptr;
-        t_native.activeEpoch = 0;
+        DirectGLESHotTls().native.activeTuple = nullptr;
+        DirectGLESHotTls().native.activeEpoch = 0;
     }
 
     // The display's one-time initialization. Returns false only when there is no EGL to talk to.
@@ -282,10 +282,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // calls behind the registry lock on every dirty render-state sync (draws and clears whose
         // scissor box the app never wrote) cost 0.065 ms/frame on FCL Espryt.
         Uint64 memoSession = 0, memoToken = 0;
-        ResolveNativeKey(memoSession, memoToken);
+        ResolveNativeKey(DirectGLESHotTls().native, memoSession, memoToken);
         const Uint64 registryEpoch = g_nativeRegistryEpoch.load(std::memory_order_acquire);
         const Uint64 sizeEpoch = g_surfaceSizeEpoch.load(std::memory_order_acquire);
-        NativeThreadState& memo = t_native;
+        NativeThreadState& memo = DirectGLESHotTls().native;
         if (memo.sizeMemoValid && memo.sizeMemoSession == memoSession && memo.sizeMemoToken == memoToken &&
             memo.sizeMemoRegistryEpoch == registryEpoch && memo.sizeMemoSizeEpoch == sizeEpoch) {
             outWidth = memo.sizeMemoWidth;
@@ -816,7 +816,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const auto* drawable = FindSessionSurfaceLocked(session, surface);
         if (drawable == nullptr) return false;
 
-        const Uint64 previousToken = std::exchange(t_native.monolithToken, token);
+        const Uint64 previousToken = std::exchange(DirectGLESHotTls().native.monolithToken, token);
         const Uint64 previousGroup = SetMonolithObjectShareGroup(shareGroup);
         auto& tuple = ActiveNativeContext();
         if (tuple.Context == EGL_NO_CONTEXT) {
@@ -833,7 +833,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         session.Draw = previousDraw;
         session.Read = previousRead;
-        t_native.monolithToken = previousToken;
+        DirectGLESHotTls().native.monolithToken = previousToken;
         SetMonolithObjectShareGroup(previousGroup);
         return false;
     }
@@ -887,10 +887,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         // This thread no longer has it current either way; a context created later at the same
         // address must not read as "already bound".
-        if (t_native.boundContext == tuple->Context) {
-            t_native.boundContext = EGL_NO_CONTEXT;
-            t_native.boundDraw = EGL_NO_SURFACE;
-            t_nativeContextThread.BoundSerial = 0;
+        if (DirectGLESHotTls().native.boundContext == tuple->Context) {
+            DirectGLESHotTls().native.boundContext = EGL_NO_CONTEXT;
+            DirectGLESHotTls().native.boundDraw = EGL_NO_SURFACE;
+            DirectGLESHotTls().context.BoundSerial = 0;
         }
         VertexArrayImpl::OnNativeContextDestroyed(tuple->Serial);
         FramebufferImpl::OnNativeContextDestroyed(tuple->Serial);
@@ -968,7 +968,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             NoteDrawSurfaceMoved();
             session.Read = SessionOwnsSurface(session, tuple.Read) ? tuple.Read : tuple.Draw;
         }
-        if (t_native.boundContext == tuple.Context && t_native.boundDraw == session.Draw) return true;
+        if (DirectGLESHotTls().native.boundContext == tuple.Context &&
+            DirectGLESHotTls().native.boundDraw == session.Draw)
+            return true;
         return MakeCurrent();
     }
 
@@ -977,7 +979,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     EGLSurface CurrentContextDrawSurface() {
-        return t_native.boundDraw;
+        return DirectGLESHotTls().native.boundDraw;
     }
 
     namespace {
@@ -1145,7 +1147,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         NoteDrawSurfaceMoved();
         session.Read = surface;
         if (ActiveNativeContext().Context == EGL_NO_CONTEXT) return true;
-        if (t_native.boundContext == ActiveNativeContext().Context && t_native.boundDraw == surface) return true;
+        if (DirectGLESHotTls().native.boundContext == ActiveNativeContext().Context &&
+            DirectGLESHotTls().native.boundDraw == surface)
+            return true;
         return MakeCurrent();
     }
 
@@ -1168,7 +1172,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         NativeSessionState& session = ActiveNativeSession();
         if (!SessionOwnsSurface(session, previous) || !SessionOwnsSurface(session, replacement)) return false;
         if (previous == replacement) return true;
-        if (t_native.boundDraw == previous && !MakeCurrentOnSurface(replacement, replacement)) return false;
+        if (DirectGLESHotTls().native.boundDraw == previous && !MakeCurrentOnSurface(replacement, replacement))
+            return false;
         {
             const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
             for (auto* tuple : NativeContexts()) {
@@ -1217,7 +1222,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             session.Draw = fallback;
             NoteDrawSurfaceMoved();
             session.Read = fallback;
-            if (t_native.boundDraw == surface && fallback != EGL_NO_SURFACE &&
+            if (DirectGLESHotTls().native.boundDraw == surface && fallback != EGL_NO_SURFACE &&
                 ActiveNativeContext().Context != EGL_NO_CONTEXT) {
                 (void)MakeCurrent();
             }
@@ -1226,7 +1231,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // 3.5.6), so this needs no unbind first.
         if (g_EGLFuncs.eglDestroySurface && g_Display != EGL_NO_DISPLAY)
             g_EGLFuncs.eglDestroySurface(g_Display, surface);
-        if (t_native.boundDraw == surface && session.Draw == EGL_NO_SURFACE) t_native.boundDraw = EGL_NO_SURFACE;
+        if (DirectGLESHotTls().native.boundDraw == surface && session.Draw == EGL_NO_SURFACE)
+            DirectGLESHotTls().native.boundDraw = EGL_NO_SURFACE;
     }
 
     namespace {
@@ -1287,7 +1293,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool RepublishWindowSurfaceShape(EGLSurface surface, NativeWindowType window) {
         if (surface == EGL_NO_SURFACE || !window) return false;
         // Bound, because the publish reads the default framebuffer's format.
-        if (!BindSessionSurface(surface) || t_native.boundDraw != surface) return false;
+        if (!BindSessionSurface(surface) || DirectGLESHotTls().native.boundDraw != surface) return false;
         PublishWindowSurfaceShape(window);
         return true;
     }
@@ -1338,7 +1344,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return EGL_NO_SURFACE;
         }
         // Bound, because the publish below reads the default framebuffer.
-        if (!BindSessionSurface(surface) || t_native.boundDraw != surface) {
+        if (!BindSessionSurface(surface) || DirectGLESHotTls().native.boundDraw != surface) {
             MGLOG_E("DirectGLES: the resumed window surface %p could not be made current; its extent is published "
                     "at its next bind",
                     reinterpret_cast<void*>(surface));
@@ -1458,7 +1464,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Conservatively drop the redundant-glUseProgram guard: re-issuing one bind
         // after a MakeCurrent is cheaper than trusting a possibly-reset context.
         PrgramImpl::g_lastUsedBackendProgramId = 0;
-        PrgramImpl::g_currentDrawBackendProgram = nullptr;
+        DirectGLESHotTls().currentDrawProgram = nullptr;
         BufferImpl::InvalidateArrayBufferBindingCache();
         BufferImpl::InvalidateIndexedBufferBindingCache();
         BufferImpl::InvalidatePixelBufferBindingCaches();
@@ -1497,9 +1503,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         tuple.Read = read;
         g_EGLFuncs.eglSwapBuffersWithDamageEXT = MG_Util::BackendLoader::ResolveSwapBuffersWithDamage(g_EGLFuncs);
         InvalidateEglVerifiedStamp();
-        t_native.boundContext = tuple.Context;
-        t_native.boundDraw = draw;
-        t_nativeContextThread.BoundSerial = tuple.Serial;
+        DirectGLESHotTls().native.boundContext = tuple.Context;
+        DirectGLESHotTls().native.boundDraw = draw;
+        DirectGLESHotTls().context.BoundSerial = tuple.Serial;
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
             tuple.Objects->DrainRenderbufferDeletes();
@@ -1524,13 +1530,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // thread that held the turn before. Take ownership for this thread and forget them.
     void OnBackendTurnHandoff() {
         InvalidateEglVerifiedStamp();
-        if (t_native.boundContext == EGL_NO_CONTEXT) {
+        if (DirectGLESHotTls().native.boundContext == EGL_NO_CONTEXT) {
             g_backendContextOwnerThread.store(std::thread::id{}, std::memory_order_release);
             return;
         }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
         const auto& tuple = ActiveNativeContext();
-        if (tuple.Context == t_native.boundContext && tuple.Objects) {
+        if (tuple.Context == DirectGLESHotTls().native.boundContext && tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
             tuple.Objects->DrainRenderbufferDeletes();
             tuple.Objects->DrainPackedTextureDeletes();
@@ -1559,10 +1565,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // legally arrive on a thread other than the current owner); erring toward
         // "not current" only defers buffer ops, which is always safe.
         InvalidateEglVerifiedStamp();
-        t_native.boundContext = EGL_NO_CONTEXT;
-        t_native.boundDraw = EGL_NO_SURFACE;
-        t_nativeContextThread.BoundSerial = 0;
-        t_native.monolithToken = 0;
+        DirectGLESHotTls().native.boundContext = EGL_NO_CONTEXT;
+        DirectGLESHotTls().native.boundDraw = EGL_NO_SURFACE;
+        DirectGLESHotTls().context.BoundSerial = 0;
+        DirectGLESHotTls().native.monolithToken = 0;
         SetMonolithObjectShareGroup(0);
         g_backendContextOwnerThread.store(std::thread::id{}, std::memory_order_release);
         return true;
@@ -1643,9 +1649,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (g_EGLFuncs.eglMakeCurrent) {
                 g_EGLFuncs.eglMakeCurrent(g_Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             }
-            t_native.boundContext = EGL_NO_CONTEXT;
-            t_native.boundDraw = EGL_NO_SURFACE;
-            t_nativeContextThread.BoundSerial = 0;
+            DirectGLESHotTls().native.boundContext = EGL_NO_CONTEXT;
+            DirectGLESHotTls().native.boundDraw = EGL_NO_SURFACE;
+            DirectGLESHotTls().context.BoundSerial = 0;
             for (auto* tuple : NativeContexts()) {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
                 TextureImpl::RetirePackedStagingPages(*tuple);

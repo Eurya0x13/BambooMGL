@@ -104,13 +104,15 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     class GLStreamScope {
     public:
-        explicit GLStreamScope(Bool keepIndexedDrawBatch = false) {
+        explicit GLStreamScope(Bool keepIndexedDrawBatch = false)
+            : GLStreamScope(BambooMGL_Backend::IndexedDrawBatch::indexedDraw, keepIndexedDrawBatch) {}
+        GLStreamScope(BambooMGL_Backend::IndexedDrawBatch::State& indexedDraw, Bool keepIndexedDrawBatch) {
             namespace batch = BambooMGL_Backend::IndexedDrawBatch;
-            if (keepIndexedDrawBatch && batch::indexedDraw.nativeBindingsReady) {
-                auto* mutex = batch::indexedDraw.commandMutex;
+            if (keepIndexedDrawBatch && indexedDraw.nativeBindingsReady) {
+                auto* mutex = indexedDraw.commandMutex;
                 if (mutex) {
                     mutex->lock();
-                    if (batch::commandOwner == batch::CurrentCommandThread()) {
+                    if (batch::commandOwner == &indexedDraw) {
                         m_mutex = mutex;
                         return;
                     }

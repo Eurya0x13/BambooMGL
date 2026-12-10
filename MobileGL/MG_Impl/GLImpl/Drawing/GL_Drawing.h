@@ -58,6 +58,8 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
     void DrawArraysIndirect(GLenum mode, const void* indirect);
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex);
+    void DrawElementsBaseVertexWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                              GLint basevertex);
     void DrawArrays(GLenum mode, GLint first, GLsizei count);
     void MultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount);
     void MultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices,
@@ -66,4 +68,5 @@ namespace MobileGL::MG_Impl::GLImpl {
                                      GLsizei drawcount, const GLint* basevertex);
     void Clear(GLbitfield mask);
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices);
+    void DrawElementsWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices);
 } // namespace MobileGL::MG_Impl::GLImpl

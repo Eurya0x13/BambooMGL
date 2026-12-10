@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "GL_Buffer.h"
+#include <MG_Backend/IndexedDrawBatch.h>
 #include "Validators.h"
 #include "../Texture/GL_Texture.h"
 #include "../Getter/GL_Getter.h"
@@ -1422,21 +1423,20 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void BindBuffer_State(GLenum target, GLuint buffer) {
-        if (!BufferImpl::ValidateBufferName(buffer, true)) return;
+        namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+        if (target != GL_ELEMENT_ARRAY_BUFFER) batch::Invalidate();
+        auto& context = *MG_State::pGLContext;
+        const auto& existing = context.GetBufferObject(buffer);
+        if (!existing && !BufferImpl::ValidateBufferName(buffer, true)) return;
         BufferTarget bufferTarget = MG_Util::ConvertGLEnumToBufferTarget(target);
         if (!BufferImpl::ValidateBufferTarget(bufferTarget)) return;
 
-        SharedPtr<MG_State::GLState::BufferObject> bufferObject;
-        if (buffer != 0) {
-            Bool doesBufferObjectCreated = MG_State::pGLContext->ValidateBufferObject(buffer);
-            if (!doesBufferObjectCreated) {
-                MG_State::pGLContext->CreateBufferObject(buffer);
-            }
-            bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
-        }
-
+        const auto& bufferObject = !existing && buffer != 0 ? context.CreateBufferObject(buffer) : existing;
         auto& bindingSlot = GetBufferBindingSlot(bufferTarget);
-        bindingSlot.Bind(bufferObject);
+        if (bindingSlot.Bind(bufferObject) && target == GL_ELEMENT_ARRAY_BUFFER) {
+            if (const auto* vao = context.GetBoundVertexArrayRaw())
+                batch::NoteVertexArrayBindings(vao->GetLifetimeId(), 0, true);
+        }
         MGLOG_D("%s: bind buffer object %d -> %s", __func__, bufferObject ? bufferObject->GetExternalIndex() : 0,
                 MG_Util::ConvertGLEnumToString(target).c_str());
     }
@@ -1587,6 +1587,13 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void BindBufferRange_State(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+        namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+        if (target != GL_UNIFORM_BUFFER)
+            batch::Invalidate();
+        else {
+            auto& state = batch::indexedDraw;
+            if (state.nativeBindingsReady) state.bindingChanges.uniforms = true;
+        }
         MGLOG_D("%s: target = %s, index = %u, buffer = %u, offset = %d, size = %d", __func__,
                 MG_Util::ConvertGLEnumToString(target).c_str(), index, buffer, offset, size);
         BufferTarget bufferTarget = MG_Util::ConvertGLEnumToBufferTarget(target);
@@ -1613,21 +1620,19 @@ namespace MobileGL::MG_Impl::GLImpl {
         // with no object change still has to reach the emitter.
 
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, index);
-        SharedPtr<MG_State::GLState::BufferObject> bufferObject;
+        const Uint16 previousVersion = point.GetVersion();
         if (buffer == 0) {
             point.Bind(nullptr);
             point.SetRange(Range1D(0, 0));
+            if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding();
             GetBufferBindingSlot(bufferTarget).Bind(nullptr);
             return;
         }
 
-        if (!BufferImpl::ValidateBufferName(buffer, true)) return;
-
-        Bool doesBufferObjectCreated = MG_State::pGLContext->ValidateBufferObject(buffer);
-        if (!doesBufferObjectCreated) {
-            MG_State::pGLContext->CreateBufferObject(buffer);
-        }
-        bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
+        auto& context = *MG_State::pGLContext;
+        const auto& existing = context.GetBufferObject(buffer);
+        if (!existing && !BufferImpl::ValidateBufferName(buffer, true)) return;
+        const auto& bufferObject = existing ? existing : context.CreateBufferObject(buffer);
 
         point.Bind(bufferObject);
         if (bufferObject) {
@@ -1635,6 +1640,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         } else {
             point.ClearRange();
         }
+        if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding();
         // Also the generic binding point, exactly as BindBufferBase (GL 4.6 core 6.1.1).
         GetBufferBindingSlot(bufferTarget).Bind(bufferObject);
     }

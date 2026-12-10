@@ -346,19 +346,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // draw-time "sync" reduces to ensuring the storage exists.
         class GLESBufferResource : public MG_State::GLState::BackendBufferResource {
         public:
-            ~GLESBufferResource() override;
-            // A VAO can keep this generation alive after the native buffer is destroyed.
-            // Destruction advances the generation without extending the storage lifetime.
-            SharedPtr<std::atomic<Uint32>> directDirtyGen;
-            const SharedPtr<std::atomic<Uint32>>& DirectDirtyGeneration() {
-                if (!directDirtyGen) directDirtyGen = MakeShared<std::atomic<Uint32>>(0);
-                return directDirtyGen;
-            }
-
-            void InvalidateNativeIndexedDraws() {
-                if (directDirtyGen) directDirtyGen->fetch_add(1, std::memory_order_release);
-            }
-
             Uint id = 0;
             SizeT storageSize = 0;
             Bool storageInitialized = false;
@@ -393,6 +380,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Sticky bitmask of draw roles (vertex/index/uniform) this resource has entered, so
             // mutations bump only the role epochs that may hold a clean stamp for it.
             std::atomic<Uint8> drawRoleMask{0};
+            std::atomic<Uint64> drawMutationSerial{0};
             // Buffer-mutation epoch (see CurrentBufferMutationEpoch) at which this
             // resource last probed IsBufferDrawClean == true, 0 = never (epochs start
             // at 1). Written only on the draw thread; per-draw resource consumers
@@ -562,7 +550,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // its retained store) forever. Compared and stamped by
         // BackendVertexArrayObject::SyncToBackend.
         extern Uint64 g_bufferBackendIdGeneration;
-        extern std::atomic<Uint64> g_unscopedBufferMutationGeneration;
         void BindBufferBaseCached(GLenum glTarget, Uint index, Uint id);
         void BindBufferRangeCached(GLenum glTarget, Uint index, Uint id, GLintptr offset, GLsizeiptr size);
         void InvalidateIndexedBufferBindingCache();
@@ -700,6 +687,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             using Buffer = MG_State::GLState::BufferObject;
             void Sync(const Frontend& vao, const IntegerAttributePlan& plan, Uint32 baseInstance, Buffer* index);
             void Bind() const;
+            Bool SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings, const Buffer* changedIndex);
             Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
             Uint64 NativeBindingRevision() const { return m_nativeBindingRevision; }
             Bool CanBindForNativeIndexedDraw() const {
@@ -711,21 +699,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 struct Entry {
                     Buffer* frontend = nullptr;
                     BufferImpl::GLESBufferResource* resource = nullptr;
+                    Uint64 mutationSerial = 0;
                 };
                 Bool valid = false;
-                Uint32 configVersion = 0;
+                Uint64 configVersion = 0;
                 Uint count = 0;
                 Uint64 vboCleanEpoch = 0;
                 Uint64 iboCleanEpoch = 0;
                 Uint64 indexLifetime = 0;
                 BufferImpl::GLESBufferResource* iboResource = nullptr;
+                Uint64 iboMutationSerial = 0;
                 Array<Entry, Frontend::MAX_VERTEX_ATTRIBS> entries;
             };
             ResolvedDrawBuffers& GetResolvedDrawBuffersMemo() { return m_resolvedDrawBuffers; }
 
             struct PendingAttribValueMask {
                 Bool valid = false;
-                Uint32 configVersion = 0;
+                Uint64 configVersion = 0;
                 Uint32 activeMask = 0;
                 Uint32 pendingMask = 0;
             };
@@ -774,7 +764,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             TwinKey m_owner{};
             Uint64 m_nativeBindingRevision = 0;
             Uint64 m_bufferIdGeneration = 0;
-            Uint32 m_configVersion = 0;
+            Uint64 m_configVersion = 0;
             Uint32 m_baseInstance = 0;
             Uint32 m_retypeMask = 0;
             Uint32 m_disabledEnabledAttribMask = 0;
@@ -783,6 +773,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint32 m_hostDivisorKnownMask = 0;
             Bool m_synced = false;
             Bool m_plain = false;
+            Uint32 m_activeSeparateBindings = 0;
             Bool m_separate = false;
             Bool m_conversion = false;
             Bool m_client = false;
@@ -795,19 +786,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Array<ConvertedAttributeStream, Frontend::MAX_VERTEX_ATTRIBS> m_convertedAttributeStreams{};
         };
 
-        // Client arrays are snapshotted into owned buffer objects for the duration of a draw.
-        using ClientBuffers =
-            Array<MG_State::GLState::BufferObject*, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>;
-        extern thread_local const ClientBuffers* drawClientBuffers;
-        extern thread_local MG_State::GLState::BufferObject* drawClientIndices;
-        extern thread_local Uint32 drawBaseInstance;
         BackendVertexArrayObject* GetVaoTwin(const MG_State::GLState::VertexArrayObject* vao);
         MG_State::GLState::BufferObject* BoundIndexBuffer();
         void OnNativeContextDestroyed(Uint64 contextSerial);
         void OnShareGroupDestroyed(const TwinKey& key);
         void BindBackendVAOId(Uint id);
         void InvalidateVAOBindingCache();
-        extern std::atomic<Uint64> g_vaoTwinDestructionGeneration;
         void NoteVAOIdDeleted(Uint id);
         Bool BackendUsesNativeBaseInstance();
     } // namespace VertexArrayImpl
@@ -1311,7 +1295,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BackendFramebufferObject* FindFramebufferTwin(const FramebufferObject* framebuffer);
         BackendFramebufferObject& EnsureFramebufferTwin(const FramebufferObject& framebuffer);
         const FramebufferObject* BoundFramebuffer(FramebufferTarget target);
-        extern thread_local const FramebufferObject* g_namedDrawFramebuffer;
         void SyncAndBindFramebuffer(const FramebufferObject* framebuffer, FramebufferTarget target);
         void ForEachFramebufferTwin(const std::function<void(BackendFramebufferObject&)>& callback);
         void OnNativeContextDestroyed(Uint64 serial);

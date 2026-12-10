@@ -188,28 +188,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace XfbImpl
 
     namespace TextureImpl {
-        // The frontend texture-state keys the per-draw texture stages
-        // (SyncNeccessaryTextures, then BindCurrentTextures) both consume. Captured
-        // ONCE per draw/dispatch preparation and passed to both: nothing between the
-        // two stages can move any of these - only frontend GL entry points mutate
-        // them, and none run inside a backend preparation (the FBO/program syncs in
-        // between only read frontend state). The no-arg wrappers keep capturing at
-        // the call for every non-draw call site (Clear, readbacks).
-        struct SampledTextureBinding {
-            Uint unit;
-            MG_State::GLState::ITextureObject* texture;
-        };
-
-        struct DrawTextureSyncKeys {
-            Uint64 contextId = 0;
-            Uint64 samplingGeneration = 0;
-            Uint64 unitBindingsEpoch = 0;
-            std::span<const SampledTextureBinding> sampledTextures;
-            std::span<const Uint> imageUnits;
-            Uint64 sampledSerial = 0;
-            Int maxTouchedUnit = -1;
-        };
-
         DrawTextureSyncKeys CaptureDrawTextureSyncKeys(const MG_State::GLState::ProgramObject* program);
 
         void SyncNeccessaryTextures(const DrawTextureSyncKeys& keys);
@@ -237,7 +215,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace RenderStateImpl
 
     namespace PrgramImpl {
-        extern thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram;
 
 
 
@@ -783,43 +760,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     extern std::atomic<NativeContextKeyResolver> g_nativeContextKeyResolver;
 
-    // A one-way override for a case that drives the registry with no session runtime installed:
-    // when `t_native.forcedValid` is set, the key is the forced pair instead of the probe's
-    // answer. The setter clears the active-tuple cache, which is keyed on the effective key.
-    //
-    // P14: ONE thread-local block for this file's per-thread native-context state rather than ten
-    // separate thread_locals. The library is built with emulated TLS (minSdk 26), where every
-    // thread_local access is a call; the per-draw "is my context current" check read seven of
-    // them. One block is one lookup per function.
-    struct NativeThreadState {
-        Bool forcedValid = false;
-        Uint64 forcedSession = 0;
-        Uint64 forcedToken = 0;
-        Uint64 monolithToken = 0;
-        Uint64 monolithShareGroup = 0;
-        NativeContextTuple* activeTuple = nullptr;
-        Uint64 activeEpoch = 0;
-        Uint64 activeSession = 0;
-        Uint64 activeToken = 0;
-        EGLContext boundContext = EGL_NO_CONTEXT;
-        EGLSurface boundDraw = EGL_NO_SURFACE;
-        // QueryCurrentSurfaceSize's memo (P15): the last answer, good while the session, the
-        // registry epoch and the surface-size epoch all hold.
-        Bool sizeMemoValid = false;
-        Uint64 sizeMemoSession = 0, sizeMemoToken = 0, sizeMemoRegistryEpoch = 0, sizeMemoSizeEpoch = 0;
-        Int sizeMemoWidth = 0, sizeMemoHeight = 0;
-    };
-
-    extern thread_local NativeThreadState t_native;
-
-    static void ResolveNativeKey(Uint64& outSession, Uint64& outToken) {
-        if (t_native.forcedValid) {
-            outSession = t_native.forcedSession;
-            outToken = t_native.forcedToken;
+    static void ResolveNativeKey(const NativeThreadState& native, Uint64& outSession, Uint64& outToken) {
+        if (native.forcedValid) {
+            outSession = native.forcedSession;
+            outToken = native.forcedToken;
             return;
         }
         outSession = 0;
-        outToken = t_native.monolithToken;
+        outToken = native.monolithToken;
         const NativeContextKeyResolver resolver = g_nativeContextKeyResolver.load(std::memory_order_acquire);
         if (resolver != nullptr) (void)resolver(&outSession, &outToken);
     }
@@ -838,7 +786,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     static NativeSessionState& ActiveNativeSession() {
         Uint64 session = 0;
         Uint64 token = 0;
-        ResolveNativeKey(session, token);
+        ResolveNativeKey(DirectGLESHotTls().native, session, token);
         const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
         return AcquireNativeSession(session);
     }
