@@ -1095,6 +1095,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
     extern std::atomic<Uint64> g_currentFrameSerial;
 
     extern std::atomic<Uint64> g_completedFrameSerial;
+
+    struct NativePresentFence {
+        struct Destroy {
+            EGLDisplay display = EGL_NO_DISPLAY;
+            Uint64 displayEpoch = 0;
+            EGLBoolean (*destroy)(EGLDisplay, void*) = nullptr;
+
+            void operator()(void* handle) const;
+        };
+
+        std::unique_ptr<void, Destroy> handle{nullptr, Destroy{}};
+        EGLint (*clientWait)(EGLDisplay, void*, EGLint, Uint64) = nullptr;
+
+        Bool Wait(Uint64 timeoutNs) const;
+    };
+
+#if MOBILEGL_BUILD_DISAGGREGATED
+    namespace SharedImageImpl {
+        void PublishPendingReadsForPresent(NativePresentFence& fence);
+    } // namespace SharedImageImpl
+#endif
+
     // Deep enough for several sessions presenting in turn: a slot is only reused once its
     // fence has signaled (InsertFrameFence waits for it rather than dropping it).
     constexpr int kFrameFenceRingDepth = 32;
@@ -1102,9 +1124,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         GLsync sync = nullptr;
         Uint contextGeneration = 0;
         Uint64 serial = 0;
+        NativePresentFence native;
+
+        Bool Pending() const { return sync || native.handle; }
     };
 
     extern FrameFence g_frameFenceRing[kFrameFenceRingDepth];
+    void AbandonFrameFences();
 
     extern std::atomic<Uint64> g_eglVerifiedFrameSerial;
 

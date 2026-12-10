@@ -365,7 +365,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // A sync_file for everything the current context has submitted so far (flushed, so it
             // will signal), in `*fence`. False when the driver cannot export one; the caller then
             // waits on the CPU and publishes -1.
-            Bool ExportFence(int* fence) {
+            Bool ExportFence(int* fence, NativePresentFence* presentFence = nullptr) {
                 *fence = -1;
                 const EntryPoints& entry = ResolvedEntryPoints();
                 if (!entry.FencesUsable) return false;
@@ -375,7 +375,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // The fence has no descriptor until its command reaches the driver's queue.
                 g_GLESFuncs.glFlush();
                 const EGLint fd = entry.DupNativeFenceFd(g_Display, sync);
-                entry.DestroySync(g_Display, sync);
+                if (fd >= 0 && presentFence) {
+                    presentFence->handle = decltype(presentFence->handle){
+                        sync, {g_Display, g_displayTerminations.load(std::memory_order_acquire), entry.DestroySync}};
+                    presentFence->clientWait = entry.ClientWaitSync;
+                } else {
+                    entry.DestroySync(g_Display, sync);
+                }
                 if (fd < 0) return false;
                 *fence = fd;
                 return true;
@@ -671,14 +677,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        void PublishPendingReads() {
+        static void PublishPendingReadsImpl(NativePresentFence* presentFence) {
             ReadFrame& frame = CurrentReadFrame();
             RenewYuvEpoch(frame);
             if (frame.Tracker.Pending() == 0) return;
             int fence = -1;
             // No context current: the reads' context is gone (and its work with it), and there is
             // nothing to fence or wait from - the frame is only forgotten.
-            if (t_native.boundContext != EGL_NO_CONTEXT && !ExportFence(&fence)) {
+            if (t_native.boundContext != EGL_NO_CONTEXT && !ExportFence(&fence, presentFence)) {
                 // FALLBACK: there is no fence to hand a writer, so the frame's reads are waited out
                 // here instead - once this session moves on (and, say, releases the buffer to its
                 // producer), nothing it submitted still samples the image.
@@ -691,6 +697,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             else
                 frame.Tracker.PublishFrame(fence);
             frame.Id = g_readFrameIds.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+
+        void PublishPendingReads() {
+            PublishPendingReadsImpl(nullptr);
+        }
+
+        void PublishPendingReadsForPresent(NativePresentFence& fence) {
+            PublishPendingReadsImpl(&fence);
         }
 
         Bool BlitDefaultFramebufferTo(const SharedImageView& view, const MG_Util::Damage::Region& region) {
@@ -879,6 +893,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             (void)image, (void)target, (void)width, (void)height;
         }
         void PublishPendingReads() {}
+        void PublishPendingReadsForPresent(NativePresentFence&) {}
         Bool PublishPendingAccesses() {
             return true;
         }

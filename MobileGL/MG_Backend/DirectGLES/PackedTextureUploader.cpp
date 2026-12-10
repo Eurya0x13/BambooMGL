@@ -199,6 +199,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         PackedTextureUploader::~PackedTextureUploader() {
+            if (m_clientUploadsUnchecked) DrainDriverErrors("abandoned packed client uploads");
             if (m_pool) m_pool->Release(m_leases);
             BindTexture(m_originalBinding);
         }
@@ -255,7 +256,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool PackedTextureUploader::UploadClient(const Image& image, const void* pixels, SizeT stride) {
             BufferImpl::BindPixelUnpackBufferId(0);
             Issue(image, pixels, stride);
+            if (g_GLESCapabilities.IsMaliGRenderer && !m_pool) {
+                m_clientUploadsUnchecked = true;
+                return true;
+            }
             return g_GLESFuncs.glGetError() == GL_NO_ERROR;
+        }
+
+        Bool PackedTextureUploader::CheckClientUploads() {
+            if (!std::exchange(m_clientUploadsUnchecked, false)) return true;
+            if (g_GLESFuncs.glGetError() == GL_NO_ERROR) return true;
+            DrainDriverErrors("packed client uploads");
+            return false;
         }
 
         Bool PackedTextureUploader::FlushLease(Lease& lease) {
@@ -288,6 +300,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool PackedTextureUploader::Flush() {
+            if (!CheckClientUploads()) return false;
             for (auto& lease : m_leases) {
                 if (lease.buffer.id && !lease.submitted && !FlushLease(lease)) return false;
             }
@@ -456,6 +469,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     uploader.BindTexture(page.texture);
                     return true;
                 }
+                // The allocation probe owns the error queue until the page is initialized.
+                if (!uploader.CheckClientUploads()) return false;
                 g_GLESFuncs.glGenTextures(1, &page.texture);
                 if (!page.texture) return false;
                 uploader.BindTexture(page.texture);
@@ -575,7 +590,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // Blits must reach the entire destination even when an app draw discards fragments.
                 struct ScopedBlitState {
                     ScopedScissorDisable scissor;
-                    const GLboolean discard = g_GLESFuncs.glIsEnabled(GL_RASTERIZER_DISCARD);
+                    const Bool discard = RenderStateImpl::DriverRasterizerDiscardEnabled();
                     ScopedBlitState() {
                         if (discard) g_GLESFuncs.glDisable(GL_RASTERIZER_DISCARD);
                     }

@@ -72,6 +72,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
         Staging Stage(const Image& image);
         Bool Queue(const Image& image, const Staging& staging);
         Bool UploadClient(const Image& image, const void* pixels, SizeT stride);
+        Bool CheckClientUploads();
         Bool Flush();
 
     private:
@@ -101,6 +102,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
         SharedPtr<NativeObjectNamespace> m_owner;
         PackedUploadBufferPool* m_pool = nullptr;
         Bool m_stagingFailed = false;
+        Bool m_clientUploadsUnchecked = false;
         std::unique_lock<std::mutex> m_lock;
         const GLuint m_originalBinding;
         GLuint m_boundTexture;

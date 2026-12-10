@@ -1729,8 +1729,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The frame-fence ring's syncs belong to the dead context too; abandon them
         // (the context reclaims its syncs) and floor the completed watermark to the
         // current serial so buffers retired under the old context read as GPU-idle.
-        for (FrameFence& slot : g_frameFenceRing)
-            slot = {};
+        AbandonFrameFences();
         g_completedFrameSerial.store(g_currentFrameSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
         DestroyNativeStateOfSession(CurrentNativeSessionKey());

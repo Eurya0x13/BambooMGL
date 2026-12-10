@@ -451,32 +451,71 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return g_completedFrameSerial.load(std::memory_order_relaxed);
     }
 
+    Bool NativePresentFence::Wait(Uint64 timeoutNs) const {
+        const auto& owner = handle.get_deleter();
+        if (owner.displayEpoch != g_displayTerminations.load(std::memory_order_acquire)) return true;
+        constexpr EGLint kConditionSatisfied = 0x30F6;
+        // Export already flushed the originating context.
+        return clientWait(owner.display, handle.get(), 0, timeoutNs) == kConditionSatisfied;
+    }
+
+    void NativePresentFence::Destroy::operator()(void* handle) const {
+        if (!InProcessTeardown() && displayEpoch == g_displayTerminations.load(std::memory_order_acquire)) {
+            destroy(display, handle);
+        }
+    }
+
     namespace {
-        // THE WATERMARK IS CONTIGUOUS. Fences signal in submission order only within ONE context,
-        // and the serials are handed out to every native context of every session in turn, so the
-        // highest signaled serial says nothing about an older fence of another context still
-        // pending. A serial is complete when no live fence at or below it is pending.
+        // Keep a busy slot past ring wrap if a bounded wait times out. A later serial
+        // cannot cover an older pending submit from a different context.
+        Vector<FrameFence> g_overflowFrameFences;
+
+        Bool WaitOnFrameFence(const FrameFence& fence, Uint64 timeoutNs) {
+            if (fence.native.handle) return fence.native.Wait(timeoutNs);
+            if (!g_GLESFuncs.glClientWaitSync) return false;
+            const GLenum status = g_GLESFuncs.glClientWaitSync(fence.sync, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+            return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
+        }
+
+        void ReleaseFrameFence(FrameFence& fence) {
+            if (fence.sync && fence.contextGeneration == g_syncContextGeneration && g_GLESFuncs.glDeleteSync) {
+                g_GLESFuncs.glDeleteSync(fence.sync);
+            }
+            fence = {};
+        }
+
         void PollFrameFences(const FrameFence* signaled = nullptr) {
-            if (!g_GLESFuncs.glGetSynciv) return;
             Uint64 lowestPending = ~Uint64{0};
-            for (FrameFence& slot : g_frameFenceRing) {
-                if (!slot.sync) continue;
-                if (slot.contextGeneration != g_syncContextGeneration) {
-                    slot.sync = nullptr; // its context reclaimed it, and its work is over
-                    continue;
+            const auto poll = [&](FrameFence& slot) {
+                if (!slot.Pending()) return;
+                if (slot.contextGeneration != g_syncContextGeneration || &slot == signaled) {
+                    ReleaseFrameFence(slot);
+                    return;
                 }
-                GLint status = GL_SIGNALED;
-                if (&slot != signaled) {
+                Bool done = false;
+                if (slot.native.handle) {
+                    done = slot.native.Wait(0);
+                } else if (g_GLESFuncs.glGetSynciv) {
+                    GLint status = GL_UNSIGNALED;
                     GLsizei length = 0;
                     g_GLESFuncs.glGetSynciv(slot.sync, GL_SYNC_STATUS, 1, &length, &status);
+                    done = status == GL_SIGNALED;
                 }
-                if (status == GL_SIGNALED) {
-                    if (g_GLESFuncs.glDeleteSync) g_GLESFuncs.glDeleteSync(slot.sync);
-                    slot.sync = nullptr;
-                } else if (slot.serial < lowestPending) {
-                    lowestPending = slot.serial;
+                if (done) {
+                    ReleaseFrameFence(slot);
+                } else {
+                    lowestPending = std::min(lowestPending, slot.serial);
                 }
+            };
+            for (FrameFence& slot : g_frameFenceRing)
+                poll(slot);
+            if (!g_overflowFrameFences.empty()) {
+                for (FrameFence& slot : g_overflowFrameFences)
+                    poll(slot);
+                std::erase_if(g_overflowFrameFences, [](const FrameFence& slot) { return !slot.Pending(); });
             }
+
+            // The watermark is contiguous, including submissions from other contexts.
             const Uint64 completed =
                 lowestPending == ~Uint64{0} ? g_currentFrameSerial.load(std::memory_order_relaxed) : lowestPending - 1;
             if (completed > g_completedFrameSerial.load(std::memory_order_relaxed)) {
@@ -484,31 +523,67 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        FrameFence* OldestPendingFrameFence() {
-            FrameFence* oldest = nullptr;
-            for (FrameFence& slot : g_frameFenceRing) {
-                if (!slot.sync || slot.contextGeneration != g_syncContextGeneration) continue;
-                if (!oldest || slot.serial < oldest->serial) oldest = &slot;
-            }
+        const FrameFence* OldestPendingFrameFence() {
+            const FrameFence* oldest = nullptr;
+            const auto consider = [&](const FrameFence& slot) {
+                if (slot.Pending() && slot.contextGeneration == g_syncContextGeneration &&
+                    (!oldest || slot.serial < oldest->serial)) {
+                    oldest = &slot;
+                }
+            };
+            for (const FrameFence& slot : g_frameFenceRing)
+                consider(slot);
+            for (const FrameFence& slot : g_overflowFrameFences)
+                consider(slot);
             return oldest;
+        }
+
+        const FrameFence* FindPendingFrameFence(Uint64 serial) {
+            const auto& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];
+            if (slot.serial == serial && slot.Pending() && slot.contextGeneration == g_syncContextGeneration) {
+                return &slot;
+            }
+            const auto it = std::find_if(
+                g_overflowFrameFences.begin(), g_overflowFrameFences.end(), [serial](const FrameFence& fence) {
+                    return fence.serial == serial && fence.contextGeneration == g_syncContextGeneration;
+                });
+            return it == g_overflowFrameFences.end() ? nullptr : &*it;
+        }
+
+        void RecordFrameFence(Uint64 serial, NativePresentFence native) {
+            FrameFence& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];
+            if (slot.Pending() && slot.contextGeneration == g_syncContextGeneration &&
+                !WaitOnFrameFence(slot, 100ull * 1000 * 1000)) {
+                g_overflowFrameFences.push_back(Move(slot));
+            } else {
+                ReleaseFrameFence(slot);
+            }
+            const GLsync sync = native.handle ? nullptr : g_GLESFuncs.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (!native.handle && !sync) {
+                // A failed fence creation cannot certify that the current frame is idle.
+                g_GLESFuncs.glFinish();
+            }
+            slot = {sync, g_syncContextGeneration, serial, Move(native)};
         }
     } // namespace
 
+    void AbandonFrameFences() {
+        for (FrameFence& slot : g_frameFenceRing)
+            ReleaseFrameFence(slot);
+        for (FrameFence& slot : g_overflowFrameFences)
+            ReleaseFrameFence(slot);
+        g_overflowFrameFences.clear();
+    }
+
     Bool WaitForFrameSerialCompleted(Uint64 serial, Uint64 timeoutNs) {
         if (CompletedFrameSerial() >= serial) return true;
-        if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glClientWaitSync) return false;
-        // Oldest pending fence first: the watermark can only pass a serial once every older fence
-        // (of any context) has signaled. Each fence was flushed when it was made (Present's swap),
-        // so waiting from this context needs no flush of the other.
-        for (int guard = 0; guard < kFrameFenceRingDepth + 1; ++guard) {
-            PollFrameFences();
-            if (CompletedFrameSerial() >= serial) return true;
-            FrameFence* oldest = OldestPendingFrameFence();
-            if (!oldest) return false;
-            const GLenum status = g_GLESFuncs.glClientWaitSync(oldest->sync, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
-            if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) return false;
-        }
+        if (!IsBackendContextCurrentOnThisThread()) return false;
         PollFrameFences();
+        for (Int i = 0; i <= kFrameFenceRingDepth && CompletedFrameSerial() < serial; ++i) {
+            const FrameFence* oldest = OldestPendingFrameFence();
+            if (!oldest || !WaitOnFrameFence(*oldest, timeoutNs)) return false;
+            PollFrameFences(oldest);
+        }
         return CompletedFrameSerial() >= serial;
     }
 
@@ -596,32 +671,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 2, attachments);
         }
 
-        // Insert one fence per frame BEFORE the swap (eglSwapBuffers' implicit flush
-        // makes it reachable), then non-blocking-poll prior frames' fences AFTER to
-        // advance the completed-frame watermark that gates buffer-pool recycling.
+        // A present orders all GPU work up to this point for frame pacing and ring reuse.
         const Bool canFence = contextCurrent && g_GLESFuncs.glFenceSync;
+        if (canFence) TextureImpl::ReclaimPackedDrawFramebuffers();
+        NativePresentFence native;
+#if MOBILEGL_BUILD_DISAGGREGATED
+        const Bool publishBeforeFence = canFence && g_GLESCapabilities.IsMaliGRenderer;
+        if (publishBeforeFence) SharedImageImpl::PublishPendingReadsForPresent(native);
+#endif
         Uint64 presentedSerial = 0;
         if (canFence) {
-            TextureImpl::ReclaimPackedDrawFramebuffers();
-            const Uint64 serial = g_currentFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
-            presentedSerial = serial;
-            FrameFence& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];
-            if (slot.sync && slot.contextGeneration == g_syncContextGeneration) {
-                // The slot's fence is a ring-depth of serials old and may be another context's:
-                // dropping it unsignaled would let the watermark pass work nobody waited for.
-                if (g_GLESFuncs.glClientWaitSync) {
-                    constexpr Uint64 kOldFenceWaitNs = 100ull * 1000 * 1000;
-                    (void)g_GLESFuncs.glClientWaitSync(slot.sync, GL_SYNC_FLUSH_COMMANDS_BIT, kOldFenceWaitNs);
-                }
-                if (g_GLESFuncs.glDeleteSync) g_GLESFuncs.glDeleteSync(slot.sync);
-            }
-            slot = {g_GLESFuncs.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), g_syncContextGeneration, serial};
+            presentedSerial = g_currentFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
+            RecordFrameFence(presentedSerial, Move(native));
         }
 
 #if MOBILEGL_BUILD_DISAGGREGATED
-        // The session's frame boundary: the shared images its frame sampled get the frame's fence,
-        // so their producers' next copies wait for it.
-        SharedImageImpl::PublishPendingReads();
+        if (!publishBeforeFence) SharedImageImpl::PublishPendingReads();
 #endif
 
         // P14 S4: the session's surface, not the process's.
@@ -679,17 +744,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const FrameFence* signaled = nullptr;
         const Uint32 framesInFlight = MG_Config::Features.FramesInFlight;
         if (presentedSerial != 0 && framesInFlight != 0 && framesInFlight < static_cast<Uint32>(kFrameFenceRingDepth) &&
-            g_GLESFuncs.glClientWaitSync && presentedSerial + 1 > framesInFlight) {
+            presentedSerial + 1 > framesInFlight) {
             const Uint64 target = presentedSerial + 1 - framesInFlight;
-            const FrameFence& oldest = g_frameFenceRing[target % kFrameFenceRingDepth];
-            if (oldest.sync && oldest.serial == target && oldest.contextGeneration == g_syncContextGeneration) {
-                constexpr Uint64 kFramesInFlightWaitNs = 1000ull * 1000 * 1000;
-                const GLenum status =
-                    g_GLESFuncs.glClientWaitSync(oldest.sync, GL_SYNC_FLUSH_COMMANDS_BIT, kFramesInFlightWaitNs);
-                if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-                    signaled = &oldest;
-                }
-            }
+            const FrameFence* oldest = FindPendingFrameFence(target);
+            constexpr Uint64 kFramesInFlightWaitNs = 1000ull * 1000 * 1000;
+            if (oldest && WaitOnFrameFence(*oldest, kFramesInFlightWaitNs)) signaled = oldest;
         }
 
         if (canFence) PollFrameFences(signaled);

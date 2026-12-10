@@ -879,16 +879,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         static Bool PackedUploadsEnabled(Bool useBlit) {
-            return Packed::BatchingEnabled(g_GLESCapabilities.GLESRendererString,
-                                           MG_Config::Features.EsprytBatchTextureUploads) &&
-                   g_GLESFuncs.glTexStorage2D &&
+            return g_GLESCapabilities.UsePackedTextureBatching && g_GLESFuncs.glTexStorage2D &&
                    (useBlit ? g_GLESFuncs.glBlitFramebuffer != nullptr : g_GLESFuncs.glCopyTexSubImage2D != nullptr);
         }
 
         // Only combine the uploads visible to this sampler sync. Nothing (including a pointer into
         // the staged shadow) survives to a later draw or other consumer.
         void BackendTextureObject::BatchSampledTextureUploads() {
-            const Bool useBlit = g_GLESCapabilities.GLESRendererString.starts_with("Mali");
+            const Bool useBlit = g_GLESCapabilities.IsMaliGRenderer;
             if (!PackedUploadsEnabled(useBlit) || !MG_Record::ServerStagedTexture().Holds()) return;
             const auto& st = MG_Pipe::MGPipeApplier();
             const auto end = std::min<SizeT>(static_cast<SizeT>(st.SamplerViewStart) + st.SamplerViewCount,
@@ -997,7 +995,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                          SizeT mipmapCount, TextureInternalFormat storageFormat,
                                                          GLenum glInternalFormat, GLenum glFormat, GLenum glType) {
             const auto* format = FindPackedTextureFormat(storageFormat, glInternalFormat, glFormat, glType);
-            const Bool useBlit = g_GLESCapabilities.GLESRendererString.starts_with("Mali");
+            const Bool useBlit = g_GLESCapabilities.IsMaliGRenderer;
             if (!PackedUploadsEnabled(useBlit) || !format || m_driverMayHoldGpuWrites || m_packedUploadRejected ||
                 m_imageBindableStorageRequired || target != TextureTarget::Texture2D || pushedStorage == nullptr ||
                 pushedStorage->PendingUploads.empty() || uploadTargets.size() != 1)

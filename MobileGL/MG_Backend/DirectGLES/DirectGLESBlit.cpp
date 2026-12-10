@@ -926,8 +926,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return copied;
     }
 
+    static Bool IsDirectWindowColorBlit(const MG_Pipe::MGPFramebufferState* read,
+                                        const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask, GLenum filter) {
+        if (!g_GLESCapabilities.MaliGDirectWindowBlit || mask != GL_COLOR_BUFFER_BIT ||
+            (filter != GL_NEAREST && filter != GL_LINEAR) || !read || !draw || !read->Complete || !draw->Complete ||
+            read->IsDefault || !draw->IsDefault || read->Samples != 0 || draw->Samples != 0) {
+            return false;
+        }
+        // Both endpoints use the ordinary normalized RGBA8 path, and the window
+        // cannot alias the user framebuffer's read image.
+        return read->ReadSurface.Kind != MG_Pipe::kMGPipeSurfaceKindNone &&
+               read->ReadSurface.InternalFormat == static_cast<Uint32>(TextureInternalFormat::RGBA8) &&
+               draw->Color[0].InternalFormat == static_cast<Uint32>(TextureInternalFormat::RGBA8);
+    }
+
     static void IssueBlitWithResolveFallback(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
-                                             GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {
+                                             GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter,
+                                             const MG_Pipe::MGPFramebufferState* read,
+                                             const MG_Pipe::MGPFramebufferState* draw) {
+        if (IsDirectWindowColorBlit(read, draw, mask, filter)) {
+            g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            return;
+        }
         DrainBlitErrors();
         g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
         if (g_GLESFuncs.glGetError() == GL_NO_ERROR) {
@@ -1252,7 +1272,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                        dstY0, dstX1, dstY1, mask);
             }
             if (mask != 0) {
-                IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+                IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter,
+                                             readRecord, drawRecord);
             }
             // The driver's bindings are now the two NAMED framebuffers; put the bound ones
             // back exactly as the monolith named entry point does.
@@ -1299,7 +1320,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                    dstX1, dstY1, mask);
         }
         if (mask != 0) {
-            IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter,
+                                         readRecord, drawRecord);
         }
         DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {
             MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
