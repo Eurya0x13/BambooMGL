@@ -369,6 +369,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void InvalidateSyncedRenderState();
 
         Bool DriverScissorTestEnabled();
+        Bool DriverScissorCovers(Int width, Int height);
+        Bool DriverRasterizerDiscardEnabled();
 
         void SyncRenderState(Bool forColorClear);
     } // namespace RenderStateImpl
@@ -845,7 +847,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // the wrong rows, too - and the image kept the frame it held before.
     class ScopedScissorDisable {
     public:
-        ScopedScissorDisable() : m_wasEnabled(RenderStateImpl::DriverScissorTestEnabled()) {
+        explicit ScopedScissorDisable(Bool disable = true)
+            : m_wasEnabled(disable && RenderStateImpl::DriverScissorTestEnabled()) {
             if (m_wasEnabled) g_GLESFuncs.glDisable(GL_SCISSOR_TEST);
         }
         ~ScopedScissorDisable() {
@@ -856,6 +859,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     private:
         const Bool m_wasEnabled;
+    };
+
+    class ScopedFramebufferClear {
+    public:
+        ScopedFramebufferClear();
+        void DiscardDepthStencil(GLbitfield mask) const;
+
+    private:
+        const Bool m_fullScissor;
+        ScopedScissorDisable m_scissor;
     };
 
     // Binds the shared scratch FBO at READ (isRead) or DRAW for one temp operation,

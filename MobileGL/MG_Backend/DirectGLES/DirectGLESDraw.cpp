@@ -515,6 +515,46 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseInstance(0);
     }
 
+    static Bool ClearScissorCoversDrawFramebuffer() {
+        if (!g_GLESCapabilities.MaliGFullScissorClear || !RenderStateImpl::DriverScissorTestEnabled()) return false;
+        Int width = 0, height = 0;
+        if (const auto* framebuffer = BoundFramebufferRecord(FramebufferTarget::Draw);
+            framebuffer && !framebuffer->IsDefault) {
+            width = framebuffer->Width;
+            height = framebuffer->Height;
+        } else if (FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw) == 0) {
+            QueryCurrentSurfaceSize(width, height);
+        }
+        return RenderStateImpl::DriverScissorCovers(width, height);
+    }
+
+    ScopedFramebufferClear::ScopedFramebufferClear()
+        : m_fullScissor(ClearScissorCoversDrawFramebuffer()), m_scissor(m_fullScissor) {}
+
+    void ScopedFramebufferClear::DiscardDepthStencil(GLbitfield mask) const {
+        if (!g_GLESCapabilities.MaliGDiscardClearedDepthStencil ||
+            !(mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ||
+            (!m_fullScissor && RenderStateImpl::DriverScissorTestEnabled()) || !g_GLESFuncs.glInvalidateFramebuffer ||
+            RenderStateImpl::DriverRasterizerDiscardEnabled()) {
+            return;
+        }
+        const auto& state = MG_Pipe::gPipeInputs->GetRenderStateParameters();
+        const Bool defaultFramebuffer = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw) == 0;
+        GLenum attachments[2];
+        GLsizei count = 0;
+        if ((mask & GL_DEPTH_BUFFER_BIT) && state.DepthMask) {
+            attachments[count++] = defaultFramebuffer ? GL_DEPTH : GL_DEPTH_ATTACHMENT;
+        }
+        if ((mask & GL_STENCIL_BUFFER_BIT) && state.StencilStates[0].WriteMask == ~0u &&
+            state.StencilStates[1].WriteMask == ~0u) {
+            attachments[count++] = defaultFramebuffer ? GL_STENCIL : GL_STENCIL_ATTACHMENT;
+        }
+        // Incomplete framebuffers cannot perform the overwrite that makes this discard legal.
+        if (count != 0 && g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, attachments);
+        }
+    }
+
     void Clear(GLbitfield mask) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
@@ -528,6 +568,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         RenderStateImpl::SyncRenderState(/*forColorClear=*/(mask & GL_COLOR_BUFFER_BIT) != 0);
 
         BindCurrentFBO(FramebufferTarget::Draw);
+
+        const ScopedFramebufferClear clear;
 
         // Debug-only diagnostics: is each offscreen clear complete and unscissored?
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG
@@ -646,6 +688,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (remainingMask != 0) {
+            clear.DiscardDepthStencil(remainingMask);
             g_GLESFuncs.glClear(remainingMask);
         }
     }

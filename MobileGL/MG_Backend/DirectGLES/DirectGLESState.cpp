@@ -382,6 +382,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_GLESFuncs.glIsEnabled != nullptr && g_GLESFuncs.glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
         }
 
+        Bool DriverScissorCovers(Int width, Int height) {
+            if (width <= 0 || height <= 0 || !SyncedRenderStateDescribesCurrentContext() ||
+                !(g_syncedRenderStateParameters.ScissorTestEnabledMask & 1u)) {
+                return false;
+            }
+            const auto& box = g_syncedBackendScissorBox;
+            return box.x() <= 0 && box.y() <= 0 && static_cast<Int64>(box.x()) + box.z() >= width &&
+                   static_cast<Int64>(box.y()) + box.w() >= height;
+        }
+
+        Bool DriverRasterizerDiscardEnabled() {
+            if (SyncedRenderStateDescribesCurrentContext())
+                return g_syncedRenderStateParameters.RasterizerDiscardEnabled;
+            return g_GLESFuncs.glIsEnabled && g_GLESFuncs.glIsEnabled(GL_RASTERIZER_DISCARD) == GL_TRUE;
+        }
+
         void SetSyncedScissorTestForTesting(Bool enabled) {
             g_syncedRenderStateParameters.ScissorTestEnabledMask = enabled ? 1u : 0u;
             g_hasSyncedRenderState = true;

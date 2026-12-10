@@ -1655,6 +1655,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         BindCurrentFBO(FramebufferTarget::Draw);
 
+        const ScopedFramebufferClear clear;
+        if (buffer == GL_DEPTH_STENCIL && drawbuffer == 0)
+            clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         g_GLESFuncs.glClearBufferfi(buffer, drawbuffer, depth, stencil);
     }
 
@@ -1682,6 +1685,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         BindCurrentFBO(FramebufferTarget::Draw);
 
+        const ScopedFramebufferClear clear;
+        if (buffer == GL_DEPTH && drawbuffer == 0) clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT);
         GLfloat widenedValue[4] = {};
         g_GLESFuncs.glClearBufferfv(
             buffer, drawbuffer,
@@ -1698,6 +1703,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the stale driver DRAW binding (the fi/fv/uiv siblings all bind too).
         BindCurrentFBO(FramebufferTarget::Draw);
 
+        const ScopedFramebufferClear clear;
+        if (buffer == GL_STENCIL && drawbuffer == 0) clear.DiscardDepthStencil(GL_STENCIL_BUFFER_BIT);
         GLint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferiv(
             buffer, drawbuffer,
@@ -1711,6 +1718,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         BindCurrentFBO(FramebufferTarget::Draw);
 
+        const ScopedFramebufferClear clear;
         GLuint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferuiv(
             buffer, drawbuffer,
