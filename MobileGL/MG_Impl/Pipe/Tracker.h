@@ -510,17 +510,20 @@ namespace MobileGL::MG_Pipe {
 
         // The caller has proved that only vertex bindings and ordinary vec3 uniforms
         // could change. Check program versions too, including first writes and relinks.
-        Bool UpdateIndexedDraw(GLContext& ctx) {
+        Bool IndexedDrawProgramMatches(const GLContext& ctx, const MG_State::GLState::ProgramObject& program) const {
             if (!m_primed || m_contextId != ctx.GetTextureContextId() || !m_lastProgramValid ||
                 m_pendingBaseInstance != 0)
                 return false;
+            return program.GetLifetimeId() == m_lastProgId && program.GetLinkVersion() == m_lastProgLink &&
+                   program.GetImageUnitVersion() == m_lastProgImage &&
+                   program.GetBackendStateVersion() == m_lastProgBackend &&
+                   program.GetBlockBindingVersion() == m_lastProgBlock &&
+                   program.GetUniformWriteSetVersion() == m_lastProgWrite;
+        }
+
+        Bool UpdateIndexedDraw(GLContext& ctx) {
             const auto* program = ctx.GetCurrentProgram().get();
-            if (!program || program->GetLifetimeId() != m_lastProgId || program->GetLinkVersion() != m_lastProgLink ||
-                program->GetImageUnitVersion() != m_lastProgImage ||
-                program->GetBackendStateVersion() != m_lastProgBackend ||
-                program->GetBlockBindingVersion() != m_lastProgBlock ||
-                program->GetUniformWriteSetVersion() != m_lastProgWrite)
-                return false;
+            if (!program || !IndexedDrawProgramMatches(ctx, *program)) return false;
 
             m_lastDirty = 0;
             m_freshlyPrimed = false;

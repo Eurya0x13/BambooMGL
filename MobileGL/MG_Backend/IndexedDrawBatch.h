@@ -10,6 +10,11 @@
 
 #include <Includes.h>
 
+namespace MobileGL::MG_State::GLState {
+    class ProgramObject;
+    class VertexArrayObject;
+} // namespace MobileGL::MG_State::GLState
+
 namespace BambooMGL_Backend::IndexedDrawBatch {
 #if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
     inline bool enabled = true;
@@ -19,6 +24,14 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
     inline thread_local bool reuseBindings = false;
     inline thread_local bool nativeBindingsReady = false;
     inline thread_local bool canRememberBindings = false;
+
+#if !MOBILEGL_HAS_DIRECT_VULKAN
+    using NativeDraw = bool (*)(const MobileGL::MG_State::GLState::ProgramObject&,
+                                const MobileGL::MG_State::GLState::VertexArrayObject&, GLenum, GLsizei, GLenum,
+                                const void*, GLint);
+    inline thread_local NativeDraw tryNativeDraw = nullptr;
+    inline thread_local bool deferredApplierResync = false;
+#endif
 
     inline void Invalidate() {
         if (!enabled) return;

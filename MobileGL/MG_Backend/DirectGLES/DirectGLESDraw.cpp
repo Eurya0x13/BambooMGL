@@ -1006,9 +1006,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #endif
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer;
         PrepareForDraw(syncBit);
-#if !MOBILEGL_PIPE_VERIFY
-        RememberIndexedDrawPreparation();
-#endif
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         ForEachViewportRoutingPass(
@@ -1041,9 +1038,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #endif
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer;
         PrepareForDraw(syncBit);
-#if !MOBILEGL_PIPE_VERIFY
-        RememberIndexedDrawPreparation();
-#endif
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);

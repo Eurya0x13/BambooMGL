@@ -1287,6 +1287,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Uint32 fetchBaseInstance = 0);
             Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
             void Bind() const;
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            Uint64 NativeBindingRevision() const { return m_nativeBindingRevision; }
+            Bool CanBindForNativeIndexedDraw() const {
+                return m_backendVAOId != 0 && m_lastWalkWasPlain && m_syncedIndexValid && !m_syncedRetypeMask &&
+                       !m_syncedFetchBaseInstance && !m_disabledEnabledAttribMask;
+            }
+#endif
 
             // Draw-path memo of SyncNeccessaryBuffers' attribute walk for this VAO: the
             // distinct enabled-attribute buffers (deduped) and the index buffer, resolved
@@ -1448,6 +1455,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_syncedIndexValid = false;
             Bool m_hasConvertedAttribute = false;
             Bool m_lastWalkWasPlain = false;
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            Uint64 m_nativeBindingRevision = 0;
+#endif
             Bool m_isInitialized = false;
             Uint64 m_syncedContextSerial = 0;
             MG_Pipe::MGPipeHandle m_syncedElementsHandle = MG_Pipe::kMGPipeNullHandle;
@@ -1517,6 +1527,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // replaced - ids restart and the resting binding is 0 again.
         void BindBackendVAOId(Uint id);
         void InvalidateVAOBindingCache();
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        extern std::atomic<Uint64> g_vaoTwinDestructionGeneration;
+#endif
         // ES resets the binding to 0 when the currently bound VAO is deleted.
         void NoteVAOIdDeleted(Uint id);
 

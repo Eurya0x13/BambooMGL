@@ -406,7 +406,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void PrepareForDraw(DrawSyncFlags syncBit);
 #if !MOBILEGL_PIPE_VERIFY
     Bool TryPrepareIndexedDraw();
-    void RememberIndexedDrawPreparation();
 #endif
 
     Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);

@@ -33,6 +33,10 @@ namespace MobileGL::MG_Pipe {
     // entry points with one call site per verb instead of nine.
     void MGPipeValidateForVerb(MGPipeVerb verb);
 
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+    Bool MGPipeTryNativeIndexedDraw(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex);
+#endif
+
     // P15: the validate point again for a verb whose first validate answered UNBARRIERED for a
     // per-call reason that did not hold at emission (a pack-buffer readback that falls back to
     // the reply form). Runs the barriered fill: quiesce, then fill, exactly as a barriered verb.

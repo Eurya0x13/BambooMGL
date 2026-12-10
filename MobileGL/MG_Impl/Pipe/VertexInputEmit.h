@@ -452,6 +452,11 @@ namespace MobileGL::MG_Pipe {
         // survive. Re-creating a configuration the applier already holds is a bounded
         // over-fire (MGPipeApplyCreateVertexElements starts the record over); forgetting that
         // it holds one at all would leak the record and its slot at the object's death.
+        void InvalidateBindings() {
+            m_boundLifetimeId = 0;
+            m_serverIndexKnown = false;
+        }
+
         void Reset() {
             for (Latch& latch : m_latch) {
                 latch.Published = false;
@@ -459,8 +464,7 @@ namespace MobileGL::MG_Pipe {
                 latch.ConfigVersion = 0;
             }
             m_boundHandle = kMGPipeNullHandle;
-            m_boundLifetimeId = 0;
-            m_serverIndexKnown = false;
+            InvalidateBindings();
         }
 
         void ResetCounters() { m_creates = m_createsDeduped = m_binds = m_bufferSets = m_indexSets = 0; }

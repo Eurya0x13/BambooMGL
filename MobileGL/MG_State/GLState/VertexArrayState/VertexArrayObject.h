@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/VertexArrayState/VertexArrayObject.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -141,6 +142,26 @@ namespace MobileGL {
                 // Aggregate of every per-attribute version bump; lets backends detect
                 // "any vertex-input state changed" with one compare.
                 Uint32 GetConfigVersion() const { return m_configVersion; }
+
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+                // The backend owns the twin. Its destruction generation guards this borrowed pointer.
+                struct NativeIndexedDraw {
+                    void* Twin = nullptr;
+                    Uint64 ProgramLifetime = 0;
+                    Uint64 IndexLifetime = 0;
+                    Uint64 VboEpoch = 0;
+                    Uint64 IboEpoch = 0;
+                    Uint64 BufferIdGeneration = 0;
+                    Uint64 TwinDestructionGeneration = 0;
+                    Uint64 NativeContext = 0;
+                    Uint64 BindingRevision = 0;
+                    Uint32 ContextGeneration = 0;
+                    Uint32 ConfigVersion = 0;
+                    Uint32 ProgramLinkVersion = 0;
+                    Uint16 IndexSlotVersion = 0;
+                };
+                NativeIndexedDraw& GetNativeIndexedDraw() const { return m_nativeIndexedDraw; }
+#endif
                 // P15: moves with every bump EXCEPT a buffer change that keeps the attribute's
                 // buffer present (or absent) - a glBindVertexBuffer that only swaps the buffer.
                 // That is everything a vertex-elements record (formats, offsets, strides,
@@ -176,6 +197,9 @@ namespace MobileGL {
                 Uint32 m_elementsVersion = 0;
                 BindingSlot<BufferObject> m_indexBufferBindingSlot;
                 mutable PipeMemo m_pipeMemo{};
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+                mutable NativeIndexedDraw m_nativeIndexedDraw{};
+#endif
 
                 Array<VertexAttribute, MAX_VERTEX_ATTRIBS> m_attributes;
                 Array<VertexAttributeVersion, MAX_VERTEX_ATTRIBS> m_attributeVersions;
