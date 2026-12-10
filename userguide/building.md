@@ -7,17 +7,17 @@ The commands below come from the project's CI workflows (`.github/workflows/test
 ## Get the sources
 
 ```sh
-git clone https://github.com/MobileGL-Dev/MobileGL.git
+git clone https://github.com/Eurya0x13/BambooMGL.git
 ```
 
 ```sh
-git -C MobileGL submodule update --init --recursive
+git -C BambooMGL submodule update --init --recursive
 ```
 
 glslang needs its external sources (SPIRV-Tools and SPIRV-Headers) fetched once:
 
 ```sh
-cd MobileGL/3rdparty/glslang && python3 update_glslang_sources.py
+cd BambooMGL/3rdparty/glslang && python3 update_glslang_sources.py
 ```
 
 Without this step, configuring fails with a message that SPIR-V tools were not found.
@@ -33,9 +33,9 @@ cloning or adding a worktree fails while fetching them, set `GIT_LFS_SKIP_SMUDGE
 | Android | NDK `27.3.13750724` (the version Gradle pins) | JDK 17, Gradle (CI: 8.10.2; the plugin uses Android Gradle Plugin 8.6.0), Android SDK platform 34, the SDK's CMake `3.22.1` |
 | Windows | MSVC (Visual Studio 2022). See the build status note in [windows.md](windows.md). | CMake, Python 3, Vulkan SDK |
 
-The minimum Android API level is **26**. Configuring for a lower level is an error; a higher level is
-allowed, but the code must not use newer APIs. A separate API 29 build is planned and not available
-yet.
+The minimum Android API level is **26**. The renderer plugin defaults to API 26, while BambooLauncher
+builds its embedded renderer at API 29.
+[Launcher build script](https://github.com/Eurya0x13/BambooLauncher/blob/main/scripts/android/mobilegl/build-mobilegl.sh)
 
 ## Linux
 

@@ -70,6 +70,7 @@ renderer runs on another device, set `MOBILEGL_BACKEND_TYPE` for that server’s
 | `MOBILEGL_ESPRYT_BATCH_TEXTURE_UPLOADS` | flag | on for Windows, off elsewhere | Batch small updates to eligible RGBA8 2D textures. A native renderer starting with `Mali-G` always enables batching. Eligible textures sampled together can share a 512×512 staging page. A mapped unpack buffer uploads the whole page, and client memory uploads its used extent. On Mali, the backend uploads the pages first, then blits each region into its destination mip level. `Software WebRender` always disables it. Android Adreno devices use the preference. |
 | `MOBILEGL_ESPRYT_DISABLE_UNPACK_RING` | flag | on for Windows, off elsewhere | Use client memory for texture uploads. An enabled batch uses CPU staging when the unpack ring is disabled or cannot supply space. A native renderer starting with `Software WebRender` always uses client memory. |
 | `MOBILEGL_ESPRYT_AVOID_SAMPLER_MIPMAP_MIN_FILTER` | flag | off | Avoid mipmap minification filters in samplers (a workaround for certain driver bugs) |
+| `MOBILEGL_ESPRYT_FORCE_DS_READBACK_EMULATION` | flag | off | Use shader-based emulation for depth and stencil readback. |
 | `MOBILEGL_YUV_DRIVER_CONVERSION` | `1` | off | **env only.** Convert YUV images with the driver's external-sampler conversion instead of MobileGL's own |
 
 ## Magma (DirectVulkan)
@@ -79,6 +80,7 @@ renderer runs on another device, set `MOBILEGL_BACKEND_TYPE` for that server’s
 | `MOBILEGL_SUBGROUP_EMULATION` | Auto / ForceOn / ForceOff | Auto | Subgroup emulation: Auto emulates only where the driver lacks subgroups, ForceOn always emulates, ForceOff never does (native subgroups stay) |
 | `MOBILEGL_ITRP_FIX` | Auto / ForceOn / ForceOff | Auto | iterationRP shaderpack repairs; ForceOff replays the pack's own bugs |
 | `MOBILEGL_MAGMA_R11G11B10F_FALLBACK` | flag | off | Use a fallback format for `GL_R11F_G11F_B10F` |
+| `MOBILEGL_MAGMA_ALLOW_INVALID_SPIRV` | flag | off | For diagnostics, pass shader modules that fail SPIR-V validation to the driver. Invalid modules can cause GPU device loss. |
 | `MOBILEGL_MAGMA_MAX_DRAWS_PER_COMMAND_BUFFER` | 0-16777216 | 16384 | Submit a command buffer mid-frame after this many draws/dispatches (0 = never). Bounds driver memory in huge loading frames. |
 | `MOBILEGL_MAGMA_DESCRIPTOR_TRIM_FRAMES` | 0-1048576 | 120 | Free grown descriptor pools after this many quiet frames (0 = never) |
 | `MOBILEGL_MAGMA_EXTRA_SWAPCHAIN_IMAGES` | 0-16 | 0 | Ask for this many swapchain images beyond the surface's minimum (capped at its maximum). The window buffer the display has just released is then reused later, when its release has usually signaled, so fewer frames wait for it. Each image costs a full-size color buffer plus a depth/stencil buffer of the same size. |
