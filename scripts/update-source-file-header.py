@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # MobileGL - scripts/update-source-file-header.py
 # Copyright (c) 2025-2026 MobileGL-Dev
+# Copyright (c) 2026 Eurya0x13
 # Licensed under the GNU Lesser General Public License v3.0:
 #   https://www.gnu.org/licenses/gpl-3.0.txt
 #   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -26,8 +27,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER = "End of Source File Header"
-HEADER = """{c} MobileGL - {path}
-{c} Copyright (c) 2025-2026 MobileGL-Dev
+HEADER = """{c} BambooMGL - {path}
+{c} Copyright (c) 2026 Eurya0x13
 {c} Licensed under the GNU Lesser General Public License v3.0:
 {c}   https://www.gnu.org/licenses/gpl-3.0.txt
 {c}   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -88,10 +89,11 @@ def plan(path, text):
     head = "".join(lines[:15])
     if MARKER in head:
         first = lines[0].rstrip("\r\n")
-        expected = "%s MobileGL - %s" % (c, path)
-        if OWN_SPDX not in head or not re.match(r"(//|#|/\*) MobileGL - ", first):
+        banner = re.match(r"(//|#|/\*) (?:MobileGL|BambooMGL) - ", first)
+        if OWN_SPDX not in head or banner is None:
             return "bad-header", None
-        if first.startswith(c + " MobileGL - ") and first != expected:
+        expected = banner.group() + path
+        if banner.group(1) == c and first != expected:
             lines[0] = expected + lines[0][len(first):]
             return "fix-path", bom + "".join(prefix + lines)
         return "ok", None
@@ -100,7 +102,7 @@ def plan(path, text):
     spdx = [m.group(1) for m in SPDX_RE.finditer(top)]
     copyrights = [m.group(0) for m in COPYRIGHT_RE.finditer(top)]
     if (FOREIGN_LICENSE.search(top) or any(s != "LGPL-3.0-only" for s in spdx)
-            or any("MobileGL-Dev" not in line for line in copyrights)):
+            or any("MobileGL-Dev" not in line and "Eurya0x13" not in line for line in copyrights)):
         return "foreign", None
 
     if lines and lines[0].strip() == "%s %s" % (c, OWN_SPDX):
