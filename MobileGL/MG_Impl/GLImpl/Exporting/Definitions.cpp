@@ -30,7 +30,7 @@ namespace {
     consteval bool KeepsIndexedDrawBatch(std::string_view name) {
         return name == "DrawElements" || name == "DrawElementsBaseVertex" || name == "BindVertexArray" ||
                name == "Uniform3f" || name == "Uniform3fv" || name == "BindVertexBuffer" ||
-               name == "BindBuffer" || name == "BindBufferRange";
+               name == "BindBuffer" || name == "BindBufferRange" || name == "GetIntegerv" || name == "IsEnabled";
     }
 }
 
@@ -48,32 +48,17 @@ namespace {
 #define DECLARE_GL_FUNCTION_HEAD(type, name, ...) MOBILEGL_GL_API type gl##name(__VA_ARGS__) {
 
 #ifdef TRACY_ENABLE
-#define DECLARE_GL_FUNCTION_END(type, name, ...)                                                                       \
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);                                                                                \
-    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
-    return MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                               \
-    }
-
-#define DECLARE_GL_FUNCTION_END_NO_RETURN(type, name, ...)                                                             \
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);                                                                                \
-    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
-    MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                                      \
-    }
+#define TRACE_GL_ENTRY() ZoneScopedC(TRACY_ZONECOLOR_ENTRY)
 #else
-#define DECLARE_GL_FUNCTION_END(type, name, ...)                                                                       \
-    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
-    return MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                               \
-    }
-
-#define DECLARE_GL_FUNCTION_END_NO_RETURN(type, name, ...)                                                             \
-    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
-    MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                                      \
-    }
+#define TRACE_GL_ENTRY() (void)0
 #endif
+#define DECLARE_GL_FUNCTION_END(type, name, ...)                                                                       \
+    TRACE_GL_ENTRY();                                                                                                 \
+    MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                        \
+    return static_cast<type>(MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__));                                            \
+    }
+#define DECLARE_GL_FUNCTION_END_NO_RETURN(type, name, ...) DECLARE_GL_FUNCTION_END(type, name, __VA_ARGS__)
 
 DECLARE_GL_FUNCTION_HEAD(const GLubyte*, GetStringi, GLenum name, GLuint index) DECLARE_GL_FUNCTION_END(const GLubyte*, GetStringi, name, index)
 DECLARE_GL_FUNCTION_HEAD(const GLubyte*, GetString, GLenum name) DECLARE_GL_FUNCTION_END(const GLubyte*, GetString, name)
@@ -121,12 +106,10 @@ DECLARE_GL_FUNCTION_HEAD(void, Disable, GLenum cap) DECLARE_GL_FUNCTION_END_NO_R
 DECLARE_GL_FUNCTION_HEAD(void, DisableVertexAttribArray, GLuint index) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DisableVertexAttribArray, index)
 DECLARE_GL_FUNCTION_HEAD(void, DrawArrays, GLenum mode, GLint first, GLsizei count) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DrawArrays, mode, first, count)
 DECLARE_GL_FUNCTION_HEAD(void, DrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices)
-#ifdef TRACY_ENABLE
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
-#endif
+    TRACE_GL_ENTRY();
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     namespace batch = BambooMGL_Backend::IndexedDrawBatch;
-    auto& state = batch::indexedDraw;
+    auto& state = batch::Current();
     const MobileGL::MG_Impl::EGLImpl::GLStreamScope scope(state, true);
     if (!batch::TryDraw(state, mode, count, type, indices, 0))
         MobileGL::MG_Impl::GLImpl::DrawElementsWithValidation(mode, count, type, indices);
@@ -161,12 +144,10 @@ DECLARE_GL_FUNCTION_HEAD(GLint, GetAttribLocation, GLuint program, const GLchar*
 DECLARE_GL_FUNCTION_HEAD(void, GetBooleanv, GLenum pname, GLboolean* data) DECLARE_GL_FUNCTION_END_NO_RETURN(void, GetBooleanv, pname, data)
 DECLARE_GL_FUNCTION_HEAD(void, GetBufferParameteriv, GLenum target, GLenum pname, GLint* params) DECLARE_GL_FUNCTION_END_NO_RETURN(void, GetBufferParameteriv, target, pname, params)
 MOBILEGL_GL_API GLenum glGetError() {
-#ifdef TRACY_ENABLE
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
-#endif
+    TRACE_GL_ENTRY();
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     if (MobileGL::MG_Impl::EGLImpl::HasLocalCurrentContext()) return MobileGL::MG_Impl::GLImpl::GetError();
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope commands;
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope commands(true);
     return MobileGL::MG_Impl::GLImpl::GetError();
 }
 DECLARE_GL_FUNCTION_HEAD(void, GetFloatv, GLenum pname, GLfloat* data) DECLARE_GL_FUNCTION_END_NO_RETURN(void, GetFloatv, pname, data)
@@ -323,9 +304,7 @@ DECLARE_GL_FUNCTION_HEAD(GLsync, FenceSync, GLenum condition, GLbitfield flags) 
 DECLARE_GL_FUNCTION_HEAD(GLboolean, IsSync, GLsync sync) DECLARE_GL_FUNCTION_END(GLboolean, IsSync, sync)
 DECLARE_GL_FUNCTION_HEAD(void, DeleteSync, GLsync sync) DECLARE_GL_FUNCTION_END_NO_RETURN(void, DeleteSync, sync)
 MOBILEGL_GL_API GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
-#ifdef TRACY_ENABLE
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
-#endif
+    TRACE_GL_ENTRY();
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     return MobileGL::MG_Impl::GLImpl::ClientWaitSync(sync, flags, timeout);
 }
@@ -453,12 +432,10 @@ DECLARE_GL_FUNCTION_HEAD(void, BlendFuncSeparateiARB, GLuint buf, GLenum srcRGB,
 DECLARE_GL_FUNCTION_HEAD(void, ColorMaski, GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a) DECLARE_GL_FUNCTION_END_NO_RETURN(void, ColorMaski, index, r, g, b, a)
 DECLARE_GL_FUNCTION_HEAD(GLboolean, IsEnabledi, GLenum target, GLuint index) DECLARE_GL_FUNCTION_END(GLboolean, IsEnabledi, target, index)
 DECLARE_GL_FUNCTION_HEAD(void, DrawElementsBaseVertex, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex)
-#ifdef TRACY_ENABLE
-    ZoneScopedC(TRACY_ZONECOLOR_ENTRY);
-#endif
+    TRACE_GL_ENTRY();
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     namespace batch = BambooMGL_Backend::IndexedDrawBatch;
-    auto& state = batch::indexedDraw;
+    auto& state = batch::Current();
     const MobileGL::MG_Impl::EGLImpl::GLStreamScope scope(state, true);
     if (!batch::TryDraw(state, mode, count, type, indices, basevertex))
         MobileGL::MG_Impl::GLImpl::DrawElementsBaseVertexWithValidation(mode, count, type, indices, basevertex);

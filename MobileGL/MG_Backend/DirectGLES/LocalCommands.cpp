@@ -167,13 +167,13 @@ namespace BambooMGL_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-        IndexedDrawBatch::indexedDraw.canRememberBindings = IndexedDrawBatch::enabled;
+        IndexedDrawBatch::Current().canRememberBindings = IndexedDrawBatch::enabled;
         DrawIndexedWithInputs(__func__, type, count, indices, 0, 1, 0,
                               [&](const void* offset) { Native::DrawElements(mode, count, type, offset); });
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
-        IndexedDrawBatch::indexedDraw.canRememberBindings = IndexedDrawBatch::enabled;
+        IndexedDrawBatch::Current().canRememberBindings = IndexedDrawBatch::enabled;
         DrawIndexedWithInputs(__func__, type, count, indices, basevertex, 1, 0, [&](const void* offset) {
             if (basevertex == 0)
                 Native::DrawElements(mode, count, type, offset);

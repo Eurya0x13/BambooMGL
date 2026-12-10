@@ -11,6 +11,7 @@
 #include <span>
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
 #include <MG_Backend/BackendObject.h>
+#include <MG_State/GLState/GLThreadState.h>
 #include <MG_State/GLState/FramebufferState/FramebufferObject.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
 #include <MG_State/GLState/SamplerState/SamplerObject.h>
@@ -373,8 +374,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 context = 0;
         Uint64 frame = 0;
         Uint64 buffers = 0;
+        Uint64 batchBufferEpoch = 0;
+        Uint64 transientVaoLifetime = 0;
         Uint64 vertexBufferEpoch = 0;
         Uint64 indexBufferEpoch = 0;
+        Uint64 uniformBufferEpoch = 0;
+        Uint64 bufferIdGeneration = 0;
         Uint contextGeneration = 0;
         MG_State::GLState::GLContext* frontendContext = nullptr;
         MG_State::GLState::ProgramObject* frontendProgram = nullptr;
@@ -413,8 +418,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #endif
     extern constinit thread_local DirectGLESHotThreadState g_directGLESHotThreadState;
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+    [[gnu::visibility("hidden"), gnu::noinline, gnu::cold]] DirectGLESHotThreadState& ResolveDirectGLESHotTls();
+#endif
+
     inline DirectGLESHotThreadState& DirectGLESHotTls() {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        if (auto* cached = MG_State::SingleGLThreadState()) {
+            if (!cached->directGLES) cached->directGLES = &ResolveDirectGLESHotTls();
+            return *static_cast<DirectGLESHotThreadState*>(cached->directGLES);
+        }
+        return ResolveDirectGLESHotTls();
+#else
         return g_directGLESHotThreadState;
+#endif
     }
 
     inline Uint64 CurrentNativeContextSerial() {

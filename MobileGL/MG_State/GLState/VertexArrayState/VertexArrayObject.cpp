@@ -123,7 +123,11 @@ namespace MobileGL::MG_State::GLState {
         m_attributeRelativeOffset[index] = 0;
 
         auto& binding = m_bindingPoints[index];
-        if (binding.Buffer.get() != buffer.get()) binding.Buffer = buffer;
+        SharedPtr<BufferObject> previous;
+        if (binding.Buffer.get() != buffer.get()) {
+            previous = Move(binding.Buffer);
+            binding.Buffer = buffer;
+        }
         binding.Offset = offset;
         binding.Stride = effectiveStride;
         binding.Divisor = m_attributes[index].Divisor;
@@ -137,7 +141,24 @@ namespace MobileGL::MG_State::GLState {
 
     void VertexArrayObject::BindAttributeBuffer(Uint index, const SharedPtr<BufferObject>& buffer) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
+        const Uint bindingIndex = m_attributeBindingIndex[index];
+        auto& binding = m_bindingPoints[bindingIndex];
+        if (binding.Buffer.get() == buffer.get()) return;
+        auto previous = Move(binding.Buffer);
+        binding.Buffer = buffer;
+        ResolveAttributesForBinding(bindingIndex, false);
+    }
 
+    void VertexArrayObject::DetachVertexBuffer(const BufferObject* buffer) {
+        for (Uint i = 0; i < MAX_VERTEX_ATTRIB_BINDINGS; ++i) {
+            auto& binding = m_bindingPoints[i];
+            if (binding.Buffer.get() != buffer) continue;
+            auto previous = Move(binding.Buffer);
+            ResolveAttributesForBinding(i, false);
+        }
+    }
+
+    void VertexArrayObject::SetResolvedBuffer(Uint index, BufferObject* buffer) {
         if (m_attributes[index].Buffer == buffer) return;
 
         const Bool presenceChanged = static_cast<Bool>(m_attributes[index].Buffer) != static_cast<Bool>(buffer);
@@ -204,6 +225,7 @@ namespace MobileGL::MG_State::GLState {
             attr.Divisor = binding.Divisor;
             BumpAttributeFormatVersion(attribIndex);
         }
+        SetResolvedBuffer(attribIndex, binding.Buffer.get());
 
         // Everything else stays owned by whichever API configured the attribute: a classic
         // glVertexAttrib*Pointer attribute keeps its pointer-resolved stride and offset.
@@ -216,11 +238,6 @@ namespace MobileGL::MG_State::GLState {
             BumpAttributeFormatVersion(attribIndex);
         }
 
-        if (attr.Buffer != binding.Buffer) {
-            const Bool presenceChanged = static_cast<Bool>(attr.Buffer) != static_cast<Bool>(binding.Buffer);
-            attr.Buffer = binding.Buffer;
-            BumpAttributeBufferVersion(attribIndex, presenceChanged);
-        }
     }
 
     void VertexArrayObject::ResolveAttributesForBinding(Uint bindingIndex, Bool adopt) {
@@ -236,7 +253,11 @@ namespace MobileGL::MG_State::GLState {
         if (bindingIndex >= MAX_VERTEX_ATTRIB_BINDINGS) return;
 
         auto& binding = m_bindingPoints[bindingIndex];
-        if (binding.Buffer.get() != buffer.get()) binding.Buffer = buffer;
+        SharedPtr<BufferObject> previous;
+        if (binding.Buffer.get() != buffer.get()) {
+            previous = Move(binding.Buffer);
+            binding.Buffer = buffer;
+        }
         binding.Offset = offset;
         binding.Stride = stride;
 

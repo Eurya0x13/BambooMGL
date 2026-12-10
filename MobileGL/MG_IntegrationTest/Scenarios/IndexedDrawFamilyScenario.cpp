@@ -35,10 +35,12 @@
 // ordering point on both backends and the SEG_REPLY round trip under split.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
+#include "../Harness/PersistentMapPeek.h"
 #include <MG_Backend/DirectGLES/ManagersInternal.h>
 #include <MG_Backend/IndexedDrawBatch.h>
 #include "../Harness/ScenarioFixture.h"
@@ -238,6 +240,117 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
 
 #if !defined(__ANDROID__)
     // The desktop integration target links the library's internal batch state directly.
+    TEST_F(IndexedDrawFamilyScenario, PersistentUniformWritesAndGettersKeepIncrementalDraws) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        ASSERT_TRUE(Batch::enabled);
+        ASSERT_TRUE(GLES::g_GLESCapabilities.SupportsVertexBinding);
+
+        std::string error;
+        const GLuint program = CompileProgram(kVertexSource, R"(#version 330 core
+layout(std140) uniform Chunk { vec4 color; };
+out vec4 outColor;
+void main() { outColor = color; }
+)",
+                                              &error);
+        ASSERT_NE(program, 0u) << error;
+        GLint alignment = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignment);
+        ASSERT_GT(alignment, 0);
+        const GLsizeiptr spacing = std::max(alignment, 16);
+        constexpr unsigned draws = 256;
+        constexpr GLbitfield mapFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        const float green[] = {0, 1, 0, 1};
+        const float red[] = {1, 0, 0, 1};
+        GLuint buffers[3]{};
+        glGenBuffers(3, buffers);
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kVertices), kVertices, GL_STREAM_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+        const std::uint16_t rightIndices[] = {2, 3, 4, 4, 5, 2};
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(rightIndices), rightIndices, GL_STATIC_DRAW);
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+        BindDefaultFramebuffer();
+        glViewport(0, 0, Gl().Width(), Gl().Height());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(program);
+
+        const auto storage = GLES::g_GLESFuncs.glBufferStorageEXT;
+        for (bool emulated : {false, true}) {
+            if (!emulated && !storage) continue;
+            SCOPED_TRACE(emulated ? "emulated" : "resident");
+            glBindBuffer(GL_UNIFORM_BUFFER, buffers[2]);
+            std::vector<std::uint8_t> initial((draws + 2) * spacing);
+            glBufferStorage(GL_UNIFORM_BUFFER, initial.size(), initial.data(), mapFlags);
+            if (emulated) GLES::g_GLESFuncs.glBufferStorageEXT = nullptr;
+            auto* mapped = static_cast<std::uint8_t*>(glMapBufferRange(GL_UNIFORM_BUFFER, 0, initial.size(), mapFlags));
+            GLES::g_GLESFuncs.glBufferStorageEXT = storage;
+            ASSERT_NE(mapped, nullptr);
+            bool adopted = false;
+            ASSERT_TRUE(PeekBufferIsAdoptedPersistentMap(buffers[2], &adopted));
+            ASSERT_EQ(adopted, !emulated);
+
+            auto draw = [&](unsigned i) {
+                const bool right = (i & 1) != 0;
+                const GLintptr offset = i * spacing;
+                // The last pair must replace earlier colors. Each draw uses its own
+                // range so the host never overwrites a range still in flight.
+                const bool finalPair = i >= draws;
+                std::memcpy(mapped + offset, right == finalPair ? red : green, sizeof(green));
+                glBindVertexBuffer(0, right ? buffers[0] : m_vbo, right ? 2 * sizeof(Vertex) : 0, sizeof(Vertex));
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, right ? buffers[1] : m_ebo);
+                glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], offset, sizeof(green));
+                GLint vao = 0;
+                glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+                EXPECT_EQ(vao, m_vao);
+                EXPECT_EQ(glIsEnabled(GL_DEPTH_TEST), GL_FALSE);
+                EXPECT_EQ(glGetError(), GL_NO_ERROR);
+                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            };
+            ClearTo(0, 0, 1, 1);
+            draw(0);
+            draw(1);
+            // Rewriting a cached vertex buffer retires its cross-batch entry.
+            glNamedBufferSubData(buffers[0], 0, sizeof(Vertex), kVertices);
+            ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+            struct Count {
+                MobileGL::Uint64 hits = 0;
+                Count() { Batch::Current().incrementalDrawCount = &hits; }
+                ~Count() { Batch::Current().incrementalDrawCount = nullptr; }
+            } count;
+            for (unsigned i = 2; i < draws + 2; ++i)
+                draw(i);
+            RecordProperty(emulated ? "emulated_hits" : "resident_hits", std::to_string(count.hits));
+            RecordProperty("measured_draws", draws);
+            EXPECT_GT(count.hits, draws * 0.95);
+            const auto image = ReadPixels(Gl().Width(), Gl().Height());
+            ExpectLeft(image, "green", "persistent left range");
+            ExpectRight(image, "red", "persistent right range");
+
+            ClearTo(0, 0, 1, 1);
+            for (unsigned i = draws; i < draws + 2; ++i) {
+                Batch::Invalidate();
+                draw(i);
+            }
+            const auto reference = ReadPixels(Gl().Width(), Gl().Height());
+            EXPECT_EQ(image.ByteDiffCount(reference), 0u);
+            const auto epoch = GLES::BufferImpl::CurrentIndexedBatchBufferMutationEpoch();
+            glNamedBufferSubData(buffers[0], 0, sizeof(Vertex), kVertices);
+            EXPECT_EQ(GLES::BufferImpl::CurrentIndexedBatchBufferMutationEpoch(), epoch);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+            EXPECT_EQ(glUnmapBuffer(GL_UNIFORM_BUFFER), GL_TRUE);
+            glDeleteBuffers(1, &buffers[2]);
+            buffers[2] = 0;
+            if (!emulated) glGenBuffers(1, &buffers[2]);
+        }
+        glDeleteBuffers(2, buffers);
+        glDeleteProgram(program);
+    }
+
     TEST_F(IndexedDrawFamilyScenario, OneVaoUpdatesResidentVertexIndexAndUniformRanges) {
         if (!Ready()) GTEST_SKIP();
         namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
@@ -297,8 +410,8 @@ void main() { outColor = color; }
 
         struct Count {
             MobileGL::Uint64 hits = 0;
-            Count() { Batch::indexedDraw.incrementalDrawCount = &hits; }
-            ~Count() { Batch::indexedDraw.incrementalDrawCount = nullptr; }
+            Count() { Batch::Current().incrementalDrawCount = &hits; }
+            ~Count() { Batch::Current().incrementalDrawCount = nullptr; }
         } count;
         constexpr int draws = 256;
         for (int i = 0; i < draws; ++i) {
@@ -314,7 +427,7 @@ void main() { outColor = color; }
         // Each mutation must refuse the incremental draw and use the new state.
         auto expectFallback = [&](auto mutate, const char* label) {
             draw(true);
-            ASSERT_EQ(Batch::indexedDraw.nativeBindingsReady, true);
+            ASSERT_EQ(Batch::Current().nativeBindingsReady, true);
             const auto warmed = count.hits;
             mutate();
             draw(true);

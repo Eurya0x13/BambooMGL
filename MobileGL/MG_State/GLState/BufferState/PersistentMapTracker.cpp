@@ -1148,7 +1148,7 @@ namespace MobileGL::MG_State::GLState {
                 for (Uint i = 0; i < MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS; ++i) {
                     const auto& attrib = vao->GetAttribute(i);
                     if (attrib.Enabled && attrib.Buffer != nullptr) {
-                        consume(attrib.Buffer.get());
+                        consume(attrib.Buffer);
                     }
                 }
                 if (const auto& element = vao->GetIndexBufferBindingSlot().GetBoundObject()) {

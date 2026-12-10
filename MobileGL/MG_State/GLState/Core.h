@@ -9,6 +9,7 @@
 
 #pragma once
 #include <Includes.h>
+#include "GLThreadState.h"
 #include "ErrorState/Error.h"
 #include "BufferState/BufferState.h"
 #include "MG_State/GLState/RenderbufferState/RenderbufferObject.h"
@@ -670,29 +671,18 @@ namespace MobileGL {
         // gave it. NULL on a thread for which neither has happened, the same answer a process
         // that never reached MG_State::Init() (the spawn server image) has always given.
         //
-        // P15: A PLAIN POINTER IN TLS, WITH THE OWNING REFERENCE KEPT BESIDE IT. Every GL entry
-        // point reads this, often several times. A thread_local with a destructor (the SharedPtr
-        // it used to be) is reached through its TLS init function, which tests a second
-        // thread_local guard first: two TLS address calls per read in a dlopen'ed library, at
-        // every API level. This object is trivially destructible and constant-initialized, so a
-        // read is one TLS address computation and a load. The SharedPtr that keeps the context
-        // alive lives in a separate thread_local in Core.cpp, written only by the assignments
-        // below (eglMakeCurrent and the release edge, MG_State::Init(), tests); at thread exit its
-        // destructor drops the reference and then clears this pointer, so no dangling pointer is
-        // left behind.
-        //
-        // Assignment, reset() and the SharedPtr conversions touch the owner and belong to the
-        // CALLING THREAD only: never assign through a reference to another thread's slot.
+        // The thread state holds the raw pointer for hot reads. A separate TLS
+        // owner retains the reference and clears the pointer on thread exit.
         class CurrentGLContextSlot {
         public:
             constexpr CurrentGLContextSlot() = default;
             CurrentGLContextSlot(const CurrentGLContextSlot&) = delete;
             CurrentGLContextSlot& operator=(const CurrentGLContextSlot&) = delete;
 
-            GLState::GLContext* get() const { return m_context; }
-            GLState::GLContext* operator->() const { return m_context; }
-            GLState::GLContext& operator*() const { return *m_context; }
-            explicit operator bool() const { return m_context != nullptr; }
+            GLState::GLContext* get() const { return CurrentGLThreadState().context; }
+            GLState::GLContext* operator->() const { return get(); }
+            GLState::GLContext& operator*() const { return *get(); }
+            explicit operator bool() const { return get() != nullptr; }
 
             // The owning reference (cold: a second TLS read).
             const SharedPtr<GLState::GLContext>& Shared() const;
@@ -704,21 +694,13 @@ namespace MobileGL {
             CurrentGLContextSlot& operator=(SharedPtr<GLState::GLContext> context);
             void reset() { *this = nullptr; }
 
-            friend Bool operator==(const CurrentGLContextSlot& slot, std::nullptr_t) {
-                return slot.m_context == nullptr;
-            }
+            friend Bool operator==(const CurrentGLContextSlot& slot, std::nullptr_t) { return slot.get() == nullptr; }
             friend Bool operator==(const CurrentGLContextSlot& slot, const SharedPtr<GLState::GLContext>& other) {
-                return slot.m_context == other.get();
+                return slot.get() == other.get();
             }
 
-        private:
-            friend struct CurrentGLContextOwner;
-            GLState::GLContext* m_context = nullptr;
         };
-#if defined(__GNUC__)
-        [[gnu::visibility("hidden")]]
-#endif
-        extern constinit thread_local CurrentGLContextSlot pGLContext;
+        inline constinit CurrentGLContextSlot pGLContext;
 
         // The fallback pGLContext starts at and an EGL release edge restores to: the process's
         // one context for every thread that never bound an EGL context to itself, created on

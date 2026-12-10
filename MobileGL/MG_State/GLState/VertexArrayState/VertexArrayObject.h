@@ -45,6 +45,7 @@ namespace MobileGL {
                                         Bool isInteger, Bool isBgra = false, int effectiveStride = -1);
 
                 void BindAttributeBuffer(Uint index, const SharedPtr<BufferObject>& buffer);
+                void DetachVertexBuffer(const BufferObject* buffer);
 
                 // Record what the pointer-style API implies for the binding-point view: attribute
                 // `index` bound to binding point `index` with relative offset 0, and that binding
@@ -110,19 +111,21 @@ namespace MobileGL {
                 Uint64 GetConfigVersion() const { return m_configVersion; }
 
                 // The frontend VAO owns each twin for the lifetime of its native context.
+                // BackendVaoId is cleared before a full native binding update.
                 struct NativeIndexedDraw {
                     void* Twin = nullptr;
                     Uint64 ProgramLifetime = 0;
                     Uint64 IndexLifetime = 0;
-                    Uint64 VertexMutationEpoch = 0;
-                    Uint64 IndexMutationEpoch = 0;
+                    Uint64 BatchBufferEpoch = 0;
                     Uint64 NativeContext = 0;
-                    Uint64 BindingRevision = 0;
                     Uint64 ConfigVersion = 0;
                     Uint32 ContextGeneration = 0;
                     Uint32 ProgramLinkVersion = 0;
+                    Uint BackendVaoId = 0;
+                    Bool UsesStaticBatchEpoch = false;
                 };
                 NativeIndexedDraw& GetNativeIndexedDraw() const { return m_nativeIndexedDraw; }
+                Uint64 BoundIndexLifetime() const { return m_indexBufferBindingSlot.GetBoundLifetime(); }
                 // P15: moves with every bump EXCEPT a buffer change that keeps the attribute's
                 // buffer present (or absent) - a glBindVertexBuffer that only swaps the buffer.
                 // That is everything a vertex-elements record (formats, offsets, strides,
@@ -135,6 +138,7 @@ namespace MobileGL {
                 void BumpAttributeBufferVersion(Uint index, Bool presenceChanged);
                 void BumpAttributeSwitchVersion(Uint index);
                 void ResolveAttributeFromBinding(Uint attribIndex);
+                void SetResolvedBuffer(Uint attribIndex, BufferObject* buffer);
                 // Re-resolve every attribute currently pointed at `bindingIndex`. `adopt` turns
                 // the ones that are not in the binding model yet into binding-model attributes
                 // first (what glBindVertexBuffer does, GL 4.3 rules for state mixing).

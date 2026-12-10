@@ -584,7 +584,8 @@ namespace MobileGL {
             Bool IsLong = false;
             Bool IsBgra = false;
             Uint Divisor = 0;
-            SharedPtr<BufferObject> Buffer;
+            // Borrowed from the VAO's vertex buffer binding point.
+            BufferObject* Buffer = nullptr;
 
             // GL 4.6 core table 23.3: VERTEX_ATTRIB_ARRAY_STRIDE and _POINTER are the
             // arguments of the last glVertexAttrib*Pointer call on this attribute,

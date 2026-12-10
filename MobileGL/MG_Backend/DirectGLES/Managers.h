@@ -322,13 +322,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         inline constexpr Uint8 kBufferDrawRoleVertex = 1u << 0;
         inline constexpr Uint8 kBufferDrawRoleIndex = 1u << 1;
         inline constexpr Uint8 kBufferDrawRoleUniform = 1u << 2;
+        inline constexpr Uint8 kBufferDrawRoleIndexedBatch = 1u << 3;
         inline constexpr Uint8 kBufferDrawRoleAll =
-            kBufferDrawRoleVertex | kBufferDrawRoleIndex | kBufferDrawRoleUniform;
+            kBufferDrawRoleVertex | kBufferDrawRoleIndex | kBufferDrawRoleUniform | kBufferDrawRoleIndexedBatch;
 
         Uint64 CurrentBufferMutationEpoch();
         Uint64 CurrentVertexBufferMutationEpoch();
         Uint64 CurrentIndexBufferMutationEpoch();
         Uint64 CurrentUniformBufferMutationEpoch();
+        Uint64 CurrentIndexedBatchBufferMutationEpoch();
         void BumpBufferMutationEpoch();
         // P5e (vi), CONTRACT-P5E §5.1's first pin: how many bumps came from a thread other than
         // the apply thread WHILE an apply thread was running, under a live transport. The
@@ -387,6 +389,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // (the UBO binding walk) skip the probe while their pre-pass epoch read
             // matches, exactly like the per-VAO memo stamps.
             Uint64 drawCleanEpoch = 0;
+            static constexpr Uint64 NeverMutatedFrame = ~Uint64{0};
+            std::atomic<Uint64> lastMutatedFrame{NeverMutatedFrame};
             // Frame serial whose completion retires the last glCopyBufferSubData the upload
             // ring staged INTO this store (the flush ladder's ring tier: FlushPendingRangesNow
             // on the pull arm, FlushPendingRangesFrom on the push arm); 0 = none. Until it
@@ -414,9 +418,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
             SharedPtr<std::atomic<Bool>> mapLifetime;
         };
 
+        inline Bool MarkBufferDrawRole(GLESBufferResource* resource, Uint8 roles) {
+            if (!resource || (resource->drawRoleMask.load(std::memory_order_relaxed) & roles) == roles) return false;
+            resource->drawRoleMask.fetch_or(roles, std::memory_order_release);
+            return true;
+        }
+
+        inline Bool CanCacheIndexedBuffer(const GLESBufferResource& resource, Uint64 frame) {
+            const Uint64 lastMutation = resource.lastMutatedFrame.load(std::memory_order_acquire);
+            return lastMutation == GLESBufferResource::NeverMutatedFrame ||
+                   (frame > lastMutation && frame - lastMutation >= 2);
+        }
+
+        inline Bool IsIndexedBatchBuffer(const GLESBufferResource& resource) {
+            return (resource.drawRoleMask.load(std::memory_order_acquire) & kBufferDrawRoleIndexedBatch) != 0;
+        }
+
         GLESBufferResource* FindBufferResource(const MG_State::GLState::BufferObject* buffer);
         GLESBufferResource* EnsureBufferResource(MG_State::GLState::BufferObject* buffer);
         Bool IsBufferDrawClean(const MG_State::GLState::BufferObject* buffer, const GLESBufferResource* resource);
+        Bool SyncIndexedUniformBuffer(const MG_State::GLState::BufferObject& buffer, GLESBufferResource& resource);
         const Uint8* ReadBufferBytes(MG_State::GLState::BufferObject* buffer);
         Uint CurrentBufferContextGeneration();
 
@@ -687,9 +708,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             using Buffer = MG_State::GLState::BufferObject;
             void Sync(const Frontend& vao, const IntegerAttributePlan& plan, Uint32 baseInstance, Buffer* index);
             void Bind() const;
-            Bool SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings, const Buffer* changedIndex);
+            Bool SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings, const Buffer* changedIndex,
+                                     Bool& cacheAcrossPreparations);
             Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
-            Uint64 NativeBindingRevision() const { return m_nativeBindingRevision; }
             Bool CanBindForNativeIndexedDraw() const {
                 return m_backendVAOId && m_plain && m_indexId && !m_retypeMask && !m_baseInstance;
             }
@@ -762,7 +783,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint m_indexId = 0;
             Uint64 m_nativeContextSerial = 0;
             TwinKey m_owner{};
-            Uint64 m_nativeBindingRevision = 0;
             Uint64 m_bufferIdGeneration = 0;
             Uint64 m_configVersion = 0;
             Uint32 m_baseInstance = 0;

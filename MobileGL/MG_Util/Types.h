@@ -193,6 +193,9 @@ namespace MobileGL {
 
     template <typename ObjectType>
     class BindingSlot {
+        static constexpr bool TracksBindingLifetime = requires { ObjectType::TracksBindingLifetime; };
+        struct NoBindingLifetime {};
+
     public:
         using TargetEnum = typename ObjectType::TargetEnum;
 
@@ -204,12 +207,18 @@ namespace MobileGL {
             if (m_boundObject.get() == object.get()) return false;
 
             m_boundObject = object;
+            if constexpr (TracksBindingLifetime) m_boundLifetime = object ? object->GetLifetimeId() : 0;
             BumpVersion();
             return true;
         }
         SharedPtr<ObjectType> const& GetBoundObject() const noexcept { return m_boundObject; }
         TargetEnum GetTarget() const { return m_target; }
         Uint16 GetVersion() const { return m_version; }
+        Uint64 GetBoundLifetime() const
+            requires TracksBindingLifetime
+        {
+            return m_boundLifetime;
+        }
 
     protected:
         void BumpVersion() { ++m_version; }
@@ -217,6 +226,7 @@ namespace MobileGL {
     private:
         TargetEnum m_target;
         Uint16 m_version = 0;
+        [[no_unique_address]] std::conditional_t<TracksBindingLifetime, Uint64, NoBindingLifetime> m_boundLifetime{};
         SharedPtr<ObjectType> m_boundObject;
     };
 

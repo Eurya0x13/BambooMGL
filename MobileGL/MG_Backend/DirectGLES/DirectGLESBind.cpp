@@ -15,13 +15,6 @@
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
-        inline Bool MarkBufferDrawRole(GLESBufferResource* resource, Uint8 role) {
-            if (!resource) return false;
-            if ((resource->drawRoleMask.load(std::memory_order_relaxed) & role) != 0) return false;
-            resource->drawRoleMask.fetch_or(role, std::memory_order_release);
-            return true;
-        }
-
         void SyncDrawBuffers(VertexArrayImpl::BackendVertexArrayObject* twin,
                              const MG_State::GLState::VertexArrayObject* vao, Bool indexed, Bool indirect) {
             ProcessDeferredBufferReleases();
@@ -38,7 +31,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     for (Uint i = 0; i < attrs.size(); ++i) {
                         const auto& attribute = attrs[i];
                         if (!attribute.Enabled) continue;
-                        auto* buffer = attribute.Buffer.get();
+                        auto* buffer = attribute.Buffer;
                         if (!buffer && tls.clientVertices) buffer = (*tls.clientVertices)[i];
                         if (!buffer) continue;
                         auto* first = memo.entries.data();
@@ -610,7 +603,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     namespace {
         using namespace BambooMGL_Backend::IndexedDrawBatch;
 
-        void RememberNativeIndexedVao(VertexArrayImpl::BackendVertexArrayObject* twin) {
+        void RememberNativeIndexedVao(VertexArrayImpl::BackendVertexArrayObject* twin, PreparedIndexedDraw& prepared) {
             auto* context = MG_State::pGLContext.get();
             if (!context || context->GetShareGroup()->HasSeveralContexts() || !twin ||
                 !twin->CanBindForNativeIndexedDraw())
@@ -622,24 +615,37 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 buffers.vboCleanEpoch != BufferImpl::CurrentVertexBufferMutationEpoch() ||
                 buffers.iboCleanEpoch != BufferImpl::CurrentIndexBufferMutationEpoch())
                 return;
-            const auto& indexSlot = vao->GetIndexBufferBindingSlot();
-            const auto* index = indexSlot.GetBoundObject().get();
+            const auto* index = vao->GetIndexBufferBindingSlot().GetBoundObject().get();
             const Uint32 active = program->GetActiveAttributeLocationMask();
             const auto& attribs = twin->GetPendingAttribValueMaskMemo();
             if (!index || (active && (!attribs.valid || attribs.activeMask != active || attribs.pendingMask))) return;
 
+            const auto* first = buffers.entries.data();
+            const Bool cacheAcrossPreparations =
+                BufferImpl::CanCacheIndexedBuffer(*buffers.iboResource, prepared.frame) &&
+                std::all_of(first, first + buffers.count, [&](const auto& entry) {
+                    return BufferImpl::CanCacheIndexedBuffer(*entry.resource, prepared.frame);
+                });
+            if (cacheAcrossPreparations) {
+                for (Uint i = 0; i < buffers.count; ++i)
+                    BufferImpl::MarkBufferDrawRole(buffers.entries[i].resource,
+                                                   BufferImpl::kBufferDrawRoleIndexedBatch);
+                BufferImpl::MarkBufferDrawRole(buffers.iboResource, BufferImpl::kBufferDrawRoleIndexedBatch);
+            } else {
+                prepared.transientVaoLifetime = vao->GetLifetimeId();
+            }
             auto& cached = vao->GetNativeIndexedDraw();
             cached = {
                 .Twin = twin,
                 .ProgramLifetime = program->GetLifetimeId(),
                 .IndexLifetime = index->GetLifetimeId(),
-                .VertexMutationEpoch = buffers.vboCleanEpoch,
-                .IndexMutationEpoch = buffers.iboCleanEpoch,
+                .BatchBufferEpoch = cacheAcrossPreparations ? prepared.batchBufferEpoch : 0,
                 .NativeContext = CurrentNativeContextSerial(),
-                .BindingRevision = twin->NativeBindingRevision(),
                 .ConfigVersion = vao->GetConfigVersion(),
                 .ContextGeneration = g_backendContextGeneration,
                 .ProgramLinkVersion = program->GetLinkVersion(),
+                .BackendVaoId = twin->GetBackendVertexArrayId(),
+                .UsesStaticBatchEpoch = cacheAcrossPreparations,
             };
         }
 
@@ -653,10 +659,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const auto& point = context.GetBufferBindingPoint(BufferTarget::Uniform, binding);
                 auto* buffer = point.GetBoundObject().get();
                 auto* resource = BufferImpl::FindBufferResource(buffer);
-                if (!BufferImpl::IsBufferDrawClean(buffer, resource) || resource->persistentMapped) return false;
+                if (!resource) return false;
                 const auto range = point.GetRange();
-                if (point.HasExplicitRange() && (range.end <= range.start || range.start >= resource->storageSize))
+                if (point.HasExplicitRange() && (range.end <= range.start || range.end > resource->storageSize))
                     return false;
+                if (!BufferImpl::SyncIndexedUniformBuffer(*buffer, *resource)) return false;
                 BufferImpl::MarkBufferDrawRole(resource, BufferImpl::kBufferDrawRoleUniform);
                 BindUniformRange(i + 1, point, *resource);
             }
@@ -665,28 +672,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         Bool RefreshIndexedBufferEpochs(VertexArrayImpl::BackendVertexArrayObject& twin,
                                         MG_State::GLState::VertexArrayObject::NativeIndexedDraw& cached,
-                                        const PreparedIndexedDraw& prepared, const BindingChanges& changes) {
-            const bool vertexChanged = cached.VertexMutationEpoch != prepared.vertexBufferEpoch;
-            const bool indexChanged = cached.IndexMutationEpoch != prepared.indexBufferEpoch;
+                                        Uint64 batchBufferEpoch, const BindingChanges& changes) {
             const auto& memo = twin.GetResolvedDrawBuffersMemo();
             // The VAO holds these buffers alive while its binding versions still match.
             // New bindings use the residency checks in SyncIndexedBindings.
             if (changes.vertices || changes.indices || !memo.valid || memo.configVersion != cached.ConfigVersion ||
                 memo.indexLifetime != cached.IndexLifetime)
                 return false;
-            if (vertexChanged) {
-                for (Uint i = 0; i < memo.count; ++i) {
-                    const auto& entry = memo.entries[i];
-                    if (entry.resource->drawMutationSerial.load(std::memory_order_acquire) != entry.mutationSerial)
-                        return false;
-                }
+            const auto clean = [](const BufferImpl::GLESBufferResource& resource, Uint64 serial) {
+                return BufferImpl::IsIndexedBatchBuffer(resource) &&
+                       resource.drawMutationSerial.load(std::memory_order_acquire) == serial;
+            };
+            for (Uint i = 0; i < memo.count; ++i) {
+                const auto& entry = memo.entries[i];
+                if (!clean(*entry.resource, entry.mutationSerial)) return false;
             }
-            if (indexChanged &&
-                memo.iboResource->drawMutationSerial.load(std::memory_order_acquire) != memo.iboMutationSerial)
-                return false;
+            if (!clean(*memo.iboResource, memo.iboMutationSerial)) return false;
 
-            cached.VertexMutationEpoch = prepared.vertexBufferEpoch;
-            cached.IndexMutationEpoch = prepared.indexBufferEpoch;
+            cached.BatchBufferEpoch = batchBufferEpoch;
             return true;
         }
 
@@ -701,27 +704,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
             // The stream lock excludes sibling GL commands. Tracked maps can still
             // publish host writes without a GL entry point in between draws.
+            Bool uniformDataChanged = false;
             if (prepared.persistentMaps) {
                 prepared.persistentMaps->PushDrawConsumers();
-                if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
+                if (prepared.bufferIdGeneration != BufferImpl::g_bufferBackendIdGeneration) return false;
+                const Uint64 buffers = BufferImpl::CurrentBufferMutationEpoch();
+                if (prepared.buffers != buffers) {
+                    prepared.batchBufferEpoch = BufferImpl::CurrentIndexedBatchBufferMutationEpoch();
+                    uniformDataChanged = prepared.uniformBufferEpoch != BufferImpl::CurrentUniformBufferMutationEpoch();
+                    prepared.buffers = buffers;
+                }
             }
 
             const auto& changes = batch.bindingChanges;
             if (changes.vertexArray && changes.vertexArray != vao->GetLifetimeId()) return false;
             auto& cached = vao->GetNativeIndexedDraw();
-            if (!cached.Twin || cached.ContextGeneration != prepared.contextGeneration ||
+            if (!cached.BackendVaoId || cached.ContextGeneration != prepared.contextGeneration ||
                 cached.NativeContext != prepared.context ||
                 cached.ProgramLifetime != prepared.frontendProgramLifetime ||
                 cached.ProgramLinkVersion != prepared.frontendLinkVersion ||
                 (!changes.vertices && cached.ConfigVersion != vao->GetConfigVersion()))
                 return false;
 
-            const auto& slot = vao->GetIndexBufferBindingSlot();
-            const auto* index = slot.GetBoundObject().get();
-            if (!index || (!changes.indices && cached.IndexLifetime != index->GetLifetimeId())) return false;
-
-            auto* twin = static_cast<VertexArrayImpl::BackendVertexArrayObject*>(cached.Twin);
-            if (cached.BindingRevision != twin->NativeBindingRevision() || !twin->CanBindForNativeIndexedDraw() ||
+            const Uint64 index = vao->BoundIndexLifetime();
+            if (!index || (!changes.indices && cached.IndexLifetime != index) ||
                 (baseVertex && !g_GLESFuncs.glDrawElementsBaseVertex))
                 return false;
             SizeT indexSize;
@@ -742,26 +748,42 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if ((offset & (indexSize - 1)) || offset > Uint64{std::numeric_limits<Uint32>::max()} * indexSize)
                 return false;
 
-            if ((cached.VertexMutationEpoch != prepared.vertexBufferEpoch ||
-                 cached.IndexMutationEpoch != prepared.indexBufferEpoch) &&
-                !RefreshIndexedBufferEpochs(*twin, cached, prepared, changes))
+            auto* twin = static_cast<VertexArrayImpl::BackendVertexArrayObject*>(cached.Twin);
+            if (!cached.UsesStaticBatchEpoch) {
+                if (prepared.transientVaoLifetime != vao->GetLifetimeId()) return false;
+                if (prepared.persistentMaps &&
+                    (prepared.vertexBufferEpoch != BufferImpl::CurrentVertexBufferMutationEpoch() ||
+                     prepared.indexBufferEpoch != BufferImpl::CurrentIndexBufferMutationEpoch()))
+                    return false;
+            } else if (cached.BatchBufferEpoch != prepared.batchBufferEpoch &&
+                       !RefreshIndexedBufferEpochs(*twin, cached, prepared.batchBufferEpoch, changes)) {
                 return false;
+            }
+            if (changes.Any() && prepared.hasGpuWriteTargets) return false;
+            if (uniformDataChanged || changes.uniforms) {
+                if (!SyncIndexedUniformRanges(prepared)) return false;
+                prepared.uniformBufferEpoch = BufferImpl::CurrentUniformBufferMutationEpoch();
+            }
             const Bool vertexBindingsChanged = changes.vertices || changes.indices;
             if (changes.Any()) {
-                if (prepared.hasGpuWriteTargets) return false;
-                if (changes.uniforms && !SyncIndexedUniformRanges(prepared)) return false;
                 if (vertexBindingsChanged) {
-                    if (!twin->SyncIndexedBindings(*vao, changes.vertices, changes.indices ? index : nullptr))
+                    const auto* buffer =
+                        changes.indices ? vao->GetIndexBufferBindingSlot().GetBoundObject().get() : nullptr;
+                    Bool cacheAcrossPreparations = cached.UsesStaticBatchEpoch;
+                    if (!twin->SyncIndexedBindings(*vao, changes.vertices, buffer, cacheAcrossPreparations))
                         return false;
-                    cached.BindingRevision = twin->NativeBindingRevision();
                     cached.ConfigVersion = vao->GetConfigVersion();
-                    cached.IndexLifetime = index->GetLifetimeId();
+                    cached.IndexLifetime = index;
+                    if (!cacheAcrossPreparations) {
+                        cached.UsesStaticBatchEpoch = false;
+                        prepared.transientVaoLifetime = vao->GetLifetimeId();
+                    }
                 }
                 batch.bindingChanges = {};
                 if (batch.incrementalDrawCount) ++*batch.incrementalDrawCount;
             }
             if (prepared.hasGpuWriteTargets) BambooMGL_Backend::DirectGLES::MarkGpuWritesForDraw();
-            if (!vertexBindingsChanged) twin->Bind();
+            if (!vertexBindingsChanged) VertexArrayImpl::BindBackendVAOId(cached.BackendVaoId);
             auto& backend = *prepared.backendProgram;
             const Uint32 version = program.GetUBOContentVersion();
             if (version != prepared.uboVersion && prepared.globalUboSize > 0) {
@@ -797,6 +819,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao,
                                                MG_State::GLState::ProgramObject* frontendProgram,
                                                const TextureImpl::DrawTextureSyncKeys& keys) {
+        auto& indexedDraw = BambooMGL_Backend::IndexedDrawBatch::Current();
         indexedDraw.nativeBindingsReady = false;
         indexedDraw.bindingChanges = {};
         indexedDraw.tryNativeDraw = nullptr;
@@ -820,8 +843,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         tls.preparedIndexedDraw = {.context = CurrentNativeContextSerial(),
                                    .frame = CurrentFrameSerial(),
                                    .buffers = BufferImpl::CurrentBufferMutationEpoch(),
+                                   .batchBufferEpoch = BufferImpl::CurrentIndexedBatchBufferMutationEpoch(),
                                    .vertexBufferEpoch = BufferImpl::CurrentVertexBufferMutationEpoch(),
                                    .indexBufferEpoch = BufferImpl::CurrentIndexBufferMutationEpoch(),
+                                   .uniformBufferEpoch = BufferImpl::CurrentUniformBufferMutationEpoch(),
+                                   .bufferIdGeneration = BufferImpl::g_bufferBackendIdGeneration,
                                    .contextGeneration = g_backendContextGeneration,
                                    .frontendProgram = frontendProgram,
                                    .backendProgram = program,
@@ -845,7 +871,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             prepared.hasGpuWriteTargets = context->GetTouchedBufferBindingPointCount(BufferTarget::ShaderStorage) ||
                                           context->GetTouchedBufferBindingPointCount(BufferTarget::AtomicCounter) ||
                                           context->GetMaxTouchedImageUnit() >= 0;
-            RememberNativeIndexedVao(vao);
+            RememberNativeIndexedVao(vao, prepared);
             TextureImpl::NoteDrawTextureReads();
             indexedDraw.nativeDrawState = &prepared;
             indexedDraw.tryNativeDraw = TryNativeIndexedDraw;

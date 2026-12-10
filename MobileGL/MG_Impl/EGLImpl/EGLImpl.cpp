@@ -172,6 +172,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     } // namespace
 
     Bool HasLocalCurrentContext() {
+        if (MG_State::SingleGLThreadState()) return true;
         return ThreadBinding().Bound;
     }
 
@@ -179,11 +180,12 @@ namespace MobileGL::MG_Impl::EGLImpl {
         auto& mutex = EGLOperationMutex();
         mutex.lock();
         namespace batch = BambooMGL_Backend::IndexedDrawBatch;
-        if (!keepIndexedDrawBatch || batch::commandOwner != batch::CurrentCommandThread()) batch::Invalidate();
+        auto& indexedDraw = batch::Current();
+        if (!keepIndexedDrawBatch || batch::commandOwner != &indexedDraw) batch::Invalidate(indexedDraw);
         (void)bindStream;
         if (auto* backend = MG_Backend::pActiveBackendObject.get()) backend->BeginEGLCommands();
-        batch::indexedDraw.commandMutex = &mutex;
-        batch::commandOwner = batch::CurrentCommandThread();
+        indexedDraw.commandMutex = &mutex;
+        batch::commandOwner = &indexedDraw;
         return &mutex;
     }
 
@@ -581,6 +583,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (context == EGL_NO_CONTEXT) {
             return EGL_NO_CONTEXT;
         }
+        MG_State::NoteGLContextCreated();
         if (!splitClient) {
             auto* backend = MG_Backend::pActiveBackendObject.get();
             const Uint64 group = state->GetContextShareGroupToken(context);
@@ -669,6 +672,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             }
             (void)state->MakeCurrent(dpy, draw, read, ctx);
             ThreadBinding().Bound = false;
+            MG_State::ReleaseSingleGLThread();
             MGLOG_D("eglMakeCurrent release succeeded thread=%s", threadId.c_str());
             FinishReapedContexts(state);
             if (oldDisplay != EGL_NO_DISPLAY && !state->IsDisplayInitialized(oldDisplay)) TearDownIdleEGL(state);
@@ -702,6 +706,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         (void)state->MakeCurrent(dpy, draw, read, ctx);
         // Construct the guard after GL-state TLS so it releases the EGL binding first at exit.
         ThreadBinding().Bound = true;
+        MG_State::CacheSingleGLThread();
         MGLOG_D("eglMakeCurrent attach succeeded thread=%s dpy=%p draw=%p read=%p ctx=%p", threadId.c_str(), dpy, draw,
                 read, ctx);
         FinishReapedContexts(state);
@@ -806,6 +811,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         // EGL thread release also runs when an application thread exits.
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         BambooMGL_Backend::IndexedDrawBatch::Invalidate();
+        MG_State::ReleaseSingleGLThread();
         if (!MG_State::pEGLContext) {
             EGLStateContext::ResetThreadAPI();
             return EGL_TRUE;

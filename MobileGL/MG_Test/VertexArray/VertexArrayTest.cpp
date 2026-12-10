@@ -142,7 +142,7 @@ TEST_F(VertexArrayTest, VertexAttributeSetup) {
     ASSERT_EQ(attr0.Type, DataType::Float32);
     ASSERT_EQ(attr0.Stride, 8 * sizeof(float));
     ASSERT_EQ(attr0.Offset, 0);
-    ASSERT_EQ(attr0.Buffer, vbo);
+    ASSERT_EQ(attr0.Buffer, vbo.get());
 
     const auto& attr1 = vao->GetAttribute(1);
     ASSERT_TRUE(attr1.Enabled);
@@ -247,11 +247,11 @@ TEST_F(VertexArrayTest, MultipleAttributes) {
 
     const auto& attr0 = vao->GetAttribute(0);
     ASSERT_EQ(attr0.Size, 3);
-    ASSERT_EQ(attr0.Buffer, vboPos);
+    ASSERT_EQ(attr0.Buffer, vboPos.get());
 
     const auto& attr1 = vao->GetAttribute(1);
     ASSERT_TRUE(attr1.Normalized);
-    ASSERT_EQ(attr1.Buffer, vboNormal);
+    ASSERT_EQ(attr1.Buffer, vboNormal.get());
 
     const auto& attr2 = vao->GetAttribute(2);
     ASSERT_EQ(attr2.Type, DataType::Uint8);
@@ -284,7 +284,7 @@ TEST_F(VertexArrayTest, BoundVAOPreservesState) {
     const auto& attr = vao1->GetAttribute(0);
     ASSERT_TRUE(attr.Enabled);
     ASSERT_EQ(attr.Size, 4);
-    ASSERT_EQ(attr.Buffer, vbo);
+    ASSERT_EQ(attr.Buffer, vbo.get());
 
     ASSERT_FALSE(vao2->IsAttributeEnabled(0));
 }
@@ -352,7 +352,7 @@ TEST_F(VertexArrayTest, DefaultAttributeBindingIsIdentityAcrossFullCapacity) {
     vao->SetBindingBuffer(kHighAttrib, vbo, 16, 24);
 
     const auto& attr = vao->GetAttribute(kHighAttrib);
-    EXPECT_EQ(attr.Buffer, vbo);
+    EXPECT_EQ(attr.Buffer, vbo.get());
     EXPECT_EQ(attr.Stride, 24);
     EXPECT_EQ(attr.Offset, 28u); // binding offset (16) + attribute relative offset (12)
 
@@ -509,7 +509,7 @@ TEST_F(GeneralVertexArrayTest, General_DirectStateAccessConfiguresNamedVAOWithou
     // The flat attribute view holds the resolved effective offset:
     // binding offset (16) + attribute relative offset (12).
     EXPECT_EQ(attr.Offset, 28);
-    EXPECT_EQ(attr.Buffer, MG_State::pGLContext->GetBufferObject(vertexBuffer));
+    EXPECT_EQ(attr.Buffer, MG_State::pGLContext->GetBufferObject(vertexBuffer).get());
     EXPECT_EQ(vaoObj->GetIndexBufferBindingSlot().GetBoundObject(), MG_State::pGLContext->GetBufferObject(indexBuffer));
     EXPECT_EQ(MG_State::pGLContext->GetBoundVertexArray(), boundObj);
 

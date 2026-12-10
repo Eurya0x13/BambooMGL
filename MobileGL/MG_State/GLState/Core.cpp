@@ -179,11 +179,7 @@ namespace MobileGL::MG_State {
                     if (vao->GetIndexBufferBindingSlot().GetBoundObject() == bufferObject) {
                         vao->GetIndexBufferBindingSlot().Bind(nullptr);
                     }
-                    for (SizeT j = 0; j < VertexArrayObject::MAX_VERTEX_ATTRIBS; ++j) {
-                        if (vao->GetAttribute(j).Buffer == bufferObject) {
-                            vao->BindAttributeBuffer(j, nullptr);
-                        }
-                    }
+                    vao->DetachVertexBuffer(bufferObject.get());
                 }
                 m_bufferState.UnbindBufferObject(bufferObject);
             }
@@ -1643,7 +1639,15 @@ namespace MobileGL::MG_State {
     } // namespace GLState
 
     // Leak-at-exit storage; see GlobalObjects.cpp.
-    constinit thread_local CurrentGLContextSlot pGLContext;
+    constinit thread_local GLThreadState g_glThreadState;
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+    GLThreadState& ResolveGLThreadState() {
+        // Keep LLVM from speculating the TLS resolver across the cached-owner check.
+        asm volatile("" ::: "memory");
+        return g_glThreadState;
+    }
+#endif
 
     // The reference that keeps the calling thread's pGLContext alive (Core.h). Registered for
     // destruction on the thread's first assignment. At thread exit it drops the reference first,
@@ -1652,8 +1656,9 @@ namespace MobileGL::MG_State {
     struct CurrentGLContextOwner {
         SharedPtr<GLState::GLContext> context;
         ~CurrentGLContextOwner() {
+            ReleaseSingleGLThread();
             context.reset();
-            pGLContext.m_context = nullptr;
+            g_glThreadState.context = nullptr;
         }
     };
     namespace {
@@ -1665,13 +1670,13 @@ namespace MobileGL::MG_State {
     }
 
     SharedPtr<GLState::GLContext> CurrentGLContextSlot::Take() {
-        m_context = nullptr;
+        CurrentGLThreadState().context = nullptr;
         return Move(tCurrentGLContextOwner.context);
     }
 
     CurrentGLContextSlot& CurrentGLContextSlot::operator=(SharedPtr<GLState::GLContext> context) {
         auto& owner = tCurrentGLContextOwner;
-        m_context = context.get();
+        CurrentGLThreadState().context = context.get();
         // The old context's last reference may run destructors that read pGLContext: the slot
         // already names the new one, as it did when this was a SharedPtr assignment.
         SharedPtr<GLState::GLContext> previous = Move(owner.context);

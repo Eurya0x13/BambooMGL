@@ -1591,7 +1591,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (target != GL_UNIFORM_BUFFER)
             batch::Invalidate();
         else {
-            auto& state = batch::indexedDraw;
+            auto& state = batch::Current();
             if (state.nativeBindingsReady) state.bindingChanges.uniforms = true;
         }
         MGLOG_D("%s: target = %s, index = %u, buffer = %u, offset = %d, size = %d", __func__,

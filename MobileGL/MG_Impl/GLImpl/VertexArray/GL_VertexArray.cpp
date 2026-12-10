@@ -316,7 +316,6 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         const int effectiveStride = EffectiveVertexStride(stride, size, type);
         vao->SetAttributeFormat(index, size, dataType, false, stride, offset, true, false, effectiveStride);
-        vao->BindAttributeBuffer(index, vbo);
         vao->MirrorPointerIntoBinding(index, vbo, offset, effectiveStride);
     }
 
@@ -349,7 +348,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         const int effectiveStride = EffectiveVertexStride(stride, effectiveSize, type);
         vao->SetAttributeFormat(index, effectiveSize, dataType, normalized, stride, offset, false, isBgra,
                                 effectiveStride);
-        vao->BindAttributeBuffer(index, vbo);
         vao->MirrorPointerIntoBinding(index, vbo, offset, effectiveStride);
     }
 

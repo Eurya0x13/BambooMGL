@@ -77,6 +77,7 @@ namespace MobileGL {
         class BufferObject {
         public:
             using TargetEnum = BufferTarget;
+            static constexpr bool TracksBindingLifetime = true;
 
             BufferObject(Uint externalIndex);
             ~BufferObject();

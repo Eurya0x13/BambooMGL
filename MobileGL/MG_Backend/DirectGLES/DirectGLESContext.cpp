@@ -78,6 +78,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
     std::atomic<NativeContextKeyResolver> g_nativeContextKeyResolver{nullptr};
     constinit thread_local DirectGLESHotThreadState g_directGLESHotThreadState;
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+    DirectGLESHotThreadState& ResolveDirectGLESHotTls() {
+        // The dynamic TLS lookup belongs to the fallback and the first cache access.
+        asm volatile("" ::: "memory");
+        return g_directGLESHotThreadState;
+    }
+#endif
+
     void SetNativeContextKeyResolver(NativeContextKeyResolver resolver) {
         g_nativeContextKeyResolver.store(resolver, std::memory_order_release);
     }

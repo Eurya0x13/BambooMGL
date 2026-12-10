@@ -330,7 +330,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     vao.GetAttributeRelativeOffset(i) > caps.MaxVertexRelativeOffset)
                     return false;
                 const auto& point = vao.GetBindingPoint(binding);
-                if (point.Buffer != attribute.Buffer || point.Stride < 0 ||
+                if (point.Buffer.get() != attribute.Buffer || point.Stride < 0 ||
                     static_cast<Uint>(point.Stride) > caps.MaxVertexBindingStride ||
                     point.Offset > static_cast<SizeT>(std::numeric_limits<GLintptr>::max()) ||
                     (point.Divisor && baseInstance &&
@@ -347,7 +347,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint32 updatedBindings = 0;
             for (Uint i = 0; i < attributes.size(); ++i) {
                 const auto& attribute = attributes[i];
-                auto* buffer = BufferImpl::FindBufferResource(attribute.Buffer.get());
+                auto* buffer = BufferImpl::FindBufferResource(attribute.Buffer);
                 const Bool enabled = attribute.Enabled && buffer && buffer->id;
                 HostSetEnabled(i, enabled);
                 if (!enabled) {
@@ -388,11 +388,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool BackendVertexArrayObject::SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings,
-                                                           const Buffer* changedIndex) {
+                                                           const Buffer* changedIndex, Bool& cacheAcrossPreparations) {
             if (!m_separate || !CanBindForNativeIndexedDraw() || vao.UsesClientAttributes()) return false;
             auto* index = BufferImpl::FindBufferResource(changedIndex);
             if (changedIndex && (!BufferImpl::IsBufferDrawClean(changedIndex, index) || index->persistentMapped))
                 return false;
+            if (index && cacheAcrossPreparations) cacheAcrossPreparations = BufferImpl::IsIndexedBatchBuffer(*index);
 
             changedBindings &= m_activeSeparateBindings;
             Array<BufferImpl::GLESBufferResource*, Frontend::MAX_VERTEX_ATTRIB_BINDINGS> resources;
@@ -404,6 +405,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     point.Stride < 0 || static_cast<Uint>(point.Stride) > g_GLESCapabilities.MaxVertexBindingStride ||
                     point.Offset > static_cast<SizeT>(std::numeric_limits<GLintptr>::max()))
                     return false;
+                if (cacheAcrossPreparations) cacheAcrossPreparations = BufferImpl::IsIndexedBatchBuffer(*resource);
                 resources[binding] = resource;
             }
 
@@ -416,18 +418,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (previous.id != resource.id || previous.offset != point.Offset || previous.stride != point.Stride)
                     g_GLESFuncs.glBindVertexBuffer(binding, resource.id, point.Offset, point.Stride);
                 previous = {resource.id, point.Offset, point.Stride, point.Divisor};
-                if (!(resource.drawRoleMask.load(std::memory_order_relaxed) & BufferImpl::kBufferDrawRoleVertex))
-                    resource.drawRoleMask.fetch_or(BufferImpl::kBufferDrawRoleVertex, std::memory_order_release);
+                BufferImpl::MarkBufferDrawRole(&resource, BufferImpl::kBufferDrawRoleVertex);
             }
             if (index) {
                 if (m_indexId != index->id) BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, index->id);
                 m_indexId = index->id;
-                if (!(index->drawRoleMask.load(std::memory_order_relaxed) & BufferImpl::kBufferDrawRoleIndex))
-                    index->drawRoleMask.fetch_or(BufferImpl::kBufferDrawRoleIndex, std::memory_order_release);
+                BufferImpl::MarkBufferDrawRole(index, BufferImpl::kBufferDrawRoleIndex);
             }
             if (m_configVersion != vao.GetConfigVersion() || index) m_resolvedDrawBuffers.valid = false;
             m_configVersion = vao.GetConfigVersion();
-            ++m_nativeBindingRevision;
             return true;
         }
 
@@ -444,8 +443,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                      idGeneration != m_bufferIdGeneration || retype != m_retypeMask ||
                                      baseInstance != m_baseInstance;
             if (!arraysDirty && m_indexId == indexId) return;
+            vao.GetNativeIndexedDraw().BackendVaoId = 0;
             Bind();
-            ++m_nativeBindingRevision;
 
             if (arraysDirty) {
                 if (idGeneration != m_bufferIdGeneration) {
@@ -460,7 +459,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     const auto& attributes = vao.GetAllAttributes();
                     for (Uint i = 0; i < attributes.size(); ++i) {
                         const auto& attribute = attributes[i];
-                        Buffer* buffer = attribute.Buffer.get();
+                        Buffer* buffer = attribute.Buffer;
                         if (!buffer && tls.clientVertices) buffer = (*tls.clientVertices)[i];
                         const auto* resource = BufferImpl::FindBufferResource(buffer);
                         Bool enabled = i < static_cast<Uint>(g_GLESCapabilities.MaxVertexAttribs) &&
