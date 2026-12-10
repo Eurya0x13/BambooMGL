@@ -538,6 +538,11 @@ namespace MobileGL::MG_Pipe {
 
     // The per-context half. Everything here is cleared by MGPipeApplierReset, EXCEPT the serials,
     // which only ever advance (see there).
+    struct StreamOutputSpan {
+        MGPipeHandle CaptureProgram = kMGPipeNullHandle;
+        Array<MGPBufferRange, 4> Targets{};
+    };
+
     struct MGPipeWorkingState {
         // Indexed by slot; slot 0 is the reserved null handle and is never live
         // (MGPipeHandles.h kMGPipeFirstAllocatableSlot).
@@ -754,28 +759,12 @@ namespace MobileGL::MG_Pipe {
 
         // ---- P5c (hd, CONTRACT-P5C §3.2): THE CURRENT VERB'S OWN HANDLES. ----------------
         //
-        // Server state, written by ServerVerbSink at the top of a verb's dispatch and read by
-        // the backend DURING THAT SAME VERB, so the apply thread resolves the verb's objects
-        // from the handles the record carried instead of probing the client's slot allocator
-        // for a frontend object's lifetime id (T2). It is per-verb WORKING state, not object
-        // state: every writer overwrites the whole set for its verb (null included), so a
-        // value is only ever read between its verb's write and that verb's return, and there
-        // is nothing to clear at a reset.
-        //
-        // Blit: both null = the bound-form blit (the bindings answer, as before). A non-null
-        // pair names the read/draw framebuffers of a NAMED blit (MGPBlit::ReadFbo/DrawFbo);
-        // the backend must then run its named-blit arm and raise VerbBlitNamedConsumed - the
-        // sink reads that flag back so a backend with no named arm is a loud decline rather
-        // than a silent blit of whatever is bound.
-        MGPipeHandle VerbBlitReadFbo = kMGPipeNullHandle;
-        MGPipeHandle VerbBlitDrawFbo = kMGPipeNullHandle;
-        Bool VerbBlitNamedConsumed = false;
-        // copy_framebuffer_to_texture's destination texture (MGPCopyFromFramebuffer::Dst).
+        // Handles for operations on explicitly named objects.
         MGPipeHandle VerbCopyTexDst = kMGPipeNullHandle;
         MGPipeHandle VerbStorageBlockProgram = kMGPipeNullHandle;
         Uint64 BoundStreamOutputLifetimeId = 0;
         Uint64 VerbDeleteStreamOutputLifetimeId = 0;
-        UnorderedMap<Uint64, MGPStreamOutputBegin> StreamOutputSpans;
+        UnorderedMap<Uint64, StreamOutputSpan> StreamOutputSpans;
         // generate_mipmap's texture (MGPMipPlan::Res).
         MGPipeHandle VerbMipRes = kMGPipeNullHandle;
         Uint16 VerbMipBaseLevel = 0;
@@ -796,19 +785,6 @@ namespace MobileGL::MG_Pipe {
 
         // Every verb's writer calls this FIRST and then sets its own fields, so no field ever
         // outlives the verb that wrote it and a reader can treat non-null as "this verb's".
-        void ClearVerbHandles() {
-            VerbBlitReadFbo = kMGPipeNullHandle;
-            VerbBlitDrawFbo = kMGPipeNullHandle;
-            VerbBlitNamedConsumed = false;
-            VerbCopyTexDst = kMGPipeNullHandle;
-            VerbStorageBlockProgram = kMGPipeNullHandle;
-            VerbDeleteStreamOutputLifetimeId = 0;
-            VerbMipRes = kMGPipeNullHandle;
-            VerbMipBaseLevel = VerbMipLevelCount = 0;
-            VerbIndirectBuffer = kMGPipeNullHandle;
-            VerbIndirectParameterBuffer = kMGPipeNullHandle;
-            VerbDispatchIndirectBuffer = kMGPipeNullHandle;
-        }
     };
 
     // P14: where a new applier's working-state serials start. Each applier (one per served context)

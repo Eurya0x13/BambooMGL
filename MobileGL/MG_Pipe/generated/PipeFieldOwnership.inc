@@ -268,24 +268,6 @@ static_assert(MGPipeEveryFieldIsClassified(),
 //   SetSwapInterval  not a verb for the same reason as Present, and it is class C besides
 constexpr MGPipeVerb MGPipeVerbForOp(MGPipeOp op) {
     switch (op) {
-    case MGPipeOp::Clear: return MGPipeVerb::Clear;
-    case MGPipeOp::DrawVbo: return MGPipeVerb::DrawArrays;
-    case MGPipeOp::ReadPixels: return MGPipeVerb::ReadPixels;
-    case MGPipeOp::Blit: return MGPipeVerb::BlitFramebuffer;
-    case MGPipeOp::LaunchGrid: return MGPipeVerb::DispatchCompute;
-    case MGPipeOp::MemoryBarrier: return MGPipeVerb::MemoryBarrier;
-    case MGPipeOp::BeginStreamOutput: return MGPipeVerb::BeginTransformFeedback;
-    case MGPipeOp::EndStreamOutput: return MGPipeVerb::EndTransformFeedback;
-    case MGPipeOp::PauseStreamOutput: return MGPipeVerb::PauseTransformFeedback;
-    case MGPipeOp::ResumeStreamOutput: return MGPipeVerb::ResumeTransformFeedback;
-    case MGPipeOp::GenerateMipmap: return MGPipeVerb::GenerateMipmap;
-    case MGPipeOp::GetTextureImage: return MGPipeVerb::GetTextureImage;
-    case MGPipeOp::ResourceCopyRegion: return MGPipeVerb::CopyImageSubData;
-    case MGPipeOp::BindShaderImage: return MGPipeVerb::BindImageTexture;
-    case MGPipeOp::PatchParameter: return MGPipeVerb::PatchParameteri;
-    case MGPipeOp::BindStreamOutput: return MGPipeVerb::BindTransformFeedback;
-    case MGPipeOp::SetStorageBlockBinding: return MGPipeVerb::ShaderStorageBlockBinding;
-    case MGPipeOp::CopyFramebufferToTexture: return MGPipeVerb::CopyTexImage2D;
     case MGPipeOp::FenceCreate: return MGPipeVerb::FenceSync;
     case MGPipeOp::FenceStatus: return MGPipeVerb::GetSyncStatus;
     case MGPipeOp::FenceWait: return MGPipeVerb::ClientWaitSync;
@@ -299,15 +281,12 @@ constexpr MGPipeVerb MGPipeVerbForOp(MGPipeOp op) {
     case MGPipeOp::QueryDestroy: return MGPipeVerb::DeleteBackendQuery;
     case MGPipeOp::QueryCounter: return MGPipeVerb::QueryCounterTimestamp;
     case MGPipeOp::QueryTimestamp: return MGPipeVerb::GetGpuTimestampNs;
-    case MGPipeOp::DeleteStreamOutput: return MGPipeVerb::DeleteTransformFeedback;
-    case MGPipeOp::ReadPixelsToBuffer: return MGPipeVerb::ReadPixels;
-    case MGPipeOp::GetTextureImageToBuffer: return MGPipeVerb::GetTextureImage;
     default:
         return MGPipeVerb::kVerbCount;
     }
 }
 
-inline constexpr SizeT kMGPipeVerbBoundaryOpCount = 34;
+inline constexpr SizeT kMGPipeVerbBoundaryOpCount = 13;
 inline constexpr SizeT kMGPipeVerbBoundaryExemptCount = 3;
 
 // ---- THE §7 ALLOWLIST, DERIVED RATHER THAN WRITTEN (ID-116) --------------------------

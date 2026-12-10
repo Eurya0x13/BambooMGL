@@ -30,7 +30,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool ReadTextureLevelTight(GLuint texture, TextureTarget target, TextureUploadTarget uploadTarget,
                                TextureInternalFormat logicalFormat, GLint level, const IntVec3& logicalExtent,
                                Bool sourceUsesImageCarrier, GLenum format, GLenum type, Vector<Uint8>& bytes);
-    Bool ReadTextureImageWire(const MG_Pipe::MGPReadbackInfo& info, Vector<Uint8>& bytes);
+    Bool ReadTextureImageTight(MG_Pipe::MGPipeHandle handle, GLenum target, GLint level, const IntVec3& extent,
+                               GLenum format, GLenum type, Vector<Uint8>& bytes);
+    void BlitNamedFramebuffer(MG_Pipe::MGPipeHandle readFbo, MG_Pipe::MGPipeHandle drawFbo, GLint srcX0, GLint srcY0,
+                              GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                              GLbitfield mask, GLenum filter);
     // Whether the NATIVE texture currently holds `level` of `uploadTarget` at `logicalExtent`
     // (glGetTexLevelParameteriv). False for a level the driver never allocated - one defined after
     // the texture's last sync - so a re-mint does not read what is not there. A query the driver

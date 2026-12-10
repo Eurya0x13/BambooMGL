@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include <MG_Util/Texture/PackedTextureUpload.h>
 #include <MG_IntegrationTest/Harness/ScenarioFixture.h>
 #include <MG_Backend/DirectGLES/ManagersInternal.h>
 
@@ -90,7 +91,6 @@ void main() {
                   failMapping(path == UploadPath::MapFailure) {
                 GLES::g_GLESCapabilities.GLESRendererString =
                     useBlit || path == UploadPath::MaliMissingBlit ? "Mali-G78" : "Test GLES";
-                if (path == UploadPath::MaliFailedBlit) GLES::g_GLESCapabilities.GLESRendererString = "Mali-T880";
                 MobileGL::MG_Config::Features.EsprytBatchTextureUploads = path != UploadPath::DirectSplit;
                 if (path == UploadPath::DirectSplit) GLES::g_GLESCapabilities.GLESRendererString = "Adreno (TM) 740";
                 if (path == UploadPath::SoftwareImmediate) {
@@ -106,6 +106,12 @@ void main() {
                 if (path == UploadPath::NoBufferStorage || path == UploadPath::MapFailure) {
                     GLES::g_GLESFuncs.glBufferStorageEXT = nullptr;
                 }
+                // Recompute the cached policy after selecting the simulated renderer.
+                using namespace MobileGL::MG_Util::PackedTextureUpload;
+                auto& caps = GLES::g_GLESCapabilities;
+                caps.IsMaliGRenderer = IsNativeMaliGRenderer(caps.GLESRendererString);
+                caps.UsePackedTextureBatching =
+                    BatchingEnabled(caps.GLESRendererString, MobileGL::MG_Config::Features.EsprytBatchTextureUploads);
                 active = this;
                 GLES::g_GLESFuncs.glCopyTexSubImage2D = useBlit ? nullptr : CopyTex;
                 GLES::g_GLESFuncs.glBlitFramebuffer = path == UploadPath::MaliMissingBlit ? nullptr : Blit;
@@ -118,6 +124,8 @@ void main() {
 
             ~NativeHooks() {
                 GLES::g_GLESCapabilities.GLESRendererString = renderer;
+                GLES::g_GLESCapabilities.IsMaliGRenderer = isMaliGRenderer;
+                GLES::g_GLESCapabilities.UsePackedTextureBatching = usePackedTextureBatching;
                 MobileGL::MG_Config::Features.EsprytBatchTextureUploads = batchPreference;
                 MobileGL::MG_Config::Features.EsprytDisableUnpackRing = disableRing;
                 GLES::g_GLESFuncs.glBufferStorageEXT = bufferStorage;
@@ -237,6 +245,8 @@ void main() {
             std::vector<GLint> uploaded, destinations, blitFramebuffers, orphanedBuffers;
             GLint firstUnpackBuffer = -1;
             const std::string renderer = GLES::g_GLESCapabilities.GLESRendererString;
+            const bool isMaliGRenderer = GLES::g_GLESCapabilities.IsMaliGRenderer;
+            const bool usePackedTextureBatching = GLES::g_GLESCapabilities.UsePackedTextureBatching;
             const bool batchPreference = MobileGL::MG_Config::Features.EsprytBatchTextureUploads;
             const bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUnpackRing;
             std::vector<GLbitfield> mappingFlags;

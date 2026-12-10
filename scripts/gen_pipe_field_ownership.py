@@ -759,7 +759,24 @@ def self_test():
     production_ownership_text = read(OWNERSHIP_DEF)
     # P5f has no live debt. Exercise admission's historical branches on an explicit
     # synthetic fixture, rather than requiring real client reads to keep tests alive.
-    ownership_text = production_ownership_text
+    # Command rows removed from the runtime catalog remain useful inputs for
+    # exercising the generator's wait-class and admission rules.
+    fixture_rows = [
+        ("Clear", "Clear", "kWaitNone"),
+        ("DrawVbo", "DrawArrays", "kWaitNone"),
+        ("GenerateMipmap", "GenerateMipmap", "kWaitNone"),
+        ("ReadPixels", "ReadPixels", "kWaitReply"),
+        ("ReadPixelsToBuffer", "ReadPixels", "kWaitNone"),
+        ("CopyFramebufferToTexture", "CopyTexImage2D", "kWaitNone"),
+        ("ResourceCopyRegion", "CopyImageSubData", "kWaitNone"),
+        ("SetStorageBlockBinding", "ShaderStorageBlockBinding", "kWaitNone"),
+    ]
+    continuation = " " + chr(92) + chr(10)
+    op_macro = "#define MGP_VERB_OP_LIST(X)" + continuation
+    fixture_map = "".join(f"    X({op}, {verb})" + continuation for op, verb, _ in fixture_rows)
+    ownership_text = production_ownership_text.replace(op_macro, op_macro + fixture_map, 1)
+    calls_fixture = "".join(f"    X({op}, FixturePayload, kCtxVerb, kNone, {wait})" + continuation
+                           for op, _, wait in fixture_rows)
     fixture_phases = {
         "GetBoundVertexArray": "P5e (Espryt unbarriered), P7 (Magma)",
         "GetBufferBindingSlot": "P8/P9/P13",
@@ -788,8 +805,11 @@ def self_test():
     accessors, sticky, emitted = parse_coverage(coverage)
     refused = parse_supplies_whole_field(fill)
 
-    calls, verbs = parse_ops_and_verbs()
+    call_macro = "#define MGP_CALL_LIST(X)"
     wire_inc = read(PIPE_CALLS_DEF)
+    fixture_at = wire_inc.index(chr(10), wire_inc.index(call_macro)) + 1
+    wire_inc = wire_inc[:fixture_at] + calls_fixture + wire_inc[fixture_at:]
+    calls, verbs = parse_ops_and_verbs(wire_inc)
     points_inc = read(FILL_POINTS_INC)
 
     def run(own_text=None, cov=None, fill_text=None, calls_text=None):
@@ -797,7 +817,10 @@ def self_test():
         ref = parse_supplies_whole_field(fill_text if fill_text is not None else fill)
         rows, fwd, args, verb_ops, exempt = parse_ownership(
             own_text if own_text is not None else ownership_text)
-        c, v = parse_ops_and_verbs(calls_text) if calls_text is not None else (calls, verbs)
+        if own_text == production_ownership_text:
+            c, v = parse_ops_and_verbs()
+        else:
+            c, v = parse_ops_and_verbs(calls_text) if calls_text is not None else (calls, verbs)
         check_verb_ops(verb_ops, exempt, c, v)
         return build(acc, stk, emt, ref, rows, fwd, args)
 
@@ -934,7 +957,7 @@ def self_test():
     #     that column stops parsing as kCtxVerb the required set collapses to the name matches
     #     alone and control 12 would pass for the wrong reason. Renaming the kind is the cheapest
     #     way to prove the kind is actually being read.
-    kindless = read(PIPE_CALLS).replace("kCtxVerb", "kCtxVerbb")
+    kindless = wire_inc.replace("kCtxVerb", "kCtxVerbb")
     controls.append(("the catalog's kCtxVerb kind renamed away",
                      "is exempted from the stamp map but is not verb-shaped",
                      lambda: run(calls_text=kindless)))

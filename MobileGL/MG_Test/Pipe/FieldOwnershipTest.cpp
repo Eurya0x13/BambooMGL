@@ -38,7 +38,6 @@
 #include <string>
 
 #include "Includes.h"
-#include <MG_Pipe/VerbRecordOps.h>
 #include <MG_Pipe/MGPipe.h>
 
 #include <Config.h>
@@ -240,70 +239,22 @@ TEST_F(FieldOwnershipTest, TheSevenStickyForwardsAgreeWithTheirFieldRows) {
     }
 }
 
-// P15: the verb -> record table (MG_Pipe/VerbRecordOps.h) is the client's whole barrier
-// answer, so every row has to agree with what the server will do with the record: the server
-// stamps the op as MGPipeVerbForOp(op), and that verb must be of the SAME fill class as the
-// verb that published it - otherwise an unbarriered record would be applied under another class's
-// field mask. A row whose op is not a stamp point at all would apply under the previous verb's
-// serial. (Completeness - one row per verb - is a static_assert in the header.)
 TEST_F(FieldOwnershipTest, EveryVerbsRecordOpIsStampedAsAVerbOfTheSameFillClass) {
-    Uint32 noRecord = 0;
-    for (SizeT i = 0; i < static_cast<SizeT>(MGPipeVerb::kVerbCount); ++i) {
-        const auto verb = static_cast<MGPipeVerb>(i);
-        const MGPipeOp op = MGPipeRecordOpForVerb(verb);
-        if (op == kMGPipeNoRecord) {
-            ++noRecord;
-            continue;
-        }
-        const MGPipeVerb stamped = MGPipeVerbForOp(op);
-        ASSERT_NE(stamped, MGPipeVerb::kVerbCount) << kMGPipeVerbNames[i] << ": its record op stamps no verb";
-        EXPECT_EQ(kMGPipeVerbClass[static_cast<SizeT>(stamped)], kMGPipeVerbClass[i])
-            << kMGPipeVerbNames[i] << " publishes a record stamped as "
-            << kMGPipeVerbNames[static_cast<SizeT>(stamped)];
+    for (SizeT i = 0; i < static_cast<SizeT>(MGPipeOp::kOpCount); ++i) {
+        const auto op = static_cast<MGPipeOp>(i);
+        const auto verb = MGPipeVerbForOp(op);
+        if (verb == MGPipeVerb::kVerbCount) continue;
+        const auto verbClass = kMGPipeVerbClass[static_cast<SizeT>(verb)];
+        EXPECT_TRUE(verbClass == MGPipeVerbClass::kQuery) << kMGPipeVerbNames[static_cast<SizeT>(verb)];
     }
-    // GetIntegeri_v and IsTimerQuerySupported, answered from the caps mirror.
-    EXPECT_EQ(noRecord, 2u);
-    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::BlitNamedFramebuffer), MGPipeOp::Blit);
-    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::DrawElements), MGPipeOp::DrawVbo);
-    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::ClearBufferfv), MGPipeOp::Clear);
 }
 
-// Pin every boundary's representative verb, the complete count, and the three
-// verb-shaped calls that are exempt by name.
 TEST_F(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
-    // CONTRACT §7 class B minus Present - the only four that can arrive in P5.
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::Clear), MGPipeVerb::Clear);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::DrawVbo), MGPipeVerb::DrawArrays);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::ReadPixels), MGPipeVerb::ReadPixels);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::Blit), MGPipeVerb::BlitFramebuffer);
-    // Class C today, mapped anyway: an OMITTED stamp row is silent, because the record would
-    // apply under the previous verb's serial, mask and name.
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::LaunchGrid), MGPipeVerb::DispatchCompute);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::MemoryBarrier), MGPipeVerb::MemoryBarrier);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::BeginStreamOutput), MGPipeVerb::BeginTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::EndStreamOutput), MGPipeVerb::EndTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::PauseStreamOutput), MGPipeVerb::PauseTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::ResumeStreamOutput), MGPipeVerb::ResumeTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::GenerateMipmap), MGPipeVerb::GenerateMipmap);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::GetTextureImage), MGPipeVerb::GetTextureImage);
-    // P5b: the renamed boundary the file left to "the phase that
-    // emits it" - resource_copy_region is glCopyImageSubData only - and the five appended verbs,
-    // each stamped as the GLFunctionsTable verb it reproduces. copy_framebuffer_to_texture also
-    // carries glCopyTexSubImage2D and stamps CopyTexImage2D for both: one kBlitOrCopy mask.
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::ResourceCopyRegion), MGPipeVerb::CopyImageSubData);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::BindShaderImage), MGPipeVerb::BindImageTexture);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::PatchParameter), MGPipeVerb::PatchParameteri);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::BindStreamOutput), MGPipeVerb::BindTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::SetStorageBlockBinding), MGPipeVerb::ShaderStorageBlockBinding);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::CopyFramebufferToTexture), MGPipeVerb::CopyTexImage2D);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::FenceCreate), MGPipeVerb::FenceSync);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::FenceStatus), MGPipeVerb::GetSyncStatus);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::FenceWait), MGPipeVerb::ClientWaitSync);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::FenceDestroy), MGPipeVerb::DeleteSync);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::FenceWaitServer), MGPipeVerb::WaitSync);
-    // The query target travels in MGPQueryDesc::Kind. Begin/end share the
-    // kQuery class across timer, occlusion and primitive queries, with the
-    // primitive-query verb as the canonical stamp for the shared wire opcode.
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryCreate), MGPipeVerb::BeginXfbPrimitivesQuery);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryBegin), MGPipeVerb::BeginXfbPrimitivesQuery);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryEnd), MGPipeVerb::EndXfbPrimitivesQuery);
@@ -312,23 +263,13 @@ TEST_F(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryDestroy), MGPipeVerb::DeleteBackendQuery);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryCounter), MGPipeVerb::QueryCounterTimestamp);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::QueryTimestamp), MGPipeVerb::GetGpuTimestampNs);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::DeleteStreamOutput), MGPipeVerb::DeleteTransformFeedback);
-    // P9: the pack-buffer halves stamp as the verbs they reproduce.
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::ReadPixelsToBuffer), MGPipeVerb::ReadPixels);
-    EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::GetTextureImageToBuffer), MGPipeVerb::GetTextureImage);
-    EXPECT_EQ(kMGPipeVerbBoundaryOpCount, SizeT{34});
-    EXPECT_EQ(kMGPipeVerbBoundaryExemptCount, SizeT{3});
-
-    // Present is class B (it is emitted in P5) and is STILL not a verb boundary:
-    // Present and SetSwapInterval go through BackendObject virtuals and read no frontend state,
-    // so FillPoints.def's MGP_FILL_VERB_LIST has no row for them. Stamping there would retire the
-    // previous verb's answers with nothing to put in their place.
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::Present), MGPipeVerb::kVerbCount);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::SetSwapInterval), MGPipeVerb::kVerbCount);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::Flush), MGPipeVerb::kVerbCount);
-    // ... and a record that is part of a verb rather than a boundary of one.
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::SetDynamicState), MGPipeVerb::kVerbCount);
     EXPECT_EQ(MGPipeVerbForOp(MGPipeOp::GetCaps), MGPipeVerb::kVerbCount);
+    EXPECT_EQ(kMGPipeVerbBoundaryOpCount, SizeT{13});
+    EXPECT_EQ(kMGPipeVerbBoundaryExemptCount, SizeT{3});
 }
 
 // P5f terminal contract; the historical registration name is retained for G14.

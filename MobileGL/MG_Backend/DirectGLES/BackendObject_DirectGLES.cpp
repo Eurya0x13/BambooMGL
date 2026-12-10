@@ -7,12 +7,14 @@
 // End of Source File Header
 
 #include "BackendObject_DirectGLES.h"
+#include "LocalCommands.h"
 #include "MG_Backend/BackendObject.h"
 #include "MG_Backend/BackendObjects.h"
 #include <MG_Backend/DirectGLES/DirectGLES.h>
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Backend/DirectGLES/Utils.h>
 #include <MG_Backend/DirectGLES/SubgroupPolicy.h>
+#include <MG_Backend/Record/StagedTextureStore.h>
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/Classifiers/TextureEnumClassifier.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
@@ -1681,43 +1683,48 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!funcsTableInitialized) {
             funcsTable.Present = DirectGLES::Present;
             funcsTable.SetSwapInterval = DirectGLES::SetSwapInterval;
-            funcsTable.GL.DrawArrays = DrawArrays;
-            funcsTable.GL.DrawElements = DrawElements;
-            funcsTable.GL.DrawElementsBaseVertex = DrawElementsBaseVertex;
-            funcsTable.GL.MultiDrawArrays = MultiDrawArrays;
-            funcsTable.GL.MultiDrawElementsBaseVertex = MultiDrawElementsBaseVertex;
-            funcsTable.GL.MultiDrawElementsIndirect = MultiDrawElementsIndirect;
-            funcsTable.GL.MultiDrawElementsIndirectCount = MultiDrawElementsIndirectCount;
-            funcsTable.GL.MultiDrawArraysIndirect = MultiDrawArraysIndirect;
-            funcsTable.GL.MultiDrawArraysIndirectCount = MultiDrawArraysIndirectCount;
-            funcsTable.GL.DrawRangeElementsBaseVertex = DrawRangeElementsBaseVertex;
-            funcsTable.GL.DrawRangeElements = DrawRangeElements;
-            funcsTable.GL.DrawElementsInstancedBaseVertexBaseInstance = DrawElementsInstancedBaseVertexBaseInstance;
-            funcsTable.GL.DrawElementsInstancedBaseVertex = DrawElementsInstancedBaseVertex;
-            funcsTable.GL.DrawElementsInstancedBaseInstance = DrawElementsInstancedBaseInstance;
-            funcsTable.GL.DrawElementsInstanced = DrawElementsInstanced;
-            funcsTable.GL.DrawArraysInstancedBaseInstance = DrawArraysInstancedBaseInstance;
-            funcsTable.GL.DrawArraysInstanced = DrawArraysInstanced;
-            funcsTable.GL.DrawElementsIndirect = DrawElementsIndirect;
-            funcsTable.GL.DrawArraysIndirect = DrawArraysIndirect;
-            funcsTable.GL.DispatchCompute = DispatchCompute;
-            funcsTable.GL.DispatchComputeIndirect = DispatchComputeIndirect;
+            funcsTable.GL.DrawArrays = BambooMGL_Backend::DirectGLES::DrawArrays;
+            funcsTable.GL.DrawElements = BambooMGL_Backend::DirectGLES::DrawElements;
+            funcsTable.GL.DrawElementsBaseVertex = BambooMGL_Backend::DirectGLES::DrawElementsBaseVertex;
+            funcsTable.GL.MultiDrawArrays = BambooMGL_Backend::DirectGLES::MultiDrawArrays;
+            funcsTable.GL.MultiDrawElementsBaseVertex = BambooMGL_Backend::DirectGLES::MultiDrawElementsBaseVertex;
+            funcsTable.GL.MultiDrawElementsIndirect = BambooMGL_Backend::DirectGLES::MultiDrawElementsIndirect;
+            funcsTable.GL.MultiDrawElementsIndirectCount =
+                BambooMGL_Backend::DirectGLES::MultiDrawElementsIndirectCount;
+            funcsTable.GL.MultiDrawArraysIndirect = BambooMGL_Backend::DirectGLES::MultiDrawArraysIndirect;
+            funcsTable.GL.MultiDrawArraysIndirectCount = BambooMGL_Backend::DirectGLES::MultiDrawArraysIndirectCount;
+            funcsTable.GL.DrawRangeElementsBaseVertex = BambooMGL_Backend::DirectGLES::DrawRangeElementsBaseVertex;
+            funcsTable.GL.DrawRangeElements = BambooMGL_Backend::DirectGLES::DrawRangeElements;
+            funcsTable.GL.DrawElementsInstancedBaseVertexBaseInstance =
+                BambooMGL_Backend::DirectGLES::DrawElementsInstancedBaseVertexBaseInstance;
+            funcsTable.GL.DrawElementsInstancedBaseVertex =
+                BambooMGL_Backend::DirectGLES::DrawElementsInstancedBaseVertex;
+            funcsTable.GL.DrawElementsInstancedBaseInstance =
+                BambooMGL_Backend::DirectGLES::DrawElementsInstancedBaseInstance;
+            funcsTable.GL.DrawElementsInstanced = BambooMGL_Backend::DirectGLES::DrawElementsInstanced;
+            funcsTable.GL.DrawArraysInstancedBaseInstance =
+                BambooMGL_Backend::DirectGLES::DrawArraysInstancedBaseInstance;
+            funcsTable.GL.DrawArraysInstanced = BambooMGL_Backend::DirectGLES::DrawArraysInstanced;
+            funcsTable.GL.DrawElementsIndirect = BambooMGL_Backend::DirectGLES::DrawElementsIndirect;
+            funcsTable.GL.DrawArraysIndirect = BambooMGL_Backend::DirectGLES::DrawArraysIndirect;
+            funcsTable.GL.DispatchCompute = BambooMGL_Backend::DirectGLES::DispatchCompute;
+            funcsTable.GL.DispatchComputeIndirect = BambooMGL_Backend::DirectGLES::DispatchComputeIndirect;
             funcsTable.GL.MemoryBarrier = MemoryBarrier;
             funcsTable.GL.MemoryBarrierByRegion = MemoryBarrierByRegion;
-            funcsTable.GL.BindImageTexture = BindImageTexture;
+            funcsTable.GL.BindImageTexture = BambooMGL_Backend::DirectGLES::BindImageTexture;
             funcsTable.GL.GetIntegeri_v = GetIntegeri_v;
-            funcsTable.GL.ShaderStorageBlockBinding = ShaderStorageBlockBinding;
-            funcsTable.GL.Clear = Clear;
-            funcsTable.GL.ClearBufferfi = ClearBufferfi;
-            funcsTable.GL.ClearBufferfv = ClearBufferfv;
-            funcsTable.GL.ClearBufferuiv = ClearBufferuiv;
-            funcsTable.GL.ClearBufferiv = ClearBufferiv;
-            funcsTable.GL.BlitFramebuffer = BlitFramebuffer;
-            funcsTable.GL.CopyTexImage2D = CopyTexImage2D;
-            funcsTable.GL.CopyTexSubImage2D = CopyTexSubImage2D;
-            funcsTable.GL.CopyImageSubData = CopyImageSubData;
-            funcsTable.GL.GenerateMipmap = GenerateMipmap;
-            funcsTable.GL.ReadPixels = ReadPixels;
+            funcsTable.GL.ShaderStorageBlockBinding = BambooMGL_Backend::DirectGLES::ShaderStorageBlockBinding;
+            funcsTable.GL.Clear = BambooMGL_Backend::DirectGLES::Clear;
+            funcsTable.GL.ClearBufferfi = BambooMGL_Backend::DirectGLES::ClearBufferfi;
+            funcsTable.GL.ClearBufferfv = BambooMGL_Backend::DirectGLES::ClearBufferfv;
+            funcsTable.GL.ClearBufferuiv = BambooMGL_Backend::DirectGLES::ClearBufferuiv;
+            funcsTable.GL.ClearBufferiv = BambooMGL_Backend::DirectGLES::ClearBufferiv;
+            funcsTable.GL.BlitFramebuffer = BambooMGL_Backend::DirectGLES::BlitFramebuffer;
+            funcsTable.GL.CopyTexImage2D = BambooMGL_Backend::DirectGLES::CopyTexImage2D;
+            funcsTable.GL.CopyTexSubImage2D = BambooMGL_Backend::DirectGLES::CopyTexSubImage2D;
+            funcsTable.GL.CopyImageSubData = BambooMGL_Backend::DirectGLES::CopyImageSubData;
+            funcsTable.GL.GenerateMipmap = BambooMGL_Backend::DirectGLES::GenerateMipmap;
+            funcsTable.GL.ReadPixels = BambooMGL_Backend::DirectGLES::ReadPixels;
             funcsTable.GL.FenceSync = FenceSync;
             funcsTable.GL.ClientWaitSync = ClientWaitSync;
             funcsTable.GL.WaitSync = WaitSync;
@@ -1761,13 +1768,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Transform feedback is captured by the real ES driver rather than
             // reconstructed from the draw recording, so the frontend has to hand the
             // span boundaries over.
+            funcsTable.GL.MultiDrawElements = BambooMGL_Backend::DirectGLES::MultiDrawElements;
+            funcsTable.GL.GenerateTextureMipmap = BambooMGL_Backend::DirectGLES::GenerateTextureMipmap;
+            funcsTable.GL.CopyTextureSubImage2D = BambooMGL_Backend::DirectGLES::CopyTextureSubImage2D;
+            funcsTable.GL.GetTexImage = BambooMGL_Backend::DirectGLES::GetTexImage;
+            funcsTable.GL.GetTextureImage = BambooMGL_Backend::DirectGLES::GetTextureImage;
+            funcsTable.GL.ClearNamedFramebufferfi = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferfi;
+            funcsTable.GL.ClearNamedFramebufferfv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferfv;
+            funcsTable.GL.ClearNamedFramebufferiv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferiv;
+            funcsTable.GL.ClearNamedFramebufferuiv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferuiv;
+            funcsTable.GL.BlitNamedFramebuffer = BambooMGL_Backend::DirectGLES::BlitNamedFramebuffer;
             funcsTable.GL.PatchParameteri = DirectGLES::PatchParameteri;
-            funcsTable.GL.BeginTransformFeedback = XfbImpl::BeginTransformFeedback;
-            funcsTable.GL.EndTransformFeedback = XfbImpl::EndTransformFeedback;
-            funcsTable.GL.PauseTransformFeedback = XfbImpl::PauseTransformFeedback;
-            funcsTable.GL.ResumeTransformFeedback = XfbImpl::ResumeTransformFeedback;
-            funcsTable.GL.BindTransformFeedback = XfbImpl::BindTransformFeedback;
-            funcsTable.GL.DeleteTransformFeedback = XfbImpl::DeleteTransformFeedback;
+            funcsTable.GL.BeginTransformFeedback = BambooMGL_Backend::DirectGLES::BeginTransformFeedback;
+            funcsTable.GL.EndTransformFeedback = BambooMGL_Backend::DirectGLES::EndTransformFeedback;
+            funcsTable.GL.PauseTransformFeedback = BambooMGL_Backend::DirectGLES::PauseTransformFeedback;
+            funcsTable.GL.ResumeTransformFeedback = BambooMGL_Backend::DirectGLES::ResumeTransformFeedback;
+            funcsTable.GL.BindTransformFeedback = BambooMGL_Backend::DirectGLES::BindTransformFeedback;
+            funcsTable.GL.DeleteTransformFeedback = BambooMGL_Backend::DirectGLES::DeleteTransformFeedback;
             funcsTableInitialized = true;
         }
         return funcsTable;
@@ -1885,6 +1902,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // missing capability at MGLOG_I, and the driver POST carries a "Buffer textures" row that
         // FAILs on this tier.
         m_dynamicParameters.MaxTextureBufferSize = m_GLESCapabilities.MaxTextureBufferSize;
+        MG_Record::ServerStagedTexture().SetDeviceLimits(
+            m_dynamicParameters.MaxTextureSize, m_dynamicParameters.Max3DTextureSize,
+            m_dynamicParameters.MaxCubeMapTextureSize, m_dynamicParameters.MaxArrayTextureLayers,
+            m_dynamicParameters.MaxTextureBufferSize);
         m_dynamicParameters.TextureBufferOffsetAlignment = m_GLESCapabilities.TextureBufferOffsetAlignment;
         m_dynamicParameters.MaxUniformBufferBindings = m_GLESCapabilities.MaxUniformBufferBindings;
         m_dynamicParameters.MaxUniformBlockSize = m_GLESCapabilities.MaxUniformBlockSize;

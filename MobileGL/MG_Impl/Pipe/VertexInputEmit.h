@@ -374,7 +374,7 @@ namespace MobileGL::MG_Pipe {
             return sizeof(MGPIndexBuffer);
         }
 
-        // P14: two per-draw questions of the verb port (VerbPort.cpp's ReadDrawBindings), answered
+        // P14: two per-draw questions of the local draw path, answered
         // from the per-VAO memo when it knows: whether no enabled attribute is a client array (a
         // memoised buffer set is exactly that, for the configuration version it was built at), and
         // the handle of an element buffer it already resolved. False / null mean "ask the frontend".

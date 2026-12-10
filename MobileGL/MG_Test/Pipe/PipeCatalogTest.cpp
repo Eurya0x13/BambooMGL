@@ -146,11 +146,8 @@ TEST(PipeCatalog, GeneratedTablesHoldTheWholeCatalog) {
     EXPECT_EQ(ClassCount<kCtxCso>(), 13u);
     EXPECT_EQ(ClassCount<kCtxState>(), 19u);
     // + P9's get_texture_image_to_buffer (§1), beside get_texture_image.
-    EXPECT_EQ(ClassCount<kCtxObject>(), 11u);
-    // 13 + the five P5b-appended verbs: bind_shader_image,
-    // patch_parameter, bind_stream_output, set_storage_block_binding,
-    // copy_framebuffer_to_texture; + delete_stream_output; + P9's read_pixels_to_buffer.
-    EXPECT_EQ(ClassCount<kCtxVerb>(), 20u);
+    EXPECT_EQ(ClassCount<kCtxObject>(), 7u);
+    EXPECT_EQ(ClassCount<kCtxVerb>(), 3u);
 }
 
 // A row nobody has migrated is null - which is exactly what "this subsystem has not been
@@ -190,7 +187,6 @@ TEST(PipeCatalog, UninstalledTablesAreAllNull) {
     // stays lockstep for the whole of P5e (CONTRACT-P5E.md §5.7).
     EXPECT_NE(gMGPipeContext.SetShaderBuffers, nullptr);
     EXPECT_EQ(gMGPipeContext.SetStreamOutputTargets, nullptr);
-    EXPECT_EQ(gMGPipeContext.DrawVbo, nullptr);
     EXPECT_EQ(gMGPipeContext.Present, nullptr);
     EXPECT_EQ(gMGPipeContext.SetSwapInterval, nullptr);
     EXPECT_EQ(gMGPipeScreen.GetCaps, nullptr);
@@ -277,7 +273,6 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     // above. Row 14 (set_stream_output_targets) still is.
     EXPECT_NE(gMGPipeContext.SetShaderBuffers, nullptr);
     EXPECT_EQ(gMGPipeContext.SetStreamOutputTargets, nullptr);
-    EXPECT_EQ(gMGPipeContext.DrawVbo, nullptr);
     EXPECT_EQ(gMGPipeContext.Present, nullptr);
     EXPECT_EQ(gMGPipeContext.SetSwapInterval, nullptr);
     EXPECT_EQ(gMGPipeScreen.GetCaps, nullptr);
@@ -739,21 +734,14 @@ TEST(PipeCatalog, ResourceRespecifyAcksOnlyImmutableStorage) {
 #undef MGP_COUNT_ACKING_CALLS
     EXPECT_EQ(ackingCalls, 1u);
 
-    // P5 R-16: the same shape over kReplySlot, which had no count pin at all until the flag
-    // became load-bearing. It is what sizes the reply pool and what the decoder posts against,
-    // so the number is now a protocol quantity rather than a documentation one.
-    //
-    // FOURTEEN. Ten answers that were always declared - get_caps, map_persistent, the two fence
-    // reads, the three query reads, the two readbacks and read_pixels - plus the FOUR ACCEPTANCE
-    // ROWS, whose applier entry points return a Bool the client acts on destructively and which
-    // carried no flag because in monolith that answer is a direct call's return value. FIFTEEN since
-    // shared_image, whose every operation is answered.
+    // Framebuffer and texture reads execute locally. Pin the slots still used
+    // by resource operations, queries, fences, and shared images.
     Uint32 replySlotCalls = 0;
 #define MGP_COUNT_REPLY_SLOT_CALLS(Name, Payload, Class, Flags, Wait)                                                  \
     if ((static_cast<Uint32>(Flags) & static_cast<Uint32>(kReplySlot)) != 0) ++replySlotCalls;
     MGP_CALL_LIST(MGP_COUNT_REPLY_SLOT_CALLS)
 #undef MGP_COUNT_REPLY_SLOT_CALLS
-    EXPECT_EQ(replySlotCalls, 15u);
+    EXPECT_EQ(replySlotCalls, 13u);
 
     // And the four by name, because a count alone would let a row lose the flag while another
     // gained one. These are exactly the MGPipeApply* entry points that return Bool

@@ -21,7 +21,6 @@
 #include <MG_Util/ShaderTranspiler/ShaderCompiler.h>
 #include <MG_State/GLState/ProgramState/ProgramTranslationCache.h>
 #include <MG_Util/ShaderTranspiler/TranslationCache.h>
-#include <MG_Impl/Pipe/Verb/VerbPort.h>
 
 #include <atomic>
 #include <mutex>
@@ -120,16 +119,7 @@ namespace MobileGL {
         MG_Util::PipeStats::Init();
         MG_State::Init();
         MGLOG_D("MG_State initialized");
-        {
-            MG_Backend::Init();
-            // P13 W4: monolith's record arm reads the verb's own state, which only a verb sink
-            // writes; the port routes the ported verbs through one (MG_Impl/Pipe/Verb/VerbPort.cpp).
-            // Installed HERE, by the library's role-neutral init, rather than by MG_Backend's: the
-            // port is client code, and the server image must not need it to link.
-            if (MG_Backend::pActiveBackendObject) {
-                MG_Record::InstallMonolithVerbPort(MG_Backend::gBackendFunctionsTable);
-            }
-        }
+        MG_Backend::Init();
         MGLOG_D("MG_Backend initialized");
         MG_Impl::Init();
         MGLOG_D("MG_Impl initialized");

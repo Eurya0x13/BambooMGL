@@ -22,7 +22,7 @@ and P7 have to be able to sever. So the arbiter here is the preprocessor's own
     artifacts-header MG_State/.../ProgramState/ProgramArtifacts.h  ShaderObject.h, ShaderTranspiler/,
                                                                    Config.h, MG_Backend/, BufferState/,
                                                                    ProgramState/Shader*  (+ <= 2 `glslang::`)
-    record-core      MG_Impl/Pipe/Verb/VerbPort.h (+ the record core) MG_Remote/ 3rdparty/flatbuffers/
+    record-core      MG_Backend/DirectGLES/LocalCommands.h (+ the record core) MG_Remote/ 3rdparty/flatbuffers/
 
 The forbidden sets deliberately say nothing about glslang, spirv-cross or vulkan:
 MobileGL/Includes.h pulls all three unconditionally (:53,:56,:59,:80-84,:130) and both
@@ -134,13 +134,11 @@ PROBES = [
     },
     {
         "Name": "record-core",
-        "Header": "MobileGL/MG_Impl/Pipe/Verb/VerbPort.h",
-        "Tu": "#include <MG_Impl/Pipe/Verb/VerbPort.h>\n"
+        "Header": "MobileGL/MG_Backend/DirectGLES/LocalCommands.h",
+        "Tu": "#include <MG_Backend/DirectGLES/LocalCommands.h>\n"
               "#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>\n"
-              "#include <MG_Backend/Record/RecordVerbSink.h>\n"
               "#include <MG_Backend/Record/StagedTextureStore.h>\n"
               "#include <MG_State/GLState/BufferState/PersistentMapTracker.h>\n"
-              "#include <MG_Pipe/PipeVerbSink.h>\n"
               "#include <MG_Pipe/PipeSessionFail.h>\n"
               "#include <MG_Pipe/PipeClientSeam.h>\n"
               "#include <MG_Pipe/PipeFatalFamily.h>\n",
@@ -150,11 +148,8 @@ PROBES = [
         ],
         "Allow": [],
         "TextLimits": {},
-        "Why": "P13 W5: the record arm runs in a library without a transport (the FCL-embedded "
-               "build), so the record core - the verb port, the record verb sink, the staged "
-               "stores, the persistent-map tracker and the MG_Pipe seams they die and latch "
-               "through - may not reach MG_Remote or the wire's serializer even under an #if; "
-               "only way across.",
+        "Why": "The local command entry points and staging helpers build without transport "
+               "or serializer dependencies.",
     },
 ]
 

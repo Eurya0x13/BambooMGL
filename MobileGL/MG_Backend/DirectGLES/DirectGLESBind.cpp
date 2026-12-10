@@ -248,7 +248,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // primitive-mode rule the paused draw is exempt from.
             if (!xfb.pending || xfb.paused) return;
             XfbProgramSource program;
-            const MG_Pipe::MGPStreamOutputBegin* span = nullptr;
+            const MG_Pipe::StreamOutputSpan* span = nullptr;
             const auto& state = MG_Pipe::MGPipeApplier();
             const auto found = state.StreamOutputSpans.find(state.BoundStreamOutputLifetimeId);
             if (found != state.StreamOutputSpans.end()) {

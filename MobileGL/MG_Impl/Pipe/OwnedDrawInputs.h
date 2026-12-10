@@ -40,29 +40,27 @@ namespace MobileGL::MG_Pipe {
             if (m_indexBuffer) group.ReturnClientArrayBuffer(std::move(m_indexBuffer));
         }
 
-        Bool Prepare(MGPDrawInfo& info, const MGPDrawRange* ranges, Uint32 rangeCount, const void* clientIndices,
-                     Uint64 clientIndexBytes, const MGPDrawIndirect* indirect) {
-            m_baseInstance = info.StartInstance;
+        Bool Prepare(MGPipeClientDrawInputs inputs, Bool hasClientVertices, const void* clientIndices,
+                     Uint64 clientIndexBytes) {
+            m_baseInstance = inputs.BaseInstance;
             const auto& vao = m_context.GetBoundVertexArray();
-            if (!vao) return (info.Flags & kDrawClientArrays) == 0 && clientIndexBytes == 0;
+            if (!vao) return !hasClientVertices && clientIndexBytes == 0;
 
-            // A single owned EBO also represents flattened MultiDraw client indices.
-            // Start remains an element offset, so base vertex and draw IDs are unchanged.
+            // Single indexed draws stage application indices in an owned element buffer.
+            // MultiDraw passes the original pointers to its GLES index upload path.
             if (clientIndexBytes != 0) {
                 if (!clientIndices || clientIndexBytes > std::numeric_limits<Uint32>::max()) return false;
                 m_indexBuffer = MakeOwnedBuffer(m_context, clientIndices, static_cast<SizeT>(clientIndexBytes),
                                                 BufferTarget::Index);
-                info.IndexResource = MGPipeResourceTrackerInstance().Find(*m_indexBuffer);
-                info.Flags &= ~static_cast<Uint8>(kDrawHasUserIndices);
                 MGPIndexBuffer binding{};
-                binding.Res = info.IndexResource;
-                binding.IndexSize = info.IndexSize;
+                binding.Res = MGPipeResourceTrackerInstance().Find(*m_indexBuffer);
+                binding.IndexSize = inputs.IndexSize;
                 MGPipeRouteSetIndexBuffer(binding);
                 MGPipeVertexInputEmitterInstance().NoteIndexBufferRoutedElsewhere(m_context);
                 m_indexBindingChanged = true;
             }
 
-            if ((info.Flags & kDrawClientArrays) == 0) return true;
+            if (!hasClientVertices) return true;
             const auto& attributes = vao->GetAllAttributes();
             Bool needsVertexIndices = false;
             for (const auto& attribute : attributes)
@@ -78,30 +76,13 @@ namespace MobileGL::MG_Pipe {
                 m_context.GetBufferBindingSlot(BufferTarget::Parameter).GetBoundObject();
             ByteSources sources{&elementBuffer, &commandBuffer, &parameterBuffer};
 
-            MGPipeClientDrawInputs inputs{};
-            inputs.IndexSize = info.IndexSize;
-            inputs.Ranges = ranges;
-            inputs.RangeCount = rangeCount;
-            inputs.InstanceCount = info.InstanceCount;
-            inputs.BaseInstance = info.StartInstance;
-            inputs.PrimitiveRestart = (info.Flags & kDrawPrimitiveRestart) != 0;
             const Bool fixedRestart = m_context.IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex);
-            inputs.RestartIndex = fixedRestart ? (info.IndexSize == 1   ? 0xffu
-                                                  : info.IndexSize == 2 ? 0xffffu
-                                                                        : 0xffffffffu)
-                                               : info.RestartIndex;
-            inputs.ClientIndices = clientIndices;
-            inputs.ClientIndexBytes = clientIndexBytes;
+            inputs.PrimitiveRestart = fixedRestart || m_context.IsCapabilityEnabled(CapabilityInput::PrimitiveRestart);
+            inputs.RestartIndex = fixedRestart ? (inputs.IndexSize == 1   ? 0xffu
+                                                  : inputs.IndexSize == 2 ? 0xffffu
+                                                                          : 0xffffffffu)
+                                               : m_context.GetPrimitiveRestartIndex();
             inputs.WantVertices = needsVertexIndices;
-            MGPipeClientIndirect indirectInputs{};
-            if (indirect != nullptr) {
-                indirectInputs.Offset = indirect->Offset;
-                indirectInputs.ParameterOffset = indirect->ParameterOffset;
-                indirectInputs.Stride = indirect->Stride;
-                indirectInputs.DrawCount = indirect->DrawCount;
-                indirectInputs.HasParameterBuffer = !MGPipeHandleIsNull(indirect->ParameterBuffer);
-                inputs.Indirect = &indirectInputs;
-            }
             if (!m_plan.Build(inputs, &ReadBytes, &sources)) return false;
 
             Array<MGPipeHandle, kMGPipeMaxVertexAttribs> handles{};
@@ -142,9 +123,8 @@ namespace MobileGL::MG_Pipe {
                     MakeOwnedBuffer(m_context, bytes.data(), bytes.size(), BufferTarget::Vertex);
                 handles[location] = MGPipeResourceTrackerInstance().Find(*m_vertexBuffers[location]);
             }
-            MGPipeVertexInputEmitterInstance().EmitVertexBuffers(m_context, info.StartInstance, &handles);
+            MGPipeVertexInputEmitterInstance().EmitVertexBuffers(m_context, inputs.BaseInstance, &handles);
             m_vertexBindingsChanged = true;
-            info.Flags &= ~static_cast<Uint8>(kDrawClientArrays);
             return true;
         }
 

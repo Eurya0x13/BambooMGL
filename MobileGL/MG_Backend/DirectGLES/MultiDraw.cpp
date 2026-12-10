@@ -1068,9 +1068,61 @@ void main() {
         g_uTotalIndices = -1;
     }
 
+    static void DrawClientIndexBatch(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices,
+                                     GLsizei drawcount, const GLint* basevertex) {
+        const SizeT indexSize = IndexTypeSize(type);
+        if (!indexSize) return;
+        for (GLsizei i = 0; i < drawcount; ++i) {
+            if (count[i] > 0 &&
+                (!indices[i] || static_cast<Uint64>(count[i]) * indexSize > std::numeric_limits<SizeT>::max()))
+                return;
+        }
+
+        PrepareForDraw(DrawSyncBit::IndexBuffer);
+        const Bool feedDrawID = CurrentProgramReadsDrawID();
+        const Bool feedBaseVertex = basevertex && CurrentProgramReadsBaseVertex();
+        if (basevertex && !SupportsTier(GLESMultiDrawMode::BaseVertex)) {
+            RunRebasedDrawElements(mode, count, type, indices, drawcount, basevertex, feedDrawID, feedBaseVertex);
+            return;
+        }
+        const Uint previous = BoundIndexBufferId();
+        for (GLsizei i = 0; i < drawcount; ++i) {
+            if (count[i] <= 0) continue;
+            const GLint base = basevertex ? basevertex[i] : 0;
+            const ScopedRestartIndexSubstitution restart(type, count[i], indices[i]);
+            if (!restart.DrawIsValid()) break;
+            const void* offset = restart.Indices();
+            if (offset == indices[i]) {
+                SizeT start = 0;
+                if (!UploadScratchRing(g_rebasedIndices, static_cast<SizeT>(count[i]) * indexSize, indices[i],
+                                       MG_Util::PipeStats::ByteClass::StageIndexClient, start))
+                    break;
+                BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, g_rebasedIndices.id);
+                offset = reinterpret_cast<const void*>(start);
+            }
+            if (feedDrawID) SetCurrentDrawID(static_cast<Uint32>(i));
+            if (feedBaseVertex) SetCurrentBaseVertex(base);
+            ForEachViewportRoutingPass([&] {
+                if (base)
+                    g_GLESFuncs.glDrawElementsBaseVertex(mode, count[i], restart.IndexType(), offset, base);
+                else
+                    g_GLESFuncs.glDrawElements(mode, count[i], restart.IndexType(), offset);
+            });
+            BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, previous);
+        }
+        if (feedDrawID) SetCurrentDrawID(0);
+        if (feedBaseVertex) SetCurrentBaseVertex(0);
+    }
+
     void DrawElementsBatch(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices,
                            GLsizei drawcount, const GLint* basevertex) {
         if (drawcount <= 0 || !count || !indices) return;
+        const Bool hasIndexBuffer = ResolveBoundIndexBuffer(IndexBufferQuestion::Presence, "DrawElementsBatch").Present;
+        if (!hasIndexBuffer) {
+            DrawClientIndexBatch(mode, count, type, indices, drawcount, basevertex);
+            return;
+        }
+
         // Read before any GL work, because it decides the tier below: a desktop restart index
         // the driver does not know about can only be honored by the tier that rewrites the
         // index stream (see ResolveTierForBatch). A restart index this index type cannot hold
@@ -1079,8 +1131,6 @@ void main() {
         const RestartSubstitutionKind restartKind = ResolveRestartSubstitution(type);
         const Bool arbitraryRestart = restartKind == RestartSubstitutionKind::RewriteIndices;
         const ScopedSuppressedPrimitiveRestart restartCapOverride(restartKind);
-
-        const Bool hasIndexBuffer = ResolveBoundIndexBuffer(IndexBufferQuestion::Presence, "DrawElementsBatch").Present;
 
         // The compute tier dispatches BEFORE the draw state is established: doing it
         // afterwards would mean unpicking the program, SSBO and index bindings

@@ -3,14 +3,6 @@
 // Licensed under the GNU Lesser General Public License v3.0
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-//
-// Which elements of a client-memory vertex array a draw fetches. Only the draw can say: the
-// index bytes it reads, its instance count and base instance, and for indirect forms the
-// command block. The wire arm snapshots those elements into owned buffers
-// (MGPipeOwnedDrawInputs); the monolith arm sizes the backend's per-draw upload from the
-// application pointer. One copy of the arithmetic keeps the two from disagreeing about which
-// vertices a draw reads. The plan names element indices only; the caller's reader dereferences
-// memory. It is built in every configuration, since the monolith arm needs it too.
 #pragma once
 
 #include <MG_Pipe/MGPipeTypes.h>
@@ -21,10 +13,6 @@
 
 namespace MobileGL::MG_Pipe {
 
-    // The indirect block as a role that reads GL state can state it: the byte geometry plus
-    // whether the GL_PARAMETER_BUFFER of the *IndirectCount forms is bound. MGPDrawIndirect's
-    // two handle fields are the wire's identity and are meaningless to the monolith arm, which
-    // resolves the very same bytes out of the frontend binding slots.
     struct MGPipeClientIndirect {
         Uint64 Offset = 0;
         Uint64 ParameterOffset = 0;
@@ -33,31 +21,21 @@ namespace MobileGL::MG_Pipe {
         Bool HasParameterBuffer = false;
     };
 
-    // The draw's own shape, spelled the way the range record spells it: arrays carry Start =
-    // first and no index size, indexed carries Start = the element offset into the element
-    // buffer and IndexBias = base vertex.
+    // Borrow the application's draw argument arrays for the duration of the call.
     struct MGPipeClientDrawInputs {
-        Uint8 IndexSize = 0;
-        const MGPDrawRange* Ranges = nullptr;
-        Uint32 RangeCount = 0;
+        const GLint* Firsts = nullptr;
+        const GLsizei* Counts = nullptr;
+        const void* const* Indices = nullptr;
+        const GLint* BaseVertices = nullptr;
+        GLsizei DrawCount = 0;
         Uint32 InstanceCount = 1;
         Uint32 BaseInstance = 0;
-        // True when primitive restart is live and RestartIndex is the value the index stream
-        // restarts on. A restart index is a marker, not a vertex: it is what the mono arm's
-        // restart substitution rewrites around, and counting it as a fetched element would
-        // copy an element no primitive ever reads.
+        Uint8 IndexSize = 0;
+        Bool ClientIndexPointers = false;
+        Bool StageSingleIndexArray = false;
         Bool PrimitiveRestart = false;
         Uint32 RestartIndex = 0;
-        // The application's own index array, when no element buffer is bound. Null with
-        // IndexSize != 0 means "the indices come from the bound element buffer", i.e. through
-        // the reader.
-        const void* ClientIndices = nullptr;
-        Uint64 ClientIndexBytes = 0;
         const MGPipeClientIndirect* Indirect = nullptr;
-        // Whether a vertex-rate (divisor == 0) client array is present. A draw whose client
-        // arrays are all instance-rate never has to read the index stream to answer "which
-        // elements", so the element buffer is left alone (and the reader is never called with
-        // BufferKind::Element).
         Bool WantVertices = false;
     };
 
@@ -75,12 +53,13 @@ namespace MobileGL::MG_Pipe {
     using MGPipeClientBufferReader = Bool (*)(void* user, MGPipeClientBufferKind kind, Uint64 offset, SizeT size,
                                               void* destination);
 
-    // One sub-draw's fetch: the element range it reads, how many instances it runs, and the
-    // raw base instance it shifts by.
     struct MGPipeClientFetch {
-        MGPDrawRange Range;
+        Uint64 Start = 0; // First vertex for arrays, byte offset for indexed draws.
+        Uint32 Count = 0;
+        Int32 BaseVertex = 0;
         Uint32 Instances = 1;
         Uint32 BaseInstance = 0;
+        const void* Indices = nullptr;
     };
 
     // The reader for a buffer whose bytes this side owns - the wire client's staged shadow and
@@ -105,14 +84,7 @@ namespace MobileGL::MG_Pipe {
             m_inputs = inputs;
             m_fetches.clear();
             m_vertices.clear();
-            if (inputs.Indirect != nullptr) {
-                if (!ReadIndirectFetches(inputs, reader, user)) return false;
-            } else {
-                m_fetches.reserve(inputs.RangeCount);
-                for (Uint32 i = 0; i < inputs.RangeCount; ++i) {
-                    m_fetches.push_back({inputs.Ranges[i], inputs.InstanceCount, inputs.BaseInstance});
-                }
-            }
+            if (inputs.Indirect && !ReadIndirectFetches(inputs, reader, user)) return false;
             if (!inputs.WantVertices) return true;
             return ReadVertices(inputs, reader, user);
         }
@@ -132,8 +104,9 @@ namespace MobileGL::MG_Pipe {
                 out = m_vertices;
                 return true;
             }
-            for (const auto& fetch : m_fetches) {
-                if (!fetch.Range.Count || !fetch.Instances) continue;
+            for (SizeT draw = 0; draw < FetchCount(); ++draw) {
+                const auto fetch = Fetch(draw);
+                if (!fetch.Count || !fetch.Instances) continue;
                 const Uint64 first = fetch.BaseInstance;
                 const Uint64 last = first + (fetch.Instances - 1u) / divisor;
                 for (Uint64 at = first; at <= last; ++at)
@@ -144,9 +117,25 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-        const Vector<MGPipeClientFetch>& Fetches() const { return m_fetches; }
-
     private:
+        SizeT FetchCount() const {
+            return m_inputs.Indirect ? m_fetches.size() : static_cast<SizeT>(m_inputs.DrawCount);
+        }
+
+        MGPipeClientFetch Fetch(SizeT draw) const {
+            if (m_inputs.Indirect) return m_fetches[draw];
+            return {
+                m_inputs.Firsts                ? static_cast<Uint64>(m_inputs.Firsts[draw])
+                : m_inputs.ClientIndexPointers ? 0
+                                               : reinterpret_cast<SizeT>(m_inputs.Indices[draw]),
+                static_cast<Uint32>(m_inputs.Counts[draw]),
+                m_inputs.BaseVertices ? m_inputs.BaseVertices[draw] : 0,
+                m_inputs.InstanceCount,
+                m_inputs.BaseInstance,
+                m_inputs.ClientIndexPointers ? m_inputs.Indices[draw] : nullptr,
+            };
+        }
+
         Bool ReadIndirectFetches(const MGPipeClientDrawInputs& inputs, MGPipeClientBufferReader reader, void* user) {
             const MGPipeClientIndirect& indirect = *inputs.Indirect;
             Uint32 count = indirect.DrawCount;
@@ -171,7 +160,8 @@ namespace MobileGL::MG_Pipe {
                 }
                 Int32 bias = 0;
                 if (inputs.IndexSize) std::memcpy(&bias, &words[3], sizeof(bias));
-                m_fetches.push_back({{words[2], words[0], bias}, words[1], words[inputs.IndexSize ? 4 : 3]});
+                const Uint64 start = inputs.IndexSize ? static_cast<Uint64>(words[2]) * inputs.IndexSize : words[2];
+                m_fetches.push_back({start, words[0], bias, words[1], words[inputs.IndexSize ? 4 : 3]});
             }
             return true;
         }
@@ -180,21 +170,24 @@ namespace MobileGL::MG_Pipe {
         // draw has to read the indices to learn which vertices it names, which is the whole
         // reason a GPU-written element buffer makes this a readback rather than arithmetic.
         Bool ReadVertices(const MGPipeClientDrawInputs& inputs, MGPipeClientBufferReader reader, void* user) {
-            for (const auto& fetch : m_fetches) {
-                if (!fetch.Range.Count || !fetch.Instances) continue;
+            for (SizeT draw = 0; draw < FetchCount(); ++draw) {
+                const auto fetch = Fetch(draw);
+                if (!fetch.Count || !fetch.Instances) continue;
                 if (!inputs.IndexSize) {
-                    for (Uint64 n = 0; n < fetch.Range.Count; ++n)
-                        m_vertices.push_back(static_cast<Uint64>(fetch.Range.Start) + n);
+                    for (Uint64 n = 0; n < fetch.Count; ++n)
+                        m_vertices.push_back(static_cast<Uint64>(fetch.Start) + n);
                     continue;
                 }
-                const Uint64 offset = static_cast<Uint64>(fetch.Range.Start) * inputs.IndexSize;
-                const Uint64 size = static_cast<Uint64>(fetch.Range.Count) * inputs.IndexSize;
+                const Uint64 offset = fetch.Start;
+                const Uint64 size = static_cast<Uint64>(fetch.Count) * inputs.IndexSize;
                 if (size > std::numeric_limits<SizeT>::max()) return false;
                 Vector<Uint8> indexBytes;
                 const Uint8* data = nullptr;
-                if (inputs.ClientIndices != nullptr) {
-                    if (offset > inputs.ClientIndexBytes || size > inputs.ClientIndexBytes - offset) return false;
-                    data = static_cast<const Uint8*>(inputs.ClientIndices) + static_cast<SizeT>(offset);
+                if (inputs.ClientIndexPointers) {
+                    if (!fetch.Indices ||
+                        size > std::numeric_limits<SizeT>::max() - reinterpret_cast<SizeT>(fetch.Indices))
+                        return false;
+                    data = static_cast<const Uint8*>(fetch.Indices);
                 } else {
                     indexBytes.resize(static_cast<SizeT>(size));
                     if (reader == nullptr ||
@@ -203,11 +196,11 @@ namespace MobileGL::MG_Pipe {
                     }
                     data = indexBytes.data();
                 }
-                for (Uint32 n = 0; n < fetch.Range.Count; ++n) {
+                for (Uint32 n = 0; n < fetch.Count; ++n) {
                     Uint32 index = 0;
                     std::memcpy(&index, data + static_cast<SizeT>(n) * inputs.IndexSize, inputs.IndexSize);
                     if (inputs.PrimitiveRestart && index == inputs.RestartIndex) continue;
-                    const Int64 vertex = static_cast<Int64>(index) + fetch.Range.IndexBias;
+                    const Int64 vertex = static_cast<Int64>(index) + fetch.BaseVertex;
                     if (vertex < 0) return false;
                     m_vertices.push_back(static_cast<Uint64>(vertex));
                 }

@@ -15,7 +15,7 @@
 // WaitClass (MGPipeWaitClass) is what the client does after publishing under run-ahead;
 // kWaitReply goes with kReplySlot, which gen_pipe.py enforces (ARCHITECTURE.md §3.2.1).
 
-#define MGP_CALL_LIST_DOCUMENTED_COUNT 85
+#define MGP_CALL_LIST_DOCUMENTED_COUNT 64
 
 // clang-format off
 #define MGP_CALL_LIST(X)                                                                            \
@@ -108,35 +108,6 @@
     /* only way bytes reach it - a blobref here would be a SECOND way to say the same thing. */  \
     X(ResourceFlushRange,       MGPFlushRange,              kCtxObject, kNone,                      kWaitNone)        \
     X(ResourceReadback,         MGPReadback,                kCtxObject, kReplySlot,                 kWaitReply)       \
-    /* P5e (gl), ID-118: kWaitNone -> kWaitApplied, AND IT IS THE FIELD'S RETIRING PHASE THAT  */  \
-    /* forces it. This row's verb is CopyImageSubData, whose apply reads GetTextureObject -    */  \
-    /* a BARRIER_PULLED row whose retiring phase is P7, not P5e. Left kWaitNone, the flip      */  \
-    /* would make a genuinely UNBARRIERED record read client memory: an unconditional Fatal    */  \
-    /* (PipeInputs.cpp), no knob, for two whole phases. The alternative was to special-case    */  \
-    /* the field into section 7's allowlist, which ID-118 refused: the allowlist is DERIVED    */  \
-    /* (ID-116), and an exception written into it would be a real defect kept quiet rather     */  \
-    /* than a debt stated. With the wait class moved, the derivation admits the pair with no   */  \
-    /* exception at all and P7 retires the field on its own schedule.                          */  \
-    /* kWaitApplied AND NOT kWaitReply: the call posts no reply slot and needs no answer - the */  \
-    /* client parks until the record applies, which is exactly what CopyFramebufferToTexture   */  \
-    /* below already does for the two framebuffer-sourced copies. Same verb class              */  \
-    /* (kBlitOrCopy), same shape, a wait that is already carried in this lane. THE COST IS     */  \
-    /* MEASURED, NOT ASSUMED: glCopyImageSubData is zero per frame in the Minecraft 26.3-rc-3  */  \
-    /* scene (~849 draws/frame), so the wait is not on any per-frame path.                     */  \
-    X(ResourceCopyRegion,       MGPCopyRegion,              kCtxObject, kNone,                      kWaitNone)        \
-    X(GenerateMipmap,           MGPMipPlan,                 kCtxObject, kNone,                      kWaitNone)        \
-    X(GetTextureImage,          MGPReadbackInfo,            kCtxObject, kReplySlot,                 kWaitReply)       \
-    /* ---- context: transfer calls that read whole-context state, and the commands ---- */         \
-    X(Blit,                     MGPBlit,                    kCtxVerb,   kNone,                      kWaitNone)        \
-    X(Clear,                    MGPClear,                   kCtxVerb,   kNone,                      kWaitNone)        \
-    X(ReadPixels,               MGPReadbackInfo,            kCtxVerb,   kReplySlot,                 kWaitReply)       \
-    X(DrawVbo,                  MGPDrawInfo,                kCtxVerb,   kHostSpan|kVarTail,         kWaitNone)        \
-    X(LaunchGrid,               MGPGridInfo,                kCtxVerb,   kNone,                      kWaitNone)        \
-    X(MemoryBarrier,            MGPMemoryBarrier,           kCtxVerb,   kNone,                      kWaitNone)        \
-    X(BeginStreamOutput,        MGPStreamOutputBegin,       kCtxVerb,   kNone,                      kWaitNone)        \
-    X(EndStreamOutput,          MGPXfbAccounting,           kCtxVerb,   kNone,                      kWaitNone)        \
-    X(PauseStreamOutput,        MGPStreamOutputControl,     kCtxVerb,   kNone,                      kWaitNone)        \
-    X(ResumeStreamOutput,       MGPStreamOutputControl,     kCtxVerb,   kNone,                      kWaitNone)        \
     X(Flush,                    MGPFlush,                   kCtxVerb,   kNone,                      kWaitNone)        \
     X(Present,                  MGPPresent,                 kCtxVerb,   kNone,                      kWaitPresent)     \
     X(SetSwapInterval,          MGPSwapInterval,            kCtxVerb,   kOptional,                  kWaitNone)        \
@@ -151,25 +122,6 @@
     /* glWaitSync - WaitSync, the GPU-side wait, distinct from FenceWait's client-side one.   */    \
     /* TimeoutNs is GL_TIMEOUT_IGNORED by contract.                                            */    \
     X(FenceWaitServer,          MGPFenceWait,               kScreen,    kNone,                      kWaitNone)        \
-    /* ---- APPENDED BY P5b (docs/archive/contracts/CONTRACT-P5B.md): five GLFunctionsTable verbs the      ---- */ \
-    /* ---- class-C census measured as first blockers and that no existing row could carry.   ---- */ \
-    /* ---- Opcodes 72..76. Every one reaches WireVerbSink, none has an MGPipeApply* entry    ---- */ \
-    /* ---- point, and under monolith none has a producer - the backend slot is called       ---- */ \
-    /* ---- directly, as today. The payload comments in MGPipeTypes.h say why each exists.   ---- */ \
-    /* glBindImageTexture - Espryt syncs the unit's binding to the driver AT THE CALL           */    \
-    /* (SyncImageTextureBinding), so the validate-time set_shader_images cannot stand in.       */    \
-    X(BindShaderImage,          MGPImageBind,               kCtxVerb,   kNone,                      kWaitNone)        \
-    /* glPatchParameteri(GL_PATCH_VERTICES) - Espryt pushes glPatchParameteri at the call.      */    \
-    X(PatchParameter,           MGPPatchParameter,          kCtxVerb,   kNone,                      kWaitNone)        \
-    /* glBindTransformFeedback - the driver object rebind and the capture-binding shadow       */    \
-    /* invalidation happen at the call; the XFB namespace has no wire lifetime.                 */    \
-    X(BindStreamOutput,         MGPStreamOutputBind,        kCtxVerb,   kNone,                      kWaitNone)        \
-    /* glShaderStorageBlockBinding - the block NAME is the coordinate all three sides share    */    \
-    /* (BackendObject.h), and a name is bytes: kHasBlob, staged whole in SEG_STAGE, NUL included. */  \
-    X(SetStorageBlockBinding,   MGPStorageBlockBinding,     kCtxVerb,   kHasBlob,                   kWaitNone)        \
-    /* glCopyTexImage2D / glCopyTexSubImage2D - a copy whose SOURCE is the read framebuffer,   */    \
-    /* which resource_copy_region (resource -> resource) cannot express.                        */    \
-    X(CopyFramebufferToTexture, MGPCopyFromFramebuffer,     kCtxVerb,   kNone,                      kWaitNone)        \
     /* ---- APPENDED BY P5c (docs/archive/contracts/CONTRACT-P5C.md §5): the two control records. Opcodes ---- */ \
     /* ---- 77..78. Neither has an MGPipeApply* entry point and neither gains one: both reach  ---- */ \
     /* ---- WireVerbSink, and under monolith neither has a producer - the reset is a direct    ---- */ \
@@ -210,19 +162,6 @@
     /* ---- kWaitNone: nothing about it is read back, and under run-ahead a kCtxState row that  ---- */ \
     /* ---- names only handles and values is exactly what rule F admits.                        ---- */ \
     X(SetProgramBindings,       MGPProgramBindings,         kCtxState,  kVarTail|kHostSpan,         kWaitNone)        \
-    /* Deletion carries the GL argument and its never-reused capture identity. */                          \
-    X(DeleteStreamOutput,       MGPStreamOutputBind,        kCtxVerb,   kNone,                      kWaitNone)        \
-    /* ---- APPENDED BY P9 (docs/archive/contracts/CONTRACT-P9.md §1), opcodes 82..83: the pack-buffer     ---- */ \
-    /* ---- halves of read_pixels and get_texture_image. The reply-slot rows above keep every ---- */ \
-    /* ---- read into client memory; a read whose destination is a bound PIXEL_PACK_BUFFER    ---- */ \
-    /* ---- crosses as one of these instead, names the buffer by handle, and is answered by   ---- */ \
-    /* ---- nothing - the server lands the rows in the buffer and the client marks it         ---- */ \
-    /* ---- GPU-written (ID-57's fire-and-forget). kWaitNone: the apply reads only server      ---- */ \
-    /* ---- state and the record, and no BARRIER_PULLED row is left for it to read. Neither    ---- */ \
-    /* ---- has an MGPipeApply* entry point or a monolith producer: monolith reads into its    ---- */ \
-    /* ---- driver PBO inside the backend's own ReadPixels, as before (G1).                   ---- */ \
-    X(ReadPixelsToBuffer,       MGPReadbackToBuffer,        kCtxVerb,   kNone,                      kWaitNone)        \
-    X(GetTextureImageToBuffer,  MGPReadbackToBuffer,        kCtxObject, kNone,                      kWaitNone)        \
     /* ---- APPENDED BY P14 S1 (docs/Disaggregated/design/11-state-ownership.md), opcode 84:  ---- */ \
     /* ---- the in-band context binding. THE WHOLE RECORD IS ONE Uint64: the client's current   ---- */ \
     /* ---- context token, 0 meaning "no context" (a release). It is emitted at the make-current ---- */ \

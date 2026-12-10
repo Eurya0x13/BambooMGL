@@ -544,9 +544,8 @@ list(APPEND SOURCE_FILES
 
 list(APPEND SOURCE_FILES
     MobileGL/MG_State/GLState/BufferState/PersistentMapTracker.cpp
-    MobileGL/MG_Impl/Pipe/Verb/VerbPort.cpp
+    MobileGL/MG_Backend/DirectGLES/LocalCommands.cpp
     MobileGL/MG_Impl/Pipe/Verb/GpuWriteSet.cpp
-    MobileGL/MG_Backend/Record/RecordVerbSink.cpp
 )
 
 if (APPLE AND NOT MOBILEGL_IOS)

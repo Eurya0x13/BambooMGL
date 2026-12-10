@@ -225,58 +225,6 @@ inline void MGP_ResourceReadback(const MGPReadback* payload, MGPReplySlot* reply
     gMGPipeContext.ResourceReadback(payload, reply);
 }
 
-inline void MGP_ResourceCopyRegion(const MGPCopyRegion* payload) {
-    gMGPipeContext.ResourceCopyRegion(payload);
-}
-
-inline void MGP_GenerateMipmap(const MGPMipPlan* payload) {
-    gMGPipeContext.GenerateMipmap(payload);
-}
-
-inline void MGP_GetTextureImage(const MGPReadbackInfo* payload, MGPReplySlot* reply) {
-    gMGPipeContext.GetTextureImage(payload, reply);
-}
-
-inline void MGP_Blit(const MGPBlit* payload) {
-    gMGPipeContext.Blit(payload);
-}
-
-inline void MGP_Clear(const MGPClear* payload) {
-    gMGPipeContext.Clear(payload);
-}
-
-inline void MGP_ReadPixels(const MGPReadbackInfo* payload, MGPReplySlot* reply) {
-    gMGPipeContext.ReadPixels(payload, reply);
-}
-
-inline void MGP_DrawVbo(const MGPDrawInfo* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.DrawVbo(payload, varTail, varTailCount);
-}
-
-inline void MGP_LaunchGrid(const MGPGridInfo* payload) {
-    gMGPipeContext.LaunchGrid(payload);
-}
-
-inline void MGP_MemoryBarrier(const MGPMemoryBarrier* payload) {
-    gMGPipeContext.MemoryBarrier(payload);
-}
-
-inline void MGP_BeginStreamOutput(const MGPStreamOutputBegin* payload) {
-    gMGPipeContext.BeginStreamOutput(payload);
-}
-
-inline void MGP_EndStreamOutput(const MGPXfbAccounting* payload) {
-    gMGPipeContext.EndStreamOutput(payload);
-}
-
-inline void MGP_PauseStreamOutput(const MGPStreamOutputControl* payload) {
-    gMGPipeContext.PauseStreamOutput(payload);
-}
-
-inline void MGP_ResumeStreamOutput(const MGPStreamOutputControl* payload) {
-    gMGPipeContext.ResumeStreamOutput(payload);
-}
-
 inline void MGP_Flush(const MGPFlush* payload) {
     gMGPipeContext.Flush(payload);
 }
@@ -301,26 +249,6 @@ inline void MGP_FenceWaitServer(const MGPFenceWait* payload) {
     gMGPipeScreen.FenceWaitServer(payload);
 }
 
-inline void MGP_BindShaderImage(const MGPImageBind* payload) {
-    gMGPipeContext.BindShaderImage(payload);
-}
-
-inline void MGP_PatchParameter(const MGPPatchParameter* payload) {
-    gMGPipeContext.PatchParameter(payload);
-}
-
-inline void MGP_BindStreamOutput(const MGPStreamOutputBind* payload) {
-    gMGPipeContext.BindStreamOutput(payload);
-}
-
-inline void MGP_SetStorageBlockBinding(const MGPStorageBlockBinding* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.SetStorageBlockBinding(payload, blobBytes, blobByteCount);
-}
-
-inline void MGP_CopyFramebufferToTexture(const MGPCopyFromFramebuffer* payload) {
-    gMGPipeContext.CopyFramebufferToTexture(payload);
-}
-
 inline void MGP_ApplierReset(const MGPApplierReset* payload) {
     gMGPipeScreen.ApplierReset(payload);
 }
@@ -335,18 +263,6 @@ inline void MGP_SetContextValues(const MGPContextValues* payload) {
 
 inline void MGP_SetProgramBindings(const MGPProgramBindings* payload, const void* varTail, Uint32 varTailCount) {
     gMGPipeContext.SetProgramBindings(payload, varTail, varTailCount);
-}
-
-inline void MGP_DeleteStreamOutput(const MGPStreamOutputBind* payload) {
-    gMGPipeContext.DeleteStreamOutput(payload);
-}
-
-inline void MGP_ReadPixelsToBuffer(const MGPReadbackToBuffer* payload) {
-    gMGPipeContext.ReadPixelsToBuffer(payload);
-}
-
-inline void MGP_GetTextureImageToBuffer(const MGPReadbackToBuffer* payload) {
-    gMGPipeContext.GetTextureImageToBuffer(payload);
 }
 
 inline void MGP_BindContext(const MGPBindContext* payload) {

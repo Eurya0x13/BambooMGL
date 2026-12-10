@@ -1269,57 +1269,52 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return st.FramebufferRecordFor(fbo);
     }
 
+    void BlitNamedFramebuffer(MG_Pipe::MGPipeHandle readFbo, MG_Pipe::MGPipeHandle drawFbo, GLint srcX0, GLint srcY0,
+                              GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                              GLbitfield mask, GLenum filter) {
+#if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
+        DebugImpl::OpenGLScopeMarker marker(__func__);
+#endif
+
+        TextureImpl::SyncNeccessaryTextures();
+        RenderStateImpl::SyncRenderState();
+
+        SyncAndBindFramebufferByHandle(readFbo, FramebufferTarget::Read, /*forceSync=*/true);
+        SyncAndBindFramebufferByHandle(drawFbo, FramebufferTarget::Draw, /*forceSync=*/true);
+        MGLOG_D("ES BlitNamedFramebuffer({%u,%u} -> {%u,%u}, %d, %d, %d, %d, %d, %d, %d, %d, 0x%x, %s)", readFbo.Slot,
+                readFbo.Gen, drawFbo.Slot, drawFbo.Gen, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask,
+                MG_Util::ConvertGLEnumToString(filter).c_str());
+        // P5e (fb, §5.4): only the probed defect makes this do anything, and it now
+        // asks the two RECORDS. The state-note detour this used to take - the twin
+        // table handing back the frontend object it was synced from, plus
+        // pDefaultFramebufferInfo->defaultFBO for a default endpoint - is gone with the
+        // note itself; a named framebuffer always has a record (a Named record precedes
+        // every DSA site, ID-19), so the "missing object skips the workaround" case is
+        // now a missing record and means the same thing.
+        const auto* readRecord = BlitEndpointRecord(readFbo, FramebufferTarget::Read);
+        const auto* drawRecord = BlitEndpointRecord(drawFbo, FramebufferTarget::Draw);
+        if (readRecord != nullptr && drawRecord != nullptr) {
+            mask &= ~BlitLayeredDestinationAspects(*readRecord, *drawRecord, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,
+                                                   dstX1, dstY1, mask);
+        }
+        if (mask != 0) {
+            IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter,
+                                         readRecord, drawRecord);
+        }
+        // The driver's bindings are now the two NAMED framebuffers; put the bound ones
+        // back exactly as the monolith named entry point does.
+        ForceBindCurrentFBO(FramebufferTarget::Read);
+        ForceBindCurrentFBO(FramebufferTarget::Draw);
+        DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {
+            MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
+        });
+    }
+
     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
                          GLint dstY1, GLbitfield mask, GLenum filter) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
-
-        // P5c (hd, CONTRACT-P5C §3.3): THE NAMED ARM. A blit record whose ReadFbo/DrawFbo are
-        // non-null is a glBlitNamedFramebuffer: both framebuffers resolve from the record's
-        // handles through the FBO twin table (the client's ScopedBlitBindings staging and this
-        // function's binding-slot read at the bottom are gone from the split path), and the
-        // sink is told the pair was consumed - a backend that reaches here without consuming
-        // it has no named arm and the verb declines there.
-        auto& applierState = MG_Pipe::MGPipeApplier();
-        const MG_Pipe::MGPipeHandle readFbo = applierState.VerbBlitReadFbo;
-        const MG_Pipe::MGPipeHandle drawFbo = applierState.VerbBlitDrawFbo;
-        if (!MG_Pipe::MGPipeHandleIsNull(readFbo) || !MG_Pipe::MGPipeHandleIsNull(drawFbo)) {
-            applierState.VerbBlitNamedConsumed = true;
-            TextureImpl::SyncNeccessaryTextures();
-            RenderStateImpl::SyncRenderState();
-
-            SyncAndBindFramebufferByHandle(readFbo, FramebufferTarget::Read, /*forceSync=*/true);
-            SyncAndBindFramebufferByHandle(drawFbo, FramebufferTarget::Draw, /*forceSync=*/true);
-            MGLOG_D("ES BlitNamedFramebuffer({%u,%u} -> {%u,%u}, %d, %d, %d, %d, %d, %d, %d, %d, 0x%x, %s)",
-                    readFbo.Slot, readFbo.Gen, drawFbo.Slot, drawFbo.Gen, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,
-                    dstX1, dstY1, mask, MG_Util::ConvertGLEnumToString(filter).c_str());
-            // P5e (fb, §5.4): only the probed defect makes this do anything, and it now
-            // asks the two RECORDS. The state-note detour this used to take - the twin
-            // table handing back the frontend object it was synced from, plus
-            // pDefaultFramebufferInfo->defaultFBO for a default endpoint - is gone with the
-            // note itself; a named framebuffer always has a record (a Named record precedes
-            // every DSA site, ID-19), so the "missing object skips the workaround" case is
-            // now a missing record and means the same thing.
-            const auto* readRecord = BlitEndpointRecord(readFbo, FramebufferTarget::Read);
-            const auto* drawRecord = BlitEndpointRecord(drawFbo, FramebufferTarget::Draw);
-            if (readRecord != nullptr && drawRecord != nullptr) {
-                mask &= ~BlitLayeredDestinationAspects(*readRecord, *drawRecord, srcX0, srcY0, srcX1, srcY1, dstX0,
-                                                       dstY0, dstX1, dstY1, mask);
-            }
-            if (mask != 0) {
-                IssueBlitWithResolveFallback(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter,
-                                             readRecord, drawRecord);
-            }
-            // The driver's bindings are now the two NAMED framebuffers; put the bound ones
-            // back exactly as the monolith named entry point does.
-            ForceBindCurrentFBO(FramebufferTarget::Read);
-            ForceBindCurrentFBO(FramebufferTarget::Draw);
-            DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {
-                MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
-            });
-            return;
-        }
 
         TextureImpl::SyncNeccessaryTextures();
         DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {

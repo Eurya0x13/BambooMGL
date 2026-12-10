@@ -60,7 +60,7 @@
     X(GetPolygonModeFront,                      CreateRenderState)       \
     X(GetPolygonOffsetFactor,                   SetDynamicState)         \
     X(GetPolygonOffsetUnits,                    SetDynamicState)         \
-    X(GetPrimitiveRestartIndex,                 DrawVbo)                 \
+    X(GetPrimitiveRestartIndex,                 SetDynamicState)                 \
     X(GetProgramForDispatch,                    SetDispatchProgram)      \
     X(GetProgramForDraw,                        SetDrawProgram)          \
     X(GetProgramObject,                         CreateShaderState)       \
@@ -78,16 +78,16 @@
     X(GetTextureContextId,                      SetSamplerViews)         \
     X(GetTextureObject,                         SetSamplerViews)         \
     X(GetTextureUnitObject,                     SetSamplerViews)         \
-    X(GetTransformFeedbackCapturedVertices,     DrawVbo)                 \
+    X(GetTransformFeedbackCapturedVertices,     SetContextValues)                 \
     X(GetTransformFeedbackGeneration,           SetStreamOutputTargets)  \
-    X(GetTransformFeedbackPausedPrimitiveCounter, EndStreamOutput)       \
+    X(GetTransformFeedbackPausedPrimitiveCounter, SetContextValues)       \
     X(GetTransformFeedbackProgram,              SetStreamOutputTargets)  \
     X(GetViewport,                              SetDynamicState)         \
     X(GetViewportIndexed,                       SetDynamicState)         \
     X(IsCapabilityEnabled,                      CreateRenderState)       \
     X(IsCapabilityEnabledIndexed,               CreateRenderState)       \
-    X(IsTransformFeedbackActive,                BeginStreamOutput)       \
-    X(IsTransformFeedbackPaused,                PauseStreamOutput)       \
+    X(IsTransformFeedbackActive,                SetContextValues)       \
+    X(IsTransformFeedbackPaused,                SetContextValues)       \
     X(InvalidateCompileEnv,                     kClientResolved)         \
     X(ValidateProgramName,                      kClientResolved)         \
     X(RecordError,                              kReverseChannel)         \

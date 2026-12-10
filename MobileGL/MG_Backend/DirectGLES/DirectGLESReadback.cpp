@@ -1897,42 +1897,41 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return true;
     }
 
-    Bool ReadTextureImageWire(const MG_Pipe::MGPReadbackInfo& info, Vector<Uint8>& bytes) {
-        const auto* record = PipeTextureRecordForHandle(info.Res);
+    Bool ReadTextureImageTight(MG_Pipe::MGPipeHandle handle, GLenum imageTarget, GLint level, const IntVec3& extent,
+                               GLenum format, GLenum type, Vector<Uint8>& bytes) {
+        const auto* record = PipeTextureRecordForHandle(handle);
         if (!record) return false;
         TextureTarget target = TextureTarget::Unknown;
         for (Int i = 0; i < static_cast<Int>(TextureTarget::TextureTargetCount); ++i)
             if (MG_Pipe::MGPipeResourceTargetForTextureTarget(static_cast<TextureTarget>(i)) == record->Desc.Target)
                 target = static_cast<TextureTarget>(i);
         if (target == TextureTarget::Unknown) return false;
-        const auto twin = TextureImpl::SyncTextureToBackendByHandle(info.Res);
+        const auto twin = TextureImpl::SyncTextureToBackendByHandle(handle);
         if (!twin) return false;
-        const Bool wholeCube = info.Target == GL_TEXTURE_CUBE_MAP;
-        const IntVec3 extent{static_cast<Int>(info.Box.W), static_cast<Int>(info.Box.H),
-                             wholeCube ? 1 : static_cast<Int>(info.Box.D)};
+        const Bool wholeCube = imageTarget == GL_TEXTURE_CUBE_MAP;
         const auto logicalFormat = static_cast<TextureInternalFormat>(record->Desc.InternalFormat);
         // The R32UI word leg never goes through a framebuffer, so the knob leaves it alone (it is
         // ReadTextureLevelTight's first choice for exactly these reads).
         const Bool packedWordRead =
             !twin->RequiresImageBindableStorage() &&
             MG_Util::PixelStoreProcessor::IsRawPackedPixelTransfer(
-                logicalFormat, MG_Util::ConvertGLEnumToTextureInputFormat(info.Format),
-                MG_Util::ConvertGLEnumToTexturePixelDataType(info.Type)) &&
-            MG_Util::GetInputBytesPerPixel(MG_Util::ConvertGLEnumToTextureInputFormat(info.Format),
-                                           MG_Util::ConvertGLEnumToTexturePixelDataType(info.Type)) == sizeof(Uint32);
+                logicalFormat, MG_Util::ConvertGLEnumToTextureInputFormat(format),
+                MG_Util::ConvertGLEnumToTexturePixelDataType(type)) &&
+            MG_Util::GetInputBytesPerPixel(MG_Util::ConvertGLEnumToTextureInputFormat(format),
+                                           MG_Util::ConvertGLEnumToTexturePixelDataType(type)) == sizeof(Uint32);
         const Bool refusedForTesting = !packedWordRead && WireTextureReadbackRefusedForTesting(extent);
         Vector<Uint8> result;
         for (Int face = 0; face < (wholeCube ? 6 : 1); ++face) {
             const auto uploadTarget =
                 wholeCube
                     ? static_cast<TextureUploadTarget>(static_cast<Int>(TextureUploadTarget::CubeMapPositiveX) + face)
-                    : MG_Util::ConvertGLEnumToTextureUploadTarget(info.Target);
+                    : MG_Util::ConvertGLEnumToTextureUploadTarget(imageTarget);
             Vector<Uint8> slice;
             if (refusedForTesting ||
-                !ReadTextureLevelTight(twin->GetBackendTextureId(), target, uploadTarget, logicalFormat, info.Level,
-                                       extent, twin->RequiresImageBindableStorage(), info.Format, info.Type, slice)) {
-                if (!ReadWireLevelFromStagedStore(info.Res, logicalFormat, uploadTarget, info.Level, extent,
-                                                  info.Format, info.Type, slice))
+                !ReadTextureLevelTight(twin->GetBackendTextureId(), target, uploadTarget, logicalFormat, level, extent,
+                                       twin->RequiresImageBindableStorage(), format, type, slice)) {
+                if (!ReadWireLevelFromStagedStore(handle, logicalFormat, uploadTarget, level, extent, format, type,
+                                                  slice))
                     return false;
             }
             result.insert(result.end(), slice.begin(), slice.end());

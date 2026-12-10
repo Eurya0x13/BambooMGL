@@ -40,9 +40,7 @@
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Pipe/PipeRoute.h>
 #include <MG_Pipe/PipeMutation.h>
-#include <MG_Pipe/VerbRecordOps.h>
 #include <Config.h>
-#include <MG_Impl/Pipe/Verb/VerbPort.h>
 
 
 #include <atomic>
@@ -2372,8 +2370,7 @@ namespace MobileGL::MG_Pipe {
 
         Bool CanReuseIndexedDrawFill(MGPipeVerb verb) {
             return enabled && (verb == MGPipeVerb::DrawElements || verb == MGPipeVerb::DrawElementsBaseVertex) &&
-                   MG_Config::ActiveBackendType == BackendType::DirectGLES && true &&
-                   MG_Record::MonolithVerbPortInstalled() && !MG_Util::PipeStats::Enabled() &&
+                   MG_Config::ActiveBackendType == BackendType::DirectGLES && true && !MG_Util::PipeStats::Enabled() &&
                    (MG_Config::Features.PipePush & kMGPipeWiredSubsystems) == kMGPipeWiredSubsystems;
         }
 
