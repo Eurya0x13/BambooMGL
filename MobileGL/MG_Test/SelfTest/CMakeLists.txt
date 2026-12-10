@@ -39,21 +39,6 @@ target_link_libraries(DriverBugProbesTest PRIVATE
         ${LINK_LIBRARIES}
 )
 
-add_executable(
-        PrimitivesGeneratedNoXfbProbeTest
-        PrimitivesGeneratedNoXfbProbeTest.cpp
-)
-
-target_include_directories(PrimitivesGeneratedNoXfbProbeTest PRIVATE
-        ${MGL_ROOT}/include
-        ${MGL_ROOT}/MobileGL
-)
-
-target_link_libraries(PrimitivesGeneratedNoXfbProbeTest PRIVATE
-        MobileGLTestMain
-        ${LINK_LIBRARIES}
-)
-
 # MOBILEGL_BAKED_INTERNAL_SHADERS (CONTRACT-P7 §5.1 (D)): recompiles every baked SPIR-V header
 # in the tree from its committed GLSL with the IN-TREE glslang and byte-compares. It is also the
 # BAKER - scripts/bake_internal_shaders.py runs this binary rather than a glslangValidator of its
@@ -88,4 +73,3 @@ include(GoogleTest)
 gtest_discover_tests(DriverPostIterationRPWitnessTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 gtest_discover_tests(BakedInternalShadersTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 gtest_discover_tests(DriverBugProbesTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
-gtest_discover_tests(PrimitivesGeneratedNoXfbProbeTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)

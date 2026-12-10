@@ -343,57 +343,12 @@ namespace MobileGL {
                 // WidenImageFormatsPass::SplitCoreEsslBufferImageFormat - DirectGLES asks it for
                 // glTexBuffer's internal format and for glBindImageTexture's.
                 static Uint SplitCoreEsslBufferImageFormat(Uint glInternalFormat);
-                static bool RebaseInstanceIndexForVulkan(const Vector<Uint32>& inputBinary,
-                                                         Vector<uint32_t>& outputBinary,
-                                                         bool enableSpirvValidation = false);
-                // Builds the non-indexed-draw variant of a vertex shader: every gl_BaseVertex
-                // read becomes zero, which is what GL defines for a command carrying no
-                // baseVertex parameter while Vulkan's builtin would report firstVertex.
-                // See ZeroBaseVertexPass.
-                static bool ZeroBaseVertexForVulkan(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
-                                                    bool enableSpirvValidation = false);
-                // Builds the vertex-shader variant that widens narrow integer attribute data the way
-                // GL does: the inputs at the listed locations are zero- or sign-extended from 8/16
-                // bits right after they are read. A module with no listed integer input comes back
-                // unchanged. See ExtendNarrowIntegerVertexInputsPass.
-                static bool ExtendNarrowIntegerVertexInputsForVulkan(const Vector<Uint32>& inputBinary,
-                                                                     Vector<uint32_t>& outputBinary,
-                                                                     const NarrowIntegerVertexInputs& inputs,
-                                                                     bool enableSpirvValidation = false);
                 // The same correction with each location's data width read at run time from the two
                 // kNarrowIntegerWidths*GlobalName globals, for a backend that cannot vary the program
                 // per draw. `changed` reports whether the module had an integer input to seed.
                 static bool ExtendNarrowIntegerVertexInputsForEssl(const Vector<Uint32>& inputBinary,
                                                                    Vector<uint32_t>& outputBinary, Bool& changed,
                                                                    bool enableSpirvValidation = false);
-                // Drops `layout(pixel_center_integer)` from a fragment module, which the Vulkan
-                // environment forbids, and shifts every gl_FragCoord.xy read by -0.5 to keep its
-                // values. See LowerPixelCenterIntegerPass.
-                static bool LowerPixelCenterIntegerForVulkan(const Vector<Uint32>& inputBinary,
-                                                             Vector<uint32_t>& outputBinary,
-                                                             bool enableSpirvValidation = false);
-                // Builds the variant of a pre-rasterization module that a non-layered framebuffer
-                // draws with: every gl_Layer store writes 0, since GL ignores gl_Layer there. A
-                // module that writes no Layer comes back unchanged. See ZeroLayerOutputPass.
-                static bool ZeroLayerOutputForVulkan(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
-                                                     bool enableSpirvValidation = false);
-                // Builds the variant of a fragment module that a draw without multisample fragment
-                // operations (single-sample framebuffer, or MULTISAMPLE disabled) uses: every
-                // gl_SampleMask store writes all-ones, since GL ignores the mask there. A module
-                // that writes no SampleMask comes back unchanged. See FullCoverageSampleMaskPass.
-                static bool FullCoverageSampleMaskForVulkan(const Vector<Uint32>& inputBinary,
-                                                            Vector<uint32_t>& outputBinary,
-                                                            bool enableSpirvValidation = false);
-                // Replaces compute gl_NumSubgroups loads with ceil(workgroup invocations /
-                // gl_SubgroupSize). DirectVulkan only; this repairs drivers whose builtin
-                // disagrees with the subgroup IDs the same dispatch emits (Adreno reports 1
-                // while emitting IDs 0..7). The ceil() partition is only spec-guaranteed
-                // under VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, which
-                // the caller requests whenever it is legal for the workgroup shape; see
-                // DeriveNumSubgroupsPass.
-                static bool DeriveNumSubgroupsForVulkan(const Vector<Uint32>& inputBinary,
-                                                        Vector<uint32_t>& outputBinary,
-                                                        bool enableSpirvValidation = false);
                 // Lowers every GL_KHR_shader_subgroup construct in a compute module onto a
                 // 32-lane virtual subgroup built from workgroup-shared memory - what either
                 // backend runs on a driver with NO native subgroup support (or under
@@ -405,53 +360,14 @@ namespace MobileGL {
                 // minimum). atomicScratchReads reads the scratch back through atomic loads,
                 // for a driver whose plain shared-memory loads go stale across barrier()
                 // (SelfTest::SharedMemoryLoadsGoStale). See EmulateSubgroupsPass.
-                static bool EmulateSubgroupsForVulkan(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
-                                                      Uint32 maxWorkgroupScratchBytes,
-                                                      bool enableSpirvValidation = false,
-                                                      bool atomicScratchReads = false);
-                // Grows iterationRP's under-declared gl_SubgroupID-indexed scratch to the
-                // subgroup count the device actually partitions into, fingerprint-gated to
-                // that pack's reduction idiom; every other module - and every device whose
-                // width the pack already assumed - passes through byte-identical.
-                // maxWorkgroupScratchBytes bounds the growth (pass the device's
-                // maxComputeSharedMemorySize; 0 falls back to the 16384-byte Vulkan
-                // minimum). See FixIterationRPSubgroupScratchPass.
-                static bool FixIterationRPSubgroupScratchForVulkan(const Vector<Uint32>& inputBinary,
-                                                                   Vector<uint32_t>& outputBinary,
-                                                                   Uint32 nativeSubgroupSize,
-                                                                   Uint32 maxWorkgroupScratchBytes,
-                                                                   bool enableSpirvValidation = false);
+                static bool EmulateSubgroups(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
+                                             Uint32 maxWorkgroupScratchBytes, bool enableSpirvValidation = false,
+                                             bool atomicScratchReads = false);
                 // Inserts the missing workgroup rendezvous between Program 203's two
                 // prefixSumCache reductions. Fingerprint-gated to the iterationRP shape;
                 // unrelated and already-repaired modules pass through byte-identical.
-                static bool FixIterationRPBarrierForVulkan(const Vector<Uint32>& inputBinary,
-                                                           Vector<uint32_t>& outputBinary,
-                                                           bool enableSpirvValidation = false);
-                // Re-declares 64-bit float vertex inputs as their 32-bit unsigned word pair
-                // (double -> uvec2, dvec2 -> uvec4) and bitcasts them back to double at entry, so no
-                // VK_FORMAT_R64*_SFLOAT is needed - lavapipe advertises none of them for vertex
-                // buffers. Vertex stage, DirectVulkan only; pairs with the Float64 case in
-                // VertexInputStateFactory::ToVkVertexFormat.
-                static bool PackDoubleVertexInputsForVulkan(const Vector<Uint32>& inputBinary,
-                                                            Vector<uint32_t>& outputBinary,
-                                                            bool enableSpirvValidation = false);
-                // Adds the Invariant decoration to every Position builtin output. GL apps
-                // routinely rely on cross-program position invariance for multi-pass
-                // equality depth tests (e.g. GEQUAL re-draws of the same geometry), and
-                // mobile drivers that optimize per-pipeline break that without the
-                // decoration. DirectVulkan only.
-                static bool DecoratePositionInvariantForVulkan(const Vector<Uint32>& inputBinary,
-                                                               Vector<uint32_t>& outputBinary,
-                                                               bool enableSpirvValidation = false);
-                // Replaces the declared format of float storage images with Unknown and adds the
-                // matching SPIR-V capabilities. DirectVulkan uses this only when both Vulkan
-                // shaderStorageImage*WithoutFormat features are enabled, allowing the
-                // glBindImageTexture format to select the descriptor view at runtime. Integer
-                // storage images deliberately keep their declared format for GL-compatible bit
-                // reinterpretation paths (for example, R32F storage accessed as r32ui).
-                static bool UseUnformattedFloatStorageImagesForVulkan(const Vector<Uint32>& inputBinary,
-                                                                      Vector<uint32_t>& outputBinary,
-                                                                      bool enableSpirvValidation = false);
+                static bool FixIterationRPBarrier(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
+                                                  bool enableSpirvValidation = false);
                 // Rewrites every 64-bit float in the module to a 32-bit one, preserving every
                 // block offset and stride exactly (see DemoteFloat64Pass). Already part of
                 // SanitizeAndOptimizeBinary, which is where production reaches it; exposed

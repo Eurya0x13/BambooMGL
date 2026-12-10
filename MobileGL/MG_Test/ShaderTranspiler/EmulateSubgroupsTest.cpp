@@ -196,7 +196,7 @@ TEST(EmulateSubgroupsPass, LowersEveryCategoryToSharedMemory) {
     ASSERT_GT(CountGroupNonUniformCapabilities(input), 0u);
 
     Vector<Uint32> output;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, output, 16384u, true));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(input, output, 16384u, true));
     ASSERT_TRUE(Validates(output));
 
     // The whole point: nothing subgroup-shaped survives, so the module runs on a
@@ -215,11 +215,11 @@ TEST(EmulateSubgroupsPass, ReadsScratchThroughAtomicLoadsWhenAsked) {
     ASSERT_FALSE(input.empty());
 
     Vector<Uint32> plain;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, plain, 16384u, true, false));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(input, plain, 16384u, true, false));
     EXPECT_EQ(CountOpcode(plain, spv::Op::OpAtomicLoad), 0u);
 
     Vector<Uint32> atomic;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, atomic, 16384u, true, true));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(input, atomic, 16384u, true, true));
     ASSERT_TRUE(Validates(atomic));
     EXPECT_EQ(CountGroupNonUniform(atomic), 0u);
     EXPECT_GT(CountOpcode(atomic, spv::Op::OpAtomicLoad), 0u);
@@ -230,9 +230,9 @@ TEST(EmulateSubgroupsPass, IsIdempotent) {
     const Vector<Uint32> input = CompileStage(GL_COMPUTE_SHADER, kEveryCategorySource);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> once;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, once, 16384u, true));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(input, once, 16384u, true));
     Vector<Uint32> twice;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(once, twice, 16384u, true));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(once, twice, 16384u, true));
     EXPECT_EQ(twice, once);
 }
 
@@ -240,7 +240,7 @@ TEST(EmulateSubgroupsPass, LeavesSubgroupFreeComputeUntouched) {
     const Vector<Uint32> input = CompileStage(GL_COMPUTE_SHADER, kNoSubgroupSource);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> output;
-    ASSERT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, output, 16384u, true));
+    ASSERT_TRUE(ShaderCompiler::EmulateSubgroups(input, output, 16384u, true));
     EXPECT_EQ(output, input);
 }
 
@@ -248,7 +248,7 @@ TEST(EmulateSubgroupsPass, RefusesExtendedSubgroupInstructions) {
     const Vector<Uint32> input = CompileStage(GL_COMPUTE_SHADER, kRotateSource);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> output;
-    EXPECT_FALSE(ShaderCompiler::EmulateSubgroupsForVulkan(input, output, 16384u, false));
+    EXPECT_FALSE(ShaderCompiler::EmulateSubgroups(input, output, 16384u, false));
 }
 
 TEST(EmulateSubgroupsPass, RefusesAModuleOverTheScratchBudget) {
@@ -257,9 +257,9 @@ TEST(EmulateSubgroupsPass, RefusesAModuleOverTheScratchBudget) {
     // vec4 scratch (1024 slots * 16 bytes) plus float scratch (4 KiB) exceeds
     // the 16 KiB Vulkan-minimum budget.
     Vector<Uint32> output;
-    EXPECT_FALSE(ShaderCompiler::EmulateSubgroupsForVulkan(input, output, 16384u, false));
+    EXPECT_FALSE(ShaderCompiler::EmulateSubgroups(input, output, 16384u, false));
     // A device advertising more shared memory takes the same module fine.
     Vector<Uint32> roomier;
-    EXPECT_TRUE(ShaderCompiler::EmulateSubgroupsForVulkan(input, roomier, 32768u, true));
+    EXPECT_TRUE(ShaderCompiler::EmulateSubgroups(input, roomier, 32768u, true));
     EXPECT_TRUE(Validates(roomier));
 }

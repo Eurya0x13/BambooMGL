@@ -231,26 +231,6 @@ void main() {
                                     "redeclared, never written");
     }
 
-    // The XFB half: capturing gl_Position adds an access chain and a LOAD through the same
-    // delisted block, which the interface rule covers exactly as it covers the store. Position
-    // itself is undefined here - only the user varying behind it is asserted.
-    TEST_F(UnwrittenPositionOutputScenario, CapturingAnUnwrittenPositionStillDraws) {
-        if (!Ready() || IsSkipped()) return;
-        // DirectVulkan only, and not because the defect was backend-specific in principle - the
-        // injection this pins lives in DirectVulkan's ProgramFactory, and DirectGLES cannot
-        // reach the case at all: capturing gl_Position BY NAME off a shader that never writes it
-        // comes back empty there, because the ESSL the transpiler emits has no such output for
-        // the capture list to name. That is a known, separate DirectGLES gap (the same one that
-        // blocks gl_Position/gl_PointSize capture in the tessellation capture segment), tracked
-        // outside this scenario; asserting it here would only re-report it.
-        if (Gl().BackendName() != "DirectVulkan") {
-            GTEST_SKIP() << "capturing an unwritten gl_Position by name is a separate, known "
-                         << "DirectGLES gap; this case pins the DirectVulkan injection";
-        }
-        ExpectUserVaryingIsCaptured(kUnwrittenPositionVertexSource, {"gl_Position", "vs_out_value"}, kCaptureFloats * 2,
-                                    kCaptureFloats, "capturing an unwritten gl_Position");
-    }
-
     // Control: the same shader with the one assignment restored. Its block is never delisted,
     // so it exercises the path the fixup is actually for and must keep working.
     TEST_F(UnwrittenPositionOutputScenario, AWrittenRedeclaredPositionStillDraws) {

@@ -561,9 +561,9 @@ namespace {
     Pair<CompileEnv, CompileEnv> BackendOnlyDifferentEnvs() {
         CompileEnv a;
         CompileEnv b;
-        // (1) backend identity - both HAVE a backend, they are just different ones
+        // The environments use the same backend with different driver capabilities.
         a.backend = BackendType::DirectGLES;
-        b.backend = BackendType::DirectVulkan;
+        b.backend = BackendType::DirectGLES;
         // (2) the advertised extension vector, including the fp64 flag's own extension
         a.advertisedExtensions = {E_GL_ARB_gpu_shader_fp64, E_GL_KHR_debug};
         b.advertisedExtensions = {};
@@ -612,7 +612,7 @@ TEST_F(TranslationCacheTest, TheFrontendFingerprintIgnoresBackendOnlyDifferences
 }
 
 // ... and the same thing one level up: the two environments must produce ONE L1 entry.
-TEST_F(TranslationCacheTest, TwoBackendsCompilingTheSameGlslShareOneL1Entry) {
+TEST_F(TranslationCacheTest, BackendOnlyDifferencesShareOneL1Entry) {
     const auto [a, b] = BackendOnlyDifferentEnvs();
     const String vs = kVertexSource;
     const String fs = kFragmentSource;
@@ -636,8 +636,8 @@ TEST_F(TranslationCacheTest, NativeFloat64IsOutOfTheFrontendFingerprintAndInside
     CompileEnv none;      // no backend at all
     CompileEnv emulated;  // a backend without the feature
     CompileEnv nativeEnv; // a backend with it
-    emulated.backend = BackendType::DirectVulkan;
-    nativeEnv.backend = BackendType::DirectVulkan;
+    emulated.backend = BackendType::DirectGLES;
+    nativeEnv.backend = BackendType::DirectGLES;
     nativeEnv.params.SupportsShaderFloat64 = true;
 
     // No backend answers FALSE: the demoted module is the one that works everywhere, so a
@@ -674,8 +674,8 @@ TEST_F(TranslationCacheTest, PointSizeDemotionBitsAreOutOfTheFrontendFingerprint
     CompileEnv none;     // no backend at all: never demote, standalone compiles stay standard
     CompileEnv hosting;  // a backend that hosts the built-in
     CompileEnv demoting; // a backend that cannot
-    hosting.backend = BackendType::DirectVulkan;
-    demoting.backend = BackendType::DirectVulkan;
+    hosting.backend = BackendType::DirectGLES;
+    demoting.backend = BackendType::DirectGLES;
     demoting.params.SupportsTessellationPointSize = false;
     demoting.params.SupportsGeometryPointSize = false;
 

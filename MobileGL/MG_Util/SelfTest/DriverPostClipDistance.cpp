@@ -81,38 +81,4 @@ namespace MobileGL::MG_Util::SelfTest {
         }
         return rows;
     }
-
-    Vector<ClipDistancePostRow> VulkanClipDistancePostRows(const Bool hasClipDistance, const Bool hasCullDistance,
-                                                           const Uint32 maxClipDistances,
-                                                           const Uint32 maxCullDistances) {
-        Vector<ClipDistancePostRow> rows;
-        Bool emulate = !hasClipDistance;
-        if (MG_Config::Features.ClipDistanceEmulation == MG_Config::QuirkOverride::ForceOn) emulate = true;
-        if (MG_Config::Features.ClipDistanceEmulation == MG_Config::QuirkOverride::ForceOff) emulate = false;
-        if (!emulate && hasClipDistance) {
-            rows.push_back({Verdict::Pass, "shaderClipDistance",
-                            std::format("native ({} distances); Vulkan has no per-distance enable state, so MobileGL "
-                                        "applies GL_CLIP_DISTANCEi in the last pre-rasterization stage (a disabled "
-                                        "distance is written as +1)",
-                                        maxClipDistances)});
-        } else if (emulate) {
-            rows.push_back({Verdict::Warn, "shaderClipDistance",
-                            std::format("{}; {}",
-                                        hasClipDistance ? "forced by MOBILEGL_CLIP_DISTANCE_EMULATION=1"
-                                                        : "unsupported by the device",
-                                        kClipDistanceEmulationResidue)});
-        } else {
-            rows.push_back({Verdict::FailOptional, "shaderClipDistance",
-                            "unsupported, and the emulation is disabled (MOBILEGL_CLIP_DISTANCE_EMULATION=0): "
-                            "GL_MAX_CLIP_DISTANCES = 0, so a gl_ClipDistance shader fails to compile"});
-        }
-        if (hasCullDistance) {
-            rows.push_back(
-                {Verdict::Pass, "shaderCullDistance", std::format("native ({} distances)", maxCullDistances)});
-        } else {
-            rows.push_back(
-                {Verdict::FailOptional, "shaderCullDistance", std::format("unsupported: {}", kNoCullDistance)});
-        }
-        return rows;
-    }
 } // namespace MobileGL::MG_Util::SelfTest

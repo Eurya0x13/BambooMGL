@@ -552,9 +552,7 @@ namespace MGITest {
         EnsureHeadlessPlatform();
         m_usable = BringUp();
         if (m_usable) {
-            m_backendName = MobileGL::MG_Config::ActiveBackendType == MobileGL::BackendType::DirectVulkan
-                                ? "DirectVulkan"
-                                : "DirectGLES";
+            m_backendName = "DirectGLES";
         }
     }
 

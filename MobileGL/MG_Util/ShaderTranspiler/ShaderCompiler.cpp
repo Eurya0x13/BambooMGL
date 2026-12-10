@@ -24,25 +24,16 @@
 #include "SpirvPasses/RenameSamplerFunctionParameterPass.h"
 #include "SpirvPasses/RenameBuiltinShadowingFunctionsPass.h"
 #include "SpirvPasses/DecomposeWorkgroupVec3Pass.h"
-#include "SpirvPasses/DecoratePositionInvariantPass.h"
 #include "SpirvPasses/DemoteFloat64Pass.h"
 #include "SpirvPasses/FlattenFloat64StorageBlockPass.h"
 #include "SpirvPasses/LowerDrawParametersPass.h"
 #include "SpirvPasses/LowerViewportIndexPass.h"
-#include "SpirvPasses/PackDoubleVertexInputsPass.h"
 #include "SpirvPasses/FlattenXfbInterfaceBlocksPass.h"
 #include "SpirvPasses/UniquifyIoBlockNamesPass.h"
 #include "SpirvPasses/SplitArrayVertexInputsPass.h"
-#include "SpirvPasses/RebaseInstanceIndexPass.h"
-#include "SpirvPasses/ZeroBaseVertexPass.h"
 #include "SpirvPasses/ExtendNarrowIntegerVertexInputsPass.h"
-#include "SpirvPasses/LowerPixelCenterIntegerPass.h"
-#include "SpirvPasses/ZeroLayerOutputPass.h"
-#include "SpirvPasses/FullCoverageSampleMaskPass.h"
-#include "SpirvPasses/DeriveNumSubgroupsPass.h"
 #include "SpirvPasses/EmulateSubgroupsPass.h"
 #include "SpirvPasses/FixIterationRPBarrierPass.h"
-#include "SpirvPasses/FixIterationRPSubgroupScratchPass.h"
 #include "SpirvPasses/NormalizeRectCoordinatesPass.h"
 #include "SpirvPasses/DeduplicateImageTypesPass.h"
 #include "SpirvPasses/Lower1DArrayImagesPass.h"
@@ -1836,17 +1827,6 @@ namespace MobileGL {
                                            enableSpirvValidation);
             }
 
-            bool ShaderCompiler::PackDoubleVertexInputsForVulkan(const Vector<Uint32>& inputBinary,
-                                                                 Vector<uint32_t>& outputBinary,
-                                                                 const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(PackDoubleVertexInputsPass::CreatePackDoubleVertexInputsPass());
-
-                return RunOptimizerChecked("PackDoubleVertexInputsForVulkan", optimizer, inputBinary, outputBinary,
-                                           true, enableSpirvValidation);
-            }
-
             bool ShaderCompiler::StripUboMemberRelaxedPrecisionForEssl(const Vector<Uint32>& inputBinary,
                                                                        Vector<uint32_t>& outputBinary,
                                                                        const bool enableSpirvValidation) {
@@ -2134,41 +2114,6 @@ namespace MobileGL {
                                            enableSpirvValidation);
             }
 
-            bool ShaderCompiler::RebaseInstanceIndexForVulkan(const Vector<Uint32>& inputBinary,
-                                                              Vector<uint32_t>& outputBinary,
-                                                              const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(RebaseInstanceIndexPass::CreateRebaseInstanceIndexPass());
-
-                return RunOptimizerChecked("RebaseInstanceIndexForVulkan", optimizer, inputBinary, outputBinary, true,
-                                           enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::ZeroBaseVertexForVulkan(const Vector<Uint32>& inputBinary,
-                                                         Vector<uint32_t>& outputBinary,
-                                                         const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(ZeroBaseVertexPass::CreateZeroBaseVertexPass());
-
-                return RunOptimizerChecked("ZeroBaseVertexForVulkan", optimizer, inputBinary, outputBinary, true,
-                                           enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::ExtendNarrowIntegerVertexInputsForVulkan(const Vector<Uint32>& inputBinary,
-                                                                          Vector<uint32_t>& outputBinary,
-                                                                          const NarrowIntegerVertexInputs& inputs,
-                                                                          const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(
-                    ExtendNarrowIntegerVertexInputsPass::CreateExtendNarrowIntegerVertexInputsPass(inputs));
-
-                return RunOptimizerChecked("ExtendNarrowIntegerVertexInputsForVulkan", optimizer, inputBinary,
-                                           outputBinary, true, enableSpirvValidation);
-            }
-
             bool ShaderCompiler::ExtendNarrowIntegerVertexInputsForEssl(const Vector<Uint32>& inputBinary,
                                                                         Vector<uint32_t>& outputBinary, Bool& changed,
                                                                         const bool enableSpirvValidation) {
@@ -2182,228 +2127,27 @@ namespace MobileGL {
                 return ok;
             }
 
-            bool ShaderCompiler::LowerPixelCenterIntegerForVulkan(const Vector<Uint32>& inputBinary,
-                                                                  Vector<uint32_t>& outputBinary,
-                                                                  const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(LowerPixelCenterIntegerPass::CreateLowerPixelCenterIntegerPass());
-
-                return RunOptimizerChecked("LowerPixelCenterIntegerForVulkan", optimizer, inputBinary, outputBinary,
-                                           true, enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::ZeroLayerOutputForVulkan(const Vector<Uint32>& inputBinary,
-                                                          Vector<uint32_t>& outputBinary,
-                                                          const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(ZeroLayerOutputPass::CreateZeroLayerOutputPass());
-
-                return RunOptimizerChecked("ZeroLayerOutputForVulkan", optimizer, inputBinary, outputBinary, true,
-                                           enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::FullCoverageSampleMaskForVulkan(const Vector<Uint32>& inputBinary,
-                                                                 Vector<uint32_t>& outputBinary,
-                                                                 const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(FullCoverageSampleMaskPass::CreateFullCoverageSampleMaskPass());
-
-                return RunOptimizerChecked("FullCoverageSampleMaskForVulkan", optimizer, inputBinary, outputBinary,
-                                           true, enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::DeriveNumSubgroupsForVulkan(const Vector<Uint32>& inputBinary,
-                                                             Vector<uint32_t>& outputBinary,
-                                                             const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(DeriveNumSubgroupsPass::CreateDeriveNumSubgroupsPass());
-
-                return RunOptimizerChecked("DeriveNumSubgroupsForVulkan", optimizer, inputBinary, outputBinary, true,
-                                           enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::EmulateSubgroupsForVulkan(const Vector<Uint32>& inputBinary,
-                                                           Vector<uint32_t>& outputBinary,
-                                                           const Uint32 maxWorkgroupScratchBytes,
-                                                           const bool enableSpirvValidation,
-                                                           const bool atomicScratchReads) {
+            bool ShaderCompiler::EmulateSubgroups(const Vector<Uint32>& inputBinary, Vector<uint32_t>& outputBinary,
+                                                  const Uint32 maxWorkgroupScratchBytes,
+                                                  const bool enableSpirvValidation, const bool atomicScratchReads) {
                 using namespace spvtools;
                 Optimizer optimizer(SPV_ENV_VULKAN_1_1);
                 optimizer.RegisterPass(
                     EmulateSubgroupsPass::CreateEmulateSubgroupsPass(maxWorkgroupScratchBytes, atomicScratchReads));
 
-                return RunOptimizerChecked("EmulateSubgroupsForVulkan", optimizer, inputBinary, outputBinary, true,
+                return RunOptimizerChecked("EmulateSubgroups", optimizer, inputBinary, outputBinary, true,
                                            enableSpirvValidation);
             }
 
-            bool ShaderCompiler::FixIterationRPSubgroupScratchForVulkan(const Vector<Uint32>& inputBinary,
-                                                                        Vector<uint32_t>& outputBinary,
-                                                                        const Uint32 nativeSubgroupSize,
-                                                                        const Uint32 maxWorkgroupScratchBytes,
-                                                                        const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(FixIterationRPSubgroupScratchPass::CreateFixIterationRPSubgroupScratchPass(
-                    nativeSubgroupSize, maxWorkgroupScratchBytes));
-
-                return RunOptimizerChecked("FixIterationRPSubgroupScratchForVulkan", optimizer, inputBinary,
-                                           outputBinary, true, enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::FixIterationRPBarrierForVulkan(const Vector<Uint32>& inputBinary,
-                                                                Vector<uint32_t>& outputBinary,
-                                                                const bool enableSpirvValidation) {
+            bool ShaderCompiler::FixIterationRPBarrier(const Vector<Uint32>& inputBinary,
+                                                       Vector<uint32_t>& outputBinary,
+                                                       const bool enableSpirvValidation) {
                 using namespace spvtools;
                 Optimizer optimizer(SPV_ENV_VULKAN_1_1);
                 optimizer.RegisterPass(FixIterationRPBarrierPass::CreateFixIterationRPBarrierPass());
 
-                return RunOptimizerChecked("FixIterationRPBarrierForVulkan", optimizer, inputBinary, outputBinary, true,
+                return RunOptimizerChecked("FixIterationRPBarrier", optimizer, inputBinary, outputBinary, true,
                                            enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::DecoratePositionInvariantForVulkan(const Vector<Uint32>& inputBinary,
-                                                                    Vector<uint32_t>& outputBinary,
-                                                                    const bool enableSpirvValidation) {
-                using namespace spvtools;
-                Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(DecoratePositionInvariantPass::CreateDecoratePositionInvariantPass());
-
-                return RunOptimizerChecked("DecoratePositionInvariantForVulkan", optimizer, inputBinary, outputBinary,
-                                           true, enableSpirvValidation);
-            }
-
-            bool ShaderCompiler::UseUnformattedFloatStorageImagesForVulkan(const Vector<Uint32>& inputBinary,
-                                                                           Vector<uint32_t>& outputBinary,
-                                                                           const bool enableSpirvValidation) {
-                constexpr SizeT kSpirvHeaderWordCount = 5;
-                outputBinary.clear();
-                if (inputBinary.size() < kSpirvHeaderWordCount || inputBinary[0] != spv::MagicNumber) {
-                    return false;
-                }
-
-                Vector<Uint32> floatTypeIds;
-                Vector<Uint32> resultTypeById(inputBinary[3], 0);
-                Vector<Uint32> pointerPointeeTypeById(inputBinary[3], 0);
-                Bool hasReadWithoutFormatCapability = false;
-                Bool hasWriteWithoutFormatCapability = false;
-                SizeT capabilityInsertOffset = kSpirvHeaderWordCount;
-
-                for (SizeT offset = kSpirvHeaderWordCount; offset < inputBinary.size();) {
-                    const Uint32 instructionWord = inputBinary[offset];
-                    const Uint32 wordCount = instructionWord >> 16u;
-                    const auto opcode = static_cast<spv::Op>(instructionWord & 0xffffu);
-                    if (wordCount == 0 || offset + wordCount > inputBinary.size()) {
-                        return false;
-                    }
-
-                    if (opcode == spv::Op::OpCapability && wordCount >= 2) {
-                        capabilityInsertOffset = offset + wordCount;
-                        const auto capability = static_cast<spv::Capability>(inputBinary[offset + 1]);
-                        hasReadWithoutFormatCapability |= capability == spv::Capability::StorageImageReadWithoutFormat;
-                        hasWriteWithoutFormatCapability |=
-                            capability == spv::Capability::StorageImageWriteWithoutFormat;
-                    } else if (opcode == spv::Op::OpTypeFloat && wordCount >= 3) {
-                        floatTypeIds.push_back(inputBinary[offset + 1]);
-                    } else if (opcode == spv::Op::OpTypePointer && wordCount >= 4) {
-                        const Uint32 pointerTypeId = inputBinary[offset + 1];
-                        if (pointerTypeId >= pointerPointeeTypeById.size()) {
-                            return false;
-                        }
-                        pointerPointeeTypeById[pointerTypeId] = inputBinary[offset + 3];
-                    }
-
-                    bool hasResult = false;
-                    bool hasResultType = false;
-                    spv::HasResultAndType(opcode, &hasResult, &hasResultType);
-                    if (hasResult && hasResultType && wordCount >= 3) {
-                        const Uint32 resultTypeId = inputBinary[offset + 1];
-                        const Uint32 resultId = inputBinary[offset + 2];
-                        if (resultId >= resultTypeById.size()) {
-                            return false;
-                        }
-                        resultTypeById[resultId] = resultTypeId;
-                    }
-                    offset += wordCount;
-                }
-
-                // OpImageTexelPointer is the bridge to image atomic instructions. Vulkan requires
-                // those image types to retain an atomic-compatible declared format, so exclude only
-                // the exact image types used by an atomic path rather than disabling formatless
-                // access for unrelated float images in the same module.
-                Vector<Uint32> atomicImageTypeIds;
-                for (SizeT offset = kSpirvHeaderWordCount; offset < inputBinary.size();) {
-                    const Uint32 instructionWord = inputBinary[offset];
-                    const Uint32 wordCount = instructionWord >> 16u;
-                    const auto opcode = static_cast<spv::Op>(instructionWord & 0xffffu);
-                    if (opcode == spv::Op::OpImageTexelPointer && wordCount >= 6) {
-                        const Uint32 imageId = inputBinary[offset + 3];
-                        if (imageId >= resultTypeById.size()) {
-                            return false;
-                        }
-                        Uint32 imageTypeId = resultTypeById[imageId];
-                        if (imageTypeId < pointerPointeeTypeById.size() && pointerPointeeTypeById[imageTypeId] != 0) {
-                            imageTypeId = pointerPointeeTypeById[imageTypeId];
-                        }
-                        if (imageTypeId != 0 && std::find(atomicImageTypeIds.begin(), atomicImageTypeIds.end(),
-                                                          imageTypeId) == atomicImageTypeIds.end()) {
-                            atomicImageTypeIds.push_back(imageTypeId);
-                        }
-                    }
-                    offset += wordCount;
-                }
-
-                outputBinary = inputBinary;
-                Bool hasFloatStorageImage = false;
-                for (SizeT offset = kSpirvHeaderWordCount; offset < outputBinary.size();) {
-                    const Uint32 instructionWord = outputBinary[offset];
-                    const Uint32 wordCount = instructionWord >> 16u;
-                    const auto opcode = static_cast<spv::Op>(instructionWord & 0xffffu);
-
-                    // OpTypeImage operands are: result id, sampled type, dim, depth, arrayed,
-                    // multisampled, sampled, image format, and an optional access qualifier.
-                    if (opcode == spv::Op::OpTypeImage && wordCount >= 9) {
-                        const Uint32 imageTypeId = outputBinary[offset + 1];
-                        const Uint32 sampledTypeId = outputBinary[offset + 2];
-                        const Uint32 sampled = outputBinary[offset + 7];
-                        const Bool hasFloatSampledType =
-                            std::find(floatTypeIds.begin(), floatTypeIds.end(), sampledTypeId) != floatTypeIds.end();
-                        const Bool usedByAtomic = std::find(atomicImageTypeIds.begin(), atomicImageTypeIds.end(),
-                                                            imageTypeId) != atomicImageTypeIds.end();
-                        if (sampled == 2 && hasFloatSampledType && !usedByAtomic) {
-                            outputBinary[offset + 8] = static_cast<Uint32>(spv::ImageFormat::Unknown);
-                            hasFloatStorageImage = true;
-                        }
-                    }
-                    offset += wordCount;
-                }
-
-                if (!hasFloatStorageImage) {
-                    return true;
-                }
-
-                Vector<Uint32> addedCapabilities;
-                const Uint32 capabilityInstruction = (2u << 16u) | static_cast<Uint32>(spv::Op::OpCapability);
-                if (!hasReadWithoutFormatCapability) {
-                    addedCapabilities.push_back(capabilityInstruction);
-                    addedCapabilities.push_back(static_cast<Uint32>(spv::Capability::StorageImageReadWithoutFormat));
-                }
-                if (!hasWriteWithoutFormatCapability) {
-                    addedCapabilities.push_back(capabilityInstruction);
-                    addedCapabilities.push_back(static_cast<Uint32>(spv::Capability::StorageImageWriteWithoutFormat));
-                }
-                outputBinary.insert(outputBinary.begin() + static_cast<std::ptrdiff_t>(capabilityInsertOffset),
-                                    addedCapabilities.begin(), addedCapabilities.end());
-                // Erasing the format can make distinct image types identical. Use the same
-                // image-only cleanup as rectangle lowering; named blocks retain their identity.
-                spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_1);
-                optimizer.RegisterPass(DeduplicateImageTypesPass::Create());
-                Vector<Uint32> rewrittenBinary = std::move(outputBinary);
-                return RunOptimizerChecked("UseUnformattedFloatStorageImagesForVulkan", optimizer, rewrittenBinary,
-                                           outputBinary, true, enableSpirvValidation);
             }
 
             namespace {

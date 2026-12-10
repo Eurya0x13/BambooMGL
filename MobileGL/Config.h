@@ -31,20 +31,10 @@ namespace MobileGL::MG_Config {
         ForceOff,
     };
 
-    // Preferred DirectVulkan dispatch tier for the glMultiDraw* families. A preference,
-    // never a demand: the renderer clamps it to what the device supports at device
-    // creation, falling down the chain ext -> indirect -> unroll with one log line.
-    enum class MultiDrawMode : Uint8 {
-        Auto = 0, // unset: best supported tier
-        Ext,      // VK_EXT_multi_draw: one vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT
-        Indirect, // multiDrawIndirect feature: one vkCmdDraw*Indirect over a transient command array
-        Unroll,   // one vkCmdDraw* per sub-draw
-    };
-
     // Preferred DirectGLES emulation tier for glMultiDrawElements(BaseVertex). GLES has no
     // such entry point in core, so every tier below is an emulation; they differ only in
-    // which driver capability they lean on and how many driver calls a batch costs. Like
-    // the Magma knob this is a preference, clamped at resolution time to what the ES
+    // which driver capability they lean on and how many driver calls a batch costs. The
+    // preferred mode is clamped at resolution time to what the ES
     // driver actually supports, with one log line when it falls back.
     enum class GLESMultiDrawMode : Uint8 {
         Auto = 0,      // unset: best supported tier
@@ -115,66 +105,13 @@ namespace MobileGL::MG_Config {
         //     without a workgroup rendezvous after the first one's readers.
         // Auto and ForceOn apply both; ForceOff replays the pack's bugs verbatim.
         QuirkOverride IterationRPFix = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_INPASS_CLEAR: a wire-arm glClear / glClearBuffer* whose targets are the
-        // attachments of the draw pass for the bound framebuffer is recorded inside that pass
-        // (vkCmdClearAttachments) rather than in a render pass of its own built for the clear.
-        // Auto is ON; ForceOff restores the standalone clear for every surface.
-        QuirkOverride MagmaInPassClear = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_INPASS_CLEAR_DEFAULT: the same for the default framebuffer. Auto is OFF
-        // (an unexplained openra regression on Adreno 750, perf-p15/HANDOFF.md); ForceOn enables it.
-        QuirkOverride MagmaInPassClearDefault = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_PASS_CACHE: wire draw passes (render pass, framebuffer, views) are kept
-        // across frames while their key's image epochs hold. Auto is ON; ForceOff drops every
-        // cached pass whose last use completed at each frame begin, as before P15.
-        QuirkOverride MagmaPassCache = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_VERTEX_CONVERSION_CACHE: a wire vertex stream that needs a CPU format
-        // conversion is converted once per frame slot per (buffer content, layout) and reused by
-        // every draw that names it, instead of once per draw. Auto is ON; ForceOff converts per draw.
-        QuirkOverride MagmaVertexConversionCache = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_WRITE_RENAME: a glBufferSubData into a small wire store the GPU may still
-        // be reading gives the store a fresh buffer filled from a host shadow, instead of a staged
-        // copy that ends the render pass. Auto is ON; ForceOff keeps the staged copy.
-        QuirkOverride MagmaWriteRename = QuirkOverride::Auto;
         // MOBILEGL_ESPRYT_VAO_SHADOW: DirectGLES emits a vertex attribute's enable flag, divisor and
         // pointer to the driver VAO only when they differ from what that VAO already holds (a
         // shadow on the VAO twin). Auto is ON; ForceOff re-emits the whole configuration per walk.
         QuirkOverride EsprytVaoShadow = QuirkOverride::Auto;
         Bool AdvertiseFp64 = false;
-        // MOBILEGL_MAGMA_R11G11B10F_FALLBACK: use fallback format for R11G11B10F on Vulkan.
-        Bool MagmaR11G11B10FFallback = false;
-        // MOBILEGL_MAGMA_ALLOW_INVALID_SPIRV: hand a shader module that fails SPIR-V validation to
-        // the driver anyway. Off by default: Magma declines such a program (no shader module, its
-        // draws refused by name), because a driver that accepts invalid SPIR-V may fault the GPU
-        // into device loss. For diagnosing a driver that copes with a specific module only.
-        Bool MagmaAllowInvalidSpirv = false;
-        // MOBILEGL_FRAMES_IN_FLIGHT (P15; MOBILEGL_MAGMA_FRAMESINFLIGHT is its deprecated alias):
-        // how many frames may be queued ahead of the GPU, default 3, both backends.
-        //   - Magma: its frame contexts (frame S+1 reuses S+1-N's), clamped to the surface.
-        //   - Espryt: after presenting S the backend waits for S+1-N to complete (N = 1 is a full
-        //     CPU/GPU sync; N >= 2 is what Android's own queueBuffer throttle already gives).
-        //   - inproc / spawn / TCP: the present credit, how many presents the GL thread may run
-        //     ahead of the server, is derived from it: max(1, N - 2), so the default 3 keeps the
-        //     shipped credit of 1 and N = 4 is credit 2 (one more frame of latency).
+        // Maximum number of submitted frames in flight before waiting for a fence.
         Uint32 FramesInFlight = 3;
-        // MOBILEGL_MAGMA_EXTRA_SWAPCHAIN_IMAGES: swapchain images Magma asks for beyond the
-        // surface's minimum (the frames-in-flight count still raises the request when it is
-        // larger), clamped to the surface's maximum. With more images, the one the display has
-        // just released is reused later, by when its release has usually signaled, so fewer
-        // frames start their window pass behind it. Each image costs a full-size color buffer
-        // plus the default framebuffer's depth/stencil buffer of the same size.
-        Uint32 MagmaExtraSwapchainImages = 0;
-        // MOBILEGL_MAGMA_MAX_DRAWS_PER_COMMAND_BUFFER: GL draws and dispatches Magma records into
-        // one command buffer before it submits it and continues on a fresh one. 0 = unbounded.
-        // Drivers back a command buffer with GPU memory that is only returned when the buffer is
-        // freed; Adreno maps it into the process in 16 KiB chunks, so one ~1M-draw loading frame
-        // exhausts vm.max_map_count. See VulkanRenderer::SplitOversizedRecording.
-        Uint32 MagmaMaxDrawsPerCommandBuffer = 16384;
-        // MOBILEGL_MAGMA_DESCRIPTOR_TRIM_FRAMES: how many consecutive frames (strictly, BeginFrame
-        // epochs) a frame slot's descriptor pools must stay under a quarter full before Magma
-        // hands the slot's whole set cache back and lets it re-grow. 0 = never trim. A loading
-        // frame otherwise keeps its burst of sets (rd12: ~15k, where steady frames use a few dozen)
-        // for the life of the process. See UniformManager::TrimFrameDescriptorPools.
-        Uint32 MagmaDescriptorTrimFrames = 120;
         // MOBILEGL_ESPRYT_AVOID_SAMPLER_MIPMAP_MIN_FILTER: avoid mipmap min filters in samplers,
         // resolves certain rendering bugs on ANGLE + llvmpipe.
         Bool EsprytAvoidSamplerMipmapMinFilter = false;
@@ -295,21 +232,6 @@ namespace MobileGL::MG_Config {
         // explicitly request a core profile via EGL_CONTEXT_OPENGL_PROFILE_MASK / a >=3.1
         // version request.
         Bool RelaxedSemantics = false;
-        // MOBILEGL_MAGMA_DISABLE_BLENDED_DEPTH_WRITE: overrides the DirectVulkan quirk that
-        // strips depth writes from accumulation-blended pipelines (MIN/MAX or additive
-        // ONE+ONE - the multi-pass depth-equality signature) on drivers without
-        // cross-pipeline vertex position invariance. Sorted-transparency "over" blends,
-        // gl_FragDepth writers, and fully color-masked attachments are exempt (see
-        // PipelineFactory::ShouldSuppressDepthWrite). Auto detects Qualcomm.
-        QuirkOverride MagmaDisableBlendedDepthWriteQuirk = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_DISABLE_ROBUST_BUFFER_ACCESS: leave the Vulkan robustBufferAccess device
-        // feature off. It is enabled by default to match GL's defined out-of-range fetch
-        // behavior; this escape hatch exists to measure or dodge its GPU cost on a device.
-        Bool MagmaDisableRobustBufferAccess = false;
-        // MOBILEGL_MAGMA_MULTIDRAW_MODE: preferred DirectVulkan multi-draw dispatch tier
-        // ("ext" | "indirect" | "unroll", see MultiDrawMode). Clamped to device support;
-        // unset picks the best supported tier.
-        MultiDrawMode MagmaMultiDrawMode = MultiDrawMode::Auto;
         // MOBILEGL_ESPRYT_MULTIDRAW_MODE: preferred DirectGLES glMultiDrawElements emulation
         // tier ("ext" | "multiindirect" | "indirect" | "basevertex" | "drawelements" |
         // "compute", see GLESMultiDrawMode). Clamped to driver support; unset picks the best
@@ -381,44 +303,6 @@ namespace MobileGL::MG_Config {
         // negative control that replays the corruption. Costs 2x the memory of the affected
         // formats where it engages, which is why Auto is probe-gated rather than always-on.
         QuirkOverride EsprytWidenPacked16Storage = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_PRIMGEN_QUERY_REROUTE: DirectVulkan's GL_PRIMITIVES_GENERATED
-        // reroute for draws made while transform feedback is INACTIVE. The stream query
-        // (VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT primitivesNeeded) is defined to count
-        // them, but a Mali driver - and lavapipe - answers 0 unless a capture span is
-        // open, which is exactly the shape the CTS uses to measure the tessellator, so ~29
-        // tessellation tests per tree size a capture buffer from the 0 and die on the
-        // zero-length map. Auto defers to a device probe at renderer bring-up
-        // (SelfTest::RunPrimitivesGeneratedNoXfbProbe), which measures two substitutes on
-        // the same capture-less draws and arms the best proven one: the dedicated
-        // VK_EXT_primitives_generated_query (exact semantics by definition; lavapipe passes
-        // it, rasterizer discard included), else a clipping-invocations pipeline-statistics
-        // pool (see the verdict vocabulary for its rasterizer-discard split). ForceOn pins
-        // the reroute structurally wherever a pool can exist (the arming-observable lane,
-        // immune to the probe's verdict moving), and ForceOff is the negative control that
-        // replays the driver's silence.
-        QuirkOverride MagmaPrimGenQueryReroute = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_E5_RAW_READS: DirectVulkan's raw read route for E5B9G9R9 textures
-        // (WireE5RawCopy.h). GL moves RGB9_E5 texel blocks bit-exactly (glGetTexImage with
-        // UNSIGNED_INT_5_9_9_9_REV, glCopyImageSubData), but Adreno 750's transfer reads of
-        // an E5B9G9R9 image larger than ~16x16 decode and re-encode, canonicalizing every
-        // non-canonical shared exponent. Auto defers to a device probe at renderer bring-up
-        // (RunWireE5TransferProbe: plain transfer read vs. a shader read through an R32_UINT
-        // view) and arms the route only where the plain read changed words; ForceOn arms it
-        // on any device (the host lanes exercise the route with it); ForceOff is the negative
-        // control that replays the canonicalization.
-        QuirkOverride MagmaE5RawReads = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_SPLIT_SLICE_COPIES: DirectVulkan's per-slice split of a cross-format
-        // glCopyImageSubData between a layered texture and a 3D one (WireCopySliceProbe.h).
-        // Adreno 750 lands only the first slice of such a vkCmdCopyImage region. Auto defers to
-        // a device probe at renderer bring-up (one region vs. per-slice regions); ForceOn splits
-        // on any device; ForceOff is the negative control that replays the dropped slices.
-        QuirkOverride MagmaSplitSliceCopies = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_REEMIT_STATE_AFTER_DISCARD: DirectVulkan sets the dynamic state again after
-        // every rasterizer-discard draw (WireDiscardStateProbe.h). On Adreno 750 a draw with a
-        // rasterizerDiscardEnable pipeline drops the dynamic viewport/scissor, and later draws that
-        // rely on it draw nothing. Auto defers to a device probe at renderer bring-up; ForceOn
-        // re-emits on any device; ForceOff is the negative control that replays the lost state.
-        QuirkOverride MagmaReemitStateAfterDiscard = QuirkOverride::Auto;
     };
     extern FeaturesTable Features;
 

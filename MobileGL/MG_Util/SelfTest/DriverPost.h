@@ -71,7 +71,4 @@ namespace MobileGL::MG_Util::SelfTest {
     // functions, never MG_State.
     BackendPostReport RunGlesDriverPost();
 
-    // Probes the DEVICE Vulkan driver through a dlopen'd loader and a throwaway
-    // Vulkan 1.1 instance. Same standalone constraints as RunGlesDriverPost().
-    BackendPostReport RunVulkanDriverPost();
 } // namespace MobileGL::MG_Util::SelfTest

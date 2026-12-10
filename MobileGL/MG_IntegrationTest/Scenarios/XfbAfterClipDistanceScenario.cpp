@@ -676,39 +676,7 @@ void main (void)
             return ::testing::AssertionSuccess();
         }
 
-        // The harness turns "no context came up" into a clean skip, and a skip is
-        // indistinguishable from a pass in a ctest summary. For this scenario that
-        // is a hole rather than a courtesy: the defect it pins is DirectVulkan's
-        // alone, and DirectVulkan now comes up headless on any machine at all - a
-        // surfaceless EGL platform over a software ICD (lavapipe) is enough. So
-        // "DirectVulkan did not initialize" here means the run is MISCONFIGURED,
-        // not that the machine has no GPU, and it must not report green.
-        //
-        // Local on purpose: the harness-wide skip semantics are deliberate
-        // (ScenarioFixture.h states the reasoning), and MOBILEGL_ITEST_REQUIRE_GPU
-        // is the harness-wide lever for the same intent - but that lever also
-        // demands a HARDWARE renderer, which is exactly what a lavapipe-only box
-        // cannot offer. This overrides nothing else: only this scenario, only for
-        // the backend that can regress, and only for the unusable-harness case.
-        class XfbAfterClipDistanceScenario : public ScenarioTest {
-        protected:
-            void SetUp() override {
-                ScenarioTest::SetUp();
-                // Ready() is false on the base's skip path AND on its REQUIRE_GPU
-                // failure path; the second one has already failed, so leave it alone
-                // rather than burying its reason under a second message.
-                if (Ready() || HasFatalFailure()) return;
-                if (Gl().BackendName() == "DirectVulkan") {
-                    FAIL() << "DirectVulkan could not be brought up, so the regression this scenario guards - a "
-                              "draw served a destroyed VAO's memoised vertex bindings - was never exercised, and "
-                              "that must be a failure rather than a silent skip. Headless bring-up needs only a "
-                              "Vulkan ICD and a surfaceless EGL platform (a software ICD such as lavapipe "
-                              "qualifies: VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json with "
-                              "EGL_PLATFORM=surfaceless). Harness reason: "
-                           << Gl().SkipReason();
-                }
-            }
-        };
+        class XfbAfterClipDistanceScenario : public ScenarioTest {};
 
         // ------------------------------------------- P3b/P4b espryt D1 slice 1: orphaned targets
         //

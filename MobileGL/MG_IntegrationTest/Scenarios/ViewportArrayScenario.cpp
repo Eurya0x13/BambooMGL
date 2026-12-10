@@ -533,13 +533,7 @@ void main() { fragColor = vec4(float(gsIndex) * 16.0 / 255.0, 0.0, 0.0, 1.0); }
         // (a) the three cases above are known to be testing the emulation and not the weather,
         // and (b) the switch itself has a test.
         //
-        // DirectGLES only: the flag steers nothing on DirectVulkan, which routes natively.
         TEST_F(ViewportArrayScenario, WithoutTheEmulationEveryIndexCollapsesOntoViewportZero) {
-            if (Gl().BackendName() != "DirectGLES") {
-                GTEST_SKIP() << "the emulation switch is a DirectGLES concern; DirectVulkan routes "
-                                "gl_ViewportIndex natively and ignores it";
-            }
-
             // The switch comes from the ENVIRONMENT, and this case runs only in a process that
             // was started with it off. It used to write MG_Config::Features directly, which is
             // not available to it any more: on Android this module links the shipping

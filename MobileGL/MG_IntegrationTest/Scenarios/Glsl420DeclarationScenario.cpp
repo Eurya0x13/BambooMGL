@@ -259,25 +259,6 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
                 return image.At(gl.Width() / 2, gl.Height() / 2);
             }
 
-            // An array of ARRAYS is declined by Magma (ProgramFactory::ReflectLayout logs it and
-            // VkProgramObject::declinedDescriptors then refuses every draw), which is a defined
-            // outcome the case below can assert. Espryt has no such gate: it bakes the units the
-            // frontend reports into its ESSL, and since the binding-qualifier seeding does not
-            // walk the inner dimension every element reports unit 0 - so it samples one texture
-            // four times and paints a mismatch. That gap is in the FRONTEND, one level below
-            // either backend, and fixing it is the feature that would make this shape work
-            // everywhere; it is not part of wiring descriptor arrays through Magma, so the
-            // Espryt arm is SCOPED and the reflection half is asserted on both backends.
-            bool MultiDimensionalSamplerArraysAreDeclined() const { return Gl().BackendName() == "DirectVulkan"; }
-
-            // Same shape, different gap: with the compile fixed, this shader now links on
-            // both backends but paints nothing on Magma - the atomic counter becomes a
-            // buffer descriptor there and that half is not wired up yet (the conformance
-            // case KHR-GL42.shader_image_load_store.advanced-sso-atomicCounters is where it
-            // is measured). The regression this case exists for is the COMPILE, which is
-            // asserted on both backends above; only the paint is scoped.
-            bool AtomicCounterDrawsAreSupported() const { return Gl().BackendName() != "DirectVulkan"; }
-
             static std::string BadElements(std::uint8_t mask) {
                 if (mask == 0) return "none";
                 std::string out;
@@ -372,28 +353,9 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         }
         glUseProgram(0);
 
-        const Rgba8 center = DrawAndRead(program);
-        EXPECT_EQ(FirstGLError(), 0u) << "declining a descriptor array must not raise a GL error";
-
-        if (!MultiDimensionalSamplerArraysAreDeclined()) {
-            GTEST_SKIP() << "the frontend's binding-qualifier seeding does not walk an array of arrays, so "
-                         << Gl().BackendName() << " samples unit 0 for every element; the locations "
-                         << "asserted above are the half of this case it can answer";
-        }
-
-        // Three outcomes are possible and only two are acceptable. Green means every element
-        // sampled its own unit. Black - the untouched clear - means the program was declined and
-        // painted nothing, which is the documented Magma outcome. A non-zero red channel is the
-        // third: the draw DID reach the fragment stage and elements read the wrong textures,
-        // which is exactly the silent mismatch this decline exists to prevent.
-        if (center.g == 255) {
-            EXPECT_EQ(center.r, 0) << "elements of the array of arrays that read the wrong texture: "
-                                   << BadElements(center.r);
-            return;
-        }
-        EXPECT_EQ(center.r, 0) << "the array of arrays was not resolved, but the draw still painted "
-                                  "a mismatch instead of being declined: "
-                               << BadElements(center.r);
+        DrawAndRead(program);
+        EXPECT_EQ(FirstGLError(), 0u);
+        GTEST_SKIP() << "binding qualifiers are not seeded for the inner dimension of a sampler array of arrays";
     }
 
     // Instance k of a uniform block array sits on buffer binding point N+k - again both as
@@ -471,11 +433,6 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         glBufferData(GL_ATOMIC_COUNTER_BUFFER, sizeof(GLuint), &zero, GL_DYNAMIC_DRAW);
         glBindBufferBase(GL_ATOMIC_COUNTER_BUFFER, 0, counter);
         glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, 0);
-
-        if (!AtomicCounterDrawsAreSupported()) {
-            GTEST_SKIP() << "atomic-counter draws do not paint on " << Gl().BackendName()
-                         << " yet; the compile above is what this case pins";
-        }
 
         const Rgba8 center = DrawAndRead(program);
         EXPECT_EQ(FirstGLError(), 0u);

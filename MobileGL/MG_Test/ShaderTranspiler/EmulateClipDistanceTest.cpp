@@ -431,9 +431,8 @@ TEST(EmulateClipDistance, TheEnablesShimArmsOnlyOnAnEmulatingBackendAndOnlyWhere
     MG_Util::ShaderTranspiler::PreprocessShaderSource(ShaderStage::Vertex, source, emulating);
     EXPECT_FALSE(Contains(source, MG_Util::ShaderTranspiler::CLIP_DISTANCE_ENABLES_UNIFORM_NAME)) << source;
 
-    // A native backend that masks in the shader (Magma) needs the uniform too.
+    // A backend that masks native clip distances in the shader needs the uniform too.
     CompileEnv masking = native;
-    masking.backend = BackendType::DirectVulkan;
     masking.params.MasksNativeClipDistances = true;
     source = vertex;
     MG_Util::ShaderTranspiler::PreprocessShaderSource(ShaderStage::Vertex, source, masking);

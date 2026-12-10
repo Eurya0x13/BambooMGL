@@ -11,7 +11,6 @@
 #include "DriverPostClipDistance.h"
 #include "DriverPostIterationRPWitness.h"
 #include "DriverPostIterationRPWitnessSpv.h"
-#include "PrimitivesGeneratedNoXfbProbe.h"
 #include "MG_Util/BackendLoaders/OpenGL/Loader.h"
 #include <Config.h>
 #include <MGGitHash.h>
@@ -1326,8 +1325,4 @@ namespace MobileGL::MG_Util::SelfTest {
         return builder.report;
     }
 
-
-    BackendPostReport RunVulkanDriverPost() {
-        return {};
-    }
 } // namespace MobileGL::MG_Util::SelfTest

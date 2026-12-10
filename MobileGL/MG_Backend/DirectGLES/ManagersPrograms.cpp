@@ -796,12 +796,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (glShaderType == GL_COMPUTE_SHADER &&
                 ResolveEsprytSubgroupImplementation(g_GLESCapabilities) == SubgroupImplementation::Emulated) {
                 if (ShouldApplyIterationRPFixes() &&
-                    MG_Util::ShaderTranspiler::ShaderCompiler::FixIterationRPBarrierForVulkan(
-                        *effectiveSpirv, barrierFixedSpirv, enableSpirvValidation) &&
+                    MG_Util::ShaderTranspiler::ShaderCompiler::FixIterationRPBarrier(*effectiveSpirv, barrierFixedSpirv,
+                                                                                     enableSpirvValidation) &&
                     !barrierFixedSpirv.empty()) {
                     effectiveSpirv = &barrierFixedSpirv;
                 }
-                if (MG_Util::ShaderTranspiler::ShaderCompiler::EmulateSubgroupsForVulkan(
+                if (MG_Util::ShaderTranspiler::ShaderCompiler::EmulateSubgroups(
                         *effectiveSpirv, emulatedSubgroupSpirv,
                         static_cast<Uint32>(g_GLESCapabilities.MaxComputeSharedMemorySize), enableSpirvValidation,
                         g_GLESCapabilities.SharedMemoryLoadsGoStale) &&

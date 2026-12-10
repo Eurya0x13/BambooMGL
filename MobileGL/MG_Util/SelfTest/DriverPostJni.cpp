@@ -172,12 +172,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_top_mobilegl_plugin_PostActivity_nativ
     String json;
     try {
         const BackendPostReport glesReport = MobileGL::MG_Util::SelfTest::RunGlesDriverPost();
-        const BackendPostReport vulkanReport = MobileGL::MG_Util::SelfTest::RunVulkanDriverPost();
         StringStream out;
         out << "{\"gles\":";
         AppendBackendReportJson(out, glesReport);
-        out << ",\"vulkan\":";
-        AppendBackendReportJson(out, vulkanReport);
         out << '}';
         json = out.str();
     }

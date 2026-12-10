@@ -173,7 +173,7 @@ TEST(FixIterationRPBarrierPass, InsertsWorkgroupBarrierBeforeSecondReduction) {
     EXPECT_FALSE(HasWorkgroupBarrierImmediatelyBeforeSecondScan(input));
 
     Vector<Uint32> output;
-    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrierForVulkan(input, output, true));
+    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrier(input, output, true));
     EXPECT_EQ(CountOpcode(output, spv::Op::OpControlBarrier), inputBarrierCount + 1u);
     EXPECT_TRUE(HasWorkgroupBarrierImmediatelyBeforeSecondScan(output));
     EXPECT_TRUE(Validates(output));
@@ -183,7 +183,7 @@ TEST(FixIterationRPBarrierPass, LeavesOtherShapesByteIdentical) {
     const Vector<Uint32> input = CompileCompute(kForeignSingleScanShape);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> output;
-    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrierForVulkan(input, output, true));
+    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrier(input, output, true));
     EXPECT_EQ(output, input);
 }
 
@@ -191,7 +191,7 @@ TEST(FixIterationRPBarrierPass, LeavesAnAlreadySynchronizedShaderByteIdentical) 
     const Vector<Uint32> input = CompileCompute(kAlreadySynchronizedShape);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> output;
-    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrierForVulkan(input, output, true));
+    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrier(input, output, true));
     EXPECT_EQ(output, input);
 }
 
@@ -199,8 +199,8 @@ TEST(FixIterationRPBarrierPass, IsIdempotent) {
     const Vector<Uint32> input = CompileCompute(kProgram203RaceShape);
     ASSERT_FALSE(input.empty());
     Vector<Uint32> once;
-    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrierForVulkan(input, once, true));
+    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrier(input, once, true));
     Vector<Uint32> twice;
-    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrierForVulkan(once, twice, true));
+    ASSERT_TRUE(ShaderCompiler::FixIterationRPBarrier(once, twice, true));
     EXPECT_EQ(twice, once);
 }

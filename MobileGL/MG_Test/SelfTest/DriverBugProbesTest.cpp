@@ -1152,10 +1152,3 @@ TEST(DriverBugProbes, Packed16MirrorArithmeticMatchesTheDeviceEvidence) {
     EXPECT_EQ(MirrorPacked5551(0x0047), 0x8C20);
     EXPECT_EQ(MirrorPacked5551(0x3800), 0x0007);
 }
-
-// ===================== DEPTH/STENCIL RENDER-PASS RESOLVE (Vulkan) =====================
-//
-// The Vulkan table's row for MG_Backend/DirectVulkan/Renderer/WireDepthResolveProbe.h's probe: a
-// pure function of its measurement. FIXED where the shader substitute can write every aspect,
-// UNFIXABLE where a stencil resolve still has to use the render pass that writes nothing, and no
-// row at all for a clean or inconclusive measurement.

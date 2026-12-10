@@ -32,9 +32,4 @@ namespace MobileGL::MG_Util::SelfTest {
     Vector<ClipDistancePostRow> GlesClipDistancePostRows(const MG_External::GLESCapabilities& caps,
                                                          const MG_External::GLESFunctionsTable& glesFuncs);
 
-    // "shaderClipDistance" and "shaderCullDistance" for the Vulkan backend, mirroring
-    // BackendObject_DirectVulkan's decision: emulate exactly when the feature is absent, unless
-    // MOBILEGL_CLIP_DISTANCE_EMULATION says otherwise.
-    Vector<ClipDistancePostRow> VulkanClipDistancePostRows(Bool hasClipDistance, Bool hasCullDistance,
-                                                           Uint32 maxClipDistances, Uint32 maxCullDistances);
 } // namespace MobileGL::MG_Util::SelfTest

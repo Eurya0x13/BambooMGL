@@ -33,12 +33,9 @@ namespace {
 
     // Every variable a case touches, restored after it.
     constexpr const char* kTouched[] = {
-        "MOBILEGL_CONFIG_FILE",        "MOBILEGL_BACKEND_FILE",
-        "MOBILEGL_BACKEND_TYPE",       "MOBILEGL_MAGMA_FRAMESINFLIGHT",
-        "MOBILEGL_TRANSPORT",          "MOBILEGL_IPC_CONTROL",
-        "MOBILEGL_IPC_DATA",           "MOBILEGL_IPC_ROLE",
-        "MOBILEGL_TEST_ONLY_KEY",      "MOBILEGL_FRAMES_IN_FLIGHT",
-        "MOBILEGL_IPC_PRESENT_CREDIT",
+        "MOBILEGL_CONFIG_FILE",      "MOBILEGL_BACKEND_FILE",       "MOBILEGL_BACKEND_TYPE", "MOBILEGL_TRANSPORT",
+        "MOBILEGL_IPC_CONTROL",      "MOBILEGL_IPC_DATA",           "MOBILEGL_IPC_ROLE",     "MOBILEGL_TEST_ONLY_KEY",
+        "MOBILEGL_FRAMES_IN_FLIGHT", "MOBILEGL_IPC_PRESENT_CREDIT",
     };
 
     class ConfigFileTest : public ::testing::Test {
@@ -94,24 +91,18 @@ namespace {
         EXPECT_EQ(Lookup("MOBILEGL_TRANSPORT"), "<unset>");
     }
 
-    // P15: one frames-in-flight knob for both backends, the Magma spelling as its alias, and the
-    // split arms' present credit derived from it (max(1, N - 2), so the default keeps credit 1).
-    TEST_F(ConfigFileTest, FramesInFlightIsBackendNeutralAndDerivesThePresentCredit) {
+    TEST_F(ConfigFileTest, FramesInFlightCanBeOverridden) {
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 3u);
         ::setenv("MOBILEGL_FRAMES_IN_FLIGHT", "4", 1);
-        ::setenv("MOBILEGL_MAGMA_FRAMESINFLIGHT", "6", 1); // the new name wins over the alias
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 4u);
-        ::unsetenv("MOBILEGL_FRAMES_IN_FLIGHT");
-        Loader::Init();
-        EXPECT_EQ(Config::Features.FramesInFlight, 6u); // the alias alone still works
     }
 
     TEST_F(ConfigFileTest, TheFileFillsWhatTheEnvironmentLeavesUnset) {
         Write(conf_, "# a comment\n"
                      "\n"
-                     "  MOBILEGL_MAGMA_FRAMESINFLIGHT = 5  \n"
+                     "  MOBILEGL_FRAMES_IN_FLIGHT = 5  \n"
                      "MOBILEGL_TRANSPORT=spawn\r\n"
                      "MOBILEGL_IPC_CONTROL=\"unix:@test-endpoint\"\n"
                      "MOBILEGL_IPC_DATA='shm'\n"
@@ -128,8 +119,8 @@ namespace {
     }
 
     TEST_F(ConfigFileTest, TheEnvironmentWinsOverTheFile) {
-        Write(conf_, "MOBILEGL_MAGMA_FRAMESINFLIGHT=5\nMOBILEGL_IPC_CONTROL=unix:@from-file\n");
-        ::setenv("MOBILEGL_MAGMA_FRAMESINFLIGHT", "7", 1);
+        Write(conf_, "MOBILEGL_FRAMES_IN_FLIGHT=5\nMOBILEGL_IPC_CONTROL=unix:@from-file\n");
+        ::setenv("MOBILEGL_FRAMES_IN_FLIGHT", "7", 1);
         ::setenv("MOBILEGL_IPC_CONTROL", "unix:@from-env", 1);
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 7u);
@@ -140,11 +131,11 @@ namespace {
     }
 
     TEST_F(ConfigFileTest, TheBackendFileTakesPrecedenceAndUnsupportedBackendsAreRejected) {
-        Write(backend_, "  DirectVulkan \n");
+        Write(backend_, "  UnsupportedBackend \n");
         Write(conf_, "MOBILEGL_BACKEND_TYPE=DirectGLES\n");
         Loader::Init();
         EXPECT_EQ(Config::ActiveBackendType, BackendType::Unknown);
-        EXPECT_EQ(Lookup("MOBILEGL_BACKEND_TYPE"), "DirectVulkan");
+        EXPECT_EQ(Lookup("MOBILEGL_BACKEND_TYPE"), "UnsupportedBackend");
         EXPECT_FALSE(Config::AutoSelectBackend);
 
         ::setenv("MOBILEGL_BACKEND_TYPE", "DirectGLES", 1);
@@ -155,14 +146,14 @@ namespace {
 
         // Without the backend file, client.conf's line is the answer.
         std::filesystem::remove(backend_);
-        Write(conf_, "MOBILEGL_BACKEND_TYPE=DirectVulkan\n");
+        Write(conf_, "MOBILEGL_BACKEND_TYPE=UnsupportedBackend\n");
         Loader::Init();
         EXPECT_EQ(Config::ActiveBackendType, BackendType::Unknown);
     }
 
     TEST_F(ConfigFileTest, AnEmptyPathTurnsAFileOffAndAMissingFileIsNoError) {
-        Write(conf_, "MOBILEGL_MAGMA_FRAMESINFLIGHT=5\n");
-        Write(backend_, "DirectVulkan\n");
+        Write(conf_, "MOBILEGL_FRAMES_IN_FLIGHT=5\n");
+        Write(backend_, "UnsupportedBackend\n");
         ::setenv("MOBILEGL_CONFIG_FILE", "", 1);
         ::setenv("MOBILEGL_BACKEND_FILE", "", 1);
         Loader::Init();

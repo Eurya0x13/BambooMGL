@@ -35,9 +35,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             if (activeBackend == nullptr) {
                 return false;
             }
-            if (activeBackend->GetBackendType() == BackendType::DirectVulkan) {
-                return true;
-            }
             return !activeBackend->GetDynamicParameters().SupportsDistinctDepthStencilAttachments;
         }
 

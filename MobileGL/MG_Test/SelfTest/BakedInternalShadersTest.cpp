@@ -48,21 +48,8 @@
 #include <glslang/SPIRV/GlslangToSpv.h>
 
 #include <MG_Util/SelfTest/DriverPostIterationRPWitnessSpv.h>
-#include <MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbeSpv.h>
 
 namespace {
-
-    // The two Renderer headers are written to be included inside the backend namespace, after
-    // the project's own type aliases; they name Uint32 and declare nothing else. Including them
-    // here with a local alias keeps them byte-identical to what VulkanRenderer.cpp compiles -
-    // the alternative, a copy of the words in this file, is precisely the drift this gate is for.
-    using Uint32 = std::uint32_t;
-#include <MG_Backend/DirectVulkan/Renderer/WireColorBlitSpirv.h>
-#include <MG_Backend/DirectVulkan/Renderer/WireDepthMipmapSpirv.h>
-#include <MG_Backend/DirectVulkan/Renderer/WireMultisampleResolveSpirv.h>
-#include <MG_Backend/DirectVulkan/Renderer/WireYuvConvertSpirv.h>
-#include <MG_Backend/DirectVulkan/Renderer/WireE5RawCopySpirv.h>
-#include <MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbeSpirv.h>
 
     struct BakedShader {
         const char* name;   // ctest entry name, and the bake file's stem
@@ -82,91 +69,10 @@ namespace {
     }
 
     const BakedShader kBakedShaders[] = {
-        // The Magma wire arms' own programs: no GL program object, no registry entry, no runtime
-        // transpilation, so the words in the header are the only copy that exists.
-        MGL_BAKED_ROW("WireColorBlitVertex", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireColorBlit.vert",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireColorBlitSpirv.h", "kWireColorBlitVertexSpirv",
-                      EShLangVertex, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
-                      kWireColorBlitVertexSpirv),
-        MGL_BAKED_ROW("WireColorBlitFragment", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireColorBlit.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireColorBlitSpirv.h", "kWireColorBlitFragmentSpirv",
-                      EShLangFragment, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
-                      kWireColorBlitFragmentSpirv),
-        // The raw E5B9G9R9 read route (WireE5RawCopy.h): one compute program per source shape.
-        MGL_BAKED_ROW("WireE5RawCopy", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireE5RawCopy.comp",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireE5RawCopySpirv.h", "kWireE5RawCopySpirv",
-                      EShLangCompute, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0, kWireE5RawCopySpirv),
-        MGL_BAKED_ROW("WireE5RawCopy3D", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireE5RawCopy3D.comp",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireE5RawCopySpirv.h", "kWireE5RawCopy3DSpirv",
-                      EShLangCompute, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0, kWireE5RawCopy3DSpirv),
-        // The rasterizer-discard state probe (WireDiscardStateProbe.h).
-        MGL_BAKED_ROW("WireDiscardStateProbeVertex",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbe.vert",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbeSpirv.h",
-                      "kWireDiscardStateProbeVertexSpirv", EShLangVertex, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireDiscardStateProbeVertexSpirv),
-        MGL_BAKED_ROW("WireDiscardStateProbeFragment",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbe.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbeSpirv.h",
-                      "kWireDiscardStateProbeFragmentSpirv", EShLangFragment, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireDiscardStateProbeFragmentSpirv),
-        MGL_BAKED_ROW("WireYuvConvertVertex", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireYuvConvert.vert",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireYuvConvertSpirv.h", "kWireYuvConvertVertexSpirv",
-                      EShLangVertex, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
-                      kWireYuvConvertVertexSpirv),
-        MGL_BAKED_ROW("WireYuvConvertFragment", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireYuvConvert.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireYuvConvertSpirv.h", "kWireYuvConvertFragmentSpirv",
-                      EShLangFragment, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
-                      kWireYuvConvertFragmentSpirv),
-        MGL_BAKED_ROW("WireDepthMipmapVertex", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmap.vert",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmapSpirv.h", "kWireDepthMipmapVertexSpirv",
-                      EShLangVertex, glslang::EShTargetVulkan_1_0, glslang::EShTargetSpv_1_0,
-                      kWireDepthMipmapVertexSpirv),
-        MGL_BAKED_ROW("WireDepthMipmapFragment", "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmap.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmapSpirv.h",
-                      "kWireDepthMipmapFragmentSpirv", EShLangFragment, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireDepthMipmapFragmentSpirv),
-        // P7 wave 2-B2: the multisample depth/stencil resolve's own pass. THREE ROWS FOR TWO
-        // PIPELINES - one vertex stage shared by both, and a fragment stage per aspect, because a
-        // fragment shader cannot write the stencil aspect without VK_EXT_shader_stencil_export and
-        // a device without that extension must still be able to compile the depth half.
-        MGL_BAKED_ROW("WireMultisampleResolveVertex",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleResolve.vert",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleResolveSpirv.h",
-                      "kWireMultisampleResolveVertexSpirv", EShLangVertex, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireMultisampleResolveVertexSpirv),
-        MGL_BAKED_ROW("WireMultisampleDepthResolveFragment",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleDepthResolve.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleResolveSpirv.h",
-                      "kWireMultisampleDepthResolveFragmentSpirv", EShLangFragment, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireMultisampleDepthResolveFragmentSpirv),
-        MGL_BAKED_ROW("WireMultisampleStencilResolveFragment",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleStencilResolve.frag",
-                      "MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleResolveSpirv.h",
-                      "kWireMultisampleStencilResolveFragmentSpirv", EShLangFragment, glslang::EShTargetVulkan_1_0,
-                      glslang::EShTargetSpv_1_0, kWireMultisampleStencilResolveFragmentSpirv),
-        // The two driver self-test probes. They are not Magma's, and they are in this table for
-        // the reason the contract names them: they are baked, so they can be stale, and one of
-        // them was.
         MGL_BAKED_ROW("DriverPostIterationRPWitness", "MobileGL/MG_Util/SelfTest/DriverPostIterationRPWitness.comp",
                       "MobileGL/MG_Util/SelfTest/DriverPostIterationRPWitnessSpv.h", "kDriverPostIterationRPWitnessSpv",
                       EShLangCompute, glslang::EShTargetVulkan_1_1, glslang::EShTargetSpv_1_3,
                       MobileGL::MG_Util::SelfTest::kDriverPostIterationRPWitnessSpv),
-        MGL_BAKED_ROW("PrimitivesGeneratedNoXfbProbeVert",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbe.vert",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbeSpv.h",
-                      "kPrimitivesGeneratedNoXfbProbeVertSpv", EShLangVertex, glslang::EShTargetVulkan_1_1,
-                      glslang::EShTargetSpv_1_3, MobileGL::MG_Util::SelfTest::kPrimitivesGeneratedNoXfbProbeVertSpv),
-        MGL_BAKED_ROW("PrimitivesGeneratedNoXfbProbeTesc",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbe.tesc",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbeSpv.h",
-                      "kPrimitivesGeneratedNoXfbProbeTescSpv", EShLangTessControl, glslang::EShTargetVulkan_1_1,
-                      glslang::EShTargetSpv_1_3, MobileGL::MG_Util::SelfTest::kPrimitivesGeneratedNoXfbProbeTescSpv),
-        MGL_BAKED_ROW("PrimitivesGeneratedNoXfbProbeTese",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbe.tese",
-                      "MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbeSpv.h",
-                      "kPrimitivesGeneratedNoXfbProbeTeseSpv", EShLangTessEvaluation, glslang::EShTargetVulkan_1_1,
-                      glslang::EShTargetSpv_1_3, MobileGL::MG_Util::SelfTest::kPrimitivesGeneratedNoXfbProbeTeseSpv),
     };
 
 #undef MGL_BAKED_ROW

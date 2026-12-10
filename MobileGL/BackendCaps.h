@@ -16,7 +16,6 @@
 namespace MobileGL {
     enum class BackendType {
         DirectGLES,
-        DirectVulkan,
         BackendTypeCount,
         Unknown = -1
     };

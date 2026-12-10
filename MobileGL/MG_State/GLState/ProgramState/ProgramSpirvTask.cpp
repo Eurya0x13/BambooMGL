@@ -143,8 +143,6 @@ namespace MobileGL::MG_State::GLState {
         }
 
         MGLOG_D("ProgramObject %u: Starting SPIR-V generation", externalIndex);
-        const Bool deferOutputValidationForDirectVulkan =
-            m_phaseA->in.env != nullptr && m_phaseA->in.env->backend == BackendType::DirectVulkan;
         const Bool enableSpirvValidation = m_phaseA->in.enableSpirvValidation;
         artifacts.enableSpirvValidation = enableSpirvValidation;
         // Whether this backend consumes 64-bit floats itself. Read off the SNAPSHOT, like every
@@ -163,9 +161,8 @@ namespace MobileGL::MG_State::GLState {
         // Part of the frontend fingerprint (CompileEnv), so the L1 key already separates the two.
         const Bool emulateClipDistance = m_phaseA->in.env != nullptr && m_phaseA->in.env->EmulatesClipDistance();
         const Bool maskNativeClipDistance = m_phaseA->in.env != nullptr && m_phaseA->in.env->MasksNativeClipDistances();
-        GenerateSpirv(handoff, externalIndex, deferOutputValidationForDirectVulkan, enableSpirvValidation,
-                      nativeFloat64, demoteTessellationPointSize, demoteGeometryPointSize, emulateClipDistance,
-                      maskNativeClipDistance);
+        GenerateSpirv(handoff, externalIndex, enableSpirvValidation, nativeFloat64, demoteTessellationPointSize,
+                      demoteGeometryPointSize, emulateClipDistance, maskNativeClipDistance);
         // GlslangToSpv was the only consumer of the parsed ASTs; everything after this point
         // works on the SPIR-V and on the TProgram's own self-contained reflection pool. Drop
         // them here rather than at the end of the body, which is ~87% of this node's runtime
@@ -222,7 +219,6 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void ProgramSpirvTask::GenerateSpirv(const ProgramLinkTask::SpirvHandoff& handoff, const Uint externalIndex,
-                                         const Bool deferOutputValidationForDirectVulkan,
                                          const Bool enableSpirvValidation, const Bool nativeFloat64,
                                          const Bool demoteTessellationPointSize, const Bool demoteGeometryPointSize,
                                          const Bool emulateClipDistance, const Bool maskNativeClipDistance) {
@@ -291,8 +287,7 @@ namespace MobileGL::MG_State::GLState {
             ShaderCompiler::ClipDistanceEmulationOutcome outcome;
             if (!ShaderCompiler::EmulateClipDistanceForProgram(
                     artifacts.generatedSpirv, handoff.shaderTypes, handoff.captureRequestsClipDistance,
-                    kClipDistanceCarrierLocationBudget, outcome, !deferOutputValidationForDirectVulkan,
-                    enableSpirvValidation, maskNativeClipDistance)) {
+                    kClipDistanceCarrierLocationBudget, outcome, true, enableSpirvValidation, maskNativeClipDistance)) {
                 DeferLog(std::format("ProgramObject {}: clip-distance emulation failed in the optimizer; the "
                                      "program keeps gl_ClipDistance, which this backend cannot host",
                                      externalIndex),
@@ -329,8 +324,8 @@ namespace MobileGL::MG_State::GLState {
         Bool allOptimized = true;
         {
             for (auto& spv : artifacts.generatedSpirv) {
-                auto success = ShaderCompiler::SanitizeAndOptimizeBinary(
-                    spv, spv, !deferOutputValidationForDirectVulkan, enableSpirvValidation, keepFloat64);
+                auto success =
+                    ShaderCompiler::SanitizeAndOptimizeBinary(spv, spv, true, enableSpirvValidation, keepFloat64);
                 if (!success) {
                     // The one genuine phase-B failure mode: one of the seven optimizer passes
                     // reported failure, so `spv` is whatever the run left behind. A fordebug
@@ -367,7 +362,7 @@ namespace MobileGL::MG_State::GLState {
             ShaderCompiler::PointSizeDemotionOutcome outcome;
             if (!ShaderCompiler::DemoteTessellationGeometryPointSizeForProgram(
                     artifacts.generatedSpirv, handoff.shaderTypes, demoteTessellationPointSize, demoteGeometryPointSize,
-                    captureRequestsPointSize, outcome, !deferOutputValidationForDirectVulkan, enableSpirvValidation)) {
+                    captureRequestsPointSize, outcome, true, enableSpirvValidation)) {
                 // Optimizer failure: modules untouched, so the capability is still declared
                 // and the backends' existing refusals stay in charge - honest, just slower.
                 DeferLog(std::format("ProgramObject {}: point-size demotion failed in the optimizer; the "

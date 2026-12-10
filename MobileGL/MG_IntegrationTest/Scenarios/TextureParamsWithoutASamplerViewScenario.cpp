@@ -127,7 +127,7 @@
 // while the texture was reachable only that way did not survive to the sample.
 //
 // DIRECTGLES ONLY. The gap is Espryt's - it is a statement about SyncAttachmentObject and
-// SyncNeccessaryTextures - and P4a does not touch MG_Backend/DirectVulkan (D-Q). Magma answers the
+// SyncNeccessaryTextures -  Magma answers the
 // same GL question through an entirely different path, so a red or a green there would be evidence
 // about P7's work rather than about this gate; the cases SKIP on any other backend, naming that.
 

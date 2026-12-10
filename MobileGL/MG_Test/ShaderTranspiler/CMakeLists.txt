@@ -10,10 +10,7 @@ cmake_minimum_required(VERSION 3.14)
 
 add_executable(
         SpirvPassTest
-        SpirvPassTest.cpp
-        DeriveNumSubgroupsTest.cpp
         FixIterationRPBarrierTest.cpp
-        FixIterationRPSubgroupScratchTest.cpp
         EmulateSubgroupsTest.cpp
         DemoteFloat64Test.cpp
         FlattenFloat64StorageBlockTest.cpp
@@ -31,10 +28,6 @@ add_executable(
         GlslangCaptureTest.cpp
         DemotePointSizeTest.cpp
         EmulateClipDistanceTest.cpp
-        PixelCenterIntegerTest.cpp
-        ZeroLayerOutputTest.cpp
-        FullCoverageSampleMaskTest.cpp
-        ExtendNarrowIntegerVertexInputsTest.cpp
         ExtendNarrowIntegerVertexInputsRuntimeTest.cpp
         RelaxedOpaqueStructTest.cpp
         ShadingRateEsslTest.cpp
