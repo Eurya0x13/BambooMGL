@@ -1095,6 +1095,10 @@ namespace MobileGL {
             String GLESRendererString;
             // Resolved once from the native renderer and feature settings.
             Bool IsMaliGRenderer = false;
+            Bool MaliGNoErrorContextVerified = false;
+            Bool SupportsReadDepth = false;
+            Bool SupportsReadStencil = false;
+            Bool SupportsReadDepthStencil = false;
             Bool UsePackedTextureBatching = false;
             Bool MaliGSharedVertexLayout = false;
             Bool MaliGFullScissorClear = false;

@@ -1179,6 +1179,9 @@ namespace MobileGL::MG_Util::BackendLoader {
                 if (std::strcmp(extension, "GL_EXT_buffer_storage") == 0) {
                     caps.SupportsPersistentMapping = true;
                 }
+                if (std::strcmp(extension, "GL_NV_read_depth") == 0) caps.SupportsReadDepth = true;
+                if (std::strcmp(extension, "GL_NV_read_stencil") == 0) caps.SupportsReadStencil = true;
+                if (std::strcmp(extension, "GL_NV_read_depth_stencil") == 0) caps.SupportsReadDepthStencil = true;
                 if (std::strcmp(extension, "GL_EXT_texture_norm16") == 0) {
                     caps.SupportsNorm16Texture = true;
                 }

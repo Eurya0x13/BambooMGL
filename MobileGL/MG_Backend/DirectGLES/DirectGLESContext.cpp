@@ -9,6 +9,8 @@
 #include "DirectGLESInternal.h"
 #include "PackedTextureUploader.h"
 
+#include <system_error>
+
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace PrgramImpl {
         // The identity+version key above is only monotonic WITHIN one GLContext: a
@@ -719,6 +721,113 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // twin lookup, which happens in a scenario body where a crash IS a test failure.
     static void DiagnoseEsprytSlotArmAtBringUp() {
         DiagnoseEsprytSlotArm();
+    }
+
+    namespace {
+        constexpr EGLint kEglContextOpenGLNoError = 0x31B3;
+        constexpr GLint kGlContextNoErrorBit = 0x00000008;
+
+        // The pbuffer and its private share group belong only to the probe thread.
+        // Capability tests and application commands run in the regular context.
+        struct NoErrorProbe {
+            const EGLDisplay display;
+            EGLSurface surface = EGL_NO_SURFACE;
+            EGLContext root = EGL_NO_CONTEXT;
+            EGLContext shared = EGL_NO_CONTEXT;
+            Bool hasCurrentContext = false;
+
+            ~NoErrorProbe() {
+                if (hasCurrentContext) {
+                    g_EGLFuncs.eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                }
+                if (shared != EGL_NO_CONTEXT) g_EGLFuncs.eglDestroyContext(display, shared);
+                if (root != EGL_NO_CONTEXT) g_EGLFuncs.eglDestroyContext(display, root);
+                if (surface != EGL_NO_SURFACE) g_EGLFuncs.eglDestroySurface(display, surface);
+                if (g_EGLFuncs.eglReleaseThread) g_EGLFuncs.eglReleaseThread();
+            }
+
+            Bool VerifyFlags(EGLContext context, const String& expectedRenderer) {
+                if (context == EGL_NO_CONTEXT || !g_EGLFuncs.eglMakeCurrent(display, surface, surface, context)) {
+                    return false;
+                }
+                hasCurrentContext = true;
+                const auto* renderer = reinterpret_cast<const char*>(g_GLESFuncs.glGetString(GL_RENDERER));
+                if (!renderer || expectedRenderer != renderer) return false;
+                GLint major = 0, minor = 0, flags = 0;
+                g_GLESFuncs.glGetIntegerv(GL_MAJOR_VERSION, &major);
+                g_GLESFuncs.glGetIntegerv(GL_MINOR_VERSION, &minor);
+                if (major < 3 || (major == 3 && minor < 2)) return false;
+                g_GLESFuncs.glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+                return (flags & kGlContextNoErrorBit) != 0;
+            }
+        };
+
+        Bool ProbeNoErrorShareGroup(EGLDisplay display, const String& renderer) {
+            NoErrorProbe probe{display};
+            if (!g_EGLFuncs.eglBindAPI(EGL_OPENGL_ES_API)) return false;
+            EGLConfig config = nullptr;
+            EGLint count = 0;
+            const EGLint configAttributes[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                               EGL_OPENGL_ES3_BIT, EGL_NONE};
+            if (!g_EGLFuncs.eglChooseConfig(display, configAttributes, &config, 1, &count) || count != 1) {
+                return false;
+            }
+            const EGLint surfaceAttributes[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+            probe.surface = g_EGLFuncs.eglCreatePbufferSurface(display, config, surfaceAttributes);
+            if (probe.surface == EGL_NO_SURFACE) return false;
+            const EGLint contextAttributes[] = {EGL_CONTEXT_MAJOR_VERSION,
+                                                3,
+                                                EGL_CONTEXT_MINOR_VERSION,
+                                                2,
+                                                kEglContextOpenGLNoError,
+                                                EGL_TRUE,
+                                                EGL_NONE};
+            probe.root = g_EGLFuncs.eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttributes);
+            if (!probe.VerifyFlags(probe.root, renderer)) return false;
+            probe.shared = g_EGLFuncs.eglCreateContext(display, config, probe.root, contextAttributes);
+            return probe.VerifyFlags(probe.shared, renderer);
+        }
+    } // namespace
+
+    Bool VerifyMaliGNoErrorContext(const MG_External::GLESCapabilities& capabilities) {
+        if (!capabilities.IsMaliGRenderer || g_Display == EGL_NO_DISPLAY) return false;
+        static std::mutex mutex;
+        const std::lock_guard lock(mutex);
+        static Uint64 checkedEpoch = ~Uint64{0};
+        static Bool verified = false;
+        const Uint64 epoch = g_displayTerminations.load(std::memory_order_acquire);
+        if (checkedEpoch == epoch) return verified;
+        checkedEpoch = epoch;
+        verified = false;
+        const EGLDisplay display = g_Display;
+        const char* extensions =
+            g_EGLFuncs.eglQueryString ? g_EGLFuncs.eglQueryString(display, EGL_EXTENSIONS) : nullptr;
+        if (!MG_Util::BackendLoader::HasExtensionWord(extensions, "EGL_KHR_create_context_no_error")) {
+            MGLOG_I("DirectGLES: EGL no-error context creation is not advertised");
+            return false;
+        }
+
+        const auto& version = capabilities.GLESVersion;
+        if (version.Major < 3 || (version.Major == 3 && version.Minor < 2) || !g_EGLFuncs.eglBindAPI ||
+            !g_EGLFuncs.eglChooseConfig || !g_EGLFuncs.eglCreatePbufferSurface || !g_EGLFuncs.eglCreateContext ||
+            !g_EGLFuncs.eglMakeCurrent || !g_EGLFuncs.eglDestroyContext || !g_EGLFuncs.eglDestroySurface ||
+            !g_GLESFuncs.glGetString || !g_GLESFuncs.glGetIntegerv) {
+            MGLOG_I("DirectGLES: EGL no-error is advertised but the ES 3.2 probe is unavailable");
+            return false;
+        }
+
+        // The live renderer stays current on this thread, even if a probe bind fails.
+        try {
+            std::thread worker([&] { verified = ProbeNoErrorShareGroup(display, capabilities.GLESRendererString); });
+            worker.join();
+        }
+        catch (const std::system_error& error) {
+            MGLOG_W("DirectGLES: could not start the EGL no-error probe: %s", error.what());
+            return false;
+        }
+        MGLOG_I("DirectGLES: EGL no-error context and shared context: %s",
+                verified ? "verified in a private share group" : "could not verify");
+        return verified;
     }
 
     // Split native contexts agree on one reset strategy. Monolith leaves the driver default.

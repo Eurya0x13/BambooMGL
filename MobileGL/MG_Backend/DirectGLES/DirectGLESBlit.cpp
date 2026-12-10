@@ -940,6 +940,38 @@ namespace MobileGL::MG_Backend::DirectGLES {
                draw->Color[0].InternalFormat == static_cast<Uint32>(TextureInternalFormat::RGBA8);
     }
 
+    struct NativeBlitSamples {
+        GLint read = 0;
+        GLint draw = 0;
+    };
+
+    static NativeBlitSamples QueryNativeBlitSamples() {
+        NativeBlitSamples samples;
+        GLint read = 0, draw = 0;
+        g_GLESFuncs.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+        g_GLESFuncs.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+        g_GLESFuncs.glGetIntegerv(GL_SAMPLES, &samples.draw);
+        if (read == draw) return {samples.draw, samples.draw};
+        // GL_SAMPLES only describes the draw framebuffer.
+        g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(read));
+        g_GLESFuncs.glGetIntegerv(GL_SAMPLES, &samples.read);
+        g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw));
+        FramebufferImpl::InvalidateFramebufferBindingCache();
+        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
+        return samples;
+    }
+
+    static Bool MayNeedMultisampleReplicate(const MG_Pipe::MGPFramebufferState* read,
+                                            const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask) {
+        // Only preflight the aspect pair that the replicate shader implements. Check
+        // actual completeness before queries since attachment storage can differ from the record.
+        return g_GLESCapabilities.MaliGNoErrorContextVerified && mask != 0 &&
+               !(mask & ~(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && read && draw && !read->IsDefault &&
+               !draw->IsDefault && read->Complete && draw->Complete && read->Samples == 0 && draw->Samples > 0 &&
+               g_GLESFuncs.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+               g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+
     static void IssueBlitWithResolveFallback(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
                                              GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter,
                                              const MG_Pipe::MGPFramebufferState* read,
@@ -948,30 +980,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
             return;
         }
-        DrainBlitErrors();
-        g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
-        if (g_GLESFuncs.glGetError() == GL_NO_ERROR) {
-            return;
+        const Bool preflight = MayNeedMultisampleReplicate(read, draw, mask);
+        NativeBlitSamples samples;
+        if (preflight) samples = QueryNativeBlitSamples();
+        if (!(preflight && samples.read <= 0 && samples.draw > 0)) {
+            DrainBlitErrors();
+            g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            if (g_GLESFuncs.glGetError() == GL_NO_ERROR) return;
+            if (!preflight) samples = QueryNativeBlitSamples();
         }
-        // Two ES restrictions desktop GL does not have are worth a second attempt: a
-        // multisample resolve that also converts color format, and any blit into a
-        // multisample draw framebuffer. Both need to know how the two sides are sampled.
-        GLint readSamples = 0;
-        GLint drawSamples = 0;
-        {
-            GLint previousRead = 0;
-            g_GLESFuncs.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousRead);
-            GLint previousDraw = 0;
-            g_GLESFuncs.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDraw);
-            g_GLESFuncs.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousRead));
-            g_GLESFuncs.glGetIntegerv(GL_SAMPLES, &readSamples);
-            g_GLESFuncs.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousDraw));
-            g_GLESFuncs.glGetIntegerv(GL_SAMPLES, &drawSamples);
-            g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
-            g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDraw));
-            FramebufferImpl::InvalidateFramebufferBindingCache();
-            FramebufferImpl::InvalidateFramebufferHandleArmMemos();
-        }
+        const auto [readSamples, drawSamples] = samples;
         if (readSamples <= 0 && drawSamples <= 0 && DriverBlitAspectsSharingAnImage(mask) != 0) {
             // ES refused it because one image is both ends; GL only refuses an overlap, which it
             // leaves undefined. When the scratch cannot take the source, the per-aspect retries

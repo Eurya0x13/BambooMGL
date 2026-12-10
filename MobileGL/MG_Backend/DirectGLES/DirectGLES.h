@@ -246,6 +246,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void SetEGLFuncsTable(const MG_External::EGLFunctionsTable& eglFuncs);
     void SetGLESFuncsTable(const MG_External::GLESFunctionsTable& glesFuncs);
     void SetGLESCapabilities(const MG_External::GLESCapabilities& capabilities);
+    Bool VerifyMaliGNoErrorContext(const MG_External::GLESCapabilities& capabilities);
 
     // ---------------------------------------------------------------------------------
     // P14 S4 (docs/Disaggregated/design/11-state-ownership.md): THE NATIVE TUPLE IS PER CONTEXT

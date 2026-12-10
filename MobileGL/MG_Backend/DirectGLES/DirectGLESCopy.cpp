@@ -1202,6 +1202,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                     "forced by MGITEST_ESPRYT_FORCE_CPU_MIPMAP");
             return;
         }
+        if (threeChannelFloat && g_GLESCapabilities.IsMaliGRenderer &&
+            (textureTarget == TextureTarget::Texture2D || textureTarget == TextureTarget::TextureCubeMap)) {
+            GLenum storage = GL_NONE, transferFormat = GL_NONE, transferType = GL_NONE;
+            TextureImpl::GenerateTextureFormatInfo(format, &storage, &transferFormat, &transferType, textureTarget);
+            // GenerateMipmap requires color-renderable storage. RGB32F is outside
+            // EXT_color_buffer_float, and RGB16F needs the half-float extension.
+            if (storage == GL_RGB32F || (storage == GL_RGB16F && !g_GLESCapabilities.SupportsColorBufferHalfFloat)) {
+                GenerateThreeChannelFloatMipmapOnServer(mipRes, record, backendTexture, driverWrittenBefore,
+                                                        "the native RGB float storage is not color-renderable");
+                return;
+            }
+        }
 
         const GLenum backendTarget =
             TextureImpl::ConvertTextureTargetToBackendGLEnum(MG_Util::ConvertGLEnumToTextureTarget(target));

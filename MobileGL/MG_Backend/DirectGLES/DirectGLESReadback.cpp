@@ -600,7 +600,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         ScopedPixelPackBuffer packBuffer(0);
         ScopedPackState packState(PixelStoreImpl::PackState{1, 0, 0, 0});
         GLenum floatError = GL_INVALID_OPERATION;
-        if (!MG_Config::Features.EsprytForceDepthStencilReadbackEmulation) {
+        if (!MG_Config::Features.EsprytForceDepthStencilReadbackEmulation &&
+            (!g_GLESCapabilities.IsMaliGRenderer || g_GLESCapabilities.SupportsReadDepth)) {
             Vector<Uint32> raw(outDepth.size());
             // Drain first: a stale flag some earlier best-effort call left queued
             // must not be misattributed to this read (it would silently drop the
@@ -719,14 +720,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         ScopedPixelPackBuffer packBuffer(0);
         ScopedPackState packState(PixelStoreImpl::PackState{1, 0, 0, 0});
         GLenum packedError = GL_INVALID_OPERATION;
-        if (!MG_Config::Features.EsprytForceDepthStencilReadbackEmulation) {
-            // Drain first: see ReadDepthValuesNative.
+        const Bool nativeReads = !MG_Config::Features.EsprytForceDepthStencilReadbackEmulation;
+        if (nativeReads && (!g_GLESCapabilities.IsMaliGRenderer || g_GLESCapabilities.SupportsReadStencil)) {
             ClearGLErrors();
             g_GLESFuncs.glReadPixels(x, y, width, height, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, outStencil.data());
             if (g_GLESFuncs.glGetError() == GL_NO_ERROR) {
                 return true;
             }
-
+        }
+        if (nativeReads && (!g_GLESCapabilities.IsMaliGRenderer || g_GLESCapabilities.SupportsReadDepthStencil)) {
             Vector<Uint32> packed(outStencil.size(), 0);
             ClearGLErrors();
             g_GLESFuncs.glReadPixels(x, y, width, height, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, packed.data());
@@ -2056,6 +2058,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         if (format == GL_DEPTH_STENCIL && ReadPixelsDepthStencilPacked(x, y, width, height, type, pixels)) {
             MGLOG_D("ReadPixels: finished via packed depth/stencil readback helper");
+            return;
+        }
+        if (g_GLESCapabilities.IsMaliGRenderer &&
+            ((format == GL_DEPTH_COMPONENT && !g_GLESCapabilities.SupportsReadDepth) ||
+             (format == GL_STENCIL_INDEX && !g_GLESCapabilities.SupportsReadStencil) ||
+             (format == GL_DEPTH_STENCIL && !g_GLESCapabilities.SupportsReadDepthStencil))) {
             return;
         }
 

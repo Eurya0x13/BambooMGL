@@ -1064,6 +1064,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_E("Failed to fill in GLES capabilities for DirectGLES backend");
             return false;
         }
+        m_GLESCapabilities.MaliGNoErrorContextVerified = DirectGLES::VerifyMaliGNoErrorContext(m_GLESCapabilities);
         DirectGLES::SetGLESCapabilities(m_GLESCapabilities);
         // Now that g_GLESCapabilities knows the host extensions, entry points, and ES version,
         // reconcile every runtime-gated advertisement (see the comment on
