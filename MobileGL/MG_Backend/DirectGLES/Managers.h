@@ -2130,6 +2130,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
+        struct ClearDiscardInfo {
+            Bool complete = false;
+            Int stencilBits = 0;
+        };
+
         class BackendFramebufferObject {
         public:
             BackendFramebufferObject();
@@ -2160,6 +2165,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // with an active transport; monolith resolves through HandleOf as it always did.
             MG_Pipe::MGPipeHandle m_pushedSyncHandle = MG_Pipe::kMGPipeNullHandle;
             void InvalidateSyncedState();
+            ClearDiscardInfo GetClearDiscardInfo(Uint64 recordHash) const;
             Uint GetBackendFramebufferId() const { return m_backendFBOId; }
             void Bind(FramebufferTarget target) const;
             //            FramebufferAttachmentType GetCompactedAttachmentTypeAtDrawBufferIndex(Int index);
@@ -2239,24 +2245,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // never a live hash (a computed 0 is remapped to 1 by the client's suppressor), so a
             // zeroed memo is a guaranteed miss.
             Array<Uint64, SizeT(FramebufferTarget::FramebufferTargetCount)> m_syncedRecordHashes = {0};
-            // P5e (fb): the HANDLE arm's key, and the ContentHash of the record whose attachments
-            // this twin last APPLIED through SyncToBackendByHandle. Unlike the array above, this
-            // one IS a claim: nothing narrower sits under it, because that arm walks the record
-            // and has no frontend attachment array to compare against.
-            //
-            // ONE FOR THE OBJECT, NOT ONE PER TARGET, and that is the difference that matters.
-            // Attachments belong to the driver FBO OBJECT: glFramebufferTexture2D and
-            // glFramebufferRenderbuffer write the object behind whichever binding happens to be
-            // current, so a walk run for Draw and a walk run for Read write the SAME attachment
-            // points on it. Per-target slots let the two keep separate, individually true and jointly
-            // false accounts of one physical state: a composite framebuffer synced as DRAW in a
-            // depth pre-pass detaches the points its other attachment state attaches, and the
-            // end-of-frame sync of that same record on the READ side then found its own slot
-            // already stamped by an earlier identical sync, walked nothing, left the color point
-            // detached, and the driver refused the following glBlitFramebuffer with
-            // INVALID_OPERATION. Keying on the object is what makes "this hash is applied" mean
-            // "these points are on the driver now".
+            // Attachment state belongs to the driver FBO. Read and draw syncs update
+            // the same points and share the applied record hash.
             Uint64 m_syncedAttachmentRecordHash = 0;
+            std::optional<ClearDiscardInfo> m_clearDiscardInfo;
+            void CacheClearDiscardInfo(const MG_Pipe::MGPFramebufferState& record);
             Array<std::optional<MG_Pipe::MGPSurface>, MAX_COLOR_ATTACHMENT_SLOTS + 2> m_physicalAttachments{};
             // The ARB_framebuffer_no_attachments defaults (width, height, layers, samples,
             // fixed sample locations) last pushed to the driver FBO with glFramebufferParameteri.
@@ -2425,6 +2418,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void BindFramebufferId(GLenum fbTarget, Uint id);
         Uint CurrentFramebufferBinding(FramebufferTarget target);
         Bool HasBoundDefaultDrawFramebuffer();
+        ClearDiscardInfo CurrentClearDiscardInfo();
+        Bool AttachTextureSurface(GLenum fbTarget, GLenum attachment, const MG_Pipe::MGPSurface& surface,
+                                  TextureImpl::BackendTextureObject& texture);
         // THE HANDLE ARM'S OWN FRAMEBUFFER MEMOS, AND THEY ARE PACKAGE E's STORAGE
         // (DirectGLES.cpp: g_fboSyncedSerials, g_fboRecordsTrusted). E's review MAJOR-4 handed
         // this to D because InvalidateFramebufferBindingCache is in THIS file and has three

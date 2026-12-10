@@ -106,15 +106,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        // `vaoConfigVersion` is the caller's early read of currentVAOObject->GetConfigVersion():
-        // the VAO's config fields live on a cache line the draw path touches nowhere else, and
-        // cycling section VAOs makes that a guaranteed miss - reading it at the top of
-        // PrepareForDraw overlaps the miss with the program/texture-key work instead of
-        // stalling the memo check below. Nothing between the read and here can move it
-        // (only frontend GL entry points mutate VAO config, none run inside a preparation).
-        void SyncNeccessaryBuffers(const SharedPtr<MG_State::GLState::VertexArrayObject>& currentVAOObject,
-                                   VertexArrayImpl::BackendVertexArrayObject* vaoTwin, Uint32 vaoConfigVersion,
-                                   Bool includeIBO = false, Bool includeIndirectBuffer = false) {
+        void SyncNeccessaryBuffers(VertexArrayImpl::BackendVertexArrayObject* vaoTwin, Bool includeIBO,
+                                   Bool includeIndirectBuffer) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -142,7 +135,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // read, makes the stamp stale, and re-runs the probes next draw.
             const Uint64 vboEpoch = CurrentVertexBufferMutationEpoch();
             auto* memo = vaoTwin ? &vaoTwin->GetResolvedDrawBuffersMemo() : nullptr;
-            const Uint32 configVersion = vaoConfigVersion;
             SyncVaoAttributeBuffersByRecord(memo, vboEpoch);
 
             if (includeIBO) {
@@ -785,7 +777,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     } // namespace TextureImpl
 
-    void BindCurrentFBO(FramebufferTarget target) {
+    Bool BindCurrentFBO(FramebufferTarget target) {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -819,6 +811,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     //   does in the same situation, so the two arms stay at parity.
                     if (twinEntry && *twinEntry) {
                         (*twinEntry)->Bind(target);
+                        return target == FramebufferTarget::Draw &&
+                               FramebufferImpl::BeginDrawFramebufferUse(record.Fbo);
                     } else {
                         MGLOG_E_ONCE("No backend FBO found (maybe not synced) for the current %s FBO record, "
                                      "cannot bind FBO.",
@@ -832,8 +826,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // the previous user FBO, false-skipping its next re-bind.
                     FramebufferImpl::BindFramebufferId(
                         target == FramebufferTarget::Draw ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, 0);
+                    return target == FramebufferTarget::Draw &&
+                           FramebufferImpl::BeginDrawFramebufferUse(MG_Pipe::kMGPipeDefaultFramebuffer);
                 }
-                return;
+                return false;
             }
         }
         // P5e (fb, §5.4): the pre-handle arm below reads the binding slot, so under a transport
@@ -841,61 +837,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // sync's trust latch is clear - and the sync aborted before it could be - or this bind
         // ran with no sync in front of it, which the latch exists to catch.
         RefuseFramebufferBindingSlotRead();
+        return false;
     }
 
     void PrepareForDraw(DrawSyncFlags syncBit) {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
-        // One twin resolve serves the whole draw: the buffer sync (which hosts the
-        // resolved-buffers memo on the twin), the VAO sync and the draw-time bind
-        // below. Nothing in between can invalidate it — the bound VAO is pinned by
-        // the context, and no step here erases or replaces a live VAO's twin.
-        //
-        // P5e (vi), CONTRACT-P5E §4.2 / §5.1: under a transport the twin is resolved from
-        // st.BoundVertexElements - THE SAME HANDLE the frontend probe used to mint, since
-        // EmitVertexElements acquires it off the VAO's own lifetime id - and neither the bound
-        // VAO row nor the configuration version is read at all. `currentVAO` stays null on that
-        // arm, which is what the two callees' record arms expect; the null twin case (no
-        // vertex-elements CSO bound) reaches the same BindBackendVAOId(0) below that a null
-        // frontend VAO always did.
-        const SharedPtr<MG_State::GLState::VertexArrayObject> noFrontendVao;
-        const auto& currentVAO = noFrontendVao;
-        VertexArrayImpl::BackendVertexArrayObject* vaoTwin = nullptr;
-        Uint32 vaoConfigVersion = 0;
-        vaoTwin = VertexArrayImpl::ResolveVaoTwin(MG_Pipe::MGPipeApplier().BoundVertexElements);
-        if (vaoTwin != nullptr) vaoTwin->AdoptUnchangedBufferSets(MG_Pipe::MGPipeApplier());
-        // One program resolve and one texture-key capture serve the whole draw, for
-        // the same reason the twin resolve does: only frontend GL entry points move
-        // either, and none can run inside this preparation. GetProgramForDraw is a
-        // cross-TU call with a guarded static inside - repeating it per stage showed
-        // up in draw-loop profiles.
-        //
-        // P5e (pa), kimi row 91 / S4 1.1: AND ON THE RECORD ARM IT IS NOT MADE AT ALL. The row
-        // this package retires is this single call - it is what MGP_INPUT_CHECK trips on, once
-        // per draw, and it is 61 of the strict lane's 109 red entries. The arm is
-        // DrawProgramFromRecords(), which names every consumer of the value rather than this
-        // family alone; `currentProgram` stays null on it and the four callees below take their
-        // own handle arms, none of which consults it. The null twin case (no program bound)
-        // reaches the same "nothing to bind" answers a null frontend program always did.
-        const SharedPtr<MG_State::GLState::ProgramObject> noFrontendProgram;
-        const auto& currentProgram = noFrontendProgram;
+        auto* vaoTwin = VertexArrayImpl::ResolveVaoTwin(MG_Pipe::MGPipeApplier().BoundVertexElements);
+        if (vaoTwin) vaoTwin->AdoptUnchangedBufferSets(MG_Pipe::MGPipeApplier());
         if (MG_Util::PipeStats::Enabled()) {
-            // THE per-draw denominator for Espryt, plus this function's own two accessor
-            // calls (the VAO and the draw program). Everything the callees below read is
-            // counted by the callees that are instrumented; the rest is not counted (see
-            // the inventory in PipeStats.cpp).
             MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::Draws, 1);
-            // ZERO on the record arm, one per row still pulled otherwise: P5e (vi) retired the
-            // bound-VAO accessor call and P5e (pa) the draw-program one, and the ledger has to
-            // say so or the phase's own "accessor calls per draw" number would keep counting
-            // reads that no longer happen. Two independent bits, so it is a sum and not a
-            // three-way pick.
-            MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::AccessorCalls, (0) + (0));
         }
         const TextureImpl::DrawTextureSyncKeys textureKeys = TextureImpl::CaptureDrawTextureSyncKeys();
 
-        BufferImpl::SyncNeccessaryBuffers(currentVAO, vaoTwin, vaoConfigVersion, syncBit & DrawSyncBit::IndexBuffer,
+        BufferImpl::SyncNeccessaryBuffers(vaoTwin, syncBit & DrawSyncBit::IndexBuffer,
                                           syncBit & DrawSyncBit::IndirectBuffer);
         // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
         const MG_Pipe::MGPipeHandle programCso = MG_Pipe::MGPipeApplier().DrawProgram;
@@ -914,12 +870,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // stores into a buffer texture from the FRAGMENT stage, not from a dispatch.
         TextureImpl::MarkWritableImageBufferTexturesGpuWritten();
         FramebufferImpl::SyncCurrentFBO();
-        // P5e (pg), kimi row 91 / S4 1.1: the SharedPtr pull above is the row this family
-        // retires. On the handle arm the program is MGPipeApplier().DrawProgram - a handle the
-        // set_draw_program record carried - and `currentProgram` is not consulted for the sync
-        // at all; the remaining uses of it below are the two callees' own, and both have a
-        // handle arm of their own. P5e (pa) finished it: the pull itself is gone on that arm and
-        // `currentProgram` is a null SharedPtr there, which this branch never reaches for.
         const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(programCso, true, &integerPlan);
         if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso) && !sharedVao)
             VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
@@ -940,13 +890,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        // P5e (pa): the third consumer, on ITS OWN arm and not on the hoist's. The hoist above is
-        // a conjunction over four callees; this one is served by the record whenever the PROGRAM
-        // family is on the handle arm, which includes the mixed A/B where the texture bits are
-        // off and `currentProgram` above is therefore still a real object.
         VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso, sharedVao != 0);
 
-        BindCurrentTextures(textureKeys, currentProgram);
+        BindCurrentTextures(textureKeys);
         BindCurrentProgramWithResources(textureKeys, programCso, programRecord);
         PushNarrowIntegerWidthsForDraw(integerPlan, programCso);
 
@@ -960,12 +906,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // texture that has no backend object yet is skipped, and a later draw would bind it
     // without any of the memo keys below moving - so the caller must not memoise it.
     //
-    // P5e (pa): `currentProgram` IS THE LEGACY WALK'S PARAMETER and is null under
-    // TextureImpl::UnitTexturesByHandle(), where the by-handle pass below returns before the
-    // only reader of it (sampledTargetForUnit) is even declared. The caller drops the object
-    // only once that same test holds, so this is the arm speaking and not a pointer test.
-    Bool ResolveAndBindUnitTextures(const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram,
-                                    Int maxTouchedUnit) {
+    Bool ResolveAndBindUnitTextures(Int maxTouchedUnit) {
 #ifdef TRACY_ENABLE
         ZoneScopedNC("ResolveAndBindUnitTextures", TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -1225,15 +1166,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // pyramid downsample reading a stale unit-0 binding instead of the depth
     // attachment).
     //
-    // P5e (pa): `currentProgram` IS NULL ON THE HANDLE ARM, and that is a statement about the
-    // caller's arm rather than something this body may test for. Every read of it below sits on
-    // the `byHandle == false` side of a branch whose condition is TextureImpl::UnitTexturesByHandle()
-    // - the memo's entry selection, the four frontend key rows, and ResolveAndBindUnitTextures'
-    // sampledTargetForUnit lambda, which its own handle arm returns before reaching. The hoist in
-    // PrepareForDraw only drops the object once THAT test holds too (DrawProgramFromRecords), so
-    // this parameter is null exactly where nothing consults it.
-    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
-                             const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram) {
+    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys) {
 #ifdef TRACY_ENABLE
         ZoneScopedNC("BindCurrentTextures", TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -1256,16 +1189,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             shaderCsoSerial = cso->Serial;
             bindingsSerial = cso->BindingsSerial;
         }
-        // Entry selection by program pointer; a missing program takes the round-robin
-        // victim. WHICH entry is used is only a performance choice - correctness sits
-        // entirely in the full key + shadow compare below, unchanged from the single
-        // memo this set replaces.
-        //
-        // P5e (pa): NOT EVEN THE POINTER, on the handle arm. The by-handle branch below selects
-        // and keys on {DrawProgram, ShaderCso.Serial, BindingsSerial} (ruling ID-86) and never
-        // looks at this value, but it was still being loaded out of the caller's SharedPtr every
-        // draw - and once the caller stops holding one there is nothing there to load.
-        const void* programKey = nullptr;
         ResolvedTextureBindingMemo* memoSlot = nullptr;
         for (auto& candidate : g_resolvedTextureBindingMemos) {
             if (candidate.valid && candidate.drawProgram.Slot == drawProgram.Slot &&
@@ -1282,24 +1205,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         auto& memo = *memoSlot;
         const SizeT shadowBytes = static_cast<SizeT>(maxTouchedUnit + 1) * sizeof(TextureImpl::g_boundTexturesCache[0]);
-        const Uint64 unitBindingsEpoch = keys.unitBindingsEpoch;
-        // P5e (ID-124): the legacy key is a LAZY LAMBDA, not an eagerly-computed Bool. It was
-        // the else-arm of a ternary whose declaration sat inside `#if MOBILEGL_BUILD_DISAGGREGATED`
-        // while the arm itself and every use of `keysMatch` sat outside it, so neither
-        // non-disaggregated flavour compiled. Hoisting it to an eager Bool would have been
-        // WORSE than the build break: it reads `currentProgram`, which is null on the handle
-        // arm, so the laziness the ternary gave for free is load-bearing (ID-81 / ID-110 -
-        // the arm decides, and the other arm's reads must not happen at all).
-        const auto legacyKeysMatch = [&]() -> Bool {
-            return (memo.valid && memo.glContextId == keys.contextId && memo.maxTouchedUnit == maxTouchedUnit &&
-                    memo.unitBindingsEpoch == unitBindingsEpoch &&
-                    memo.samplingResolutionGeneration == keys.samplingGeneration && memo.program == programKey &&
-                    memo.programLifetimeId == (currentProgram ? currentProgram->GetLifetimeId() : 0) &&
-                    memo.programBackendStateVersion ==
-                        (currentProgram ? currentProgram->GetBackendStateVersion() : 0) &&
-                    memo.programLinked == (currentProgram && currentProgram->GetLinkStatus()) &&
-                    memo.contextGeneration == g_backendContextGeneration);
-        };
         const Bool keysMatch =
             (memo.valid && memo.maxTouchedUnit == maxTouchedUnit && memo.contextSerial == contextSerial &&
              memo.samplerViewsSerial == samplerViewsSerial && memo.drawProgram.Slot == drawProgram.Slot &&
@@ -1310,19 +1215,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!keysMatch ||
             std::memcmp(memo.boundTextures.data(), TextureImpl::g_boundTexturesCache.data(), shadowBytes) != 0) {
             memo.valid = false;
-            if (ResolveAndBindUnitTextures(currentProgram, maxTouchedUnit)) {
-                memo.glContextId = keys.contextId;
+            if (ResolveAndBindUnitTextures(maxTouchedUnit)) {
                 memo.maxTouchedUnit = maxTouchedUnit;
-                memo.unitBindingsEpoch = unitBindingsEpoch;
-                memo.samplingResolutionGeneration = keys.samplingGeneration;
-                memo.program = programKey;
-                // P5e (pa): the four frontend program rows belong to the LEGACY key and are not
-                // written on the handle arm - decided by `byHandle`, which is the arm, and not by
-                // the object happening to be null, which is only a consequence of it. They are
-                // zeroed rather than skipped so an entry cannot carry a row nobody wrote.
-                memo.programLifetimeId = 0;
-                memo.programBackendStateVersion = 0;
-                memo.programLinked = false;
                 memo.contextGeneration = g_backendContextGeneration;
                 memo.drawProgram = drawProgram;
                 memo.shaderCsoSerial = shaderCsoSerial;
@@ -1338,13 +1232,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void BindCurrentTextures() {
-        // P5e (pa): the exported no-argument entry (DirectGLES.h) takes the SAME arm the hoist in
-        // PrepareForDraw does, and for the same reason: the pull is what trips the input check, so
-        // an entry point that keeps it would keep the row alive for whichever caller reaches this
-        // overload next. Today that is SanityTest's unit cases, which run under monolith
-        // transport and therefore take the frontend arm below unchanged.
-        const SharedPtr<MG_State::GLState::ProgramObject> noFrontendProgram;
-        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys(), noFrontendProgram);
+        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys());
     }
 
     // Binds the current program's backend object and re-establishes its per-program

@@ -724,6 +724,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             mglSwapped = g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface);
         }
         if (mglSwapped == EGL_TRUE) {
+            t_native.lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
             TextureImpl::EndDrawTextureBatch();
             TextureImpl::PackedUploadFramePresented();
         }

@@ -1145,6 +1145,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return t_native.boundDraw;
     }
 
+    Int CurrentDefaultStencilBits() {
+        Int& cached = t_native.boundDefaultStencilBits;
+        if (cached < 0) {
+            EGLint bits = 0;
+            const EGLConfig config = ActiveNativeContext().Config;
+            cached = config && GetConfigAttrib(config, EGL_STENCIL_SIZE, bits) ? std::max(bits, 0) : 0;
+        }
+        return cached;
+    }
+
     Bool IsCurrentWindowBackBuffered() {
         auto& cached = t_native.boundDrawBackBuffered;
         if (!cached.has_value()) {
@@ -1702,6 +1712,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         t_native.boundContext = tuple.Context;
         t_native.boundDraw = draw;
         t_native.boundDrawBackBuffered.reset();
+        t_native.lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
+        t_native.boundDefaultStencilBits = -1;
         t_nativeContextThread.BoundSerial = tuple.Serial;
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();

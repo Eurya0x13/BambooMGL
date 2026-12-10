@@ -79,13 +79,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // pipeline bound this is its compute stage program, which is a whole program on its
         // own - the graphics composite a draw builds carries no compute stage.
         //
-        // P5e (pa), kimi row 92: THE DISPATCH TWIN OF THE SAME RETIREMENT, the same arm and the
-        // same conjunction - the three callees this value reaches are the ones PrepareForDraw
-        // reaches, minus the attribute-values sync (a dispatch has no vertex stage) and the
-        // frontend link/SPIR-V gate below, which already has a record arm of its own. These are
-        // the 7 strict-lane entries of GetProgramForDispatch@DispatchCompute.
-        const SharedPtr<MG_State::GLState::ProgramObject> noFrontendProgram;
-        const auto& currentProgram = noFrontendProgram;
         const TextureImpl::DrawTextureSyncKeys textureKeys = TextureImpl::CaptureDrawTextureSyncKeys();
 
         // Read BEFORE this dispatch's own binding walk sets it again (see the flag's comment).
@@ -113,7 +106,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Compute shaders sample textures through the same unit bindings as draws
         // (e.g. Flywheel's depth-pyramid downsample reads the depth attachment on
         // unit 0), so re-establish unit bindings after the content syncs above.
-        BindCurrentTextures(textureKeys, currentProgram);
+        BindCurrentTextures(textureKeys);
         // Compute programs need the same per-program resource sync as draws:
         // uniform-block bindings and sampler units only exist through the API
         // because layout(binding) is stripped from the transpiled ESSL.
@@ -332,7 +325,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (MG_Pipe::MGPipeHandleIsNull(textureHandle)) return;
             auto* twin = TextureImpl::ResolveTextureTwin(textureHandle);
             if (twin == nullptr) return;
-            const GLuint backendTextureId = twin->GetBackendTextureId();
+            m_textureHandle = textureHandle;
             const auto& st = MG_Pipe::MGPipeApplier();
 
             FramebufferImpl::g_backendFramebufferObjects.ForEachLive(
@@ -340,6 +333,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (!backendFBO) return;
                     const auto* record = st.FramebufferRecordFor(fbo);
                     if (record == nullptr || record->IsDefault != 0) return;
+                    const auto firstAttachment = m_detachedAttachments.size();
 
                     const auto detachPoint = [&](const MG_Pipe::MGPSurface& surface,
                                                  FramebufferAttachmentType frontendType) {
@@ -356,24 +350,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         }
                         if (backendAttachment == GL_NONE || backendAttachment == GL_UNKNOWN_MGL) return;
 
-                        GLenum textureTarget = TextureImpl::ConvertTextureUploadTargetToBackendGLEnum(
-                            static_cast<TextureUploadTarget>(surface.UploadTarget));
-                        if (textureTarget == GL_UNKNOWN_MGL) {
-                            textureTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(
-                                static_cast<TextureTarget>(surface.TextureTarget));
-                        }
                         const GLuint backendFBOId = backendFBO->GetBackendFramebufferId();
+                        if (backendFBOId == 0) return;
                         FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, backendFBOId);
-                        if (surface.Layered != 0) {
-                            g_GLESFuncs.glFramebufferTexture(GL_DRAW_FRAMEBUFFER, backendAttachment, 0, 0);
-                        } else {
-                            g_GLESFuncs.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, backendAttachment, textureTarget, 0,
-                                                               0);
-                        }
-                        ClearGLErrors();
-                        m_detachedAttachments.push_back({backendFBOId, backendAttachment, textureTarget,
-                                                         backendTextureId, static_cast<GLint>(surface.Level),
-                                                         surface.Layered != 0});
+                        g_GLESFuncs.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, backendAttachment, GL_RENDERBUFFER,
+                                                              0);
+                        m_detachedAttachments.push_back({backendFBOId, backendAttachment, surface});
                     };
 
                     for (SizeT i = 0; i < 8; ++i) {
@@ -382,34 +364,32 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                     detachPoint(record->Depth, FramebufferAttachmentType::Depth);
                     detachPoint(record->Stencil, FramebufferAttachmentType::Stencil);
+                    if (m_detachedAttachments.size() != firstAttachment) backendFBO->InvalidateSyncedState();
                 });
         }
 
         ~ScopedDetachedTextureFramebufferAttachments() {
-            for (const auto& attachment : m_detachedAttachments) {
-                FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, attachment.framebuffer);
-                if (attachment.layered) {
-                    g_GLESFuncs.glFramebufferTexture(GL_DRAW_FRAMEBUFFER, attachment.attachment, attachment.texture,
-                                                     attachment.level);
-                } else {
-                    g_GLESFuncs.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment.attachment,
-                                                       attachment.textureTarget, attachment.texture, attachment.level);
+            if (m_detachedAttachments.empty()) return;
+            if (auto* texture = TextureImpl::ResolveTextureTwin(m_textureHandle)) {
+                for (const auto& attachment : m_detachedAttachments) {
+                    FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, attachment.framebuffer);
+                    FramebufferImpl::AttachTextureSurface(GL_DRAW_FRAMEBUFFER, attachment.attachment,
+                                                          attachment.surface, *texture);
                 }
             }
+            FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         }
 
     private:
         struct DetachedAttachment {
             GLuint framebuffer = 0;
             GLenum attachment = GL_NONE;
-            GLenum textureTarget = GL_TEXTURE_2D;
-            GLuint texture = 0;
-            GLint level = 0;
-            Bool layered = false;
+            MG_Pipe::MGPSurface surface{};
         };
 
         // Declared first so its restore runs after the reattach loop in the dtor.
         ScopedFramebufferBinding m_binding{/*saveRead=*/true, /*saveDraw=*/true};
+        MG_Pipe::MGPipeHandle m_textureHandle = MG_Pipe::kMGPipeNullHandle;
         Vector<DetachedAttachment> m_detachedAttachments;
     };
 
@@ -1665,9 +1645,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState();
 
-        BindCurrentFBO(FramebufferTarget::Draw);
-
-        const ScopedFramebufferClear clear;
+        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
         if (buffer == GL_DEPTH_STENCIL && drawbuffer == 0)
             clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         g_GLESFuncs.glClearBufferfi(buffer, drawbuffer, depth, stencil);
@@ -1695,9 +1673,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
-        BindCurrentFBO(FramebufferTarget::Draw);
-
-        const ScopedFramebufferClear clear;
+        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
         if (buffer == GL_DEPTH && drawbuffer == 0) clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT);
         GLfloat widenedValue[4] = {};
         g_GLESFuncs.glClearBufferfv(
@@ -1713,9 +1689,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // SyncCurrentFBO early-outs for the default framebuffer, so without this
         // bind a user-FBO -> default-FBO switch would leave the clear landing on
         // the stale driver DRAW binding (the fi/fv/uiv siblings all bind too).
-        BindCurrentFBO(FramebufferTarget::Draw);
-
-        const ScopedFramebufferClear clear;
+        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
         if (buffer == GL_STENCIL && drawbuffer == 0) clear.DiscardDepthStencil(GL_STENCIL_BUFFER_BIT);
         GLint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferiv(
@@ -1728,9 +1702,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
-        BindCurrentFBO(FramebufferTarget::Draw);
-
-        const ScopedFramebufferClear clear;
+        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
         GLuint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferuiv(
             buffer, drawbuffer,

@@ -528,29 +528,34 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return RenderStateImpl::DriverScissorCovers(width, height);
     }
 
-    ScopedFramebufferClear::ScopedFramebufferClear()
-        : m_fullScissor(ClearScissorCoversDrawFramebuffer()), m_scissor(m_fullScissor) {}
+    ScopedFramebufferClear::ScopedFramebufferClear(Bool firstDrawUse)
+        : m_fullScissor(ClearScissorCoversDrawFramebuffer()), m_firstDrawUse(firstDrawUse), m_scissor(m_fullScissor) {}
 
     void ScopedFramebufferClear::DiscardDepthStencil(GLbitfield mask) const {
-        if (!g_GLESCapabilities.MaliGDiscardClearedDepthStencil ||
-            !(mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ||
+        constexpr GLbitfield clearBits = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+        if (!m_firstDrawUse || (mask & ~clearBits) || !(mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ||
             (!m_fullScissor && RenderStateImpl::DriverScissorTestEnabled()) || !g_GLESFuncs.glInvalidateFramebuffer ||
             RenderStateImpl::DriverRasterizerDiscardEnabled()) {
             return;
         }
+        const auto info = FramebufferImpl::CurrentClearDiscardInfo();
+        if (!info.complete) return;
         const auto& state = MG_Pipe::gPipeInputs->GetRenderStateParameters();
-        const Bool defaultFramebuffer = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw) == 0;
+        const Bool defaultFramebuffer = FramebufferImpl::HasBoundDefaultDrawFramebuffer();
         GLenum attachments[2];
         GLsizei count = 0;
         if ((mask & GL_DEPTH_BUFFER_BIT) && state.DepthMask) {
             attachments[count++] = defaultFramebuffer ? GL_DEPTH : GL_DEPTH_ATTACHMENT;
         }
-        if ((mask & GL_STENCIL_BUFFER_BIT) && state.StencilStates[0].WriteMask == ~0u &&
-            state.StencilStates[1].WriteMask == ~0u) {
-            attachments[count++] = defaultFramebuffer ? GL_STENCIL : GL_STENCIL_ATTACHMENT;
+        if ((mask & GL_STENCIL_BUFFER_BIT) && info.stencilBits > 0) {
+            const Uint stencilMask =
+                info.stencilBits >= 32 ? ~Uint{0} : (Uint{1} << static_cast<Uint>(info.stencilBits)) - 1;
+            // Clears use the front-face stencil write mask for the whole attachment.
+            if ((state.StencilStates[0].WriteMask & stencilMask) == stencilMask) {
+                attachments[count++] = defaultFramebuffer ? GL_STENCIL : GL_STENCIL_ATTACHMENT;
+            }
         }
-        // Incomplete framebuffers cannot perform the overwrite that makes this discard legal.
-        if (count != 0 && g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        if (count != 0) {
             g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, attachments);
         }
     }
@@ -567,9 +572,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the framebuffer this clear will land on.
         RenderStateImpl::SyncRenderState(/*forColorClear=*/(mask & GL_COLOR_BUFFER_BIT) != 0);
 
-        BindCurrentFBO(FramebufferTarget::Draw);
-
-        const ScopedFramebufferClear clear;
+        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
 
         // Debug-only diagnostics: is each offscreen clear complete and unscissored?
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG
@@ -688,7 +691,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (remainingMask != 0) {
-            clear.DiscardDepthStencil(remainingMask);
+            if (remainingMask == mask) clear.DiscardDepthStencil(mask);
             g_GLESFuncs.glClear(remainingMask);
         }
     }
@@ -1062,7 +1065,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
-        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer;
+        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::SharedVertexLayout;
         PrepareForDraw(syncBit);
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;

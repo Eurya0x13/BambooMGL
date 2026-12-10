@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "DirectGLESInternal.h"
 #include "ManagersInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
@@ -114,6 +115,50 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_driverFBOBindingKnown[draw] && g_driverFBOBindings[draw] == 0;
         }
 
+        ClearDiscardInfo CurrentClearDiscardInfo() {
+            const auto* record = BoundFramebufferRecord(FramebufferTarget::Draw);
+            if (!record) return {};
+            if (record->IsDefault) {
+                if (!HasBoundDefaultDrawFramebuffer() || CurrentContextDrawSurface() == EGL_NO_SURFACE) return {};
+                return {true, CurrentDefaultStencilBits()};
+            }
+            if (!record->Complete) return {};
+            const auto* twin = g_backendFramebufferObjects.FindByHandle(record->Fbo);
+            if (!twin || !*twin ||
+                (*twin)->GetBackendFramebufferId() != CurrentFramebufferBinding(FramebufferTarget::Draw))
+                return {};
+            return (*twin)->GetClearDiscardInfo(record->ContentHash);
+        }
+
+        ClearDiscardInfo BackendFramebufferObject::GetClearDiscardInfo(Uint64 recordHash) const {
+            if (m_nativeContextSerial != CurrentNativeContextSerial() ||
+                m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration ||
+                m_syncedAttachmentRecordHash != recordHash) {
+                return {};
+            }
+            return m_clearDiscardInfo.value_or(ClearDiscardInfo{});
+        }
+
+        void BackendFramebufferObject::CacheClearDiscardInfo(const MG_Pipe::MGPFramebufferState& record) {
+            if (m_clearDiscardInfo || !record.Complete || m_syncedAttachmentRecordHash != record.ContentHash ||
+                (MG_Pipe::MGPipeHandleIsNull(record.Depth.Res) && MG_Pipe::MGPipeHandleIsNull(record.Stencil.Res))) {
+                return;
+            }
+            ClearDiscardInfo info;
+            info.complete = g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if (info.complete && !MG_Pipe::MGPipeHandleIsNull(record.Stencil.Res)) {
+                GLint object = GL_NONE;
+                g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                                  GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &object);
+                if (object != GL_NONE) {
+                    g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                                      GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+                                                                      &info.stencilBits);
+                }
+            }
+            m_clearDiscardInfo = info;
+        }
+
         void NoteFramebufferIdDeleted(Uint id) {
             if (id == 0) {
                 return;
@@ -174,6 +219,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // force. 0 is never a live hash, so a zeroed memo is a guaranteed miss.
             m_syncedRecordHashes = {0};
             m_syncedAttachmentRecordHash = 0;
+            m_clearDiscardInfo.reset();
             m_physicalAttachments = {};
             m_syncedNoAttachmentDefaultsValid = false;
         }
@@ -338,6 +384,61 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return &record.Color[static_cast<SizeT>(index)];
         }
 
+        Bool AttachTextureSurface(GLenum glFBOTarget, GLenum glBackendAttachment, const MG_Pipe::MGPSurface& surface,
+                                  TextureImpl::BackendTextureObject& texture) {
+            const Uint textureId = texture.GetBackendTextureId();
+            if (textureId == 0) return false;
+            const auto uploadTarget = static_cast<TextureUploadTarget>(surface.UploadTarget);
+            if (surface.NumViews != 0) {
+                // GL_OVR_multiview. The frontend only builds one where the driver has the
+                // extension, but the record is the untrusted half: a multiview surface on a
+                // driver without the entry point is refused by name, never called through.
+                if (!g_GLESCapabilities.SupportsMultiview || !g_GLESFuncs.glFramebufferTextureMultiviewOVR) {
+                    MGLOG_E_ONCE("MGPipe: attachment surface {%u, %u} is multiview, but this driver has no "
+                                 "GL_OVR_multiview - refusing to attach it",
+                                 surface.Res.Slot, surface.Res.Gen);
+                    return false;
+                }
+                g_GLESFuncs.glFramebufferTextureMultiviewOVR(
+                    glFBOTarget, glBackendAttachment, textureId, static_cast<GLint>(surface.Level),
+                    static_cast<GLint>(surface.Layer), static_cast<GLsizei>(surface.NumViews));
+            } else if (surface.Layered != 0) {
+                if (!g_GLESFuncs.glFramebufferTexture) return false;
+                g_GLESFuncs.glFramebufferTexture(glFBOTarget, glBackendAttachment, textureId,
+                                                 static_cast<GLint>(surface.Level));
+            } else if (uploadTarget == TextureUploadTarget::Texture3D ||
+                       uploadTarget == TextureUploadTarget::Texture2DArray ||
+                       uploadTarget == TextureUploadTarget::Texture1DArray ||
+                       uploadTarget == TextureUploadTarget::CubeMapArray ||
+                       uploadTarget == TextureUploadTarget::Texture2DMultisampleArray) {
+                if (!g_GLESFuncs.glFramebufferTextureLayer) return false;
+                g_GLESFuncs.glFramebufferTextureLayer(glFBOTarget, glBackendAttachment, textureId,
+                                                      static_cast<GLint>(surface.Level),
+                                                      static_cast<GLint>(surface.Layer));
+            } else {
+                auto glTextureTarget = TextureImpl::ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
+                if (glTextureTarget == GL_UNKNOWN_MGL) {
+                    TextureTarget target = TextureTarget::Unknown;
+                    if (!PushedSurfaceTextureTarget(surface, &target)) {
+                        return false;
+                    }
+                    glTextureTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(target);
+                }
+                const Bool cubeFace = glTextureTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+                                      glTextureTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+                if (!cubeFace && glTextureTarget != GL_TEXTURE_2D && glTextureTarget != GL_TEXTURE_2D_MULTISAMPLE) {
+                    return false;
+                }
+                // A generated name without storage may still need its first bind.
+                if (!texture.HasBackendStorage()) {
+                    texture.Bind(cubeFace ? GL_TEXTURE_CUBE_MAP : glTextureTarget);
+                }
+                g_GLESFuncs.glFramebufferTexture2D(glFBOTarget, glBackendAttachment, glTextureTarget, textureId,
+                                                   static_cast<GLint>(surface.Level));
+            }
+            return true;
+        }
+
         // Storage sync and write tracking still run when the physical point already
         // has the right attachment. A recreated native name requires reattachment.
         static Bool SyncAttachmentSurface(GLenum glFBOTarget, const MG_Pipe::MGPSurface& surface,
@@ -385,53 +486,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (!attach && generation == g_attachmentBackendIdGeneration &&
                     oldName == backendTextureObject->GetBackendTextureId())
                     return true;
-                const auto uploadTarget = static_cast<TextureUploadTarget>(surface.UploadTarget);
-                if (surface.NumViews != 0) {
-                    // GL_OVR_multiview. The frontend only builds one where the driver has the
-                    // extension, but the record is the untrusted half: a multiview surface on a
-                    // driver without the entry point is refused by name, never called through.
-                    if (!g_GLESCapabilities.SupportsMultiview) {
-                        MGLOG_E_ONCE("MGPipe: attachment surface {%u, %u} is multiview, but this driver has no "
-                                     "GL_OVR_multiview - refusing to attach it",
-                                     surface.Res.Slot, surface.Res.Gen);
-                        return false;
-                    }
-                    g_GLESFuncs.glFramebufferTextureMultiviewOVR(
-                        glFBOTarget, glBackendAttachment, backendTextureObject->GetBackendTextureId(),
-                        static_cast<GLint>(surface.Level), static_cast<GLint>(surface.Layer),
-                        static_cast<GLsizei>(surface.NumViews));
-                } else if (surface.Layered != 0) {
-                    g_GLESFuncs.glFramebufferTexture(glFBOTarget, glBackendAttachment,
-                                                     backendTextureObject->GetBackendTextureId(),
-                                                     static_cast<GLint>(surface.Level));
-                } else if (uploadTarget == TextureUploadTarget::Texture3D ||
-                           uploadTarget == TextureUploadTarget::Texture2DArray ||
-                           uploadTarget == TextureUploadTarget::Texture1DArray ||
-                           uploadTarget == TextureUploadTarget::CubeMapArray ||
-                           uploadTarget == TextureUploadTarget::Texture2DMultisampleArray) {
-                    g_GLESFuncs.glFramebufferTextureLayer(
-                        glFBOTarget, glBackendAttachment, backendTextureObject->GetBackendTextureId(),
-                        static_cast<GLint>(surface.Level), static_cast<GLint>(surface.Layer));
-                } else {
-                    auto glTextureTarget = TextureImpl::ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
-                    if (glTextureTarget == GL_UNKNOWN_MGL) {
-                        TextureTarget target = TextureTarget::Unknown;
-                        if (!PushedSurfaceTextureTarget(surface, &target)) {
-                            return false;
-                        }
-                        glTextureTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(target);
-                    }
-                    // A generated name without storage may still need its first bind.
-                    if (!backendTextureObject->HasBackendStorage()) {
-                        const Bool cubeFace = glTextureTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
-                                              glTextureTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
-                        backendTextureObject->Bind(cubeFace ? GL_TEXTURE_CUBE_MAP : glTextureTarget);
-                    }
-                    g_GLESFuncs.glFramebufferTexture2D(glFBOTarget, glBackendAttachment, glTextureTarget,
-                                                       backendTextureObject->GetBackendTextureId(),
-                                                       static_cast<GLint>(surface.Level));
-                }
-                return true;
+                return AttachTextureSurface(glFBOTarget, glBackendAttachment, surface, *backendTextureObject);
             }
             if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindRenderbuffer) {
                 // Same order as the texture arm above, for the same reason (N-3).
@@ -820,7 +875,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const Bool drawBufferClean =
                 memcmp(m_frontendDrawBuffers, stateDrawBuffers.data(),
                        FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType)) == 0;
-            if (!drawBufferClean && asTarget == FramebufferTarget::Draw) {
+            const Bool drawBuffersMoved = !drawBufferClean && asTarget == FramebufferTarget::Draw;
+            if (drawBuffersMoved) {
+                m_clearDiscardInfo.reset();
                 memcpy(m_frontendDrawBuffers, stateDrawBuffers.data(),
                        FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType));
                 std::fill(m_backendDrawBuffers, m_backendDrawBuffers + FramebufferObject::MAX_DRAW_BUFFERS, GL_NONE);
@@ -888,7 +945,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (idGenerationMoved) {
                 m_syncedBackendIdGeneration = g_attachmentBackendIdGeneration;
             }
-            if (idGenerationMoved || attachmentPointsMoved || m_syncedAttachmentRecordHash != record.ContentHash) {
+            const Bool syncAttachments =
+                idGenerationMoved || attachmentPointsMoved || m_syncedAttachmentRecordHash != record.ContentHash;
+            if (syncAttachments) {
+                m_clearDiscardInfo.reset();
                 Bool allSynced = true;
                 const auto applyPoint = [&](FramebufferAttachmentType point, const MG_Pipe::MGPSurface& surface) {
                     const Bool color =
@@ -920,6 +980,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (SyncAttachmentSurface(glFBOTarget, surface, attachment, !same)) {
                         held = surface;
                     } else {
+                        held.reset();
                         allSynced = false;
                     }
                 };
@@ -972,6 +1033,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // dirty texture clean, so each repeat finds strictly fewer re-mints.
             if (m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration) {
                 SyncToBackendByHandle(fbo, asTarget);
+            } else if (asTarget == FramebufferTarget::Draw && g_GLESCapabilities.MaliGDiscardClearedDepthStencil) {
+                CacheClearDiscardInfo(record);
             }
         }
 
@@ -1040,11 +1103,29 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             }
 
-            // The post-attach glGetError probe below must not misread an error some
-            // earlier operation left queued; drain before attaching (rare path -
-            // only runs when the attachment actually changes).
-            void DrainPendingGLErrors() {
-                while (g_GLESFuncs.glGetError() != GL_NO_ERROR) {}
+            void BeginScratchAttach() {
+                if (!g_GLESCapabilities.IsMaliGRenderer) {
+                    while (g_GLESFuncs.glGetError() != GL_NO_ERROR) {}
+                }
+            }
+
+            Bool ScratchAttachmentMatches(GLenum target, GLenum attachment, Uint texture) {
+                if (!g_GLESCapabilities.IsMaliGRenderer) return g_GLESFuncs.glGetError() == GL_NO_ERROR;
+                const auto matchesPoint = [&](GLenum point) {
+                    GLint name = 0;
+                    g_GLESFuncs.glGetFramebufferAttachmentParameteriv(target, point,
+                                                                      GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+                    return static_cast<Uint>(name) == texture;
+                };
+                // A combined query is invalid when the two points do not hold the same image.
+                const Bool attached = attachment == GL_DEPTH_STENCIL_ATTACHMENT
+                                          ? matchesPoint(GL_DEPTH_ATTACHMENT) && matchesPoint(GL_STENCIL_ATTACHMENT)
+                                          : matchesPoint(attachment);
+                if (!attached) {
+                    DrainDriverErrors("scratch framebuffer attachment");
+                    g_GLESFuncs.glFramebufferRenderbuffer(target, attachment, GL_RENDERBUFFER, 0);
+                }
+                return attached;
             }
 
             // Record the color point as detached when the shadow said something was
@@ -1105,9 +1186,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // missing (incomplete FBO), not silently keep the old texture.
                 g_GLESFuncs.glFramebufferTexture2D(fbTarget, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
             }
-            DrainPendingGLErrors();
+            if (tex == 0) {
+                RecordNoColor(fb);
+                return;
+            }
+            BeginScratchAttach();
             g_GLESFuncs.glFramebufferTexture2D(fbTarget, GL_COLOR_ATTACHMENT0, texTarget, tex, level);
-            if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+            if (!ScratchAttachmentMatches(fbTarget, GL_COLOR_ATTACHMENT0, tex)) {
                 RecordNoColor(fb);
                 return;
             }
@@ -1129,9 +1214,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (fb.colorTex != 0) {
                 g_GLESFuncs.glFramebufferTexture2D(fbTarget, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
             }
-            DrainPendingGLErrors();
+            if (tex == 0) {
+                RecordNoColor(fb);
+                return;
+            }
+            BeginScratchAttach();
             g_GLESFuncs.glFramebufferTextureLayer(fbTarget, GL_COLOR_ATTACHMENT0, tex, level, layer);
-            if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+            if (!ScratchAttachmentMatches(fbTarget, GL_COLOR_ATTACHMENT0, tex)) {
                 RecordNoColor(fb);
                 return;
             }
@@ -1157,14 +1246,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // the previous attachment was made.
                 g_GLESFuncs.glFramebufferTexture2D(fbTarget, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
             }
-            DrainPendingGLErrors();
+            if (tex == 0) {
+                RecordNoDepth(fb);
+                return;
+            }
+            BeginScratchAttach();
             // A stencil-only texture has no depth point to attach at, and a depth one has no
             // stencil point; GL_DEPTH_STENCIL_ATTACHMENT is only the combined texture's form.
-            g_GLESFuncs.glFramebufferTexture2D(
-                fbTarget,
-                stencilOnly ? GL_STENCIL_ATTACHMENT : (withStencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT),
-                texTarget, tex, level);
-            if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+            const GLenum attachment =
+                stencilOnly ? GL_STENCIL_ATTACHMENT : (withStencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT);
+            g_GLESFuncs.glFramebufferTexture2D(fbTarget, attachment, texTarget, tex, level);
+            if (!ScratchAttachmentMatches(fbTarget, attachment, tex)) {
                 RecordNoDepth(fb);
                 return;
             }
@@ -1193,9 +1285,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (fb.depthTex != 0) {
                 g_GLESFuncs.glFramebufferTexture2D(fbTarget, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
             }
-            DrainPendingGLErrors();
+            if (tex == 0) {
+                RecordNoDepth(fb);
+                return;
+            }
+            BeginScratchAttach();
             g_GLESFuncs.glFramebufferTextureLayer(fbTarget, GL_DEPTH_ATTACHMENT, tex, level, layer);
-            if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+            if (!ScratchAttachmentMatches(fbTarget, GL_DEPTH_ATTACHMENT, tex)) {
                 RecordNoDepth(fb);
                 return;
             }

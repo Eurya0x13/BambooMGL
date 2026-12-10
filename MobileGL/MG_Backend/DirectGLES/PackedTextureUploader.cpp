@@ -265,6 +265,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         Bool PackedTextureUploader::CheckClientUploads() {
             if (!std::exchange(m_clientUploadsUnchecked, false)) return true;
+            // A complete framebuffer confirms allocation, but does not report
+            // whether a subsequent client upload wrote its region.
             if (g_GLESFuncs.glGetError() == GL_NO_ERROR) return true;
             DrainDriverErrors("packed client uploads");
             return false;
@@ -426,6 +428,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             };
 
+            static Bool PackedFramebufferReady(GLenum target) {
+                if (g_GLESFuncs.glCheckFramebufferStatus(target) != GL_FRAMEBUFFER_COMPLETE) {
+                    if (g_GLESCapabilities.IsMaliGRenderer) DrainDriverErrors("packed framebuffer attachment");
+                    return false;
+                }
+                // The new framebuffer has only COLOR_ATTACHMENT0. Completeness
+                // already confirms the color image was attached and is renderable.
+                return g_GLESCapabilities.IsMaliGRenderer || g_GLESFuncs.glGetError() == GL_NO_ERROR;
+            }
+
             static Bool BindPackedReadFramebuffer(PackedUploadPage& page) {
                 if (page.readFramebuffer != 0) {
                     FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, page.readFramebuffer);
@@ -438,8 +450,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, framebuffer);
                 g_GLESFuncs.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                                    page.texture, 0);
-                if (g_GLESFuncs.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
-                    g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+                if (!PackedFramebufferReady(GL_READ_FRAMEBUFFER)) {
                     FramebufferImpl::NoteFramebufferIdDeleted(framebuffer);
                     g_GLESFuncs.glDeleteFramebuffers(1, &framebuffer);
                     return false;
@@ -561,8 +572,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, fbo);
                         g_GLESFuncs.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                                            destination.texture, level);
-                        const auto status = g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-                        if (status != GL_FRAMEBUFFER_COMPLETE || g_GLESFuncs.glGetError() != GL_NO_ERROR) {
+                        if (!PackedFramebufferReady(GL_DRAW_FRAMEBUFFER)) {
                             FramebufferImpl::NoteFramebufferIdDeleted(fbo);
                             g_GLESFuncs.glDeleteFramebuffers(1, &fbo);
                             fbo = 0;

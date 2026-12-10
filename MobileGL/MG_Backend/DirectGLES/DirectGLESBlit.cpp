@@ -972,12 +972,48 @@ namespace MobileGL::MG_Backend::DirectGLES {
                g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     }
 
+    static Bool IsSingleAspectSelfBlit(const MG_Pipe::MGPFramebufferState* read,
+                                       const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask) {
+        if (!g_GLESCapabilities.MaliGNoErrorContextVerified || !read || !draw || !read->Complete || !draw->Complete ||
+            read->IsDefault || draw->IsDefault || read->Samples != 0 || draw->Samples != 0) {
+            return false;
+        }
+        const auto sameImage = [](const MG_Pipe::MGPSurface& a, const MG_Pipe::MGPSurface& b) {
+            return a.Kind == b.Kind && !MG_Pipe::MGPipeHandleIsNull(a.Res) && a.Res == b.Res && a.Level == b.Level &&
+                   a.Layer == b.Layer && a.UploadTarget == b.UploadTarget && !a.Layered && !b.Layered && !a.NumViews &&
+                   !b.NumViews;
+        };
+        switch (mask) {
+        case GL_DEPTH_BUFFER_BIT:
+            return sameImage(read->Depth, draw->Depth);
+        case GL_STENCIL_BUFFER_BIT:
+            return sameImage(read->Stencil, draw->Stencil);
+        case GL_COLOR_BUFFER_BIT:
+            for (const auto point : draw->DrawBuffers) {
+                if (point >= 0 && static_cast<SizeT>(point) < std::size(draw->Color) &&
+                    sameImage(read->ReadSurface, draw->Color[point])) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
     static void IssueBlitWithResolveFallback(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
                                              GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter,
                                              const MG_Pipe::MGPFramebufferState* read,
                                              const MG_Pipe::MGPFramebufferState* draw) {
         if (IsDirectWindowColorBlit(read, draw, mask, filter)) {
             g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            return;
+        }
+        if (IsSingleAspectSelfBlit(read, draw, mask) && DriverBlitAspectsSharingAnImage(mask) == mask) {
+            if (!BlitWithinOneImage(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter)) {
+                MGLOG_E_ONCE("BlitFramebuffer: a blit within one image could not be staged through a scratch copy");
+            }
+            DrainBlitErrors();
             return;
         }
         const Bool preflight = MayNeedMultisampleReplicate(read, draw, mask);
@@ -1272,6 +1308,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             SyncAndBindFramebufferByHandle(readFbo, FramebufferTarget::Read, /*forceSync=*/true);
             SyncAndBindFramebufferByHandle(drawFbo, FramebufferTarget::Draw, /*forceSync=*/true);
+            FramebufferImpl::BeginDrawFramebufferUse(
+                MG_Pipe::MGPipeHandleIsNull(drawFbo) ? MG_Pipe::kMGPipeDefaultFramebuffer : drawFbo);
 
             MGLOG_D("ES BlitNamedFramebuffer({%u,%u} -> {%u,%u}, %d, %d, %d, %d, %d, %d, %d, %d, 0x%x, %s)",
                     readFbo.Slot, readFbo.Gen, drawFbo.Slot, drawFbo.Gen, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,

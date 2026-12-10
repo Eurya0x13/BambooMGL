@@ -397,17 +397,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // Defined with the surface registry, below.
     void FlushAheadOfWindowBufferUse();
 
-    void BindCurrentFBO(FramebufferTarget target);
+    Bool BindCurrentFBO(FramebufferTarget target);
 
     void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
                                          const MG_Pipe::MGPipeShaderCsoRecord* programRecord);
-    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
-                             const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram);
+    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys);
 
     void PrepareForDraw(DrawSyncFlags syncBit);
 
-    Bool ResolveAndBindUnitTextures(const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram,
-                                    Int maxTouchedUnit);
+    Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);
 
     extern Uint64 g_unitSamplerWalkContextId;
 
@@ -421,72 +419,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void BindCurrentUnitSamplers(const TextureImpl::DrawTextureSyncKeys& keys);
 
-    // Memo of the resolved per-unit TEXTURE bindings, so a steady-state draw loop stops
-    // re-deriving an answer nothing has invalidated (a Minecraft frame issues thousands of
-    // draws that touch none of the inputs below, and the resolution walks every binding slot
-    // of every touched unit three times).
-    //
-    // ResolveAndBindUnitTextures is a pure function of:
-    //   * the GLContext identity - a never-reused id, since the counters below restart at 0 in
-    //     a new context and a recreated one can land on the old heap address;
-    //   * the per-unit bindings - which texture object every slot holds and which sampler
-    //     object each unit carries, keyed as TextureImpl::CurrentUnitBindingsEpoch rather
-    //     than as the texture bind generation: the generation also bumps on redundant
-    //     re-binds (26.2 re-binds the unit's own sampler around every texture-unit switch),
-    //     which would force a full re-resolution per draw for an answer that cannot have
-    //     moved. The one input the old generation key covered that the epoch does not - a
-    //     default texture gaining or losing an image with no bind moving - bumps the
-    //     sampling-resolution generation below (SetInternalFormat -> BumpShapeVersion);
-    //   * the touched-unit high-water mark (units above it have provably-empty slots);
-    //   * the program that arbitrates two real textures aliased onto one native target -
-    //     identity, plus the lifetime id because a freed program can be replaced at the same
-    //     address, plus the backend-state version which moves on every relink and on every
-    //     sampler-uniform unit assignment, plus the link status;
-    //   * the sampling-resolution generation - any texture shape change or any sampler
-    //     parameter change, i.e. everything mipmap-completeness is computed from, and
-    //     completeness is what decides whether a texture is bound at all;
-    //   * the ES context generation, because the backend texture ids and the driver's own
-    //     binding state die with the context.
-    //
-    // A matching key only says the ANSWER is unchanged; replaying it as "do nothing" also
-    // requires the bindings it established to still be on the driver. Rather than enumerate
-    // every writer, the memo keeps the binding shadow it left and compares it: that shadow is
-    // already the authority every redundant-bind filter in this backend trusts, and every path
-    // that puts a texture on a unit behind this function's back maintains it - the upload
-    // path's scratch bind on the temp unit (BackendTextureObject::Bind out of
-    // SyncMipmapsToBackend), CopyTexSubImage2D and GenerateMipmap binding on the active unit,
-    // the glBindTextures fast path, and the self-scrub a BackendTextureObject performs when it
-    // is destroyed or respecified.
+    // Applied records select the texture bindings. The driver binding shadow
+    // must still match before a draw can reuse the resolved bindings.
     struct ResolvedTextureBindingMemo {
         Bool valid = false;
-        Uint64 glContextId = 0;
         Int maxTouchedUnit = -1;
-        Uint64 unitBindingsEpoch = 0;
-        Uint64 samplingResolutionGeneration = 0;
-        const void* program = nullptr;
-        Uint64 programLifetimeId = 0;
-        Uint32 programBackendStateVersion = 0;
-        Bool programLinked = false;
         Uint contextGeneration = 0;
-        // P5e (pg) -> tx2, ruling 6 / ID-86: THE PROGRAM HALF OF THIS KEY HAS TO GO BY HANDLE,
-        // and this struct is tx2's line, so pg states the shape rather than writing it. The four
-        // program fields above are read off the frontend ProgramObject on EVERY DRAW, memo hit
-        // included (kimi row 100, the worst row of the program family). What replaces them on
-        // the handle arm is {DrawProgram.Slot, DrawProgram.Gen, ShaderCso record Serial,
-        // BindingsSerial}: Serial moves on every applied create_shader_state (how a relink
-        // travels) and BindingsSerial on every applied set_program_bindings (how a glUniform1i
-        // on a sampler travels). Both are needed - ruling 6's "both" - because a relink with
-        // UNCHANGED texture resolution still hands the twin new unit assignments.
-        // P5e (tx2), CONTRACT-P5E §5.3 / ruling 6 (ID-86): THE KEY IS BOTH HALVES.
-        //
-        // S2 argued SamplerViewsSerial alone - it already mixes the program-resolved opaque units,
-        // so a resolution that moved moves it - and S4 argued the program's rows. The integrator
-        // ruled BOTH, for the case neither covers alone: a RELINK whose resolution happens to be
-        // unchanged still needs the twin's new unit assignments, and SamplerViewsSerial does not
-        // move for it (the emitter's content hash is over the resolved set, which did not change).
-        //
-        // The frontend program rows above (pointer, lifetime id, backend-state version, link
-        // status) stay for the monolith arm and are simply not read on this one.
         MG_Pipe::MGPipeHandle drawProgram = MG_Pipe::kMGPipeNullHandle;
         Uint64 shaderCsoSerial = 0;
         Uint64 bindingsSerial = 0;
@@ -498,9 +436,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     extern Array<ResolvedTextureBindingMemo, 4> g_resolvedTextureBindingMemos;
 
     extern Uint32 g_resolvedTextureBindingMemoCursor;
-
-    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
-                             const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram);
 
     void BindCurrentTextures();
 
@@ -863,11 +798,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     class ScopedFramebufferClear {
     public:
-        ScopedFramebufferClear();
+        explicit ScopedFramebufferClear(Bool firstDrawUse);
         void DiscardDepthStencil(GLbitfield mask) const;
 
     private:
         const Bool m_fullScissor;
+        const Bool m_firstDrawUse;
         ScopedScissorDisable m_scissor;
     };
 
@@ -1024,6 +960,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         EGLContext boundContext = EGL_NO_CONTEXT;
         EGLSurface boundDraw = EGL_NO_SURFACE;
         std::optional<Bool> boundDrawBackBuffered;
+        Int boundDefaultStencilBits = -1;
+        MG_Pipe::MGPipeHandle lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
         // QueryCurrentSurfaceSize's memo (P15): the last answer, good while the session, the
         // registry epoch and the surface-size epoch all hold.
         Bool sizeMemoValid = false;
@@ -1032,6 +970,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
     };
 
     extern thread_local NativeThreadState t_native;
+
+    namespace FramebufferImpl {
+        inline Bool BeginDrawFramebufferUse(MG_Pipe::MGPipeHandle fbo) {
+            if (!g_GLESCapabilities.MaliGDiscardClearedDepthStencil) return false;
+            // Scratch bindings do not reopen the application's discard opportunity.
+            return !(std::exchange(t_native.lastDrawFramebuffer, fbo) == fbo);
+        }
+    } // namespace FramebufferImpl
 
     static void ResolveNativeKey(Uint64& outSession, Uint64& outToken) {
         if (t_native.forcedValid) {
@@ -1069,6 +1015,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight);
 
     EGLSurface CurrentContextDrawSurface();
+    Int CurrentDefaultStencilBits();
     Bool IsCurrentWindowBackBuffered();
 
     extern thread_local EGLSurface t_ageAskedSurface;
