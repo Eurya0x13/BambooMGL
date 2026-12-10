@@ -8,6 +8,7 @@
 
 #include "Loader.h"
 #include "MG_Util/SelfTest/DriverBugProbes.h"
+#include "MG_Util/Texture/PackedTextureUpload.h"
 #include "MG_Util/Types.h"
 #include <Config.h>
 #include <cmath>
@@ -2157,6 +2158,23 @@ namespace MobileGL::MG_Util::BackendLoader {
                                               : "false");
 
         caps.IsAngleRenderer = caps.GLESRendererString.find("ANGLE") != String::npos;
+        caps.IsMaliGRenderer = PackedTextureUpload::IsNativeMaliGRenderer(caps.GLESRendererString);
+        caps.UsePackedTextureBatching = PackedTextureUpload::BatchingEnabled(
+            caps.GLESRendererString, MG_Config::Features.EsprytBatchTextureUploads);
+        const Bool vertexBindingApi = glesFuncs.glBindVertexBuffer && glesFuncs.glVertexAttribFormat &&
+                                      glesFuncs.glVertexAttribIFormat && glesFuncs.glVertexAttribBinding;
+        const auto& version = caps.GLESVersion;
+        caps.MaliGSharedVertexLayout = caps.IsMaliGRenderer && MG_Config::Features.EsprytSharedVertexLayout &&
+                                       vertexBindingApi &&
+                                       (version.Major > 3 || (version.Major == 3 && version.Minor >= 1));
+        caps.MaliGFullScissorClear = caps.IsMaliGRenderer && MG_Config::Features.EsprytFullScissorClear;
+        caps.MaliGDiscardClearedDepthStencil =
+            caps.IsMaliGRenderer && MG_Config::Features.EsprytDiscardClearedDepthStencil;
+        caps.MaliGDiscardWindowDepthStencil = caps.IsMaliGRenderer &&
+                                              MG_Config::Features.EsprytDiscardWindowDepthStencil &&
+                                              glesFuncs.glInvalidateFramebuffer;
+        caps.MaliGNativeGlobalUniforms = caps.IsMaliGRenderer && MG_Config::Features.EsprytNativeGlobalUniforms;
+        caps.MaliGDirectWindowBlit = caps.IsMaliGRenderer && MG_Config::Features.EsprytDirectWindowBlit;
 
         switch (MG_Config::Features.EsprytInvalidImagePlaceholder) {
         case MG_Config::QuirkOverride::ForceOn:

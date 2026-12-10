@@ -379,6 +379,12 @@ namespace MobileGL::MG_ConfigLoader {
         features.MagmaVertexConversionCache = QueryEnvQuirkOverride("MOBILEGL_MAGMA_VERTEX_CONVERSION_CACHE");
         features.MagmaWriteRename = QueryEnvQuirkOverride("MOBILEGL_MAGMA_WRITE_RENAME");
         features.EsprytVaoShadow = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_VAO_SHADOW");
+        features.EsprytSharedVertexLayout = QueryEnvFlag("MOBILEGL_ESPRYT_SHARED_VERTEX_LAYOUT");
+        features.EsprytFullScissorClear = QueryEnvFlag("MOBILEGL_ESPRYT_FULL_SCISSOR_CLEAR");
+        features.EsprytNativeGlobalUniforms = QueryEnvFlag("MOBILEGL_ESPRYT_NATIVE_GLOBAL_UNIFORMS");
+        features.EsprytDiscardClearedDepthStencil = QueryEnvFlag("MOBILEGL_ESPRYT_DISCARD_CLEARED_DEPTH_STENCIL");
+        features.EsprytDiscardWindowDepthStencil = QueryEnvFlag("MOBILEGL_ESPRYT_DISCARD_WINDOW_DEPTH_STENCIL");
+        features.EsprytDirectWindowBlit = QueryEnvFlag("MOBILEGL_ESPRYT_DIRECT_WINDOW_BLIT");
         features.PipeVertexElementsDedup = QueryEnvQuirkOverride("MOBILEGL_PIPE_VERTEX_ELEMENTS_DEDUP");
         features.PipeFramebufferStateMemo = QueryEnvQuirkOverride("MOBILEGL_PIPE_FRAMEBUFFER_STATE_MEMO");
         features.AdvertiseFp64 = QueryEnvFlag("MOBILEGL_ADVERTISE_FP64");

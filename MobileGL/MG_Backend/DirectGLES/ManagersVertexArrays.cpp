@@ -506,6 +506,117 @@ namespace MobileGL::MG_Backend::DirectGLES {
         //                                                        as the record of what was last
         //                                                        EMITTED, which is what the next
         //                                                        sync has to correct
+        namespace {
+            // ES 3.1 guarantees these limits. Larger layouts use the regular VAO.
+            constexpr Uint kSharedAttributeCount = 16;
+            constexpr Uint64 kMaxRelativeOffset = 2047;
+            constexpr Int32 kMaxSharedStride = 2048;
+
+            struct SharedVertexFormat {
+                GLenum type = 0;
+                GLuint offset = 0;
+                GLint size = 0;
+                Bool integer = false;
+                Bool normalized = false;
+
+                Bool operator==(const SharedVertexFormat&) const = default;
+            };
+
+            struct SharedVertexArray {
+                GLuint name = 0;
+                Array<SharedVertexFormat, kSharedAttributeCount> formats{};
+                MG_Pipe::MGPipeHandle source = MG_Pipe::kMGPipeNullHandle;
+                MG_Pipe::MGPipeHandle indexSource = MG_Pipe::kMGPipeNullHandle;
+                Uint64 bufferGeneration = 0;
+                Uint64 baseOffset = 0;
+                Int32 stride = 0;
+            };
+
+            PerNativeContext<SharedVertexArray> g_sharedVertexArrays;
+        } // namespace
+
+        GLuint TryBindSharedVertexLayout(const IntegerAttributePlan& plan) {
+            if (!g_GLESCapabilities.MaliGSharedVertexLayout || plan.retypeMask != 0) return 0;
+
+            const auto& st = MG_Pipe::MGPipeApplier();
+            const auto* rec = BoundVertexElementsRecord(st);
+            if (!rec || st.IsTransformFeedbackActive || st.VertexFetchBaseInstance != 0 ||
+                MG_Pipe::MGPipeHandleIsNull(st.IndexBuffer.Res)) {
+                return 0;
+            }
+
+            MG_Pipe::MGPipeHandle source = MG_Pipe::kMGPipeNullHandle;
+            Int32 stride = 0;
+            Uint64 baseOffset = std::numeric_limits<Uint64>::max();
+            Array<SharedVertexFormat, kSharedAttributeCount> formats{};
+            for (Uint i = 0; i < rec->AttributeCount; ++i) {
+                const auto& attrib = rec->Attributes[i];
+                if (!attrib.Enabled) continue;
+                const auto* binding = VertexBufferForAttributeIndex(st, i);
+                if (i >= formats.size() || attrib.IsLong || attrib.IsBgra ||
+                    attrib.Type == static_cast<Uint32>(DataType::Float64) || !binding || binding->Divisor != 0 ||
+                    MG_Pipe::MGPipeHandleIsNull(binding->Res) || attrib.Stride <= 0 ||
+                    attrib.Stride > kMaxSharedStride) {
+                    return 0;
+                }
+                if (stride != 0 && (!(source == binding->Res) || stride != attrib.Stride)) return 0;
+                source = binding->Res;
+                stride = attrib.Stride;
+                baseOffset = std::min(baseOffset, attrib.Offset);
+                formats[i] = {MG_Util::ConvertDataTypeToGLEnum(static_cast<DataType>(attrib.Type)), 0, attrib.Size,
+                              attrib.IsInteger != 0, attrib.Normalized != 0};
+            }
+            if (stride == 0 || baseOffset > static_cast<Uint64>(std::numeric_limits<GLintptr>::max())) return 0;
+            for (Uint i = 0; i < formats.size(); ++i) {
+                if (formats[i].size == 0) continue;
+                const Uint64 offset = rec->Attributes[i].Offset - baseOffset;
+                if (offset > kMaxRelativeOffset) return 0;
+                formats[i].offset = static_cast<GLuint>(offset);
+            }
+
+            const auto* vertex = BufferImpl::FindBufferResourceForHandle(source);
+            const auto* index = BufferImpl::FindBufferResourceForHandle(st.IndexBuffer.Res);
+            if (!vertex || vertex->id == 0 || !index || index->id == 0) return 0;
+
+            auto& vao = g_sharedVertexArrays.Current();
+            if (!vao.name) g_GLESFuncs.glGenVertexArrays(1, &vao.name);
+            if (!vao.name) return 0;
+            BindBackendVAOId(vao.name);
+            if (vao.formats != formats) {
+                for (Uint i = 0; i < formats.size(); ++i) {
+                    const auto& fmt = formats[i];
+                    if (fmt == vao.formats[i]) continue;
+                    if (fmt.size == 0) {
+                        g_GLESFuncs.glDisableVertexAttribArray(i);
+                        continue;
+                    }
+                    if (fmt.integer) {
+                        g_GLESFuncs.glVertexAttribIFormat(i, fmt.size, fmt.type, fmt.offset);
+                    } else {
+                        g_GLESFuncs.glVertexAttribFormat(i, fmt.size, fmt.type, fmt.normalized, fmt.offset);
+                    }
+                    g_GLESFuncs.glVertexAttribBinding(i, 0);
+                    g_GLESFuncs.glEnableVertexAttribArray(i);
+                }
+                vao.formats = formats;
+            }
+
+            const auto generation = BufferImpl::g_bufferBackendIdGeneration;
+            const Bool buffersRecreated = vao.bufferGeneration != generation;
+            if (!(vao.source == source) || buffersRecreated || vao.stride != stride || vao.baseOffset != baseOffset) {
+                g_GLESFuncs.glBindVertexBuffer(0, vertex->id, static_cast<GLintptr>(baseOffset), stride);
+                vao.source = source;
+                vao.stride = stride;
+                vao.baseOffset = baseOffset;
+            }
+            if (!(vao.indexSource == st.IndexBuffer.Res) || buffersRecreated) {
+                g_GLESFuncs.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index->id);
+                vao.indexSource = st.IndexBuffer.Res;
+            }
+            vao.bufferGeneration = generation;
+            return vao.name;
+        }
+
         void BackendVertexArrayObject::SyncToBackendFromApplier(const IntegerAttributePlan& plan) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);

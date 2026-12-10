@@ -1093,6 +1093,15 @@ namespace MobileGL {
             String GLESVersionString;
             String GLESVendorString;
             String GLESRendererString;
+            // Resolved once from the native renderer and feature settings.
+            Bool IsMaliGRenderer = false;
+            Bool UsePackedTextureBatching = false;
+            Bool MaliGSharedVertexLayout = false;
+            Bool MaliGFullScissorClear = false;
+            Bool MaliGDiscardClearedDepthStencil = false;
+            Bool MaliGDiscardWindowDepthStencil = false;
+            Bool MaliGNativeGlobalUniforms = false;
+            Bool MaliGDirectWindowBlit = false;
             String GLESShadingLanguageVersionString;
             Bool SupportsPersistentMapping = false;
             Bool SupportsNorm16Texture = false;

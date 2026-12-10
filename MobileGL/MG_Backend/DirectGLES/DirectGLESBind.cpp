@@ -521,7 +521,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the frontend overload's preprocessed text does not move, so the pull build gains no
         // symbol and no byte. The price is that vi's memo arm is COPIED rather than shared; a
         // shared tail would have rewritten the pull build's one, which G1 measures at 0/0/0/0.
-        void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin, MG_Pipe::MGPipeHandle cso) {
+        void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin, MG_Pipe::MGPipeHandle cso,
+                                              Bool sharedLayout) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -613,7 +614,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 memo.valid = true;
             }
             // Plus the enabled arrays the walk had to disable (Managers.h, GetDisabledEnabledAttribMask).
-            const Uint32 pendingMask = memo.pendingMask | (vaoTwin->GetDisabledEnabledAttribMask() & memo.activeMask);
+            const Uint32 unavailable = sharedLayout ? 0 : vaoTwin->GetDisabledEnabledAttribMask();
+            const Uint32 pendingMask = memo.pendingMask | (unavailable & memo.activeMask);
             if (pendingMask == 0) return;
 
             for (Uint32 remaining = pendingMask; remaining != 0; remaining &= remaining - 1) {
@@ -898,7 +900,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
         const MG_Pipe::MGPipeHandle programCso = MG_Pipe::MGPipeApplier().DrawProgram;
         IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(programCso);
-        VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
+        const GLuint sharedVao = vaoTwin && (syncBit & DrawSyncBit::SharedVertexLayout)
+                                     ? VertexArrayImpl::TryBindSharedVertexLayout(integerPlan)
+                                     : 0;
+        if (!sharedVao) VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         // A draw reads and writes through its image units too, so the unit bindings have to be
         // as current as the sampled ones. Gated (see the sweep): a program with no image binding
@@ -916,7 +921,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // handle arm of their own. P5e (pa) finished it: the pull itself is gone on that arm and
         // `currentProgram` is a null SharedPtr there, which this branch never reaches for.
         const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(programCso, true, &integerPlan);
-        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso))
+        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso) && !sharedVao)
             VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
         RenderStateImpl::SyncRenderState();
 
@@ -926,7 +931,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
             ZoneScopedNC("BindCurrentVAO", TRACY_ZONECOLOR_BACKEND);
 #endif
-            if (vaoTwin) {
+            if (sharedVao) {
+                VertexArrayImpl::BindBackendVAOId(sharedVao);
+            } else if (vaoTwin) {
                 vaoTwin->Bind();
             } else {
                 VertexArrayImpl::BindBackendVAOId(0);
@@ -937,7 +944,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // a conjunction over four callees; this one is served by the record whenever the PROGRAM
         // family is on the handle arm, which includes the mixed A/B where the texture bits are
         // off and `currentProgram` above is therefore still a real object.
-        VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso);
+        VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso, sharedVao != 0);
 
         BindCurrentTextures(textureKeys, currentProgram);
         BindCurrentProgramWithResources(currentProgram, textureKeys, programCso, programRecord);

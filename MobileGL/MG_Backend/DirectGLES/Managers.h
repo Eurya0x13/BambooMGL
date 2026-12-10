@@ -94,7 +94,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         None = 0,
         IndexBuffer = 1 << 0,
         IndirectBuffer = 1 << 1,
-        Instancing = 1 << 2
+        Instancing = 1 << 2,
+        SharedVertexLayout = 1 << 3
     };
     // Deliberately the shared Flags<> rather than hand-written operators for this enum:
     // a namespace-local operator| here would hide MobileGL::operator|(Bit, Bit) from
@@ -1515,6 +1516,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // re-bind) reaches the driver once. Invalidate whenever the ES context is
         // replaced - ids restart and the resting binding is 0 again.
         void BindBackendVAOId(Uint id);
+        GLuint TryBindSharedVertexLayout(const IntegerAttributePlan& plan);
         void InvalidateVAOBindingCache();
         // ES resets the binding to 0 when the currently bound VAO is deleted.
         void NoteVAOIdDeleted(Uint id);

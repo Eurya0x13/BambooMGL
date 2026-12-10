@@ -25,9 +25,15 @@ namespace MobileGL::MG_Util::PackedTextureUpload {
     constexpr int BatchAreaLimit = 256 * 256;
 #endif
 
+    inline bool IsNativeMaliGRenderer(std::string_view renderer) {
+        constexpr std::string_view prefix = "Mali-G";
+        return renderer.starts_with(prefix) && renderer.size() > prefix.size() && renderer[prefix.size()] >= '0' &&
+               renderer[prefix.size()] <= '9' && renderer.find("ANGLE") == std::string_view::npos;
+    }
+
     inline bool BatchingEnabled(std::string_view renderer, bool preference) {
         if (renderer.starts_with("Software WebRender")) return false;
-        return renderer.starts_with("Mali-G") || preference;
+        return preference || IsNativeMaliGRenderer(renderer);
     }
 
     struct Region {
