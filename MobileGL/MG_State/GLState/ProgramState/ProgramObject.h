@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/ProgramState/ProgramObject.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -744,6 +745,23 @@ namespace MobileGL::MG_State::GLState {
         void* MapUBO() { return Spirv().globalUboScratch.data(); }
         const void* GetUBOData() const { return Spirv().globalUboScratch.data(); }
         Uint GetUBOSize() const { return static_cast<Uint>(Spirv().globalUboScratch.size()); }
+        Bool TryWriteCachedFloat3Uniform(Int location, const GLfloat* value) {
+            const auto& cached = m_float3Uniform;
+            if (cached.Location != location || cached.LinkVersion != m_linkVersion || !cached.Bytes ||
+                m_tracksUniformWrites || m_hasPendingSpirv)
+                return false;
+            constexpr Uint size = 3 * sizeof(GLfloat);
+            if (std::memcmp(cached.Bytes, value, size) != 0) {
+                std::memcpy(cached.Bytes, value, size);
+                MarkUBOContentDirtyRange(cached.Offset, size);
+            }
+            return true;
+        }
+
+        void RememberFloat3Uniform(Int location, char* bytes, Uint offset) {
+            m_float3Uniform = {bytes, location, offset, m_linkVersion};
+        }
+
         // Content version of the CPU-side global-UBO shadow: writers bump it so backends
         // can skip re-uploading an unchanged UBO on every draw. ~0u is reserved as the
         // backends' "never uploaded" sentinel, so skip over it on wrap.
@@ -1447,6 +1465,13 @@ namespace MobileGL::MG_State::GLState {
         Uint32 m_imageUnitVersion = 0;
         Uint32 m_blockBindingVersion = 0;
         Uint32 m_uniformWriteSetVersion = 0;
+        struct Float3UniformMemo {
+            char* Bytes = nullptr;
+            Int Location = -1;
+            Uint Offset = 0;
+            Uint32 LinkVersion = 0;
+        };
+        Float3UniformMemo m_float3Uniform;
         mutable Uint32 m_uboContentVersion = 0;
         mutable Bool m_hasPendingSpirv = false;
         // The attach lists are mutated only in Link()'s GL-thread prologue, which is why

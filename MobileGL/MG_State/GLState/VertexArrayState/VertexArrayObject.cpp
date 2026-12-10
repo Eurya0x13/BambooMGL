@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/VertexArrayState/VertexArrayObject.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -21,7 +22,8 @@ namespace MobileGL::MG_State::GLState {
         return s_nextVertexArrayLifetimeId.fetch_add(1, std::memory_order_relaxed);
     }
 
-    VertexArrayObject::VertexArrayObject(Uint externIndex) : m_externalIndex(externIndex) {
+    VertexArrayObject::VertexArrayObject(Uint externIndex, Bool generatedName)
+        : m_externalIndex(externIndex), m_generatedName(generatedName) {
         for (int index = 0; index < MAX_VERTEX_ATTRIBS; ++index) {
             auto& attr = m_attributes[index];
             attr.Enabled = false;

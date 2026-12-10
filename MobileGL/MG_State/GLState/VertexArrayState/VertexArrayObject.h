@@ -9,6 +9,7 @@
 
 #pragma once
 #include <Includes.h>
+#include <atomic>
 #include "../BufferState/BufferObject.h"
 #include "MG_Util/Types.h"
 #include <MG_Pipe/MGPipeValueTypes.h>
@@ -25,7 +26,8 @@ namespace MobileGL {
                 static constexpr int MAX_VERTEX_ATTRIBS = 32;
                 static constexpr int MAX_VERTEX_ATTRIB_BINDINGS = 32;
 
-                VertexArrayObject(Uint externIndex);
+                VertexArrayObject(Uint externIndex, Bool generatedName = false);
+                Bool HasGeneratedName() const { return m_generatedName; }
                 // P2 step e2. Out of line, and declared only where there is a notice to raise:
                 // in a pull build this class keeps its implicit destructor, which is what keeps
                 // the pull build's symbol set byte-for-byte the pre-P2 one (G1).
@@ -149,8 +151,14 @@ namespace MobileGL {
                     void* Twin = nullptr;
                     Uint64 ProgramLifetime = 0;
                     Uint64 IndexLifetime = 0;
-                    Uint64 VboEpoch = 0;
-                    Uint64 IboEpoch = 0;
+                    static constexpr SizeT MaxVertexBuffers = 4;
+                    struct BufferStamp {
+                        SharedPtr<const std::atomic<Uint32>> Generation;
+                        Uint32 Value = 0;
+                    };
+                    Array<BufferStamp, MaxVertexBuffers + 1> Buffers{};
+                    Uint64 BufferInvalidationGeneration = 0;
+                    Uint8 BufferCount = 0;
                     Uint64 BufferIdGeneration = 0;
                     Uint64 TwinDestructionGeneration = 0;
                     Uint64 NativeContext = 0;
@@ -192,6 +200,7 @@ namespace MobileGL {
                 static Uint64 AllocateLifetimeId();
 
                 const Uint m_externalIndex = 0;
+                const Bool m_generatedName = false;
                 Uint32 m_configVersion = 0;
                 const Uint64 m_lifetimeId = AllocateLifetimeId();
                 Uint32 m_elementsVersion = 0;

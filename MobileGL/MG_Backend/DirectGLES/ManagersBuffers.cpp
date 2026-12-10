@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/ManagersBuffers.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -893,7 +894,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         write.bytes.assign(source, source + size);
                         resource->hasPendingWork.store(true, std::memory_order_release);
                     }
-                    if (resource != nullptr) resource->serverGpuWritten = true;
+                    if (resource != nullptr) resource->MarkServerGpuWritten();
                     return;
                 }
                 // M-2: UNDER pendingMutex, because this line runs BEFORE the CanTouchGLNow()
@@ -1208,37 +1209,41 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // The epoch-tracking wrappers, duplicated for this table - same contract as the
             // seven above, including AcquirePersistentMap's bump EVEN ON DECLINE (the client
             // still enters a persistent map the per-draw probes must start seeing).
-            Uint8 RolesOfHandle(MG_Pipe::MGPipeHandle res) {
-                const auto* twin = FindBufferResourceForHandle(res);
-                return twin != nullptr ? twin->drawRoleMask.load(std::memory_order_acquire) : 0u;
+            Uint8 NoteBufferMutation(MG_Pipe::MGPipeHandle res) {
+                auto* twin = FindBufferResourceForHandle(res);
+                if (!twin) return 0;
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+                twin->InvalidateNativeIndexedDraws();
+#endif
+                return twin->drawRoleMask.load(std::memory_order_acquire);
             }
 
             void Ops_H_RespecifyTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc,
                                         const void* initialBytes) {
                 Ops_H_Respecify(res, desc, initialBytes);
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
             }
             void Ops_H_SubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record, const void* bytes) {
                 Ops_H_SubData(res, record, bytes);
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
             }
             void Ops_H_ResidentSubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record,
                                               const void* bytes) {
                 Ops_H_ResidentSubData(res, record, bytes);
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
             }
             void Ops_H_FlushRangeTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPFlushRange& record,
                                          const void* bytes) {
                 Ops_H_FlushRange(res, record, bytes);
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
             }
             Bool Ops_H_ReadbackTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPReadback& record) {
                 if (!Ops_H_Readback(res, record)) return false;
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
                 return true;
             }
             void Ops_H_DestroyTracked(MG_Pipe::MGPipeHandle res) {
-                const Uint8 roles = RolesOfHandle(res);
+                const Uint8 roles = NoteBufferMutation(res);
                 Ops_H_Destroy(res);
                 BumpBufferMutationEpochForRoles(roles);
             }
@@ -1246,7 +1251,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 void* result = Ops_H_MapPersistent(res, size, seedBytes);
                 // Bump even on decline: the client still enters a persistent map the per-draw
                 // probes must start seeing.
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
                 return result;
             }
 
@@ -1426,7 +1431,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             Bool Ops_H_ImportExternalTracked(MG_Pipe::MGPipeHandle res, void* ahb, Uint64 size) {
                 const Bool imported = Ops_H_ImportExternal(res, ahb, size);
-                BumpBufferMutationEpochForRoles(RolesOfHandle(res));
+                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
                 return imported;
             }
 
@@ -1907,7 +1912,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        std::atomic<Uint64> g_unscopedBufferMutationGeneration{0};
+
+        GLESBufferResource::~GLESBufferResource() {
+            InvalidateNativeIndexedDraws();
+        }
+#endif
+
         void BumpBufferMutationEpoch() {
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            g_unscopedBufferMutationGeneration.fetch_add(1, std::memory_order_release);
+#endif
             BumpBufferMutationEpochForRoles(kBufferDrawRoleAll);
         }
 
@@ -2017,19 +2033,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 g_bufferBackendIdGeneration = 0;
 
         void RegisterBufferBackendOps() {
-            // P3a: the handle-shaped resource table (P13: the only one - the legacy
-            // BufferBackendOps table is deleted). Registration is UNCONDITIONAL: the subsystem bit is the FRONTEND's
-            // dispatch predicate (MGPipeResourceSubsystemEnabled reads the bit AND this table's presence), so a build
-            // with bit 7 clear registers a table nobody calls and the A/B stays a pure configuration question rather
-            // than a bring-up-order one.
+            // The frontend decides which callers use the registered resource ops.
             MG_Pipe::MGPipeSetResourceOps(&g_glesResourceOps);
-            // Frontend writes issued while ops were unregistered advanced change
-            // serials with no per-op bump; re-open every draw-clean memo. Advanced directly,
-            // past BumpBufferMutationEpoch's apply-thread pin: a registration mutates no buffer
-            // and only makes every memo probe again, and with several sessions in one process
-            // a new session's backend registers on its own thread while another session's
-            // apply thread is already running - which the pin would otherwise read as a
-            // client-thread producer and, under the strict lane, abort the server for.
+            // Writes with ops unregistered can move the record without a tracked mutation.
+            // Reopen every cache. Registration does not mutate storage and may run on a
+            // different session's thread, so it bypasses the apply-thread mutation check.
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            g_unscopedBufferMutationGeneration.fetch_add(1, std::memory_order_release);
+#endif
             g_vertexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
             g_indexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
             g_uniformBufferMutationEpoch.fetch_add(1, std::memory_order_release);
@@ -2214,28 +2225,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 #endif
 
-        // The same five questions, asked of the applier instead of the frontend object, with
-        // IDENTICAL semantics (D-A4):
-        //   identity      the slot table's twin at this handle, not GetBackendResource()
-        //   size          record.Desc.Width, not GetSize()
-        //   freshness     record.Serial vs syncedChangeSerial, not GetChangeSerial()
-        //   map state     record.HasLiveHostWrites AND the frontend's IsMapped() - see below
-        //   the rest      unchanged, and server-side to begin with
-        //
-        // HasLiveHostWrites is ALWAYS FALSE in P3a and is written by nobody; it is here so the
-        // phase that pushes persistent-mapped host writes can set it with no new record kind,
-        // and the assertion below is what stops that phase landing a silent semantic change.
-        //
-        // BECAUSE it is pinned false, it CANNOT stand in for the frontend's IsMapped() yet, and
-        // the probe still asks the object: an EMULATED (non-adopted) persistent map - under the
-        // 16 MiB adoption threshold, or with DisableLargeBufferAdoption, or with no
-        // EXT_buffer_storage - mutates the client's shadow with no call, no serial and no epoch,
-        // which is the entire reason the legacy probe asks a map question instead of a serial
-        // one. Answering only HasLiveHostWrites made such a buffer read draw-clean forever, so
-        // SyncPersistentMappedRange (D-N keeps it on the ensure path for all of P3a) was never
-        // reached again and the frame drew the last uploaded bytes with no diagnostic anywhere.
-        // The frontend read retires the moment P5 gives HasLiveHostWrites a producer, and it is
-        // the last frontend read in this function.
+        // A native mapping reads its storage directly once pending writes drain.
+        // An emulated live map can change the frontend shadow without a record or an epoch.
+        // Those buffers need the full upload path even when their serial still matches.
         Bool IsBufferDrawCleanResolved(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource) {
             if (!resource) return false;
             if (resource->contextGeneration != g_bufferContextGeneration) return false;
@@ -2648,13 +2640,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_pooledBytes = 0;
         }
 
-        // --- Persistent-mapped bump rings (see Managers.h) ------------------------
-        // (Re)create the ring store with room for at least minBytes. Any live
-        // store is retired (deleted once the GPU finished the last frame that
-        // could reference its slots), never deleted in place. Returns false and
-        // leaves the current store untouched when minBytes cannot fit under the
-        // size cap; a GL failure loses the store and latches creationFailed so
-        // later uses stop retrying under this context.
+        // Ring growth retires live storage until its last GPU user completes.
+        // An oversized request preserves the current store. Driver failure latches
+        // creationFailed until the context is reset.
         Bool CreateRingStorage(PersistentRing& ring, SizeT minBytes) {
             SizeT newSize = ring.initialBytes;
             while (newSize < minBytes)
@@ -2747,8 +2735,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             auto& store = ring.store;
             if (store.id != 0 && store.contextGeneration == g_bufferContextGeneration) {
                 const SizeT alignedSize = RingAlignUp(size, store.alignment);
-                // Ring sizes are the ring's initial size (a power of two) doubled
-                // some number of times, so the offset modulo reduces to a mask.
+                // Each ring starts at a power of two and grows by doubling.
                 static_assert((kUboRingInitialBytes & (kUboRingInitialBytes - 1)) == 0,
                               "ring offset mask below requires power-of-two ring sizes");
                 static_assert((kUnpackRingInitialBytes & (kUnpackRingInitialBytes - 1)) == 0,
@@ -2773,8 +2760,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool RingAllocateSlow(PersistentRing& ring, SizeT size, SizeT& outOffset) {
             if (!RingAvailable(ring)) return false;
             auto& store = ring.store;
-            // Sizing the store first, so the request is rounded with the alignment
-            // the live store actually carries rather than the pre-creation default.
+            // Round against the allocated store's actual alignment.
             if (store.id == 0 && !CreateRingStorage(ring, RingAlignUp(size, store.alignment))) {
                 return false;
             }
@@ -2921,12 +2907,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return RingAllocate(UboRing(), size, outOffset);
         }
 
-        UboRingSlotState UboRingPrepareSlot(UboRingAllocation& slot, Uint32 contentVersion, Uint64 frameSerial,
-                                            SizeT bindSize, void*& outWrite, Uint& outBufferId) {
-            if (MG_Config::Features.EsprytDisableUboRing) return UboRingSlotState::Unavailable;
-            PersistentRing& ring = UboRing();
-            if (!RingAvailable(ring)) return UboRingSlotState::Unavailable;
-            if (slot.ringGeneration == ring.store.generation && slot.frameSerial == frameSerial &&
+        static UboRingSlotState PrepareUboSlot(PersistentRing& ring, UboRingAllocation& slot, Uint32 contentVersion,
+                                               Uint64 frameSerial, SizeT bindSize, void*& outWrite, Uint& outBufferId) {
+            if (ring.store.id != 0 && slot.ringGeneration == ring.store.generation && slot.frameSerial == frameSerial &&
                 slot.contentVersion == contentVersion) {
                 outBufferId = ring.store.id;
                 return UboRingSlotState::Reused;
@@ -2939,6 +2922,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
             outBufferId = ring.store.id;
             return UboRingSlotState::Allocated;
         }
+
+        UboRingSlotState UboRingPrepareSlot(UboRingAllocation& slot, Uint32 contentVersion, Uint64 frameSerial,
+                                            SizeT bindSize, void*& outWrite, Uint& outBufferId) {
+            if (MG_Config::Features.EsprytDisableUboRing) return UboRingSlotState::Unavailable;
+            auto& ring = UboRing();
+            if (!RingAvailable(ring)) return UboRingSlotState::Unavailable;
+            return PrepareUboSlot(ring, slot, contentVersion, frameSerial, bindSize, outWrite, outBufferId);
+        }
+
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        PersistentRing* PrepareIndexedDrawUboRing() {
+            if (MG_Config::Features.EsprytDisableUboRing) return nullptr;
+            auto& ring = UboRing();
+            return RingAvailable(ring) ? &ring : nullptr;
+        }
+
+        UboRingSlotState UboRingPrepareSlot(PersistentRing* ring, UboRingAllocation& slot, Uint32 contentVersion,
+                                            Uint64 frameSerial, SizeT bindSize, void*& outWrite, Uint& outBufferId) {
+            if (!ring) return UboRingSlotState::Unavailable;
+            return PrepareUboSlot(*ring, slot, contentVersion, frameSerial, bindSize, outWrite, outBufferId);
+        }
+#endif
 
         void* UboRingMappedPtr() {
             return UboRing().store.mappedPtr;

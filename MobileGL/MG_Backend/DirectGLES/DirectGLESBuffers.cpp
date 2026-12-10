@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESBuffers.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -115,7 +116,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // own conservative set (ShaderBufferEmit.h marks every one writable); a uniform
                 // point is read-only by definition.
                 if (shaderBufferClass != MG_Pipe::kMGPipeShaderBufferClassUniform) {
-                    backendResource->serverGpuWritten = true;
+                    backendResource->MarkServerGpuWritten();
                     g_shaderStorageWritesUnordered = true;
                 }
                 const auto backendBufferId = backendResource->id;
@@ -196,7 +197,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // P8-C: the server's own twin is marked instead, for the server's own CPU
                 // readers (SplitHostBytesForCpuRead) - a counter buffer later bound as a
                 // parameter or element buffer is read on this side.
-                backendResource->serverGpuWritten = true;
+                backendResource->MarkServerGpuWritten();
             }
             return;
         }
@@ -299,7 +300,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         if (resource->persistentMapped) {
                             // P8-C: nothing to copy - the capture reaches a coherent map -
                             // but this side's CPU readers must finish before reading it.
-                            resource->serverGpuWritten = true;
+                            resource->MarkServerGpuWritten();
                             continue;
                         }
                         const SizeT size = target.end - target.start;

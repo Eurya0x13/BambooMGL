@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/VertexArrayState/VertexArrayState.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -21,11 +22,25 @@ namespace MobileGL {
                 const SharedPtr<VertexArrayObject>& GetVertexArrayObject(Uint index);
                 void GenerateNames(Uint number, Vector<Uint>& arrays);
                 void Bind(Uint index);
+                Bool BindExisting(Uint index) {
+                    if (index >= m_vertexArrays.size()) return false;
+                    const auto* object = m_vertexArrays[index].get();
+                    if (!object || !object->HasGeneratedName()) return false;
+                    if (m_boundDetached) [[unlikely]]
+                        m_boundDetached = nullptr;
+                    m_boundIndex = index;
+                    return true;
+                }
                 const SharedPtr<VertexArrayObject>& CreateVertexArrayObject(Uint index);
                 void MarkVertexArrayForDeletion(Uint index);
                 Bool ValidateName(Uint index) const;
                 Bool ValidateVertexArrayObject(Uint index) const;
                 const SharedPtr<VertexArrayObject>& GetBoundVertexArray();
+                const VertexArrayObject* GetBoundVertexArrayRaw() const {
+                    if (m_boundDetached) [[unlikely]]
+                        return m_boundDetached.get();
+                    return m_boundIndex < m_vertexArrays.size() ? m_vertexArrays[m_boundIndex].get() : nullptr;
+                }
                 Bool IsBoundVertexArrayDefault() const {
                     return m_boundDetached ? m_boundDetached->GetExternalIndex() == 0 : m_boundIndex == 0;
                 }

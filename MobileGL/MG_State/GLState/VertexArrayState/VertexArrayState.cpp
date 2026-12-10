@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/VertexArrayState/VertexArrayState.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -70,7 +71,7 @@ namespace MobileGL::MG_State::GLState {
             // enforced here, not assumed.
             m_boundDetached = std::move(vao);
         }
-        vao = MakeShared<VertexArrayObject>(index);
+        vao = MakeShared<VertexArrayObject>(index, m_indexGenerator.IsValid(index));
         return vao;
     }
 

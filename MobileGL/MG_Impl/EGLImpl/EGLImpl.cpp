@@ -245,7 +245,12 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #endif
         auto& mutex = EGLOperationMutex();
         mutex.lock();
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+        if (!keepIndexedDrawBatch || batch::commandOwner != batch::CurrentCommandThread()) batch::Invalidate();
+#else
         if (!keepIndexedDrawBatch) BambooMGL_Backend::IndexedDrawBatch::Invalidate();
+#endif
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (StreamGateActive()) {
             if (bindStream) StreamBindCallingThreadLocked();
@@ -255,6 +260,10 @@ namespace MobileGL::MG_Impl::EGLImpl {
         (void)bindStream;
 #endif
         if (auto* backend = MG_Backend::pActiveBackendObject.get()) backend->BeginEGLCommands();
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        batch::indexedDraw.commandMutex = &mutex;
+        batch::commandOwner = batch::CurrentCommandThread();
+#endif
         return &mutex;
     }
 

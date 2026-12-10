@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/Pipe/PipeFill.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -32,10 +33,6 @@ namespace MobileGL::MG_Pipe {
     // kMGPipeVerbClass's nine classes, which is the same code as nine named ValidateFor*
     // entry points with one call site per verb instead of nine.
     void MGPipeValidateForVerb(MGPipeVerb verb);
-
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
-    Bool MGPipeTryNativeIndexedDraw(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex);
-#endif
 
     // P15: the validate point again for a verb whose first validate answered UNBARRIERED for a
     // per-call reason that did not hold at emission (a pack-buffer readback that falls back to

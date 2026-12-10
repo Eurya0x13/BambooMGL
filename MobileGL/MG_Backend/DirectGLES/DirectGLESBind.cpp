@@ -11,6 +11,7 @@
 #include <MG_Backend/IndexedDrawBatch.h>
 #if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
 #include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/Core.h>
 #endif
 
@@ -1240,17 +1241,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys());
     }
 
+    template <Bool usePreparedRing = false>
     static void UploadDrawGlobalConstants(PrgramImpl::BackendProgramObjectImpl& program, const void* bytes, Uint size,
-                                          Uint32 version) {
+                                          Uint32 version, SizeT bindSize, Uint64 frameSerial,
+                                          [[maybe_unused]] BufferImpl::PersistentRing* nativeRing = nullptr) {
 #ifdef TRACY_ENABLE
         ZoneScopedNC("UpdateGlobalUBO", TRACY_ZONECOLOR_BACKEND);
 #endif
         // A fresh range keeps CPU writes away from in-flight uniform reads.
-        const SizeT bindSize = std::max<SizeT>(size, program.GetGlobalUboBackendBlockSize());
         auto& slot = program.GetGlobalUboRingAllocation();
         void* write = nullptr;
         Uint ringId = 0;
-        const auto state = BufferImpl::UboRingPrepareSlot(slot, version, CurrentFrameSerial(), bindSize, write, ringId);
+        const auto state = [&] {
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            if constexpr (usePreparedRing)
+                return BufferImpl::UboRingPrepareSlot(nativeRing, slot, version, frameSerial, bindSize, write, ringId);
+#endif
+            return BufferImpl::UboRingPrepareSlot(slot, version, frameSerial, bindSize, write, ringId);
+        }();
         if (state == BufferImpl::UboRingSlotState::Allocated || state == BufferImpl::UboRingSlotState::Reused) {
             if (state == BufferImpl::UboRingSlotState::Allocated) {
                 std::memcpy(write, bytes, size);
@@ -1288,7 +1296,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     cso.Slot, cso.Gen, size);
             std::abort();
         }
-        UploadDrawGlobalConstants(program, constants->GlobalConstants.data(), size, constants->GlobalConstantsVersion);
+        const SizeT bindSize = std::max<SizeT>(size, program.GetGlobalUboBackendBlockSize());
+        UploadDrawGlobalConstants(program, constants->GlobalConstants.data(), size, constants->GlobalConstantsVersion,
+                                  bindSize, CurrentFrameSerial());
     }
 
 #if !MOBILEGL_PIPE_VERIFY
@@ -1306,9 +1316,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MG_Pipe::MGPipeHandle program{};
             Uint contextGeneration = 0;
 #if !MOBILEGL_HAS_DIRECT_VULKAN
+            MG_State::GLState::GLContext* frontendContext = nullptr;
+            MG_State::GLState::ProgramObject* frontendProgram = nullptr;
             PrgramImpl::BackendProgramObjectImpl* backendProgram = nullptr;
+            MG_Record::PersistentMapTracker* persistentMaps = nullptr;
+            const void* uboData = nullptr;
+            Uint64 frontendProgramLifetime = 0;
+            Uint32 frontendLinkVersion = 0;
+            Uint32 uniformWriteSetVersion = 0;
             Uint globalUboSize = 0;
+            SizeT globalUboBindSize = 0;
+            BufferImpl::PersistentRing* globalUboRing = nullptr;
             Uint32 uboVersion = 0;
+            Bool hasGpuWriteTargets = false;
 #endif
         };
         thread_local PreparedIndexedDraw g_preparedIndexedDraw;
@@ -1322,8 +1342,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const auto* vao = context->GetBoundVertexArray().get();
             const auto* program = context->GetCurrentProgram().get();
             const auto& buffers = twin->GetResolvedDrawBuffersMemo();
-            if (!vao || !program || !buffers.valid || !buffers.iboResource || !buffers.vboCleanEpoch ||
-                !buffers.iboCleanEpoch)
+            using NativeVao = MG_State::GLState::VertexArrayObject::NativeIndexedDraw;
+            if (!vao || !program || !buffers.valid || !buffers.iboResource ||
+                buffers.count > NativeVao::MaxVertexBuffers ||
+                buffers.vboCleanEpoch != BufferImpl::CurrentVertexBufferMutationEpoch() ||
+                buffers.iboCleanEpoch != BufferImpl::CurrentIndexBufferMutationEpoch())
                 return;
             const auto& indexSlot = vao->GetIndexBufferBindingSlot();
             const auto* index = indexSlot.GetBoundObject().get();
@@ -1331,12 +1354,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const auto& attribs = twin->GetPendingAttribValueMaskMemo();
             if (!index || (active && (!attribs.valid || attribs.activeMask != active || attribs.pendingMask))) return;
 
-            vao->GetNativeIndexedDraw() = {
+            auto& cached = vao->GetNativeIndexedDraw();
+            cached = {
                 .Twin = twin,
                 .ProgramLifetime = program->GetLifetimeId(),
                 .IndexLifetime = index->GetLifetimeId(),
-                .VboEpoch = buffers.vboCleanEpoch,
-                .IboEpoch = buffers.iboCleanEpoch,
+                .BufferInvalidationGeneration =
+                    BufferImpl::g_unscopedBufferMutationGeneration.load(std::memory_order_acquire),
+                .BufferCount = static_cast<Uint8>(buffers.count + 1),
                 .BufferIdGeneration = BufferImpl::g_bufferBackendIdGeneration,
                 .TwinDestructionGeneration =
                     VertexArrayImpl::g_vaoTwinDestructionGeneration.load(std::memory_order_relaxed),
@@ -1347,85 +1372,84 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 .ProgramLinkVersion = program->GetLinkVersion(),
                 .IndexSlotVersion = indexSlot.GetVersion(),
             };
+            const auto stamp = [](BufferImpl::GLESBufferResource& resource) -> NativeVao::BufferStamp {
+                const auto& generation = resource.DirectDirtyGeneration();
+                return {generation, generation->load(std::memory_order_acquire)};
+            };
+            cached.Buffers[0] = stamp(*buffers.iboResource);
+            for (Uint i = 0; i < buffers.count; ++i)
+                cached.Buffers[i + 1] = stamp(*buffers.entries[i].resource);
         }
 
-        Bool RefreshNativeIndexedBufferEpochs(MG_State::GLState::VertexArrayObject::NativeIndexedDraw& cached,
-                                              VertexArrayImpl::BackendVertexArrayObject& twin) {
-            const Uint64 vertexEpoch = BufferImpl::CurrentVertexBufferMutationEpoch();
-            const Uint64 indexEpoch = BufferImpl::CurrentIndexBufferMutationEpoch();
-            if (cached.VboEpoch == vertexEpoch && cached.IboEpoch == indexEpoch) return true;
-
-            // Unrelated streamed buffers can advance these epochs. Recheck only the
-            // existing VAO's resources. Pending writes or a replaced buffer need full preparation.
-            const auto& buffers = twin.GetResolvedDrawBuffersMemo();
-            if (cached.VboEpoch != vertexEpoch) {
-                for (Uint i = 0; i < buffers.count; ++i) {
-                    const auto& entry = buffers.entries[i];
-                    if (!BufferImpl::IsBufferDrawCleanByHandle(entry.handle, entry.resource, nullptr)) return false;
-                }
+        Bool TryNativeIndexedDraw(void* state, GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                  GLint baseVertex) {
+            auto& prepared = *static_cast<PreparedIndexedDraw*>(state);
+            auto& context = *prepared.frontendContext;
+            auto& program = *prepared.frontendProgram;
+            const auto* vao = context.GetBoundVertexArrayRaw();
+            if (!vao || vao->GetExternalIndex() == 0 ||
+                prepared.uniformWriteSetVersion != program.GetUniformWriteSetVersion())
+                return false;
+            // Tracked maps can publish writes without a GL entry point in between draws.
+            if (prepared.persistentMaps) {
+                prepared.persistentMaps->PushDrawConsumers();
+                if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
             }
-            if (cached.IboEpoch != indexEpoch &&
-                !BufferImpl::IsBufferDrawCleanByHandle(buffers.iboHandle, buffers.iboResource, nullptr))
-                return false;
-            if (vertexEpoch != BufferImpl::CurrentVertexBufferMutationEpoch() ||
-                indexEpoch != BufferImpl::CurrentIndexBufferMutationEpoch())
-                return false;
-            cached.VboEpoch = vertexEpoch;
-            cached.IboEpoch = indexEpoch;
-            return true;
-        }
 
-        Bool TryNativeIndexedDraw(const MG_State::GLState::ProgramObject& program,
-                                  const MG_State::GLState::VertexArrayObject& vao, GLenum mode, GLsizei count,
-                                  GLenum type, const void* indices, GLint baseVertex) {
-            auto& cached = vao.GetNativeIndexedDraw();
-            auto& prepared = g_preparedIndexedDraw;
-            if (cached.ContextGeneration != g_backendContextGeneration || cached.NativeContext != prepared.context ||
-                prepared.context != CurrentNativeContextSerial() || prepared.frame != CurrentFrameSerial() ||
+            const auto& cached = vao->GetNativeIndexedDraw();
+            if (!cached.Twin || cached.ContextGeneration != prepared.contextGeneration ||
+                cached.NativeContext != prepared.context ||
+                cached.ProgramLifetime != prepared.frontendProgramLifetime ||
+                cached.ProgramLinkVersion != prepared.frontendLinkVersion ||
+                cached.ConfigVersion != vao->GetConfigVersion() ||
                 cached.BufferIdGeneration != BufferImpl::g_bufferBackendIdGeneration ||
                 cached.TwinDestructionGeneration !=
                     VertexArrayImpl::g_vaoTwinDestructionGeneration.load(std::memory_order_relaxed) ||
-                cached.ConfigVersion != vao.GetConfigVersion() || cached.ProgramLifetime != program.GetLifetimeId() ||
-                cached.ProgramLinkVersion != program.GetLinkVersion())
+                cached.BufferInvalidationGeneration !=
+                    BufferImpl::g_unscopedBufferMutationGeneration.load(std::memory_order_acquire))
                 return false;
-            const auto& slot = vao.GetIndexBufferBindingSlot();
+
+            const auto& slot = vao->GetIndexBufferBindingSlot();
             const auto* index = slot.GetBoundObject().get();
             if (!index || cached.IndexSlotVersion != slot.GetVersion() ||
                 cached.IndexLifetime != index->GetLifetimeId())
                 return false;
+            for (Uint i = 0; i < cached.BufferCount; ++i) {
+                const auto& buffer = cached.Buffers[i];
+                if (buffer.Generation->load(std::memory_order_acquire) != buffer.Value) return false;
+            }
 
             auto* twin = static_cast<VertexArrayImpl::BackendVertexArrayObject*>(cached.Twin);
-            auto* backendProgram = prepared.backendProgram;
+            if (cached.BindingRevision != twin->NativeBindingRevision() || !twin->CanBindForNativeIndexedDraw() ||
+                (baseVertex && !g_GLESFuncs.glDrawElementsBaseVertex))
+                return false;
             if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) return false;
             const auto offset = reinterpret_cast<std::uintptr_t>(indices);
             if (offset != 0) {
                 const SizeT indexSize = MG_Util::GetGLTypeSize(type);
                 if (offset % indexSize || offset / indexSize > std::numeric_limits<Uint32>::max()) return false;
             }
-            if (cached.BindingRevision != twin->NativeBindingRevision() || !twin->CanBindForNativeIndexedDraw() ||
-                !backendProgram || backendProgram->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId ||
-                (baseVertex && !g_GLESFuncs.glDrawElementsBaseVertex) ||
-                prepared.buffers != BufferImpl::CurrentBufferMutationEpoch() ||
-                !RefreshNativeIndexedBufferEpochs(cached, *twin))
-                return false;
 
-            MG_Record::MarkGpuWritesForDraw();
+            if (prepared.hasGpuWriteTargets) MG_Record::MarkGpuWritesForDraw();
             twin->Bind();
+            auto& backend = *prepared.backendProgram;
             const Uint32 version = program.GetUBOContentVersion();
-            if (version != prepared.uboVersion && backendProgram->HasGlobalUboBlock()) {
-                UploadDrawGlobalConstants(*backendProgram, program.GetUBOData(), prepared.globalUboSize, version);
+            if (version != prepared.uboVersion && prepared.globalUboSize > 0) {
+                UploadDrawGlobalConstants<true>(backend, prepared.uboData, prepared.globalUboSize, version,
+                                                prepared.globalUboBindSize, prepared.frame, prepared.globalUboRing);
                 prepared.uboVersion = version;
             }
-            TextureImpl::NoteDrawTextureReads();
             if (baseVertex) {
-                backendProgram->SetBaseVertex(baseVertex);
+                backend.SetBaseVertex(baseVertex);
                 g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, baseVertex);
-                backendProgram->SetBaseVertex(0);
+                backend.SetBaseVertex(0);
             } else {
                 g_GLESFuncs.glDrawElements(mode, count, type, indices);
             }
+            indexedDraw.deferredApplierResync = true;
             return true;
         }
+
 #endif
 
         Bool DrawTextureReady(MG_Pipe::MGPipeHandle handle) {
@@ -1449,8 +1473,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace
 
     static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao) {
-        nativeBindingsReady = false;
-        if (!std::exchange(canRememberBindings, false)) return;
+        indexedDraw.nativeBindingsReady = false;
+#if !MOBILEGL_HAS_DIRECT_VULKAN
+        indexedDraw.tryNativeDraw = nullptr;
+#endif
+        if (!std::exchange(indexedDraw.canRememberBindings, false)) return;
         const auto& state = MG_Pipe::MGPipeApplier();
         auto* program = GetCurrentBackendProgram();
         const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
@@ -1473,18 +1500,40 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if !MOBILEGL_HAS_DIRECT_VULKAN
         auto* context = MG_State::pGLContext.get();
         auto* frontendProgram = context ? context->GetCurrentProgram().get() : nullptr;
-        if (frontendProgram && frontendProgram->GetUBOSize() == record->Desc.GlobalUboSize)
-            g_preparedIndexedDraw.backendProgram = program;
-        g_preparedIndexedDraw.globalUboSize = record->Desc.GlobalUboSize;
-        g_preparedIndexedDraw.uboVersion = record->GlobalConstantsVersion;
-        RememberNativeIndexedVao(vao);
-        tryNativeDraw = TryNativeIndexedDraw;
+        if (frontendProgram && !context->GetShareGroup()->HasSeveralContexts() &&
+            !context->ConditionalRenderDiscardsCommands() && !context->IsTransformFeedbackActive() &&
+            !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) &&
+            !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex) &&
+            frontendProgram->GetUBOSize() == record->Desc.GlobalUboSize) {
+            auto& prepared = g_preparedIndexedDraw;
+            auto& mapTracker = MG_Record::PersistentMapTracker::Instance();
+            prepared.frontendContext = context;
+            prepared.frontendProgram = frontendProgram;
+            prepared.backendProgram = program;
+            prepared.persistentMaps = mapTracker.MemberCount() ? &mapTracker : nullptr;
+            prepared.frontendProgramLifetime = frontendProgram->GetLifetimeId();
+            prepared.frontendLinkVersion = frontendProgram->GetLinkVersion();
+            prepared.uniformWriteSetVersion = frontendProgram->GetUniformWriteSetVersion();
+            prepared.uboData = frontendProgram->GetUBOData();
+            prepared.globalUboSize = program->HasGlobalUboBlock() ? record->Desc.GlobalUboSize : 0;
+            prepared.globalUboBindSize =
+                std::max<SizeT>(prepared.globalUboSize, program->GetGlobalUboBackendBlockSize());
+            if (prepared.globalUboSize > 0) prepared.globalUboRing = BufferImpl::PrepareIndexedDrawUboRing();
+            prepared.uboVersion = record->GlobalConstantsVersion;
+            prepared.hasGpuWriteTargets = context->GetTouchedBufferBindingPointCount(BufferTarget::ShaderStorage) ||
+                                          context->GetTouchedBufferBindingPointCount(BufferTarget::AtomicCounter) ||
+                                          context->GetMaxTouchedImageUnit() >= 0;
+            RememberNativeIndexedVao(vao);
+            TextureImpl::NoteDrawTextureReads();
+            indexedDraw.nativeDrawState = &prepared;
+            indexedDraw.tryNativeDraw = TryNativeIndexedDraw;
+        }
 #endif
-        nativeBindingsReady = true;
+        indexedDraw.nativeBindingsReady = true;
     }
 
     Bool TryPrepareIndexedDraw() {
-        if (!reuseBindings || !nativeBindingsReady) return false;
+        if (!indexedDraw.reuseBindings || !indexedDraw.nativeBindingsReady) return false;
         const auto& state = MG_Pipe::MGPipeApplier();
         auto& prepared = g_preparedIndexedDraw;
         if (prepared.context != CurrentNativeContextSerial() ||

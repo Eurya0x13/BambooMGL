@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/VertexArray/GL_VertexArray.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -359,13 +360,11 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
+        auto& context = *MG_State::pGLContext;
+        if (context.BindExistingVertexArray(array)) return;
         if (!VertexArrayImpl::ValidateVertexArrayName(array)) return;
-
-        if (!MG_State::pGLContext->ValidateVertexArrayObject(array)) {
-            MG_State::pGLContext->CreateVertexArrayObject(array);
-        }
-
-        MG_State::pGLContext->BindVertexArray(array);
+        if (!context.ValidateVertexArrayObject(array)) context.CreateVertexArrayObject(array);
+        context.BindVertexArray(array);
     }
 
     void DeleteVertexArrays_State(GLsizei n, const GLuint* arrays) {

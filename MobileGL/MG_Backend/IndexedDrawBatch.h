@@ -9,36 +9,51 @@
 #pragma once
 
 #include <Includes.h>
-
-namespace MobileGL::MG_State::GLState {
-    class ProgramObject;
-    class VertexArrayObject;
-} // namespace MobileGL::MG_State::GLState
+#include <mutex>
 
 namespace BambooMGL_Backend::IndexedDrawBatch {
 #if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
     inline bool enabled = true;
 
-    // Exported GL and EGL commands outside the batch invalidate the previous draw.
-    inline thread_local MobileGL::Uint64 commandEpoch = 1;
-    inline thread_local bool reuseBindings = false;
-    inline thread_local bool nativeBindingsReady = false;
-    inline thread_local bool canRememberBindings = false;
+    struct State {
+        MobileGL::Uint64 commandEpoch = 1;
+        bool reuseBindings = false;
+        bool nativeBindingsReady = false;
+        bool canRememberBindings = false;
+#if !MOBILEGL_HAS_DIRECT_VULKAN
+        using NativeDraw = bool (*)(void*, GLenum, GLsizei, GLenum, const void*, GLint);
+        std::recursive_mutex* commandMutex = nullptr;
+        NativeDraw tryNativeDraw = nullptr;
+        void* nativeDrawState = nullptr;
+        bool deferredApplierResync = false;
+#endif
+    };
+    inline thread_local State indexedDraw;
 
 #if !MOBILEGL_HAS_DIRECT_VULKAN
-    using NativeDraw = bool (*)(const MobileGL::MG_State::GLState::ProgramObject&,
-                                const MobileGL::MG_State::GLState::VertexArrayObject&, GLenum, GLsizei, GLenum,
-                                const void*, GLint);
-    inline thread_local NativeDraw tryNativeDraw = nullptr;
-    inline thread_local bool deferredApplierResync = false;
+    // EGL command mutex guards the process-wide owner. The TLS token is never dereferenced.
+    inline const void* commandOwner = nullptr;
+    inline const void* CurrentCommandThread() {
+        return &indexedDraw;
+    }
+
+    inline bool TryDraw(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
+        auto& batch = indexedDraw;
+        return mode <= GL_TRIANGLE_FAN && count > 0 && batch.nativeBindingsReady && batch.tryNativeDraw &&
+               batch.tryNativeDraw(batch.nativeDrawState, mode, count, type, indices, baseVertex);
+    }
 #endif
 
     inline void Invalidate() {
         if (!enabled) return;
-        ++commandEpoch;
-        reuseBindings = false;
-        nativeBindingsReady = false;
-        canRememberBindings = false;
+        ++indexedDraw.commandEpoch;
+        indexedDraw.reuseBindings = false;
+        indexedDraw.nativeBindingsReady = false;
+        indexedDraw.canRememberBindings = false;
+#if !MOBILEGL_HAS_DIRECT_VULKAN
+        commandOwner = nullptr;
+        indexedDraw.tryNativeDraw = nullptr;
+#endif
     }
 #else
     inline void Invalidate() {}

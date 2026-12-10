@@ -773,7 +773,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // draw-time "sync" reduces to ensuring the storage exists.
         class GLESBufferResource : public MG_State::GLState::BackendBufferResource {
         public:
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            ~GLESBufferResource() override;
+            // A VAO can keep this generation alive after the native buffer is destroyed.
+            // Destruction advances the generation without extending the storage lifetime.
+            SharedPtr<std::atomic<Uint32>> directDirtyGen;
+            const SharedPtr<std::atomic<Uint32>>& DirectDirtyGeneration() {
+                if (!directDirtyGen) directDirtyGen = MakeShared<std::atomic<Uint32>>(0);
+                return directDirtyGen;
+            }
+
+            void InvalidateNativeIndexedDraws() {
+                if (directDirtyGen) directDirtyGen->fetch_add(1, std::memory_order_release);
+            }
+#else
             ~GLESBufferResource() override = default;
+#endif
+            void MarkServerGpuWritten() {
+                serverGpuWritten = true;
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+                InvalidateNativeIndexedDraws();
+#endif
+            }
 
             Uint id = 0;
             SizeT storageSize = 0;
@@ -1118,6 +1139,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // its retained store) forever. Compared and stamped by
         // BackendVertexArrayObject::SyncToBackend.
         extern Uint64 g_bufferBackendIdGeneration;
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        extern std::atomic<Uint64> g_unscopedBufferMutationGeneration;
+#endif
         void BindBufferBaseCached(GLenum glTarget, Uint index, Uint id);
         void BindBufferRangeCached(GLenum glTarget, Uint index, Uint id, GLintptr offset, GLsizeiptr size);
         void InvalidateIndexedBufferBindingCache();
@@ -1180,8 +1204,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Allocated,
             Failed
         };
+        struct PersistentRing;
         UboRingSlotState UboRingPrepareSlot(UboRingAllocation& slot, Uint32 contentVersion, Uint64 frameSerial,
                                             SizeT bindSize, void*& outWrite, Uint& outBufferId);
+#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        // The indexed batch guarantees the native context, its ring node and the frame stay current.
+        PersistentRing* PrepareIndexedDrawUboRing();
+        UboRingSlotState UboRingPrepareSlot(PersistentRing* ring, UboRingAllocation& slot, Uint32 contentVersion,
+                                            Uint64 frameSerial, SizeT bindSize, void*& outWrite, Uint& outBufferId);
+#endif
         void* UboRingMappedPtr();
         Uint UboRingBufferId();
         Uint32 UboRingGeneration();
@@ -1309,43 +1340,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // and is not covered by the config version).
             struct ResolvedDrawBuffers {
                 struct Entry {
-                    // MONOLITH GLUE AFTER P5e (vi), CONTRACT-P5E §5.1: the RECORD arm
-                    // (SyncVaoAttributeBuffersByRecord) never writes this and never reads it -
-                    // it stores nullptr and hands nullptr to IsBufferDrawCleanByHandle, whose
-                    // frontend question is itself monolith-only (Managers.cpp's
-                    // askTheObjectWhetherItIsMapped). It stays DECLARED because the legacy arm
-                    // and the push-monolith arm still key on it and because moving it would
-                    // move sizeof(ResolvedDrawBuffers) in the pull build (G1). That also
-                    // retires, on the split arm, the dangling-pointer hazard the note below
-                    // has to state.
+                    // The record path identifies buffers by handle and does not retain a frontend pointer.
                     MG_State::GLState::BufferObject* frontend = nullptr;
-                    // A RAW TWIN POINTER, AND IT MAY DANGLE - the invariant that makes that safe
-                    // is stated here rather than left in the two callers (espryt-v3 §8, m8).
-                    //
-                    // Nothing tells this memo when a twin dies: on the handle arm a
-                    // resource_destroy takes the twin out of the slot table (ReleaseByHandle)
-                    // while this entry still holds its address, and on the legacy arm the same
-                    // is true of the registry's own release. So the rule is: THIS POINTER IS
-                    // ONLY EVER DEREFERENCED AFTER THE ENTRY'S IDENTITY HAS BEEN RE-RESOLVED IN
-                    // THE SAME PASS - FindByHandle(handle) on the handle arm, the frontend
-                    // identity compare on the legacy one - and a miss re-resolves through
-                    // EnsureBufferResource rather than trusting what is stored here. Both
-                    // consumers do that today; a third one that read `resource` straight out of
-                    // a "valid" memo would be reading freed memory, and no compare in this
-                    // struct would catch it. The pointer stays raw because the alternative -
-                    // owning a reference from a per-draw memo - is what keeps a dead driver
-                    // buffer alive, which is the leak class P2's death notice exists to remove.
+                    // The registry owns the twin and can destroy it while this memo still points to it.
+                    // Before reading the pointer, resolve its handle or certify the memo's clean epochs.
+                    // The indexed draw cache holds only an independent generation stamp.
                     BufferImpl::GLESBufferResource* resource = nullptr;
-                    // P5e (vi): on the record arm this is the BINDING index the applier's
-                    // vertex-buffer entry carried (MGPVertexBuffer::BindingIndex, which for
-                    // Espryt's resolved attributes IS the attribute index) and it is kept for
-                    // DIAGNOSTICS only - that arm's repair re-ensures by `handle`, never by
-                    // walking back into a frontend attribute slot.
                     Uint8 attribIndex = 0;
-                    // P3a re-key: the entry's identity on the handle arm. A {slot, gen} cannot
-                    // be reproduced by a recycled heap address, so the clean probe compares
-                    // this instead of the raw frontend pointer and never has to ask the
-                    // allocator for it again mid-draw.
                     MG_Pipe::MGPipeHandle handle = MG_Pipe::kMGPipeNullHandle;
                 };
                 Bool valid = false;

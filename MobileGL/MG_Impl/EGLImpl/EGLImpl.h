@@ -12,6 +12,9 @@
 #include <EGL/eglext.h>
 
 #include <mutex>
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+#include <MG_Backend/IndexedDrawBatch.h>
+#endif
 
 namespace MobileGL::MG_Impl::EGLImpl {
     EGLSurface CreateWindowSurface(EGLDisplay dpy, EGLConfig config, NativeWindowType window,
@@ -125,8 +128,23 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     class GLStreamScope {
     public:
-        explicit GLStreamScope(Bool keepIndexedDrawBatch = false)
-            : m_mutex(LockGLCommands(true, keepIndexedDrawBatch)) {}
+        explicit GLStreamScope(Bool keepIndexedDrawBatch = false) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            namespace batch = BambooMGL_Backend::IndexedDrawBatch;
+            if (keepIndexedDrawBatch && batch::indexedDraw.nativeBindingsReady) {
+                auto* mutex = batch::indexedDraw.commandMutex;
+                if (mutex) {
+                    mutex->lock();
+                    if (batch::commandOwner == batch::CurrentCommandThread()) {
+                        m_mutex = mutex;
+                        return;
+                    }
+                    mutex->unlock();
+                }
+            }
+#endif
+            m_mutex = LockGLCommands(true, keepIndexedDrawBatch);
+        }
         ~GLStreamScope() {
             if (m_mutex != nullptr) m_mutex->unlock();
         }

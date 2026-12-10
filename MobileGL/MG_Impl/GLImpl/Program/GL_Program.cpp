@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Program/GL_Program.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1570,6 +1571,11 @@ namespace MobileGL::MG_Impl::GLImpl {
             // the exact destination range known - and the scratch is zero-filled at link (matching
             // the GL zero defaults), so a bytes-equal write can be dropped without moving the
             // version.
+            if constexpr (ItemCount == 3 && std::is_same_v<std::remove_cv_t<T>, GLfloat>) {
+                if (!programObject.TracksUniformWrites() && byteOffsetInsideUniform == 0 &&
+                    programObject.GetUniformType(location) == GL_FLOAT_VEC3)
+                    programObject.RememberFloat3Uniform(static_cast<Int>(location), pUBO + offset, offset);
+            }
             if (std::memcmp(pUBO + offset + byteOffsetInsideUniform, value, writeSize) == 0) return;
             Memcpy(pUBO + offset + byteOffsetInsideUniform, value, writeSize);
             programObject.MarkUBOContentDirtyRange(static_cast<Uint>(offset + byteOffsetInsideUniform),
@@ -3011,6 +3017,11 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void Uniform3fv(GLint location, GLsizei count, const GLfloat* value) {
+        if (location == -1) return;
+        if (count == 1) {
+            auto* program = MG_State::pGLContext->GetCurrentProgram().get();
+            if (program && program->TryWriteCachedFloat3Uniform(location, value)) return;
+        }
         Uniform3fv_State(location, count, value);
     }
 

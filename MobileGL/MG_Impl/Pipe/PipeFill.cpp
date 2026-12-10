@@ -43,9 +43,6 @@
 #include <MG_Pipe/VerbRecordOps.h>
 #include <Config.h>
 #include <MG_Impl/Pipe/Verb/VerbPort.h>
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
-#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
-#endif
 #if MOBILEGL_PIPE_VERIFY
 #include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
 // MG_ConfigLoader::LookupSetting: ArmVerify reads MOBILEGL_PIPE_VERIFY_CORRUPT itself.
@@ -3124,7 +3121,8 @@ namespace MobileGL::MG_Pipe {
         }
 
         Bool TryReuseIndexedDrawFill(MGPipeVerb verb, PipeInputs& inputs) {
-            if (!nativeBindingsReady || g_indexedDrawFill.epoch != commandEpoch || !CanReuseIndexedDrawFill(verb))
+            if (!indexedDraw.nativeBindingsReady || g_indexedDrawFill.epoch != indexedDraw.commandEpoch ||
+                !CanReuseIndexedDrawFill(verb))
                 return false;
             auto* ctx = LiveContext();
             if (!ctx || g_indexedDrawFill.context != ctx->GetTextureContextId() ||
@@ -3153,36 +3151,10 @@ namespace MobileGL::MG_Pipe {
             MGPipeFillAccess::SetVerb(inputs, verb);
             const SizeT cls = static_cast<SizeT>(MGPipeVerbClass::kDraw);
             MGPipeFillAccess::CopyFastDynamicFields(inputs, *ctx, g_fillPlan.FastDynamicMask[cls] & 1u, dirty, 0);
-            reuseBindings = true;
+            indexedDraw.reuseBindings = true;
             return true;
         }
     } // namespace
-#endif
-
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
-    Bool MGPipeTryNativeIndexedDraw(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
-        using namespace BambooMGL_Backend::IndexedDrawBatch;
-        if (!nativeBindingsReady || !tryNativeDraw || count <= 0 || g_indexedDrawFill.epoch != commandEpoch)
-            return false;
-        auto* ctx = LiveContext();
-        if (!ctx || g_indexedDrawFill.context != ctx->GetTextureContextId() ||
-            g_indexedDrawFill.applier != MGPipeApplierContextSerial() || ctx->GetShareGroup()->HasSeveralContexts() ||
-            ctx->IsTransformFeedbackActive() || ctx->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
-            ctx->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex) ||
-            MGPipeTextureEmitterInstance().HasPendingDrain())
-            return false;
-        const auto* program = ctx->GetCurrentProgram().get();
-        const auto* vao = ctx->GetBoundVertexArray().get();
-        if (!program || !vao || !vao->GetNativeIndexedDraw().Twin ||
-            !MGPipeTrackerInstance().IndexedDrawProgramMatches(*ctx, *program))
-            return false;
-
-        MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
-        MGPipeDrainDeferredDestroys();
-        if (!tryNativeDraw(*program, *vao, mode, count, type, indices, baseVertex)) return false;
-        deferredApplierResync = true;
-        return true;
-    }
 #endif
 
     // ---- the validate point (P2 brief D1) ----
@@ -3191,15 +3163,15 @@ namespace MobileGL::MG_Pipe {
         PipeInputs& inputs = MGPipeClientInputs();
 #if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
         using namespace BambooMGL_Backend::IndexedDrawBatch;
-        reuseBindings = false;
-        canRememberBindings = false;
+        indexedDraw.reuseBindings = false;
+        indexedDraw.canRememberBindings = false;
 #if !MOBILEGL_HAS_DIRECT_VULKAN
-        if (!deferredApplierResync && TryReuseIndexedDrawFill(verb, inputs)) return;
+        if (!indexedDraw.deferredApplierResync && TryReuseIndexedDrawFill(verb, inputs)) return;
 #else
         if (TryReuseIndexedDrawFill(verb, inputs)) return;
 #endif
         g_indexedDrawFill = {};
-        const Uint64 drawEpoch = commandEpoch;
+        const Uint64 drawEpoch = indexedDraw.commandEpoch;
 #endif
         // During run-ahead an unbarriered command emits records without writing the server's inputs.
         const Bool runAhead = ClientRunsAhead();
@@ -3254,7 +3226,7 @@ namespace MobileGL::MG_Pipe {
         MGPipeTracker& tracker = MGPipeTrackerInstance();
         Uint32 dirty = tracker.Update(*ctx, verbClass);
 #if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
-        if (std::exchange(deferredApplierResync, false)) {
+        if (std::exchange(indexedDraw.deferredApplierResync, false)) {
             dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) | MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) |
                      MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer) | MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
             MGPipeVertexInputEmitterInstance().InvalidateBindings();
@@ -3454,9 +3426,9 @@ namespace MobileGL::MG_Pipe {
 #if MOBILEGL_PIPE_VERIFY
         EntryCompare(inputs, mask);
 #elif MOBILEGL_HAS_DIRECT_GLES
-        if (fillOwed && CanReuseIndexedDrawFill(verb) && commandEpoch == drawEpoch) {
+        if (fillOwed && CanReuseIndexedDrawFill(verb) && indexedDraw.commandEpoch == drawEpoch) {
             g_indexedDrawFill = {drawEpoch, ctx->GetTextureContextId(), MGPipeApplierContextSerial()};
-            canRememberBindings = true;
+            indexedDraw.canRememberBindings = true;
         }
 #endif
     }
