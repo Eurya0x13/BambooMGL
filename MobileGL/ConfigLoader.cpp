@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/ConfigLoader.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -10,6 +11,7 @@
 #include <sys/system_properties.h>
 #endif
 #include "Config.h"
+#include <MG_Backend/IndexedDrawBatch.h>
 // For kMGPipeSubsystemsMigratedAtP5e, the push build's PipePush default (the P2, P3a and P4a
 // constants beside it are the phase-by-phase controls, not the default). Push-only, so the
 // pull build's translation unit is unchanged.
@@ -380,6 +382,9 @@ namespace MobileGL::MG_ConfigLoader {
         features.MagmaWriteRename = QueryEnvQuirkOverride("MOBILEGL_MAGMA_WRITE_RENAME");
         features.EsprytVaoShadow = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_VAO_SHADOW");
         features.EsprytSharedVertexLayout = QueryEnvFlag("MOBILEGL_ESPRYT_SHARED_VERTEX_LAYOUT");
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
+        BambooMGL_Backend::IndexedDrawBatch::enabled = QueryEnvFlag("MOBILEGL_GLES_INDEXED_DRAW_BATCH", true);
+#endif
         features.EsprytFullScissorClear = QueryEnvFlag("MOBILEGL_ESPRYT_FULL_SCISSOR_CLEAR");
         features.EsprytNativeGlobalUniforms = QueryEnvFlag("MOBILEGL_ESPRYT_NATIVE_GLOBAL_UNIFORMS");
         features.EsprytDiscardClearedDepthStencil = QueryEnvFlag("MOBILEGL_ESPRYT_DISCARD_CLEARED_DEPTH_STENCIL");

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/Pipe/Tracker.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -278,47 +279,7 @@ namespace MobileGL::MG_Pipe {
                 m_lastAttribDefGen = attribDefGen;
             }
 
-            const auto& vao = ctx.GetBoundVertexArray();
-            const Uint64 vaoLifetime = vao ? vao->GetLifetimeId() : 0;
-            const Uint32 vaoConfig = vao ? vao->GetConfigVersion() : 0;
-            const Bool vaoChanged = !m_primed || vaoLifetime != m_lastVaoLifetime || vaoConfig != m_lastVaoConfig;
-            if (vaoChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
-                         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
-                m_lastVaoLifetime = vaoLifetime;
-                m_lastVaoConfig = vaoConfig;
-            }
-
-            const Uint64 vaoAttrGen = ctx.GetAnyVaoAttributeGeneration();
-            if (!m_primed || vaoChanged || vaoAttrGen != m_lastVaoAttrGen ||
-                m_pendingBaseInstance != m_lastBaseInstance) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers);
-                m_lastVaoAttrGen = vaoAttrGen;
-                m_lastBaseInstance = m_pendingBaseInstance;
-            }
-
-            if (vao) {
-                const auto& indexSlot = vao->GetIndexBufferBindingSlot();
-                const Uint64 indexSlotVer = m_indexSlotVersion.Observe(indexSlot.GetVersion());
-                if (vaoChanged) {
-                    m_lastIndexSlotVer = indexSlotVer;
-                    m_lastIndexObjKnown = false;
-                } else {
-                    const auto& indexObject = indexSlot.GetBoundObject();
-                    const Uint64 indexObjLifetime = indexObject ? indexObject->GetLifetimeId() : 0;
-                    if (!m_primed || indexSlotVer != m_lastIndexSlotVer ||
-                        (m_lastIndexObjKnown && indexObjLifetime != m_lastIndexObjLifetime)) {
-                        dirty |= MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
-                    }
-                    m_lastIndexSlotVer = indexSlotVer;
-                    m_lastIndexObjLifetime = indexObjLifetime;
-                    m_lastIndexObjKnown = true;
-                }
-            } else if (!m_primed || vaoChanged) {
-                m_lastIndexSlotVer = 0;
-                m_lastIndexObjLifetime = 0;
-                m_lastIndexObjKnown = true;
-            }
+            UpdateVertexInput(ctx, dirty);
 
             const auto& program = ctx.GetCurrentProgram();
             Bool shaderChanged = false;
@@ -547,6 +508,31 @@ namespace MobileGL::MG_Pipe {
             return dirty;
         }
 
+        // The caller has proved that only vertex bindings and ordinary vec3 uniforms
+        // could change. Check program versions too, including first writes and relinks.
+        Bool UpdateIndexedDraw(GLContext& ctx) {
+            if (!m_primed || m_contextId != ctx.GetTextureContextId() || !m_lastProgramValid ||
+                m_pendingBaseInstance != 0)
+                return false;
+            const auto* program = ctx.GetCurrentProgram().get();
+            if (!program || program->GetLifetimeId() != m_lastProgId || program->GetLinkVersion() != m_lastProgLink ||
+                program->GetImageUnitVersion() != m_lastProgImage ||
+                program->GetBackendStateVersion() != m_lastProgBackend ||
+                program->GetBlockBindingVersion() != m_lastProgBlock ||
+                program->GetUniformWriteSetVersion() != m_lastProgWrite)
+                return false;
+
+            m_lastDirty = 0;
+            m_freshlyPrimed = false;
+            UpdateVertexInput(ctx, m_lastDirty);
+            const Uint64 constants = program->GetUBOContentVersion();
+            if (constants != m_lastProgUbo) {
+                m_lastProgUbo = constants;
+                m_lastDirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
+            }
+            return true;
+        }
+
         // Context teardown, server reset, a unit test's fixture. The next Update returns
         // every bit set, which is what makes the first verb on a fresh context publish a
         // complete state rather than an increment. Deliberately does NOT clear the fire
@@ -644,6 +630,50 @@ namespace MobileGL::MG_Pipe {
         void ClearPendingBaseInstance() { m_pendingBaseInstance = 0; }
 
     private:
+        void UpdateVertexInput(GLContext& ctx, Uint32& dirty) {
+            const auto& vao = ctx.GetBoundVertexArray();
+            const Uint64 vaoLifetime = vao ? vao->GetLifetimeId() : 0;
+            const Uint32 vaoConfig = vao ? vao->GetConfigVersion() : 0;
+            const Bool vaoChanged = !m_primed || vaoLifetime != m_lastVaoLifetime || vaoConfig != m_lastVaoConfig;
+            if (vaoChanged) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
+                         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
+                m_lastVaoLifetime = vaoLifetime;
+                m_lastVaoConfig = vaoConfig;
+            }
+
+            const Uint64 vaoAttrGen = ctx.GetAnyVaoAttributeGeneration();
+            if (!m_primed || vaoChanged || vaoAttrGen != m_lastVaoAttrGen ||
+                m_pendingBaseInstance != m_lastBaseInstance) {
+                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers);
+                m_lastVaoAttrGen = vaoAttrGen;
+                m_lastBaseInstance = m_pendingBaseInstance;
+            }
+
+            if (vao) {
+                const auto& indexSlot = vao->GetIndexBufferBindingSlot();
+                const Uint64 indexSlotVer = m_indexSlotVersion.Observe(indexSlot.GetVersion());
+                if (vaoChanged) {
+                    m_lastIndexSlotVer = indexSlotVer;
+                    m_lastIndexObjKnown = false;
+                } else {
+                    const auto& indexObject = indexSlot.GetBoundObject();
+                    const Uint64 indexObjLifetime = indexObject ? indexObject->GetLifetimeId() : 0;
+                    if (!m_primed || indexSlotVer != m_lastIndexSlotVer ||
+                        (m_lastIndexObjKnown && indexObjLifetime != m_lastIndexObjLifetime)) {
+                        dirty |= MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
+                    }
+                    m_lastIndexSlotVer = indexSlotVer;
+                    m_lastIndexObjLifetime = indexObjLifetime;
+                    m_lastIndexObjKnown = true;
+                }
+            } else if (!m_primed || vaoChanged) {
+                m_lastIndexSlotVer = 0;
+                m_lastIndexObjLifetime = 0;
+                m_lastIndexObjKnown = true;
+            }
+        }
+
         static constexpr SizeT Index(MGPipeDirty bit) { return static_cast<SizeT>(bit); }
 
         struct PatchTrio {

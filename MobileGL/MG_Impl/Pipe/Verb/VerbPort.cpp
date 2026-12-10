@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/Pipe/Verb/VerbPort.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -660,7 +661,7 @@ namespace MobileGL::MG_Record {
                            clientArray ? static_cast<Uint64>(count) * indexSize : 0, nullptr);
         }
 
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
         Bool TryDrawElementsDirect(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
             constexpr Uint32 vertexAndUniformChanges =
                 MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexElements) |
@@ -718,14 +719,14 @@ namespace MobileGL::MG_Record {
 #endif
 
         void EmitDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
             if (TryDrawElementsDirect(mode, count, type, indices, 0)) return;
 #endif
             EmitIndexedDraw("DrawElements", mode, count, type, indices, 0, 1, 0, false, 0, 0);
         }
         void EmitDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                         GLint basevertex) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
             if (TryDrawElementsDirect(mode, count, type, indices, basevertex)) return;
 #endif
             EmitIndexedDraw("DrawElementsBaseVertex", mode, count, type, indices, basevertex, 1, 0, false, 0, 0);

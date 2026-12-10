@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/EGLImpl/EGLImpl.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -13,6 +14,7 @@
 #include "../GetProcAddress.h"
 #include <Init.h>
 #include <MG_Backend/BackendObjects.h>
+#include <MG_Backend/IndexedDrawBatch.h>
 #include <MG_State/EGLState/Core.h>
 #if MOBILEGL_BUILD_DISAGGREGATED
 // MG_Config::ServerOwnedWindowSurfaces (P12, MOBILEGL_IPC_SURFACE). Split-only: the pull build's
@@ -237,12 +239,13 @@ namespace MobileGL::MG_Impl::EGLImpl {
         return ThreadBinding().Bound;
     }
 
-    std::recursive_mutex* LockGLCommands(Bool bindStream) {
+    std::recursive_mutex* LockGLCommands(Bool bindStream, Bool keepIndexedDrawBatch) {
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (MG_Remote::Client::RunsAsTheServerRole()) return nullptr;
 #endif
         auto& mutex = EGLOperationMutex();
         mutex.lock();
+        if (!keepIndexedDrawBatch) BambooMGL_Backend::IndexedDrawBatch::Invalidate();
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (StreamGateActive()) {
             if (bindStream) StreamBindCallingThreadLocked();

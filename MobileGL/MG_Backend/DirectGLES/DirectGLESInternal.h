@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESInternal.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -404,6 +405,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys);
 
     void PrepareForDraw(DrawSyncFlags syncBit);
+#if !MOBILEGL_PIPE_VERIFY
+    Bool TryPrepareIndexedDraw();
+    void RememberIndexedDrawPreparation();
+#endif
 
     Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);
 

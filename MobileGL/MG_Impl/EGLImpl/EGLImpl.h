@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/EGLImpl/EGLImpl.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -120,11 +121,12 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     Bool HasLocalCurrentContext();
     // Serialize commands that use the same backend binding shadows.
-    std::recursive_mutex* LockGLCommands(Bool bindStream = true);
+    std::recursive_mutex* LockGLCommands(Bool bindStream = true, Bool keepIndexedDrawBatch = false);
 
     class GLStreamScope {
     public:
-        GLStreamScope() : m_mutex(LockGLCommands()) {}
+        explicit GLStreamScope(Bool keepIndexedDrawBatch = false)
+            : m_mutex(LockGLCommands(true, keepIndexedDrawBatch)) {}
         ~GLStreamScope() {
             if (m_mutex != nullptr) m_mutex->unlock();
         }

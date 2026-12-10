@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESDraw.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1038,12 +1039,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+#if !MOBILEGL_PIPE_VERIFY
+        if (count > 0 && TryPrepareIndexedDraw()) {
+            TextureImpl::NoteDrawTextureReads();
+            g_GLESFuncs.glDrawElements(mode, count, type, indices);
+            return;
+        }
+#endif
         if (!VertexArrayImpl::SyncClientSideVertexArraysForIndexedFetch(type, count, indices, 1, 0, 0)) return;
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::SharedVertexLayout;
         PrepareForDraw(syncBit);
+#if !MOBILEGL_PIPE_VERIFY
+        RememberIndexedDrawPreparation();
+#endif
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         ForEachViewportRoutingPass(
@@ -1061,12 +1072,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex) {
+#if !MOBILEGL_PIPE_VERIFY
+        if (count > 0 && TryPrepareIndexedDraw()) {
+            SetCurrentBaseVertex(basevertex);
+            TextureImpl::NoteDrawTextureReads();
+            g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, basevertex);
+            SetCurrentBaseVertex(0);
+            return;
+        }
+#endif
         if (!VertexArrayImpl::SyncClientSideVertexArraysForIndexedFetch(type, count, indices, 1, basevertex, 0)) return;
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::SharedVertexLayout;
         PrepareForDraw(syncBit);
+#if !MOBILEGL_PIPE_VERIFY
+        RememberIndexedDrawPreparation();
+#endif
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);

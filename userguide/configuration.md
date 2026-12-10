@@ -67,6 +67,7 @@ renderer runs on another device, set `MOBILEGL_BACKEND_TYPE` for that server’s
 | Variable | Values | Default | Meaning |
 |---|---|---|---|
 | `MOBILEGL_ESPRYT_USE_ANGLE` | flag | off | Load `libEGL_angle.so` / `libGLESv2_angle.so` instead of the system EGL/GLES. Not used on Windows, where Espryt always loads ANGLE's `libEGL.dll` / `libGLESv2.dll`. |
+| `MOBILEGL_GLES_INDEXED_DRAW_BATCH` | flag | on | Reuse validated framebuffer, program, texture, and render state between eligible indexed draws in monolith. Set to `0` to use full preparation on every draw. |
 | `MOBILEGL_ESPRYT_BATCH_TEXTURE_UPLOADS` | flag | on for Windows, off elsewhere | Batch small updates to eligible RGBA8 2D textures. A native renderer starting with `Mali-G` always enables batching. Eligible textures sampled together can share a 512×512 staging page. A mapped unpack buffer uploads the whole page, and client memory uploads its used extent. On Mali, the backend uploads the pages first, then blits each region into its destination mip level. `Software WebRender` always disables it. Android Adreno devices use the preference. |
 | `MOBILEGL_ESPRYT_DISABLE_UNPACK_RING` | flag | on for Windows, off elsewhere | Use client memory for texture uploads. An enabled batch uses CPU staging when the unpack ring is disabled or cannot supply space. A native renderer starting with `Software WebRender` always uses client memory. |
 | `MOBILEGL_ESPRYT_AVOID_SAMPLER_MIPMAP_MIN_FILTER` | flag | off | Avoid mipmap minification filters in samplers (a workaround for certain driver bugs) |

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESBind.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -7,6 +8,7 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include <MG_Backend/IndexedDrawBatch.h>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
@@ -1235,6 +1237,188 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys());
     }
 
+    static void SyncDrawGlobalConstants(PrgramImpl::BackendProgramObjectImpl& backendProgram,
+                                        MG_Pipe::MGPipeHandle programCso,
+                                        const MG_Pipe::MGPipeShaderCsoRecord& programRecord) {
+        const Uint globalUboSize = programRecord.Desc.GlobalUboSize;
+        if (globalUboSize > 0 && (backendProgram.HasGlobalUboBlock() || backendProgram.HasNativeGlobalUniforms() ||
+                                  backendProgram.HasNativeChunkOffset())) {
+#ifdef TRACY_ENABLE
+            ZoneScopedNC("UpdateGlobalUBO", TRACY_ZONECOLOR_BACKEND);
+#endif
+            // The applied record owns the default-block bytes for this draw. The frontend
+            // scratch storage can already contain uniforms for a later draw.
+            const MG_Pipe::MGPipeShaderCsoRecord* const globalConstants =
+                PrgramImpl::ResolveGlobalConstantsRecordForHandle(programCso, globalUboSize);
+            if (globalConstants == nullptr) {
+                MGLOG_F("MGPipe: Fatal{UnmigratedVerb, \"set_global_constants\"} - the "
+                        "ShaderCso record {%u, %u} does not answer the default uniform "
+                        "block for a draw of a program that declares %u bytes of it, and "
+                        "MapUBO() is the client's live scratch array",
+                        programCso.Slot, programCso.Gen, globalUboSize);
+                std::abort();
+            }
+            const auto* uboBytes = globalConstants->GlobalConstants.data();
+            const SizeT uboSize = globalUboSize;
+            Uint32 uboContentVersion = globalConstants->GlobalConstantsVersion;
+            if (backendProgram.HasNativeGlobalUniforms()) {
+                backendProgram.UploadNativeGlobalUniforms(uboBytes, uboSize, uboContentVersion);
+            } else if (backendProgram.HasNativeChunkOffset()) {
+                uboContentVersion = backendProgram.UploadNativeChunkOffset(uboBytes, uboContentVersion);
+            }
+            if (backendProgram.HasGlobalUboBlock()) {
+                // Preferred path: write changed contents into a fresh slot of the
+                // shared persistent-mapped ring and bind it as a range. The GPU
+                // never reads bytes the CPU is writing, so the driver has no
+                // write-after-read hazard to resolve — the in-place glBufferSubData
+                // below forced Adreno into a ghost/stall on every uniform-dirtying
+                // draw (MC dirties uniforms every draw), which dominated frame time.
+                Bool ringBound = false;
+                {
+                    const SizeT bindSize =
+                        std::max(uboSize, static_cast<SizeT>(backendProgram.GetGlobalUboBackendBlockSize()));
+                    auto& ringSlot = backendProgram.GetGlobalUboRingAllocation();
+                    void* write = nullptr;
+                    Uint ringId = 0;
+                    const auto state = BufferImpl::UboRingPrepareSlot(ringSlot, uboContentVersion, CurrentFrameSerial(),
+                                                                      bindSize, write, ringId);
+                    if (state == BufferImpl::UboRingSlotState::Allocated) {
+                        std::memcpy(write, uboBytes, uboSize);
+                        if (MG_Util::PipeStats::Enabled()) {
+                            MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal,
+                                                         static_cast<Uint64>(uboSize));
+                        }
+                    }
+                    if (state == BufferImpl::UboRingSlotState::Allocated ||
+                        state == BufferImpl::UboRingSlotState::Reused) {
+                        BufferImpl::BindBufferRangeCached(GL_UNIFORM_BUFFER, 0, ringId,
+                                                          static_cast<GLintptr>(ringSlot.offset),
+                                                          static_cast<GLsizeiptr>(bindSize));
+                        ringBound = true;
+                    }
+                }
+                if (!ringBound) {
+                    // Fallback (no EXT_buffer_storage / fences, or ring creation
+                    // failed): the original in-place upload.
+                    if (backendProgram.GetLastUploadedGlobalUboVersion() != uboContentVersion) {
+                        g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, backendProgram.GetBackendGlobalUBOId());
+                        g_GLESFuncs.glBufferSubData(GL_UNIFORM_BUFFER, 0, globalUboSize, uboBytes);
+                        if (MG_Util::PipeStats::Enabled()) {
+                            MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal,
+                                                         static_cast<Uint64>(globalUboSize));
+                        }
+                        g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
+                        backendProgram.SetLastUploadedGlobalUboVersion(uboContentVersion);
+                    }
+                    BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, 0, backendProgram.GetBackendGlobalUBOId());
+                }
+            }
+        }
+    }
+
+#if !MOBILEGL_PIPE_VERIFY
+    namespace {
+        using namespace BambooMGL_Backend::IndexedDrawBatch;
+
+        struct PreparedIndexedDraw {
+            Uint64 context = 0;
+            Uint64 frame = 0;
+            Uint64 buffers = 0;
+            Uint64 vertexBuffers = 0;
+            Uint64 indexBuffer = 0;
+            Uint64 constants = 0;
+            MG_Pipe::MGPipeHandle vertexElements{};
+            MG_Pipe::MGPipeHandle program{};
+            Uint contextGeneration = 0;
+        };
+        thread_local PreparedIndexedDraw g_preparedIndexedDraw;
+
+        Bool DrawTextureReady(MG_Pipe::MGPipeHandle handle) {
+            if (MG_Pipe::MGPipeHandleIsNull(handle)) return true;
+            const auto* record = PipeTextureRecordForHandle(handle);
+            const auto* texture = TextureImpl::ResolveTextureTwin(handle);
+            return record && texture && texture->IsDrawSyncCleanByRecord(handle, *record);
+        }
+
+        Bool DrawFramebufferReady(FramebufferTarget target) {
+            const auto* record = BoundFramebufferRecord(target);
+            if (!record || !record->Complete) return false;
+            if (record->IsDefault) return true;
+            const auto ready = [](const MG_Pipe::MGPSurface& surface) {
+                return !surface.Layered && !surface.NumViews &&
+                       (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture || DrawTextureReady(surface.Res));
+            };
+            return ready(record->Depth) && ready(record->Stencil) &&
+                   std::all_of(std::begin(record->Color), std::end(record->Color), ready);
+        }
+    } // namespace
+
+    void RememberIndexedDrawPreparation() {
+        nativeBindingsReady = false;
+        if (!std::exchange(canRememberBindings, false)) return;
+        const auto& state = MG_Pipe::MGPipeApplier();
+        auto* program = GetCurrentBackendProgram();
+        const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
+        constexpr Uint32 stages =
+            (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
+        if (!program || !record || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
+            (record->Desc.StageMask & ~stages) || state.IsTransformFeedbackActive || state.ShaderImageCount != 0 ||
+            MG_Pipe::MGPipeHandleIsNull(state.IndexBuffer.Res) || !DrawFramebufferReady(FramebufferTarget::Draw) ||
+            !DrawFramebufferReady(FramebufferTarget::Read))
+            return;
+        if (program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16) return;
+        const Uint32 end = state.SamplerViewStart + state.SamplerViewCount;
+        for (Uint32 unit = state.SamplerViewStart; unit < end; ++unit) {
+            if (!DrawTextureReady(state.BoundSamplerViews[unit].Texture)) return;
+        }
+        g_preparedIndexedDraw = {
+            CurrentNativeContextSerial(), CurrentFrameSerial(),    BufferImpl::CurrentBufferMutationEpoch(),
+            state.VertexBuffersSerial,    state.IndexBufferSerial, record->GlobalConstantsSerial,
+            state.BoundVertexElements,    state.DrawProgram,       g_backendContextGeneration};
+        nativeBindingsReady = true;
+    }
+
+    Bool TryPrepareIndexedDraw() {
+        if (!reuseBindings || !nativeBindingsReady) return false;
+        const auto& state = MG_Pipe::MGPipeApplier();
+        auto& prepared = g_preparedIndexedDraw;
+        if (prepared.context != CurrentNativeContextSerial() ||
+            prepared.contextGeneration != g_backendContextGeneration || prepared.frame != CurrentFrameSerial() ||
+            prepared.buffers != BufferImpl::CurrentBufferMutationEpoch() || prepared.program != state.DrawProgram)
+            return false;
+
+        auto* program = GetCurrentBackendProgram();
+        const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
+        if (!program || !record || program->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId)
+            return false;
+        if (prepared.vertexElements != state.BoundVertexElements ||
+            prepared.vertexBuffers != state.VertexBuffersSerial || prepared.indexBuffer != state.IndexBufferSerial) {
+            auto* vao = VertexArrayImpl::ResolveVaoTwin(state.BoundVertexElements);
+            if (!vao) return false;
+            const auto plan = ResolveIntegerAttributePlanForDraw(state.DrawProgram);
+            if (plan.NeedsSeeds() || program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16)
+                return false;
+            vao->AdoptUnchangedBufferSets(state);
+            BufferImpl::SyncNeccessaryBuffers(vao, true, false);
+            if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
+            const GLuint sharedVao = VertexArrayImpl::TryBindSharedVertexLayout(plan);
+            if (!sharedVao) {
+                VertexArrayImpl::SyncCurrentVAOFromRecords(vao, plan);
+                vao->Bind();
+            }
+            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram, sharedVao != 0);
+            prepared.vertexElements = state.BoundVertexElements;
+            prepared.vertexBuffers = state.VertexBuffersSerial;
+            prepared.indexBuffer = state.IndexBufferSerial;
+        }
+        if (prepared.constants != record->GlobalConstantsSerial) {
+            SyncDrawGlobalConstants(*program, state.DrawProgram, *record);
+            prepared.constants = record->GlobalConstantsSerial;
+        }
+        return true;
+    }
+#endif
+
     // Binds the current program's backend object and re-establishes its per-program
     // resources: global UBO contents, uniform-block bindings, and sampler uniform
     // units (layout(binding=N) qualifiers are stripped from transpiled ESSL, so the
@@ -1259,88 +1443,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 auto& backendProgram = *twin;
                 backendProgram.Use();
 
-                // Global UBO: block index and binding-point assignment are cached at
-                // link time (CacheResourceLocations); re-upload only when the CPU shadow
-                // actually changed since the last upload for this program.
-                // P5e (pg): the block's SIZE is Desc.GlobalUboSize on the handle arm. It is the
-                // same number GetUBOSize() answers - the emitter takes it from there - but it is
-                // the record's copy, which is the point.
-                const Uint globalUboSize = programRecord->Desc.GlobalUboSize;
-                if (globalUboSize > 0 &&
-                    (backendProgram.HasGlobalUboBlock() || backendProgram.HasNativeGlobalUniforms() ||
-                     backendProgram.HasNativeChunkOffset())) {
-#ifdef TRACY_ENABLE
-                    ZoneScopedNC("UpdateGlobalUBO", TRACY_ZONECOLOR_BACKEND);
-#endif
-                    // The applied record owns the default-block bytes for this draw. The frontend
-                    // scratch storage can already contain uniforms for a later draw.
-                    const MG_Pipe::MGPipeShaderCsoRecord* const globalConstants =
-                        PrgramImpl::ResolveGlobalConstantsRecordForHandle(programCso, globalUboSize);
-                    if (globalConstants == nullptr) {
-                        MGLOG_F("MGPipe: Fatal{UnmigratedVerb, \"set_global_constants\"} - the "
-                                "ShaderCso record {%u, %u} does not answer the default uniform "
-                                "block for a draw of a program that declares %u bytes of it, and "
-                                "MapUBO() is the client's live scratch array",
-                                programCso.Slot, programCso.Gen, globalUboSize);
-                        std::abort();
-                    }
-                    const auto* uboBytes = globalConstants->GlobalConstants.data();
-                    const SizeT uboSize = globalUboSize;
-                    Uint32 uboContentVersion = globalConstants->GlobalConstantsVersion;
-                    if (backendProgram.HasNativeGlobalUniforms()) {
-                        backendProgram.UploadNativeGlobalUniforms(uboBytes, uboSize, uboContentVersion);
-                    } else if (backendProgram.HasNativeChunkOffset()) {
-                        uboContentVersion = backendProgram.UploadNativeChunkOffset(uboBytes, uboContentVersion);
-                    }
-                    if (backendProgram.HasGlobalUboBlock()) {
-                        // Preferred path: write changed contents into a fresh slot of the
-                        // shared persistent-mapped ring and bind it as a range. The GPU
-                        // never reads bytes the CPU is writing, so the driver has no
-                        // write-after-read hazard to resolve — the in-place glBufferSubData
-                        // below forced Adreno into a ghost/stall on every uniform-dirtying
-                        // draw (MC dirties uniforms every draw), which dominated frame time.
-                        Bool ringBound = false;
-                        {
-                            const SizeT bindSize =
-                                std::max(uboSize, static_cast<SizeT>(backendProgram.GetGlobalUboBackendBlockSize()));
-                            auto& ringSlot = backendProgram.GetGlobalUboRingAllocation();
-                            void* write = nullptr;
-                            Uint ringId = 0;
-                            const auto state = BufferImpl::UboRingPrepareSlot(
-                                ringSlot, uboContentVersion, CurrentFrameSerial(), bindSize, write, ringId);
-                            if (state == BufferImpl::UboRingSlotState::Allocated) {
-                                std::memcpy(write, uboBytes, uboSize);
-                                if (MG_Util::PipeStats::Enabled()) {
-                                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal,
-                                                                 static_cast<Uint64>(uboSize));
-                                }
-                            }
-                            if (state == BufferImpl::UboRingSlotState::Allocated ||
-                                state == BufferImpl::UboRingSlotState::Reused) {
-                                BufferImpl::BindBufferRangeCached(GL_UNIFORM_BUFFER, 0, ringId,
-                                                                  static_cast<GLintptr>(ringSlot.offset),
-                                                                  static_cast<GLsizeiptr>(bindSize));
-                                ringBound = true;
-                            }
-                        }
-                        if (!ringBound) {
-                            // Fallback (no EXT_buffer_storage / fences, or ring creation
-                            // failed): the original in-place upload.
-                            if (backendProgram.GetLastUploadedGlobalUboVersion() != uboContentVersion) {
-                                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, backendProgram.GetBackendGlobalUBOId());
-                                g_GLESFuncs.glBufferSubData(GL_UNIFORM_BUFFER, 0, globalUboSize, uboBytes);
-                                if (MG_Util::PipeStats::Enabled()) {
-                                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal,
-                                                                 static_cast<Uint64>(globalUboSize));
-                                }
-                                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
-                                backendProgram.SetLastUploadedGlobalUboVersion(uboContentVersion);
-                            }
-                            BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, 0,
-                                                             backendProgram.GetBackendGlobalUBOId());
-                        }
-                    }
-                }
+                SyncDrawGlobalConstants(backendProgram, programCso, *programRecord);
 
                 {
 #ifdef TRACY_ENABLE

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Exporting/Definitions.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -25,6 +26,13 @@
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_Impl/EGLImpl/EGLImpl.h>
 
+namespace {
+    consteval bool KeepsIndexedDrawBatch(std::string_view name) {
+        return name == "DrawElements" || name == "DrawElementsBaseVertex" || name == "BindVertexArray" ||
+               name == "Uniform3f" || name == "Uniform3fv";
+    }
+}
+
 #define DECLARE_GL_FUNCTION_STUB_HEAD(type, name, ...) MOBILEGL_GL_API type gl##name(__VA_ARGS__) {
 
 #define DECLARE_GL_FUNCTION_STUB_END(type, name, ...)                                                                  \
@@ -42,26 +50,26 @@
 #define DECLARE_GL_FUNCTION_END(type, name, ...)                                                                       \
     ZoneScopedC(TRACY_ZONECOLOR_ENTRY);                                                                                \
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;                                                    \
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
     return MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                               \
     }
 
 #define DECLARE_GL_FUNCTION_END_NO_RETURN(type, name, ...)                                                             \
     ZoneScopedC(TRACY_ZONECOLOR_ENTRY);                                                                                \
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;                                                    \
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
     MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                                      \
     }
 #else
 #define DECLARE_GL_FUNCTION_END(type, name, ...)                                                                       \
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;                                                    \
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
     return MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                               \
     }
 
 #define DECLARE_GL_FUNCTION_END_NO_RETURN(type, name, ...)                                                             \
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);                                                           \
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;                                                    \
+    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope(KeepsIndexedDrawBatch(#name));                      \
     MobileGL::MG_Impl::GLImpl::name(__VA_ARGS__);                                                                      \
     }
 #endif
