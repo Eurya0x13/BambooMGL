@@ -8,8 +8,7 @@
 // End of Source File Header
 
 #include "ManagersInternal.h"
-
-#include <MG_Pipe/MGPipeCallbacks.h>
+#include <unordered_set>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     constexpr Bool PREFER_MAP_BUFFER_RANGE_FOR_BUFFER_SYNC = false;
@@ -48,6 +47,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             std::atomic<Uint64> g_uniformBufferMutationEpoch{1};
 
             void BumpBufferMutationEpochForRoles(Uint8 roles);
+            TwinKey BufferOwner();
 
             // Defined next to the indexed-binding shadow below; forward-declared so
             // every glDeleteBuffers site in this namespace can scrub stale shadow
@@ -81,6 +81,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // (no glBufferData realloc). All GL access is on the ES-context-owning thread;
             // the mutex only guards against off-thread deferred-release enrollment races.
             struct PooledBuffer {
+                TwinKey owner;
+                Uint64 contextSerial = 0;
                 Uint id = 0;
                 SizeT size = 0;
                 Uint contextGeneration = 0;
@@ -124,7 +126,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // +1: Present increments the serial at frame END, so during the frame
                 // now being built CurrentFrameSerial() reads (frame-1). A buffer used
                 // this frame is only GPU-done once THIS frame's fence (serial+1) signals.
-                bucket.push_back({r.id, r.storageSize, r.contextGeneration, DirectGLES::CurrentFrameSerial() + 1});
+                bucket.push_back({r.owner, CurrentNativeContextSerial(), r.id, r.storageSize, r.contextGeneration,
+                                  DirectGLES::CurrentFrameSerial() + 1});
                 g_pooledBytes += r.storageSize;
                 r.id = 0;
             }
@@ -133,6 +136,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // else 0. Owning thread only. Drops stale-generation entries encountered.
             Uint AcquireFromPool(SizeT size) {
                 const Uint64 completed = DirectGLES::CompletedFrameSerial();
+                const auto owner = BufferOwner();
+                const auto nativeContext = CurrentNativeContextSerial();
                 const std::lock_guard<std::mutex> lock(g_poolMutex);
                 auto it = g_bufferPool.find(size);
                 if (it == g_bufferPool.end()) return 0;
@@ -145,7 +150,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         bucket.pop_back();
                         continue;
                     }
-                    if (e.retireSerial <= completed) {
+                    if (e.owner == owner && e.contextSerial == nativeContext && e.retireSerial <= completed) {
                         const Uint id = e.id;
                         g_pooledBytes -= e.size;
                         bucket[i] = bucket.back();
@@ -304,33 +309,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
-        // -------------------------------------------------------------------------------
-        // R-11 - THE SERVER'S OWN COPY OF THE STAGED BYTES. Package v1.
-        //
-        // The rule, the evidence and the reason the storage is a side table rather than a
-
-        // only the instance and the four call sites.
-        //
-        // ONE PER PROCESS, and its copying arm is decided ONCE at first use: the two arms
-        // hold the authoritative bytes in DIFFERENT places, so an answer that changed
-        // mid-run would strand every resource already staged - the same reason
-        // ResolveResourceSubsystemArm latches (Managers.h). Leaked at exit like every other
-        // MG_Remote singleton (ID-8): ~BufferObject reaches the destroy path from exit
-        // handlers, after this TU's globals would already be gone.
-        // -------------------------------------------------------------------------------
-        MG_Record::StagedShadowStore& ServerStaged() {
-            static MG_Record::StagedShadowStore& store = *new MG_Record::StagedShadowStore(false);
-            return store;
-        }
-
         namespace {
-            // No transport, no imported store: nothing ever needs retiring (P13 W5).
-            inline void RetireT0Import(GLESBufferResource&) {}
-#define MGL_SERVER_STAGED_DROP(res) ServerStaged().Drop(&(res))
-#define MGL_SERVER_STAGED_DROP_ALL() ServerStaged().DropAll()
-#define MGL_SERVER_STAGED_REQUIRE(res, base, start, end, site)                                                         \
-    ServerStaged().RequireCoverage(&(res), (base), (start), (end), (site))
-
             // The host bytes a range upload/flush reads. On the legacy arm the frontend object's
             // shadow; on the handle arm the base the last content-carrying call handed over.
             void UploadRangeFrom(GLESBufferResource& resource, const Uint8* hostBase, SizeT start, SizeT end) {
@@ -338,7 +317,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
                 if (start >= end || hostBase == nullptr) return;
-                MGL_SERVER_STAGED_REQUIRE(resource, hostBase, start, end, "upload_range");
+
                 BindBufferId(TempBufferTarget, resource.id);
                 g_GLESFuncs.glBufferSubData(TempBufferTarget, (GLintptr)start, (GLsizeiptr)(end - start),
                                             hostBase + start);
@@ -497,19 +476,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // queue BEFORE the drain takes it. The ladder above is pinned and is not touched: it is
             // handed one whole-store range, which its own tier 1 already answers with the
             // whole-buffer orphan-map. Draw path only - the readback drains keep their exact ranges.
-            void RenameSmallStoreForDrain(GLESBufferResource& resource, const Uint8* hostBase, SizeT frontendSize) {
+            void RenameSmallStoreForDrain(GLESBufferResource& resource, const BufferObject& buffer,
+                                          const Uint8* hostBase, SizeT frontendSize) {
                 const SizeT store = resource.storageSize;
                 const Bool mapUsable = !MG_Config::Features.EsprytDisableInvalidateFlush &&
                                        g_GLESFuncs.glMapBufferRange && g_GLESFuncs.glUnmapBuffer;
-                const Bool foreignBytes = resource.serverGpuWritten || resource.persistentMapped ||
-                                          resource.immutableStorage || resource.externalAhb != nullptr;
+                const Bool foreignBytes =
+                    buffer.HasOutstandingGpuWrite() || resource.persistentMapped || resource.immutableStorage;
                 // The size gate first, with the whole store as the queue: it answers every refusal
                 // that does not depend on the queue before any lock is taken.
                 if (!WholeStoreRenameApplies(store, frontendSize, store, hostBase != nullptr, foreignBytes, mapUsable))
                     return;
-                // Under split the host bytes are the server's staged copy, which only holds what the
-                // content records delivered; monolith's base is the frontend shadow, the whole store.
-                if (ServerStaged().CopiesIntoServerStorage() && !ServerStaged().IsCovered(&resource, 0, store)) return;
                 const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                 if (resource.pendingRanges.empty() || !resource.pendingResidentWrites.empty()) return;
                 SizeT queuedBytes = 0;
@@ -583,602 +560,220 @@ namespace MobileGL::MG_Backend::DirectGLES {
             constexpr GLbitfield kMapCoherentBit = 0x0080;
             constexpr GLbitfield kDynamicStorageBit = 0x0100;
 
-            void Ops_OnDestroy(SharedPtr<BackendBufferResource>&& resource) {
-                if (!resource) return;
-                auto* glesResource = static_cast<GLESBufferResource*>(resource.get());
-                if (glesResource->contextGeneration != g_bufferContextGeneration) {
-                    glesResource->id = 0;          // id belonged to a destroyed context
-                    RetireT0Import(*glesResource); // P11 B2: its GL store died with that context
+            // The list is used only to revoke mappings and discard dead native names at EGL teardown.
+            auto& LiveBuffers() {
+                static auto* buffers = new std::unordered_set<GLESBufferResource*>();
+                return *buffers;
+            }
+
+            TwinKey BufferOwner() {
+                TwinKey key;
+                CurrentTwinKey(&key);
+                return key;
+            }
+
+            void RevokeMap(GLESBufferResource& resource) {
+                if (resource.mapLifetime) {
+                    resource.mapLifetime->store(false, std::memory_order_release);
+                    resource.mapLifetime.reset();
+                }
+                resource.persistentMapped = false;
+                resource.persistentPtr = nullptr;
+            }
+
+            void ResetStorage(GLESBufferResource& resource) {
+                RevokeMap(resource);
+                resource.id = 0;
+                resource.storageSize = 0;
+                resource.storageInitialized = false;
+                resource.immutableStorage = false;
+                resource.pendingRespecify = true;
+                resource.pendingRanges.clear();
+                resource.pendingResidentWrites.clear();
+                resource.hasPendingWork.store(true, std::memory_order_release);
+                resource.InvalidateNativeIndexedDraws();
+            }
+
+            void DeleteBufferId(GLESBufferResource& resource) {
+                if (!resource.id) return;
+                NoteBufferIdDeleted(resource.id);
+                ++g_bufferBackendIdGeneration;
+                g_GLESFuncs.glDeleteBuffers(1, &resource.id);
+                resource.id = 0;
+            }
+
+            void DestroyBuffer(SharedPtr<BackendBufferResource> base) {
+                auto& resource = static_cast<GLESBufferResource&>(*base);
+                LiveBuffers().erase(&resource);
+                RevokeMap(resource);
+                if (resource.contextGeneration != g_bufferContextGeneration || !resource.id) return;
+                if (CanTouchGLNow() && resource.owner == BufferOwner()) {
+                    if (IsPoolable(resource))
+                        EnrollIntoPool(resource);
+                    else
+                        DeleteBufferId(resource);
                     return;
                 }
-                if (CanTouchGLNow()) {
-                    if (IsPoolable(*glesResource)) {
-                        EnrollIntoPool(*glesResource); // recycle instead of glDeleteBuffers
-                        return;
-                    }
-                    if (glesResource->id != 0) {
-                        if (g_boundArrayBufferKnown && g_boundArrayBufferId == glesResource->id) {
-                            InvalidateArrayBufferBindingCache();
-                        }
-                        ScrubBufferBindingShadowsForId(glesResource->id);
-                        g_GLESFuncs.glDeleteBuffers(1, &glesResource->id);
-                        glesResource->id = 0;
-                    }
-                    // P11 B2: a T0 store's AHardwareBuffer goes only after a fence behind the delete.
-                    RetireT0Import(*glesResource);
-                    return;
-                }
-                const std::lock_guard<std::mutex> lock(g_deferredBufferReleasesMutex);
-                g_deferredBufferReleases.push_back(std::move(resource));
+                const std::lock_guard lock(g_deferredBufferReleasesMutex);
+                g_deferredBufferReleases.push_back(std::move(base));
                 g_hasDeferredBufferReleases.store(true, std::memory_order_release);
             }
-            // ResourceContentIsDeclared MOVED OUT OF THIS ANONYMOUS NAMESPACE (P3b/P4b espryt
-            // D1 slice 1) to sit beside RequireStagedCoverage at namespace scope: the XFB
-            // scatter in DirectGLES.cpp has to ask the same M-3 question this file's pool-reuse
-            // ladder asks, and the two must not be able to answer it differently.
 
-            void Ops_H_Create(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc) {
-                (void)res;
-                (void)desc;
-                // Nothing, and that is the row D-A2 writes: storage is defined lazily by the
-                // first resource_respecify, and the ensure path already tolerates a resource
-                // with none. Minting the twin here would only move the allocation earlier.
+            extern const MG_State::GLState::BufferBackendOps kBufferOps;
+
+            GLESBufferResource& GetBufferResource(BufferObject& buffer) {
+                if (auto* resource = FindBufferResource(&buffer)) return *resource;
+                auto resource = MakeShared<GLESBufferResource>();
+                auto* pointer = resource.get();
+                pointer->owner = BufferOwner();
+                pointer->contextGeneration = g_bufferContextGeneration;
+                pointer->pendingRespecify = true;
+                LiveBuffers().insert(pointer);
+                buffer.AttachBackendResource(std::move(resource), kBufferOps.Destroy);
+                return *pointer;
             }
 
-            void Ops_H_Respecify(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc,
-                                 const void* initialBytes) {
-                auto* resource = FindBufferResourceForHandle(res);
-                // P13 W4a (§1.4): ON MONOLITH'S RECORD ARM THE TWIN IS MINTED HERE, not lazily at
-                // the first draw. The record arm's readers have no frontend object to re-read a
-                // base from, so the base this call carries - the client's shadow, for an orphaning
-                // respecify too (PipeFill passes it there on this arm) - is the only way they learn
-                // it. Minting is GL-free; the storage stays lazy.
-                const Bool aliasesFrontend = true;
-                if (resource == nullptr && aliasesFrontend && initialBytes != nullptr) {
-                    resource = GetOrCreateBufferResourceForHandle(res);
-                }
-                if (resource != nullptr) {
-                    // A respecify's companion pointer IS the shadow base (offset 0) - and an
-                    // ORPHANING one (glBufferData with NULL) carries HasDefinedContent clear and
-                    // therefore no pointer at all. That is also the call that RESIZES the
-                    // client's shadow (PipeResource::ResizeShadow is reserve + resize, so a grow
-                    // past the reserve reallocates and frees the block a previous call's base
-                    // pointed into), so the recorded base is dead exactly when no new one
-                    // arrives. FORGET it here rather than leave a pointer nothing refreshes:
-                    // every reader below treats a null base as "no bytes to move", which is the
-                    // honest answer, and the ensure path re-reads the live base from the
-                    // frontend object it still holds.
-                    // P13 W4a: an ALIASING store records the base whether or not the content is
-                    // defined - the pointer is the frontend shadow's new allocation either way, and
-                    // the upload below stays gated on the descriptor (RespecifyStorageWith's
-                    // initialData), so an orphan still uploads nothing.
-                    if ((desc.HasDefinedContent != 0 || aliasesFrontend) && initialBytes != nullptr) {
-                        // R-11: in monolith this is the client's shadow base, unchanged; under
-                        // split it is copied into server-owned storage first. A respecify's
-                        // companion pointer is the base at offset 0 and covers the whole store.
-                        // Under split it is ALWAYS null (contract table 1 row 19 -
-                        // initialBytes does not cross, and the content arrives as
-                        // resource_subdata records right behind this record), so in practice
-                        // this arm is the monolith one and the else arm is the split one.
-                        resource->hostBytes = MGL_SERVER_STAGED_ADOPT(*resource, static_cast<SizeT>(desc.Width),
-                                                                      initialBytes, 0, static_cast<SizeT>(desc.Width));
-                    } else {
-                        MGL_SERVER_STAGED_DROP(*resource);
-                        resource->hostBytes = nullptr;
-                    }
-                    // P8-C: whatever a shader wrote belonged to the store this call replaces.
-                    resource->serverGpuWritten = false;
-                    resource->contentSinceRespecify = false;
-                }
-                if (!resource) return; // lazy: the ensure path full-uploads on creation
-                if (resource->immutableStorage) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->persistentMapped = false;
-                    resource->persistentPtr = nullptr;
-                    if (resource->id != 0 && CanTouchGLNow() &&
-                        resource->contextGeneration == g_bufferContextGeneration) {
-                        NoteBufferIdDeleted(resource->id);
-                        // Frontend VAO bindings survive respecification; force their
-                        // backend twins to bind the replacement buffer name. (dev@d7655247,
-                        // carried into this arm as well: the handle arm duplicates the
-                        // immediate retire path, so a fix that lands in only one of the two
-                        // leaves the bug alive on whichever arm the operator selects.)
-                        ++g_bufferBackendIdGeneration;
-                        g_GLESFuncs.glDeleteBuffers(1, &resource->id);
-                        resource->id = 0;
-                        resource->immutableStorage = false;
-                    }
-                    // P11 B2: a respecified T0 store ends here on the server's side too. Its
-                    // AHardwareBuffer is released only after a fence behind the delete (or at once
-                    // when the store's context is already gone) - never under a frame in flight,
-                    // however the client's own release (at this respecify) raced it.
-                    RetireT0Import(*resource);
-                    resource->storageInitialized = false;
-                    resource->storageSize = 0;
-                    resource->pendingRespecify = true;
-                    resource->pendingRanges.clear();
-                    resource->pendingResidentWrites.clear();
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                if (!CanTouchGLNow() || resource->id == 0 || resource->contextGeneration != g_bufferContextGeneration) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->pendingRespecify = true;
-                    resource->pendingRanges.clear();
-                    resource->pendingResidentWrites.clear();
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                if (desc.Width == 0) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->storageInitialized = false;
-                    resource->storageSize = 0;
-                    resource->pendingRespecify = false;
-                    resource->pendingRanges.clear();
-                    resource->pendingResidentWrites.clear();
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                // Same orphaning rule, expressed on the descriptor: a NULL-data respecify has
-                // HasDefinedContent clear and the client sends no bytes for it.
-                const void* initialData = desc.HasDefinedContent != 0 ? initialBytes : nullptr;
-                RespecifyStorageWith(*resource, static_cast<SizeT>(desc.Width),
-                                     MG_Util::ConvertBufferUsageToGLEnum(static_cast<BufferUsage>(desc.Usage)),
-                                     initialData, ResourceSerialOf(res));
+            void NoteBufferMutation(GLESBufferResource& resource) {
+                resource.InvalidateNativeIndexedDraws();
+                BumpBufferMutationEpochForRoles(resource.drawRoleMask.load(std::memory_order_relaxed));
             }
 
-            void Ops_H_SubData(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record, const void* bytes) {
-                const SizeT offset = static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferOffset(record));
-                const SizeT size = static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferSize(record));
-                auto* resource = FindBufferResourceForHandle(res);
-                // R-11 / ID-52 item 3: under an ACTIVE TRANSPORT this record's bytes are the ONLY
-                // delivery of the buffer's content - the client sends no companion pointer and the
-                // server has no MappedData to fall back on. But the twin is created LAZILY at the
-                // first draw (Ops_H_Create is a no-op by D-A2), which is AFTER this record, so a
-                // subdata that finds no twin would return here and the bytes would be lost - the
-                // draw then uploads an empty/shifted store (TriangleScenario read a blue triangle
-                // before this). So under split the subdata MINTS the twin it needs to stage into.
-                // Monolith is untouched: the twin stays lazy there because the frontend object's
-                // MappedData is the source and nothing is lost by deferring the allocation (D-A2).
-                if (resource == nullptr && bytes != nullptr) {
-                    resource = GetOrCreateBufferResourceForHandle(res);
-                }
+            void BufferRespecify(BufferObject& buffer) {
+                auto* resource = FindBufferResource(&buffer);
                 if (!resource) return;
-                // P11 B2: A T0 STORE TAKES A SERVER-ORIGINATED WRITE GPU-ORDERED. Its pages are the
-                // client's AHardwareBuffer, so there is no staged copy to refresh and the adopted
-                // early return below ("the coherent map already has the bytes") is false for bytes
-                // the SERVER produced - P9 W1's pack-buffer landing (PipeApplier.cpp
-                // LandReadbackInBuffer) is the one producer, and it would lose its pixels there. They
-                // are queued exactly as a resident SubData is (Ops_H_ResidentSubData): landed after
-                // every command already recorded, before the next one that reads the store.
-                if (resource->externalAhb != nullptr && bytes != nullptr && size != 0) {
-                    {
-                        const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                        auto& write = resource->pendingResidentWrites.emplace_back();
-                        write.offset = offset;
-                        const auto* source = static_cast<const Uint8*>(bytes);
-                        write.bytes.assign(source, source + size);
-                        resource->hasPendingWork.store(true, std::memory_order_release);
-                    }
-                    resource->syncedChangeSerial = ResourceSerialOf(res);
+                RevokeMap(*resource);
+                resource->pendingRanges.clear();
+                resource->pendingResidentWrites.clear();
+                resource->pendingRespecify = true;
+                resource->hasPendingWork.store(true, std::memory_order_release);
+                NoteBufferMutation(*resource);
+                if (!CanTouchGLNow() || resource->owner != BufferOwner() || !resource->id ||
+                    resource->contextGeneration != g_bufferContextGeneration)
+                    return;
+                if (resource->immutableStorage) {
+                    DeleteBufferId(*resource);
+                    resource->immutableStorage = false;
+                    resource->storageInitialized = false;
+                }
+                if (resource->id && buffer.GetSize()) RespecifyStorageNow(*resource, buffer);
+            }
+
+            void BufferSubData(BufferObject& buffer, SizeT offset, SizeT size) {
+                auto* resource = FindBufferResource(&buffer);
+                if (!resource || !size) return;
+                NoteBufferMutation(*resource);
+                if (resource->pendingRespecify) return;
+                if (resource->persistentMapped) return;
+                if (CanTouchGLNow() && resource->owner == BufferOwner() && resource->id &&
+                    resource->contextGeneration == g_bufferContextGeneration && StorageMatches(*resource, buffer) &&
+                    MG_Config::Features.EsprytDisableUploadRing) {
+                    UploadRangeNow(*resource, buffer, offset, offset + size);
+                    resource->syncedChangeSerial = buffer.GetChangeSerial();
                     return;
                 }
-                // P13 W4b: A SERVER-ORIGINATED WRITE INTO AN ALIASING STORE (monolith's record arm)
-                // lands in the GL store, never in the base: the bytes are the sink's scratch, and the
-                // base is the frontend's shadow, which this side does not write. Queued uploads land
-                // first, so they cannot later overwrite these bytes from the stale shadow; the store
-                // is then marked GPU-written, which sends the frontend (its own pack-buffer mark) and
-                // every CPU reader here (SplitHostBytesForCpuRead) back to the GL store for them.
-                if (MG_Pipe::MGPipeApplyingServerOriginatedWrite() && true && bytes != nullptr && size != 0) {
-                    // The store must exist to take them: a pack buffer is often never drawn from, so
-                    // nothing else has built it. Only a store that does not exist yet is ensured: the
-                    // applier has already counted THIS write into the record's serial, so the ensure
-                    // of a built store would read it as an untracked mutation and re-upload the
-                    // shadow over the runs this landing wrote before it.
-                    if (CanTouchGLNow() &&
-                        (resource->id == 0 || !resource->storageInitialized || resource->pendingRespecify ||
-                         resource->contextGeneration != g_bufferContextGeneration)) {
-                        resource = EnsureBufferResourceForHandle(res);
-                    }
-                    if (resource != nullptr && CanTouchGLNow() && resource->id != 0 && resource->storageInitialized &&
-                        !resource->persistentMapped && !resource->pendingRespecify &&
-                        resource->contextGeneration == g_bufferContextGeneration &&
-                        StorageMatchesSize(*resource, ResourceWidthOf(res))) {
-                        FlushPendingRangesFrom(*resource, resource->hostBytes, ResourceWidthOf(res));
-                        BindBufferId(TempBufferTarget, resource->id);
-                        g_GLESFuncs.glBufferSubData(TempBufferTarget, static_cast<GLintptr>(offset),
-                                                    static_cast<GLsizeiptr>(size), bytes);
-                        // The store holds everything the record now says (the applier bumped its
-                        // serial for this write): without the stamp the next ensure would see a
-                        // newer serial and re-upload the shadow over the bytes that just landed.
-                        resource->syncedChangeSerial = ResourceSerialOf(res);
-                    } else if (resource != nullptr) {
-                        const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                        auto& write = resource->pendingResidentWrites.emplace_back();
-                        write.offset = offset;
-                        const auto* source = static_cast<const Uint8*>(bytes);
-                        write.bytes.assign(source, source + size);
-                        resource->hasPendingWork.store(true, std::memory_order_release);
-                    }
-                    if (resource != nullptr) resource->MarkServerGpuWritten();
-                    return;
-                }
-                // M-2: UNDER pendingMutex, because this line runs BEFORE the CanTouchGLNow()
-                // test below - i.e. on the arm D-A2 deliberately keeps reachable off the render
-                // thread - while every reader of hostBytes (Ops_H_Readback's drain, the
-                // kill-switch map arm of Ops_H_FlushRange, the ensure path, the fp64 narrowing)
-                // is on the render thread. It was the one member of this struct that the
-                // off-thread path touched with neither a lock nor an atomic: pendingRanges and
-                // pendingResidentWrites are under this mutex and syncedChangeSerial is an
-                // std::atomic read with acquire. The lock it is put under is deliberately THAT
-                // one and not a new one - the base and the queued range are one fact ("these
-                // bytes, at this base"), the drain takes this mutex to lift the ranges, and a
-                // drain that sees a range therefore sees the base that range was queued
-                // against. The store is kept on both arms rather than restricted to the
-                // CanTouchGLNow() one because Ops_H_Readback can drain with no draw in between,
-                // and the ensure path's republication (the 3c55e027 fix) is what runs at a draw.
-                if (bytes != nullptr) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    // R-11: MONOLITH keeps the client's base; SPLIT copies [offset, offset+size)
-                    // into server-owned storage and points hostBytes at that. Inside the SAME
-                    // lock as the queued range, because the base and the range are one fact
-                    // ("these bytes, at this base") and the drain takes this mutex to lift them.
-                    resource->hostBytes = MGL_SERVER_STAGED_ADOPT(*resource, ResourceWidthOf(res), bytes, offset, size);
-                    if (size != 0) resource->contentSinceRespecify = true;
-                }
-                if (resource->pendingRespecify) return; // full re-upload pending anyway
-                if (!CanTouchGLNow() || resource->id == 0 || resource->contextGeneration != g_bufferContextGeneration ||
-                    !StorageMatchesSize(*resource, ResourceWidthOf(res))) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->pendingRanges.Add({offset, offset + size});
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                // The adopted zero-copy store already HAS the bytes; a driver upload here would
-                // re-synchronize what coherent mapping made free.
-                if (resource->persistentMapped && resource->persistentPtr) {
-                    resource->syncedChangeSerial = ResourceSerialOf(res);
-                    return;
-                }
-                if (MG_Config::Features.EsprytDisableUploadRing) {
-                    UploadRangeFrom(*resource, resource->hostBytes, offset, offset + size);
-                    resource->syncedChangeSerial = ResourceSerialOf(res);
-                    return;
-                }
-                // The Mali WAR-stall fix, unchanged: queue and let draw-time sync stage the
-                // merged ranges through the upload ring.
-                const std::lock_guard<std::mutex> lock(resource->pendingMutex);
+                const std::lock_guard lock(resource->pendingMutex);
                 resource->pendingRanges.Add({offset, offset + size});
                 resource->hasPendingWork.store(true, std::memory_order_release);
             }
 
-            void Ops_H_ResidentSubData(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record,
-                                       const void* bytes) {
-                const SizeT offset = static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferOffset(record));
-                const SizeT size = static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferSize(record));
-                auto* resource = FindBufferResourceForHandle(res);
-                if (!resource || size == 0 || bytes == nullptr) return;
-                const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                if (resource->contextGeneration != g_bufferContextGeneration || resource->id == 0 ||
-                    !resource->persistentMapped || resource->persistentPtr == nullptr ||
-                    !resource->storageInitialized || resource->pendingRespecify || offset > resource->storageSize ||
-                    size > resource->storageSize - offset) {
-                    return;
-                }
-                // The caller owns the temporary input span; the queued write owns a copy.
+            Bool BufferResidentSubData(BufferObject& buffer, SizeT offset, DataPtr bytes) {
+                auto* resource = FindBufferResource(&buffer);
+                if (!resource || !resource->persistentMapped || resource->pendingRespecify ||
+                    resource->contextGeneration != g_bufferContextGeneration || offset > resource->storageSize ||
+                    bytes.size > resource->storageSize - offset)
+                    return false;
+                const std::lock_guard lock(resource->pendingMutex);
                 auto& write = resource->pendingResidentWrites.emplace_back();
                 write.offset = offset;
-                const auto* source = static_cast<const Uint8*>(bytes);
-                write.bytes.assign(source, source + size);
+                const auto* start = static_cast<const Uint8*>(bytes.data);
+                write.bytes.assign(start, start + bytes.size);
                 resource->hasPendingWork.store(true, std::memory_order_release);
+                NoteBufferMutation(*resource);
+                return true;
             }
 
-            void Ops_H_FlushRange(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPFlushRange& record, const void* bytes) {
-                auto* resource = FindBufferResourceForHandle(res);
-                if (!resource) return;
-                const SizeT start = static_cast<SizeT>(record.Offset);
-                const SizeT end = start + static_cast<SizeT>(record.Size);
-                // M-2, the second store site - same lock, same reason as Ops_H_SubData's, and
-                // the same R-11 copy. UNDER SPLIT `bytes` IS ALWAYS NULL HERE by ruling (C-6 /
-                // contract table 1 row 20: resource_flush_range carries no bytes at all - the
-                // ladder it drives rewrites its range from the authoritative shadow, which rule
-                // C makes server-owned, so resource_subdata is already the only way bytes reach
-                // it and a second carrier would be a forgeable way to say the same thing). So
-                // this arm keeps whatever the preceding subdata records staged, which is
-                // exactly what the ladder must read.
-                if (bytes != nullptr) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->hostBytes =
-                        MGL_SERVER_STAGED_ADOPT(*resource, ResourceWidthOf(res), bytes, start, end - start);
-                    if (end > start) resource->contentSinceRespecify = true;
-                }
-                if (resource->pendingRespecify) return;
-                if (!CanTouchGLNow() || resource->id == 0 || resource->contextGeneration != g_bufferContextGeneration ||
-                    !StorageMatchesSize(*resource, ResourceWidthOf(res))) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->pendingRanges.Add({start, end});
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                if (resource->persistentMapped && resource->persistentPtr) {
-                    resource->syncedChangeSerial = ResourceSerialOf(res);
-                    return;
-                }
-                if (!MG_Config::Features.EsprytDisableUploadRing) {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->pendingRanges.Add({start, end});
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return;
-                }
-                // The kill-switch arm, and it reads the application's REAL flags per call -
-                // which is why MGPFlushRange carries them unnormalized.
-                const Flags<BufferMappingAccessBit> appAccess{
-                    static_cast<std::underlying_type_t<BufferMappingAccessBit>>(record.AccessFlags)};
-                const Bool invalidate = (appAccess & BufferMappingAccessBit::InvalidateRange) ||
-                                        (appAccess & BufferMappingAccessBit::InvalidateBuffer);
-                const Bool unsynchronized = static_cast<Bool>(appAccess & BufferMappingAccessBit::Unsynchronized);
-                if (PREFER_MAP_BUFFER_RANGE_FOR_BUFFER_SYNC && (invalidate || unsynchronized) &&
-                    resource->hostBytes != nullptr) {
-#ifdef TRACY_ENABLE
-                    ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-                    // The kill-switch arm's own Memcpy, and the one that passes
-                    // GL_MAP_INVALIDATE_RANGE_BIT - i.e. the one that tells the driver the old
-                    // bytes are dead. Bytes outside the staged coverage are exactly the ones
-                    // that claim is false for.
-                    MGL_SERVER_STAGED_REQUIRE(*resource, resource->hostBytes, start, end, "flush_range_invalidate_map");
-                    BindBufferId(TempBufferTarget, resource->id);
-                    void* mappedData =
-                        g_GLESFuncs.glMapBufferRange(TempBufferTarget, (GLintptr)start, (GLsizeiptr)(end - start),
-                                                     GL_MAP_WRITE_BIT | (invalidate ? GL_MAP_INVALIDATE_RANGE_BIT : 0) |
-                                                         (unsynchronized ? GL_MAP_UNSYNCHRONIZED_BIT : 0));
-                    if (mappedData) {
-                        Memcpy(mappedData, resource->hostBytes + start, end - start);
-                        g_GLESFuncs.glUnmapBuffer(TempBufferTarget);
-                        resource->syncedChangeSerial = ResourceSerialOf(res);
-                        return;
-                    }
-                    MGLOG_E_ONCE("Failed to map buffer with ID: %u for flush, falling back to glBufferSubData",
-                                 resource->id);
-                }
-                UploadRangeFrom(*resource, resource->hostBytes, start, end);
-                resource->syncedChangeSerial = ResourceSerialOf(res);
+            void BufferFlushRange(BufferObject& buffer, Range1D range, Flags<BufferMappingAccessBit>) {
+                BufferSubData(buffer, range.start, range.end - range.start);
             }
 
-            Bool Ops_H_Readback(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPReadback& record) {
-                // Check the context before ensure, which may allocate driver storage.
-                if (!CanTouchGLNow()) return false;
-                auto* resource = EnsureBufferResourceForHandle(res);
-                if (!resource || resource->id == 0 || !resource->storageInitialized || resource->pendingRespecify ||
-                    resource->contextGeneration != g_bufferContextGeneration) {
+            Bool BufferReadback(BufferObject& buffer, SizeT offset, SizeT size) {
+                auto* resource = EnsureBufferResource(&buffer);
+                if (!resource || !resource->id || !resource->storageInitialized || !size ||
+                    offset > resource->storageSize || size > resource->storageSize - offset)
                     return false;
-                }
-                if (record.Size == 0 || record.Offset > resource->storageSize ||
-                    record.Size > resource->storageSize - record.Offset) {
-                    return false;
-                }
                 if (resource->persistentMapped) {
-                    if (resource->persistentPtr == nullptr || !g_GLESFuncs.glFinish) return false;
-                    // The client already owns the coherent bytes. Wait for all queued GPU writes.
-                    DrainResidentWritesNow(*resource);
                     g_GLESFuncs.glFinish();
                     return true;
                 }
-                const auto writeback = MG_Pipe::gMGPipeCallbacks.OnBufferWriteback;
-                if (!g_GLESFuncs.glMapBufferRange || !g_GLESFuncs.glUnmapBuffer || writeback == nullptr) return false;
-
-                MGL_SERVER_STAGED_REQUIRE_PENDING(*resource, resource->hostBytes, ResourceWidthOf(res),
-                                                  "readback_flush_pending");
-                FlushPendingRangesFrom(*resource, resource->hostBytes, ResourceWidthOf(res));
-
+                if (!g_GLESFuncs.glMapBufferRange || !g_GLESFuncs.glUnmapBuffer) return false;
                 BindBufferId(TempBufferTarget, resource->id);
-                const SizeT size = static_cast<SizeT>(record.Size);
-                const auto* mapped = static_cast<const Uint8*>(
-                    g_GLESFuncs.glMapBufferRange(TempBufferTarget, static_cast<GLintptr>(record.Offset),
-                                                 static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT));
-                if (mapped == nullptr) {
-                    MGLOG_E_ONCE("Buffer readback: glMapBufferRange failed for buffer %u", resource->id);
-                    return false;
-                }
-                // If unmap reports corruption, discard the copy before publishing any bytes.
-                const Vector<Uint8> bytes(mapped, mapped + size);
-                if (g_GLESFuncs.glUnmapBuffer(TempBufferTarget) == GL_FALSE) return false;
-                writeback(res, record.Offset,
-                          MG_Pipe::MGPBlobRef{reinterpret_cast<Uint64>(bytes.data()), record.Size,
-                                              MG_Pipe::kMGHostSpanSegNone, 0});
-                resource->syncedChangeSerial = ResourceSerialOf(res);
-                if (record.Offset == 0 && size == ResourceWidthOf(res)) {
-                    resource->serverGpuWritten = false;
-                }
+                const auto* mapped = static_cast<const Uint8*>(g_GLESFuncs.glMapBufferRange(
+                    TempBufferTarget, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT));
+                if (!mapped) return false;
+                Vector<Uint8> bytes(mapped, mapped + size);
+                if (!g_GLESFuncs.glUnmapBuffer(TempBufferTarget)) return false;
+                buffer.WritebackFromBackend({bytes.data(), size}, offset);
+                resource->syncedChangeSerial = buffer.GetChangeSerial();
                 return true;
             }
 
-            void Ops_H_Destroy(MG_Pipe::MGPipeHandle res) {
-                // R-11's server copy dies with the resource, and BEFORE the twin leaves the
-                // table - the side map is keyed by the twin's address, so this is the last
-                // moment that address can be looked up.
-                if (GLESBufferResource* dying = FindBufferResourceForHandle(res); dying != nullptr) {
-                    MGL_SERVER_STAGED_DROP(*dying);
-                }
-                // The twin comes OUT of the table first, so the three outcomes below are
-                // reached with the entry already retired. The SLOT is the client's to free,
-                // after this returns (D-L).
-                SharedPtr<BackendBufferResource> twin = g_backendBufferResources.ReleaseByHandle(res);
-                // Verbatim Ops_OnDestroy: stale generation -> zero the id; on-thread ->
-                // IsPoolable/EnrollIntoPool else scrub + glDeleteBuffers; off-thread ->
-                // g_deferredBufferReleases plus the lock-free flag.
-                Ops_OnDestroy(std::move(twin));
-            }
-
-            // D-E: the ONLY two changes are the signature and the three reads that went
-            // through the frontend object (GetSize() -> size, MappedData() -> seedBytes,
-            // SetBackendResource(...) -> the slot table's GetOrCreate). Every other statement
-            // is byte-identical to Ops_AcquirePersistentMap above - the four-way capability
-            // gate, the stale-generation wipe BEFORE the new stamp, the idempotency hit, the
-            // fresh-id sequence with ++g_bufferBackendIdGeneration, immutableStorage set as
-            // soon as the store exists, the MGLOG_E_ONCE decline and the success stamps.
-            void* Ops_H_MapPersistent(MG_Pipe::MGPipeHandle res, Uint64 size, const void* seedBytes) {
+            void* BufferMapPersistent(BufferObject& buffer, SharedPtr<std::atomic<Bool>>& lifetime) {
                 if (!CanTouchGLNow() || !g_GLESFuncs.glBufferStorageEXT || !g_GLESFuncs.glMapBufferRange ||
-                    !g_GLESFuncs.glGenBuffers) {
+                    !g_GLESFuncs.glGenBuffers)
                     return nullptr;
+                auto& resource = GetBufferResource(buffer);
+                if (resource.owner != BufferOwner()) return nullptr;
+                if (resource.contextGeneration != g_bufferContextGeneration) {
+                    ResetStorage(resource);
+                    resource.contextGeneration = g_bufferContextGeneration;
                 }
-                if (size == 0) return nullptr;
-
-                auto* resource = GetOrCreateBufferResourceForHandle(res);
-                if (!resource) return nullptr;
-                // Before the generation is stamped, not after: everything on the resource
-                // describes a context that is gone, and the idempotency check below would
-                // otherwise hand the caller the dead context's mapped pointer.
-                if (resource->contextGeneration != g_bufferContextGeneration) {
-                    resource->id = 0;
-                    resource->persistentMapped = false;
-                    resource->persistentPtr = nullptr;
-                    resource->immutableStorage = false;
-                    resource->storageInitialized = false;
-                    resource->storageSize = 0;
-                }
-                resource->contextGeneration = g_bufferContextGeneration;
-
-                if (resource->persistentMapped && resource->persistentPtr && resource->storageSize == size) {
-                    return resource->persistentPtr; // idempotent
-                }
-
-                // Need a fresh id: glBufferStorage fails on a buffer that already has
-                // immutable storage, and any prior mutable store is replaced anyway.
-                if (resource->id != 0) {
-                    NoteBufferIdDeleted(resource->id);
-                    // Driver VAOs may have this id baked into attribute/element bindings
-                    // keyed on versions this re-mint does not move.
-                    ++g_bufferBackendIdGeneration;
-                    g_GLESFuncs.glDeleteBuffers(1, &resource->id);
-                    resource->id = 0;
-                    resource->immutableStorage = false;
-                }
-                g_GLESFuncs.glGenBuffers(1, &resource->id);
-                if (resource->id == 0) return nullptr;
-
-                // Seed from the shadow (the client's bytes are still live at this point: it
-                // adopts and drops them only after this returns).
-                BindBufferId(TempBufferTarget, resource->id);
-                const void* initial = seedBytes;
-                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size), initial,
-                                               GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit |
-                                                   kDynamicStorageBit);
-                // Set as soon as the store exists, not once the map succeeds: the failure
-                // path below leaves this id holding immutable storage, and whoever touches
-                // it next has to know that glBufferData cannot redefine it.
-                resource->immutableStorage = true;
-                void* ptr = g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(size),
-                                                         GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit);
-                if (!ptr) {
-                    MGLOG_E_ONCE("Ops_H_MapPersistent: glMapBufferRange(persistent) failed for buffer %u",
-                                 resource->id);
-                    resource->persistentMapped = false;
-                    resource->persistentPtr = nullptr;
-                    resource->hasPendingWork.store(true, std::memory_order_release);
-                    return nullptr;
-                }
-                resource->persistentPtr = ptr;
-                resource->persistentMapped = true;
-                // The ONE statement here that is not in Ops_AcquirePersistentMap, and it is
-                // about a member the legacy arm does not have rather than about the map: the
-                // client adopts this pointer the instant we return it and
-                // PipeResource::AdoptPersistentMap then does m_shadow->clear() +
-                // shrink_to_fit(), so the shadow base any earlier content-carrying call
-                // recorded is a FREED allocation from here on. The live bytes are persistentPtr.
-                // R-11's server copy goes with it: the bytes are the coherent map's now, and a
-                // stale server shadow would answer a later drain with pre-map content.
-                MGL_SERVER_STAGED_DROP(*resource);
-                resource->hostBytes = nullptr;
-                resource->storageSize = static_cast<SizeT>(size);
-                resource->storageInitialized = true;
-                resource->pendingRespecify = false;
-                {
-                    const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                    resource->pendingRanges.clear();
-                    resource->pendingResidentWrites.clear();
-                    resource->hasPendingWork.store(false, std::memory_order_release);
-                }
-                resource->syncedChangeSerial = ResourceSerialOf(res);
-                return ptr;
+                const SizeT size = buffer.GetSize();
+                if (!size) return nullptr;
+                // Resolve previous shader writes before using the shadow as the new store's seed.
+                if (!buffer.SyncGpuWrites()) return nullptr;
+                DeleteBufferId(resource);
+                ResetStorage(resource);
+                g_GLESFuncs.glGenBuffers(1, &resource.id);
+                if (!resource.id) return nullptr;
+                BindBufferId(TempBufferTarget, resource.id);
+                constexpr GLbitfield mapFlags =
+                    GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit;
+                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size),
+                                               buffer.HasDefinedContent() ? buffer.MappedData() : nullptr,
+                                               mapFlags | kDynamicStorageBit);
+                resource.immutableStorage = true;
+                void* pointer =
+                    g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), mapFlags);
+                if (!pointer) return nullptr;
+                resource.persistentPtr = pointer;
+                resource.persistentMapped = true;
+                resource.storageSize = size;
+                resource.storageInitialized = true;
+                resource.pendingRespecify = false;
+                resource.hasPendingWork.store(false, std::memory_order_release);
+                resource.syncedChangeSerial = buffer.GetChangeSerial();
+                resource.mapLifetime = MakeShared<std::atomic<Bool>>(true);
+                lifetime = resource.mapLifetime;
+                NoteBufferMutation(resource);
+                return pointer;
             }
 
-            void Ops_H_UnmapPersistent(MG_Pipe::MGPipeHandle res) {
-                (void)res;
-                // P3a emits this from nowhere: the donation is permanent for the life of the
-                // store and is ended by the respecify / destroy paths, which already retire
-                // the immutable id. The entry exists so the transport has both halves of the
-                // pair (D-E), and giving it a body that unmapped a live coherent store would
-                // be the one thing D-B4 forbids.
+            void BufferMapStateChanged(BufferObject& buffer) {
+                if (auto* resource = FindBufferResource(&buffer)) NoteBufferMutation(*resource);
             }
 
-            // The epoch-tracking wrappers, duplicated for this table - same contract as the
-            // seven above, including AcquirePersistentMap's bump EVEN ON DECLINE (the client
-            // still enters a persistent map the per-draw probes must start seeing).
-            Uint8 NoteBufferMutation(MG_Pipe::MGPipeHandle res) {
-                auto* twin = FindBufferResourceForHandle(res);
-                if (!twin) return 0;
-                twin->InvalidateNativeIndexedDraws();
-                return twin->drawRoleMask.load(std::memory_order_acquire);
-            }
-
-            void Ops_H_RespecifyTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc,
-                                        const void* initialBytes) {
-                Ops_H_Respecify(res, desc, initialBytes);
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-            }
-            void Ops_H_SubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record, const void* bytes) {
-                Ops_H_SubData(res, record, bytes);
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-            }
-            void Ops_H_ResidentSubDataTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record,
-                                              const void* bytes) {
-                Ops_H_ResidentSubData(res, record, bytes);
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-            }
-            void Ops_H_FlushRangeTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPFlushRange& record,
-                                         const void* bytes) {
-                Ops_H_FlushRange(res, record, bytes);
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-            }
-            Bool Ops_H_ReadbackTracked(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPReadback& record) {
-                if (!Ops_H_Readback(res, record)) return false;
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-                return true;
-            }
-            void Ops_H_DestroyTracked(MG_Pipe::MGPipeHandle res) {
-                const Uint8 roles = NoteBufferMutation(res);
-                Ops_H_Destroy(res);
-                BumpBufferMutationEpochForRoles(roles);
-            }
-            void* Ops_H_MapPersistentTracked(MG_Pipe::MGPipeHandle res, Uint64 size, const void* seedBytes) {
-                void* result = Ops_H_MapPersistent(res, size, seedBytes);
-                // Bump even on decline: the client still enters a persistent map the per-draw
-                // probes must start seeing.
-                BumpBufferMutationEpochForRoles(NoteBufferMutation(res));
-                return result;
-            }
-
+            const MG_State::GLState::BufferBackendOps kBufferOps{
+                .Respecify = BufferRespecify,
+                .SubData = BufferSubData,
+                .ResidentSubData = BufferResidentSubData,
+                .FlushRange = BufferFlushRange,
+                .Readback = BufferReadback,
+                .MapPersistent = BufferMapPersistent,
+                .Destroy = DestroyBuffer,
+                .MapStateChanged = BufferMapStateChanged,
+            };
         } // namespace
 
-        // ---- P5c (tx): the TEXTURE half of the resource family, staged server-side --------
-        //
-        // The buffer half's R-11 pattern (ServerStaged() above), for texture levels: the
-        // staged bytes of resource_subdata's texture half are adopted into the server's
-        // StagedTextureStore AT APPLY TIME, because `bytes` names SEG_STAGE and is dead the
-        // moment the record retires (rule C). The store, its ownership and its coverage
-
-        // three hook bodies. All three are no-ops in monolith (CopiesIntoServerStorage()
-        // false), which is what keeps the monolith expression character for character.
-        //
-        // NOTHING here mints or reads a texture twin: the store is keyed by the wire handle
-        // the record carried (StagedTextureStore.h explains why not the twin address), so
-        // adoption needs no GL call and no frontend object.
-
-        // GetUploadTargets() answered from the descriptor's Target: one static list per
-        // target, matching the frontend classes' own lists member for member
-        // (TextureObject*.h / TextureObjectStubs.h: a cube is six faces, a cube array is
-        // the single CubeMapArray target, everything else its own one).
         const Vector<TextureUploadTarget>& StagedUploadTargetsForPipeTarget(Uint8 pipeResourceTarget) {
             static const Vector<TextureUploadTarget> kUnknown{};
             static const Vector<TextureUploadTarget> kTex1D{TextureUploadTarget::Texture1D};
@@ -1361,16 +956,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 MG_Record::ServerStagedTexture().Drop(MG_Record::StagedTextureStore::KeyForHandle(res));
             }
 
-            const MG_Pipe::MGPipeResourceOps g_glesResourceOps = {
-                .Create = Ops_H_Create,
-                .Respecify = Ops_H_RespecifyTracked,
-                .SubData = Ops_H_SubDataTracked,
-                .SubDataResident = Ops_H_ResidentSubDataTracked,
-                .FlushRange = Ops_H_FlushRangeTracked,
-                .Readback = Ops_H_ReadbackTracked,
-                .Destroy = Ops_H_DestroyTracked,
-                .MapPersistent = Ops_H_MapPersistentTracked,
-                .UnmapPersistent = Ops_H_UnmapPersistent,
+            const MG_Pipe::MGPipeResourceOps g_glesTextureOps = {
                 .TextureSubData = Ops_H_TextureSubData,
                 .TextureRespecify = Ops_H_TextureRespecify,
                 .TextureDestroy = Ops_H_TextureDestroy,
@@ -1420,434 +1006,157 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BumpBufferMutationEpochForRoles(kBufferDrawRoleAll);
         }
 
-        // The seventh slot table. A process-lifetime global, like the other six, so it links
-        // itself into its own holder list from its own constructor with no initialization
-        // order question to answer (SlotTables.h).
-        BackendBufferResourceTable g_backendBufferResources;
-
-        GLESBufferResource* GetOrCreateBufferResourceForHandle(MG_Pipe::MGPipeHandle res) {
-            if (MG_Pipe::MGPipeHandleIsNull(res)) return nullptr;
-            // The table refuses both of these itself; this is the release-build VOICE for the
-            // refusal, because MOBILEGL_ASSERT compiles out at INFO and a resource that silently
-            // stops being twinned is the failure mode the refusal exists to replace.
-            if (res.Slot >= BackendBufferResourceTable::kMaxHandleSlot) {
-                MGLOG_E_ONCE("MGPipe: resource handle slot %u is past the backend table's %u bound - "
-                             "refusing to twin it",
-                             res.Slot, BackendBufferResourceTable::kMaxHandleSlot);
-                return nullptr;
-            }
-            const Uint32 liveGen = g_backendBufferResources.LiveGenAt(res.Slot);
-            if (liveGen != 0 && liveGen > res.Gen) {
-                MGLOG_E_ONCE("MGPipe: resource handle {%u, %u} names a generation BEHIND the live twin's "
-                             "%u - refusing rather than dropping the incumbent's driver storage",
-                             res.Slot, res.Gen, liveGen);
-                return nullptr;
-            }
-            auto& twin = g_backendBufferResources.GetOrCreate(res);
-            if (!twin) {
-                twin = MakeShared<GLESBufferResource>();
-                // Same seed the lazy legacy path gives a resource it has just minted: nothing
-                // has defined storage yet, so the first sync owes a full (re)specification.
-                twin->pendingRespecify = true;
-            }
-            return twin.get();
+        GLESBufferResource* FindBufferResource(const BufferObject* buffer) {
+            return buffer ? static_cast<GLESBufferResource*>(buffer->GetBackendResource().get()) : nullptr;
         }
 
-        GLESBufferResource* FindBufferResourceForHandle(MG_Pipe::MGPipeHandle res) {
-            auto* twin = g_backendBufferResources.FindByHandle(res);
-            return twin ? twin->get() : nullptr;
-        }
-
-        void RequireStagedCoverage(GLESBufferResource& resource, const Uint8* hostBase, SizeT start, SizeT end,
-                                   const char* site) {
-            ServerStaged().RequireCoverage(&resource, hostBase, start, end, site);
-        }
-
-        // M-3's rule for the WHOLE-STORE readers (v1 round 3). The descriptor is the
-        // application's own statement about the store: HasDefinedContent set means it SUPPLIED
-        // the content (glBufferData(size, data)), which under split arrives as resource_subdata
-        // records behind the respecify (table 1 row 19) - so a coverage gap at the draw is a
-        // MISSING RECORD and the zero-fill past the coverage is not the application's bytes.
-        // Clear means it ORPHANED the store (glBufferData(size, NULL), glBufferStorage(NULL)):
-        // every byte it has not staged since is UNDEFINED by its own declaration, the streaming
-        // idiom (orphan, partial glBufferSubData, draw) is the ordinary case, and uploading the
-        // shadow's zero-fill for the rest is exactly what the monolith arm uploads from
-        // MappedData(). Round 2 refused both shapes and aborted six LargeArenaAdoption /
-        // ResourceSubsystemControl entries on the joint by name (v1-v3.md 6).
-        //
-        // AT NAMESPACE SCOPE, not in the anonymous namespace it was written in (P3b/P4b espryt
-        // D1 slice 1): the XFB scatter guards ITS whole-store read with the same question, and
-        // a second spelling of "did the application declare these bytes" is how the pool-reuse
-        // ladder and the scatter end up disagreeing about one buffer.
-        Bool ResourceContentIsDeclared(MG_Pipe::MGPipeHandle res) {
-            const auto* record = ResourceRecordOf(res);
-            return record != nullptr && record->Desc.HasDefinedContent != 0;
-        }
-
-        void StageServerWrittenRange(GLESBufferResource& resource, MG_Pipe::MGPipeHandle res, const void* bytes,
-                                     SizeT offset, SizeT size) {
-            if (bytes == nullptr || size == 0 || resource.externalAhb != nullptr) return;
-            // Only a COPYING store may take bytes that die with a mapping: the monolith one keeps
-            // the caller's pointer (StagedShadow.h), which here would dangle after the unmap.
-            if (!ServerStaged().CopiesIntoServerStorage()) return;
-            // Under pendingMutex, as every other hostBytes store is (M-2).
-            const std::lock_guard<std::mutex> lock(resource.pendingMutex);
-            resource.hostBytes = MGL_SERVER_STAGED_ADOPT(resource, ResourceWidthOf(res), bytes, offset, size);
-        }
-
-        SizeT ResourceWidthForHandle(MG_Pipe::MGPipeHandle res) {
-            return ResourceWidthOf(res);
-        }
-        Uint64 ResourceSerialForHandle(MG_Pipe::MGPipeHandle res) {
-            return ResourceSerialOf(res);
-        }
         Uint CurrentBufferContextGeneration() {
             return g_bufferContextGeneration;
         }
-
-        // See the declaration: re-mints of a live resource's driver id. Written only on
-        // the context thread (all re-mint sites run there), read only by the VAO sync.
         Uint64 g_bufferBackendIdGeneration = 0;
 
         void RegisterBufferBackendOps() {
-            // The frontend decides which callers use the registered resource ops.
-            MG_Pipe::MGPipeSetResourceOps(&g_glesResourceOps);
-            // Writes with ops unregistered can move the record without a tracked mutation.
-            // Reopen every cache. Registration does not mutate storage and may run on a
-            // different session's thread, so it bypasses the apply-thread mutation check.
-            g_unscopedBufferMutationGeneration.fetch_add(1, std::memory_order_release);
-            g_vertexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
-            g_indexBufferMutationEpoch.fetch_add(1, std::memory_order_release);
-            g_uniformBufferMutationEpoch.fetch_add(1, std::memory_order_release);
-            g_bufferMutationEpoch.fetch_add(1, std::memory_order_release);
+            MG_State::GLState::SetBufferBackendOps(&kBufferOps);
+            MG_Pipe::MGPipeSetResourceOps(&g_glesTextureOps);
         }
 
         void UnregisterBufferBackendOps() {
-            if (MG_Pipe::MGPipeGetResourceOps() == &g_glesResourceOps) {
-                MG_Pipe::MGPipeSetResourceOps(nullptr);
-            }
-            // From here on frontend writes bypass the tracked ops entirely.
+            MG_State::GLState::SetBufferBackendOps(nullptr);
+            if (MG_Pipe::MGPipeGetResourceOps() == &g_glesTextureOps) MG_Pipe::MGPipeSetResourceOps(nullptr);
             BumpBufferMutationEpoch();
-            InvalidateArrayBufferBindingCache();
-            // Pooled ids belong to the dying context too; drop them without glDeleteBuffers.
-            ClearBufferPool();
-            const std::lock_guard<std::mutex> lock(g_deferredBufferReleasesMutex);
-            // The ES context owning these ids is going away; just drop the handles.
-            g_deferredBufferReleases.clear();
-            g_hasDeferredBufferReleases.store(false, std::memory_order_release);
         }
 
-        namespace {
-            void InvalidateResidentBacking(MG_Pipe::MGPipeHandle handle, GLESBufferResource& resource) {
-                const std::lock_guard<std::mutex> lock(resource.pendingMutex);
-                if (resource.persistentPtr != nullptr && resource.externalAhb == nullptr) {
-                    MG_Pipe::MGPipeRevokeResidentBuffer(handle, resource.persistentPtr);
+        void OnShareGroupDestroyed(Uint64 session, Uint64 group) {
+            const TwinKey dying{session, group};
+            for (auto* resource : LiveBuffers()) {
+                if (resource->owner == dying) ResetStorage(*resource);
+            }
+            {
+                const std::lock_guard lock(g_deferredBufferReleasesMutex);
+                std::erase_if(g_deferredBufferReleases, [&](const auto& base) {
+                    return static_cast<const GLESBufferResource&>(*base).owner == dying;
+                });
+                g_hasDeferredBufferReleases.store(!g_deferredBufferReleases.empty(), std::memory_order_release);
+            }
+            {
+                const std::lock_guard lock(g_poolMutex);
+                for (auto& [size, bucket] : g_bufferPool) {
+                    std::erase_if(bucket, [&](const auto& entry) {
+                        if (entry.owner != dying) return false;
+                        g_pooledBytes -= entry.size;
+                        return true;
+                    });
                 }
-                resource.persistentMapped = false;
-                resource.persistentPtr = nullptr;
-                resource.pendingResidentWrites.clear();
-                resource.hasPendingWork.store(true, std::memory_order_release);
             }
-
-            void RetireBufferTwin(MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
-                InvalidateResidentBacking(handle, *twin);
-                MGL_SERVER_STAGED_DROP(*twin);
-                twin->hostBytes = nullptr;
-                twin->storageInitialized = false;
-                twin->hasPendingWork.store(true, std::memory_order_release);
-                // Session teardown can still have a live native share group. Follow the
-                // normal driver-deletion and import-retirement paths in that case.
-                if (twin->id != 0 || twin->externalAhb != nullptr)
-                    Ops_OnDestroy(SharedPtr<BackendBufferResource>(twin));
-            }
-        } // namespace
-
-        void OnShareGroupDestroyed(Uint64 sessionKey, Uint64 shareGroupToken) {
-            const TwinKey dying{sessionKey, shareGroupToken};
-            g_backendBufferResources.ForEachBucket(
-                [&](const TwinKey& key, MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
-                    if (key == dying) RetireBufferTwin(handle, twin);
-                });
-            g_backendBufferResources.Drop(dying);
-        }
-
-        Uint32 DropBuffersForEndedServerSession(const TwinKey* key) {
-            g_backendBufferResources.ForEachBucket(
-                [&](const TwinKey& bucket, MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
-                    if (key == nullptr || bucket.SessionKey == key->SessionKey) RetireBufferTwin(handle, twin);
-                });
-            if (key != nullptr) return g_backendBufferResources.DropSession(key->SessionKey);
-            const auto buckets = static_cast<Uint32>(g_backendBufferResources.BucketCount());
-            g_backendBufferResources.Reset();
-            return buckets;
+            BumpBufferMutationEpoch();
         }
 
         void RevokeResidentBuffersForCurrentSession() {
-            const Uint64 sessionKey = CurrentNativeSessionKey();
-            g_backendBufferResources.ForEachBucket(
-                [&](const TwinKey& key, MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
-                    if (key.SessionKey == sessionKey) InvalidateResidentBacking(handle, *twin);
-                });
+            const auto owner = BufferOwner();
+            for (auto* resource : LiveBuffers()) {
+                if (resource->owner == owner) RevokeMap(*resource);
+            }
             BumpBufferMutationEpoch();
-        }
-
-        void OnServerSessionEndedWithOthersLive() {
-            // Only what belongs to the ending session: its staged bytes (both stores are
-            // session-scoped). The rings, the ops table and the buffer generation are the
-            // process's and every other session's GL buffers are still alive in the shared group.
-            MGL_SERVER_STAGED_DROP_ALL();
         }
 
         void OnBackendContextDestroyed() {
-            UnregisterBufferBackendOps(); // also bumps the buffer-mutation epoch
+            UnregisterBufferBackendOps();
             ++g_bufferContextGeneration;
-            g_backendBufferResources.ForEachBucket(
-                [](const TwinKey&, MG_Pipe::MGPipeHandle handle, const SharedPtr<GLESBufferResource>& twin) {
-                    InvalidateResidentBacking(handle, *twin);
-                    // A private or server-owned shadow is about to be freed. Plain aliases
-                    // into a frontend shadow remain valid until the next content record.
-                    if (ServerStaged().HasShadow(twin.get())) twin->hostBytes = nullptr;
-                    twin->serverGpuWritten = false;
-                });
-            // The generation moved AFTER the unregister bump above; re-open the
-            // memos again so no stamp can predate the generation change.
-            BumpBufferMutationEpoch();
+            for (auto* resource : LiveBuffers())
+                ResetStorage(*resource);
+            {
+                const std::lock_guard lock(g_deferredBufferReleasesMutex);
+                g_deferredBufferReleases.clear();
+                g_hasDeferredBufferReleases.store(false, std::memory_order_release);
+            }
+            ClearBufferPool();
             InvalidateArrayBufferBindingCache();
             InvalidateIndexedBufferBindingCache();
             InvalidatePixelBufferBindingCaches();
-            // The rings' ids and persistent maps died with the context; drop the
-            // handles (no GL) and let the next draw / texture upload recreate them.
             ResetRingForNewContext(UboRing());
             ResetRingForNewContext(UnpackRing());
-            // R-11's server copies die with the context for the same reason the rings' ids do:
-            // the resource twins they are keyed by are about to be rebuilt against a new
-            // generation, and a shadow that outlived its twin would be looked up by a RECYCLED
-            // address on the next allocation - which is the quietest possible wrong answer.
-            MGL_SERVER_STAGED_DROP_ALL();
-            // tx's texture shadows die for the same reason, keyed by handle rather than address
-            // but with the same recycled-identity failure mode: a new context's allocator may
-            // hand out a {slot, gen} the old one's store still answers for.
             MG_Record::ServerStagedTexture().DropAll();
-            // P11 B2: every retired T0 import's fence named work on the context that just ended,
-            // so all of them let go now. LIVE imports keep their reference: the next ensure
-            // imports them again on the new context (EnsureBufferResourceForHandle).
         }
 
         void ProcessDeferredBufferReleases() {
-            // Runs on every draw; skip the context check, mutex and vector churn
-            // outright when nothing was enqueued since the last drain.
-            if (!g_hasDeferredBufferReleases.load(std::memory_order_acquire)) return;
-            if (!CanTouchGLNow()) return;
-            Vector<SharedPtr<BackendBufferResource>> releases;
-            {
-                const std::lock_guard<std::mutex> lock(g_deferredBufferReleasesMutex);
-                releases.swap(g_deferredBufferReleases);
-                g_hasDeferredBufferReleases.store(false, std::memory_order_release);
-            }
-            for (auto& resource : releases) {
-                auto* glesResource = static_cast<GLESBufferResource*>(resource.get());
-                if (glesResource->contextGeneration != g_bufferContextGeneration) {
-                    glesResource->id = 0;
-                    continue;
-                }
-                if (IsPoolable(*glesResource)) {
-                    EnrollIntoPool(*glesResource); // recycle instead of glDeleteBuffers
-                    continue;
-                }
-                if (glesResource->id != 0) {
-                    if (g_boundArrayBufferKnown && g_boundArrayBufferId == glesResource->id) {
-                        InvalidateArrayBufferBindingCache();
-                    }
-                    ScrubBufferBindingShadowsForId(glesResource->id);
-                    g_GLESFuncs.glDeleteBuffers(1, &glesResource->id);
-                    glesResource->id = 0;
-                }
-            }
+            if (!g_hasDeferredBufferReleases.load(std::memory_order_acquire) || !CanTouchGLNow()) return;
+            const auto owner = BufferOwner();
+            const std::lock_guard lock(g_deferredBufferReleasesMutex);
+            std::erase_if(g_deferredBufferReleases, [&](const auto& base) {
+                auto& resource = static_cast<GLESBufferResource&>(*base);
+                if (resource.contextGeneration != g_bufferContextGeneration) return true;
+                if (resource.owner != owner) return false;
+                if (IsPoolable(resource))
+                    EnrollIntoPool(resource);
+                else
+                    DeleteBufferId(resource);
+                return true;
+            });
+            g_hasDeferredBufferReleases.store(!g_deferredBufferReleases.empty(), std::memory_order_release);
         }
 
-
-        // A native mapping reads its storage directly once pending writes drain.
-        // An emulated live map can change the frontend shadow without a record or an epoch.
-        // Those buffers need the full upload path even when their serial still matches.
-        Bool IsBufferDrawCleanResolved(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource) {
-            if (!resource) return false;
-            if (resource->contextGeneration != g_bufferContextGeneration) return false;
-            if (resource->id == 0) return false;
-            if (!resource->hasPendingWork.load(std::memory_order_acquire)) {
-                if (resource->persistentMapped) return true;
-                const auto* record = ResourceRecordOf(res);
-                if (record == nullptr || record->HasLiveHostWrites) return false;
-                if (resource->storageSize != static_cast<SizeT>(record->Desc.Width)) return false;
-                return resource->syncedChangeSerial.load(std::memory_order_acquire) == record->Serial;
-            }
-            const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-            if (resource->persistentMapped) {
-                const Bool clean = resource->persistentPtr != nullptr && resource->pendingResidentWrites.empty();
-                if (clean) resource->hasPendingWork.store(false, std::memory_order_release);
-                return clean;
-            }
-            if (resource->pendingRespecify || !resource->storageInitialized) return false;
-            if (!resource->pendingRanges.empty()) return false;
-            if (resource->pendingResidentWrites.empty()) {
-                resource->hasPendingWork.store(false, std::memory_order_release);
-            }
-            const auto* record = ResourceRecordOf(res);
-            if (record == nullptr) return false;
-            if (record->HasLiveHostWrites) return false;
-            if (resource->storageSize != static_cast<SizeT>(record->Desc.Width)) return false;
-            return resource->syncedChangeSerial.load(std::memory_order_acquire) == record->Serial;
+        Bool IsBufferDrawClean(const BufferObject* buffer, const GLESBufferResource* resource) {
+            if (!buffer || !resource || !resource->id || resource->contextGeneration != g_bufferContextGeneration ||
+                resource->hasPendingWork.load(std::memory_order_acquire))
+                return false;
+            if (resource->persistentMapped) return buffer->IsBackendPersistentMapped();
+            return !buffer->HasLiveHostWrites() && resource->storageSize == buffer->GetSize() &&
+                   resource->syncedChangeSerial.load(std::memory_order_acquire) == buffer->GetChangeSerial();
         }
 
-        Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
-                                       const MG_State::GLState::BufferObject* frontend) {
-            (void)frontend;
-            if (!resource) return false;
-            const auto* twin = g_backendBufferResources.FindByHandle(res);
-            if (twin == nullptr || twin->get() != resource) return false;
-            return IsBufferDrawCleanResolved(res, resource);
-        }
-
-        GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res) {
-            auto* resource = GetOrCreateBufferResourceForHandle(res);
-            if (!resource) return nullptr;
-
-            if (resource->contextGeneration != g_bufferContextGeneration) {
-                // A stale driver name cannot be reused in the new context. Keep any
-                // shadow staged by records that preceded the first use of this twin.
-                const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                resource->id = 0;
-                resource->storageInitialized = false;
-                resource->storageSize = 0;
-                resource->pendingRespecify = true;
-                resource->hasPendingWork.store(true, std::memory_order_release);
-                resource->pendingRanges.clear();
-                resource->pendingResidentWrites.clear();
-                resource->contextGeneration = g_bufferContextGeneration;
-                resource->persistentMapped = false;
-                resource->persistentPtr = nullptr;
-                resource->immutableStorage = false;
-                resource->hasPendingWork.store(true, std::memory_order_release);
+        GLESBufferResource* EnsureBufferResource(BufferObject* buffer) {
+            if (!buffer || !CanTouchGLNow()) return nullptr;
+            auto& resource = GetBufferResource(*buffer);
+            if (resource.owner != BufferOwner()) return nullptr;
+            if (resource.contextGeneration != g_bufferContextGeneration) {
+                ResetStorage(resource);
+                resource.contextGeneration = g_bufferContextGeneration;
+            }
+            if (resource.persistentMapped && buffer->IsBackendPersistentMapped()) {
+                DrainResidentWritesNow(resource);
+                return &resource;
+            }
+            if (resource.immutableStorage) {
+                DeleteBufferId(resource);
+                ResetStorage(resource);
             }
 
-            if (resource->id == 0) {
-            }
-
-            // An immutable store nothing maps any more, retired here on the thread that can.
-            if (resource->immutableStorage && !resource->persistentMapped && resource->id != 0) {
-                NoteBufferIdDeleted(resource->id);
-                ++g_bufferBackendIdGeneration;
-                g_GLESFuncs.glDeleteBuffers(1, &resource->id);
-                resource->id = 0;
-                resource->immutableStorage = false;
-                resource->storageInitialized = false;
-                resource->storageSize = 0;
-                resource->pendingRespecify = true;
-                resource->hasPendingWork.store(true, std::memory_order_release);
-            }
-
-            // Zero-copy coherent persistent buffer: nothing to (re)upload at draw time.
-            if (resource->persistentMapped && resource->persistentPtr && resource->id != 0) {
-                DrainResidentWritesNow(*resource);
-                return resource;
-            }
-
-            const auto* record = ResourceRecordOf(res);
-            const SizeT size = record != nullptr ? static_cast<SizeT>(record->Desc.Width) : 0;
-            // Refresh the borrowed monolith alias after a resize or a revoked mapping.
-            // Transport consumers use only the bytes staged by records.
-            std::optional<MG_Pipe::MGPipeLocalBufferShadow> shadow;
-            if (size != 0 && MG_Pipe::gMGPipeQueryLocalBufferShadow) {
-                shadow = MG_Pipe::gMGPipeQueryLocalBufferShadow(res, size);
-                if (shadow) resource->hostBytes = shadow->Bytes;
-            }
-            const Uint8* const hostBase = resource->hostBytes;
-
-            if (resource->id == 0) {
-                const SizeT poolSize = size;
-                const Uint8* const poolBytes = hostBase;
-                const Bool canReuse =
-                    poolSize > 0 && !resource->persistentMapped && !resource->immutableStorage && poolBytes != nullptr;
-                const Uint reused = canReuse ? AcquireFromPool(poolSize) : 0;
-                if (reused != 0) {
-                    resource->id = reused;
-                    resource->storageSize = poolSize;
-                    resource->storageInitialized = true;
-                    resource->pendingRespecify = false;
-                    BindBufferId(TempBufferTarget, reused);
-                    // M-3 / codex 4: this is a WHOLE-STORE upload from the base, and under split
-                    // the base is the server shadow (M-2). For a store whose content the
-                    // application SUPPLIED, zero-filled bytes past the staged coverage are not the
-                    // application's - uploading them is the silent data loss the M-6 ruling
-                    // forbids, and a gap is a missing record: Fatal by name. For a store the
-                    // application ORPHANED the gap is its own undefined content and the upload is
-                    // legal (ResourceContentIsDeclared, above). RequireCoverage is a no-op for the
-                    // legacy arm's MappedData() and for a non-copying store.
-                    if (ResourceContentIsDeclared(res)) {
-                        MGL_SERVER_STAGED_REQUIRE(*resource, poolBytes, 0, poolSize, "pool_reuse_whole_store");
-                    }
-                    g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, (GLsizeiptr)poolSize, poolBytes);
-                    if (MG_Util::PipeStats::Enabled()) {
-                        MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer,
-                                                     static_cast<Uint64>(poolSize));
-                    }
-                    {
-                        const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-                        resource->pendingRanges.clear();
-                        resource->pendingResidentWrites.clear();
-                        resource->hasPendingWork.store(false, std::memory_order_release);
-                    }
-                    resource->syncedChangeSerial = ResourceSerialOf(res);
+            const SizeT size = buffer->GetSize();
+            const auto* bytes = buffer->MappedData();
+            if (!resource.id) {
+                resource.id = size && bytes && buffer->HasDefinedContent() ? AcquireFromPool(size) : 0;
+                if (resource.id) {
+                    BindBufferId(TempBufferTarget, resource.id);
+                    g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), bytes);
+                    if (MG_Util::PipeStats::Enabled())
+                        MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer, size);
+                    resource.storageSize = size;
+                    resource.storageInitialized = true;
+                    resource.pendingRespecify = false;
+                    resource.pendingRanges.clear();
+                    resource.hasPendingWork.store(false, std::memory_order_release);
+                    resource.syncedChangeSerial = buffer->GetChangeSerial();
                 } else {
-                    g_GLESFuncs.glGenBuffers(1, &resource->id);
-                    if (resource->id == 0) {
-                        MGLOG_E_ONCE("Failed to generate buffer object.");
-                        MGLOG_E_ONCE("ES glGetError(): %s",
-                                     MG_Util::ConvertGLEnumToString(g_GLESFuncs.glGetError()).c_str());
-                        return resource;
-                    }
-                    resource->storageInitialized = false;
-                    resource->pendingRespecify = true;
-                    resource->hasPendingWork.store(true, std::memory_order_release);
+                    g_GLESFuncs.glGenBuffers(1, &resource.id);
+                    if (!resource.id) return nullptr;
                 }
             }
+            if (!size) return &resource;
 
-            if (size == 0) {
-                return resource;
+            if (!StorageMatches(resource, *buffer)) {
+                RespecifyStorageNow(resource, *buffer);
+            } else if (!resource.pendingRanges.empty()) {
+                RenameSmallStoreForDrain(resource, *buffer, bytes, size);
+                FlushPendingRangesFrom(resource, bytes, size);
+                resource.syncedChangeSerial = buffer->GetChangeSerial();
+            } else if (resource.syncedChangeSerial != buffer->GetChangeSerial()) {
+                RespecifyStorageNow(resource, *buffer);
             }
-            const Uint64 serial = record->Serial;
-            const GLenum usage = MG_Util::ConvertBufferUsageToGLEnum(static_cast<BufferUsage>(record->Desc.Usage));
+            return &resource;
+        }
 
-            // Upload only surviving host content. Adoption drops the shadow.
-            const Bool shadowHasContent =
-                shadow ? shadow->HasDefinedContent
-                       : (record->Desc.HasDefinedContent != 0 ||
-                          (ServerStaged().CopiesIntoServerStorage() ? ServerStaged().CoveredRunCount(resource) != 0
-                                                                    : resource->contentSinceRespecify));
-            const void* initialData = shadowHasContent ? hostBase : nullptr;
-            const auto requireWholeStoreCoverage = [&]() {
-                if (initialData != nullptr && record->Desc.HasDefinedContent != 0) {
-                    MGL_SERVER_STAGED_REQUIRE(*resource, static_cast<const Uint8*>(initialData), 0, size,
-                                              "respecify_whole_store");
-                }
-            };
-
-            if (resource->pendingRespecify || !resource->storageInitialized || resource->storageSize != size) {
-                requireWholeStoreCoverage();
-                RespecifyStorageWith(*resource, size, usage, initialData, serial);
-            } else if (!resource->pendingRanges.empty()) {
-                // Same rule as Ops_H_Readback's, at the draw-time drain: with no frontend object
-                // `hostBase` is the server shadow and every queued range must be staged.
-                RenameSmallStoreForDrain(*resource, hostBase, size);
-                MGL_SERVER_STAGED_REQUIRE_PENDING(*resource, hostBase, size, "ensure_flush_pending");
-                FlushPendingRangesFrom(*resource, hostBase, size);
-                resource->syncedChangeSerial = serial;
-            } else if (resource->syncedChangeSerial != serial) {
-                // Mutations this backend could not track (the table was unregistered between
-                // contexts); re-upload everything.
-                requireWholeStoreCoverage();
-                RespecifyStorageWith(*resource, size, usage, initialData, serial);
-            }
-            return resource;
+        const Uint8* ReadBufferBytes(BufferObject* buffer) {
+            return buffer && buffer->SyncGpuWrites() ? buffer->MappedData() : nullptr;
         }
 
         void BindBufferId(GLenum target, Uint id) {
@@ -2019,14 +1328,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void TrimBufferPool() {
             const std::lock_guard<std::mutex> lock(g_poolMutex);
             if (g_pooledBytes <= kMaxPoolBytes) return;
-            // Over budget: evict oldest-retireSerial entries with real glDeleteBuffers.
+            const auto owner = BufferOwner();
+            // Evict only names owned by the current share group.
             while (g_pooledBytes > kMaxPoolBytes) {
                 SizeT oldestKey = 0, oldestIdx = 0;
                 Uint64 oldestSerial = ~Uint64{0};
                 Bool found = false;
                 for (auto& kv : g_bufferPool) {
                     for (SizeT i = 0; i < kv.second.size(); ++i) {
-                        if (kv.second[i].retireSerial < oldestSerial) {
+                        if (kv.second[i].owner == owner && kv.second[i].retireSerial < oldestSerial) {
                             oldestSerial = kv.second[i].retireSerial;
                             oldestKey = kv.first;
                             oldestIdx = i;

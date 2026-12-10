@@ -656,7 +656,6 @@ namespace MobileGL::MG_Pipe {
     // ---------------------------------------------------------------------------------
     //
     // XXH64 over the tail entries, with Start and Count mixed in through MGPipeMixShutter -
-    // the VertexInputEmit shape, and for its reason: the hash must cover EVERY input the
     // record carries, or a record whose one changed field is outside the tail gets suppressed.
     // Both tails are built into zero-initialized staging arrays, so no padding byte enters
     // either hash.

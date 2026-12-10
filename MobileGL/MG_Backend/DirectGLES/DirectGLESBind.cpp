@@ -15,25 +15,6 @@
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
-        // P5e (vi), CONTRACT-P5E §5.1: THE SAME MEMO, THE SAME THREE-VALUE KEY, AND A WALK THAT
-        // READS NO FRONTEND AT ALL. The arm above keeps the frontend attribute walk because the
-        // push-monolith build has to keep its bytes (§5.8); this one is what a server with no
-        // client objects on its side runs, and the difference between them is exactly three
-        // substitutions:
-        //
-        //   the walk       st.VertexBuffers[Start .. Start+Count) instead of
-        //                  GetAllAttributes(): the SAME set, because the emitter resolves the
-        //                  attributes on the client and publishes one entry per attribute slot
-        //                  (VertexInputEmit.h's EmitVertexBuffers), with Res == null for a
-        //                  client-memory array and for a disabled slot - which is why the null
-        //                  skip below is not a hole but the record's own "nothing to ensure".
-        //   the dedupe     a {slot, gen} compare instead of a raw address compare. An address
-        //                  a successor object can reproduce is the identity hazard this whole
-        //                  phase is about; a handle cannot be reproduced (Gen moves on reuse).
-        //   the ensure     EnsureBufferResourceForHandle(Res) uses the same handle as the lookup.
-        //
-        // The IBO half lives in SyncNeccessaryBuffers beside the legacy one, for the reason it
-        // always did: the index slot is not part of the configuration (D5).
         inline Bool MarkBufferDrawRole(GLESBufferResource* resource, Uint8 role) {
             if (!resource) return false;
             if ((resource->drawRoleMask.load(std::memory_order_relaxed) & role) != 0) return false;
@@ -41,160 +22,64 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        void SyncVaoAttributeBuffersByRecord(VertexArrayImpl::BackendVertexArrayObject::ResolvedDrawBuffers* memo,
-                                             Uint64 bufferEpoch) {
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const MG_Pipe::MGPipeHandle elements = st.BoundVertexElements;
-            Uint64 elementsSerial = 0;
-            Bool haveElementsRecord = false;
-            if (!MG_Pipe::MGPipeHandleIsNull(elements) && elements.Slot < st.VertexElementsCsos.size()) {
-                const auto& record = st.VertexElementsCsos[elements.Slot];
-                if (record.Live && record.Gen == elements.Gen) {
-                    elementsSerial = record.ContentSerial;
-                    haveElementsRecord = true;
-                }
-            }
-            const Uint64 buffersSerial = st.VertexBuffersSerial;
-
-            // NO LIVE ELEMENTS RECORD IS A MISS, NEVER A HIT - the arm above states the whole
-            // argument (MGPipeApplierReset empties the table at every context change and the
-            // key would then never move again).
-            const Bool memoKeyIsMeaningful = haveElementsRecord;
-
-            if (memo && memo->valid && memoKeyIsMeaningful && memo->elementsHandle == elements &&
-                memo->elementsSerial == elementsSerial && memo->buffersSerial == buffersSerial) {
-                if (memo->vboCleanEpoch != bufferEpoch) {
-                    Bool allClean = true;
-                    Bool roleAdded = false;
-                    for (Uint i = 0; i < memo->count; ++i) {
-                        auto& entry = memo->entries[i];
-                        if (MarkBufferDrawRole(entry.resource, kBufferDrawRoleVertex)) roleAdded = true;
-                        if (IsBufferDrawCleanByHandle(entry.handle, entry.resource, nullptr)) continue;
-                        allClean = false;
-                        entry.resource = EnsureBufferResourceForHandle(entry.handle);
-                        if (MarkBufferDrawRole(entry.resource, kBufferDrawRoleVertex)) roleAdded = true;
-                    }
-                    memo->vboCleanEpoch = (allClean && !roleAdded) ? bufferEpoch : 0;
-                }
-                return;
-            }
-
-            // Full walk, once per distinct buffer, rebuilding the memo as it goes. WHICH
-            // buffers is ResolveDrawVertexBuffersFromRecord's answer and only its answer - see
-            // Managers.h: that separation is what lets a unit case drive the source decision
-            // this package changed without an ES context, and what makes a revert of it visible
-            // rather than duplicated.
-            DrawVertexBufferRequest requests[MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS];
-            const Uint syncedBufferCount = ResolveDrawVertexBuffersFromRecord(
-                st, requests, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS);
-            Bool allClean = true;
-            Bool roleAdded = false;
-            for (Uint i = 0; i < syncedBufferCount; ++i) {
-                auto* resource = EnsureBufferResourceForHandle(requests[i].Res);
-                if (MarkBufferDrawRole(resource, kBufferDrawRoleVertex)) roleAdded = true;
-                if (!IsBufferDrawCleanResolved(requests[i].Res, resource)) allClean = false;
-                if (memo) {
-                    auto& entry = memo->entries[i];
-                    entry.frontend = nullptr;
-                    entry.attribIndex = static_cast<Uint8>(requests[i].BindingIndex);
-                    entry.resource = resource;
-                    entry.handle = requests[i].Res;
-                }
-            }
-            if (memo) {
-                memo->count = syncedBufferCount;
-                memo->elementsHandle = elements;
-                memo->elementsSerial = elementsSerial;
-                memo->buffersSerial = buffersSerial;
-                memo->valid = memoKeyIsMeaningful;
-                memo->vboCleanEpoch = (allClean && !roleAdded) ? bufferEpoch : 0;
-            }
-        }
-
-        void SyncNeccessaryBuffers(VertexArrayImpl::BackendVertexArrayObject* vaoTwin, Bool includeIBO,
-                                   Bool includeIndirectBuffer) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
+        void SyncDrawBuffers(VertexArrayImpl::BackendVertexArrayObject* twin,
+                             const MG_State::GLState::VertexArrayObject* vao, Bool indexed, Bool indirect) {
             ProcessDeferredBufferReleases();
-
-            // All buffers we need are:
-            //   1.VBO 2.IBO (if needed) 3.UBO 4.IndirectBuffer (if needed)
-            // PBO is not needed since it should be handled in frontend
-
-            // VBO. The distinct-buffer set is memoed on the VAO's backend twin: cycling
-            // hundreds of section VAOs re-walked 32 cold VertexAttribute slots per draw
-            // only to rediscover the same one or two static buffers. While the config
-            // version holds (every attach/enable/disable bumps it, and it pins each
-            // memoed frontend pointer via the attribute SharedPtrs), the walk reduces to
-            // an IsBufferDrawClean probe per distinct buffer; only dirty entries take
-            // EnsureBufferResource, re-fetched through their attribute index.
-            // Pre-pass epoch read (acquire), stamped into the memo only after a pass in
-            // which EVERY probe came up clean: while the stamp still equals the current
-            // epoch, no path that can dirty any buffer has run (see the mutation-site
-            // enumeration at CurrentBufferMutationEpoch's declaration in Managers.h),
-            // so the probes themselves are skipped. A mid-pass bump lands after this
-            // read, makes the stamp stale, and re-runs the probes next draw.
-            const Uint64 vboEpoch = CurrentVertexBufferMutationEpoch();
-            auto* memo = vaoTwin ? &vaoTwin->GetResolvedDrawBuffersMemo() : nullptr;
-            SyncVaoAttributeBuffersByRecord(memo, vboEpoch);
-
-            if (includeIBO) {
-                const Uint64 iboEpoch = CurrentIndexBufferMutationEpoch();
-                const DrawIndexBufferRequest request = ResolveDrawIndexBufferFromRecord(MG_Pipe::MGPipeApplier());
-                const MG_Pipe::MGPipeHandle iboHandle = request.Res;
-                const Uint64 iboSerial = request.Serial;
-                if (!MG_Pipe::MGPipeHandleIsNull(iboHandle)) {
-                    const Bool identityHolds =
-                        memo != nullptr && memo->iboHandle == iboHandle && memo->iboSerial == iboSerial;
-                    if (identityHolds && memo->iboCleanEpoch == iboEpoch) {
-                        // probed fully clean at this epoch; nothing can have dirtied it
-                    } else if (identityHolds && IsBufferDrawCleanByHandle(iboHandle, memo->iboResource, nullptr)) {
-                        const Bool roleAdded = MarkBufferDrawRole(memo->iboResource, kBufferDrawRoleIndex);
-                        memo->iboCleanEpoch = roleAdded ? 0 : iboEpoch;
-                    } else {
-                        auto* resource = EnsureBufferResourceForHandle(iboHandle);
-                        const Bool roleAdded = MarkBufferDrawRole(resource, kBufferDrawRoleIndex);
-                        if (memo) {
-                            memo->iboHandle = iboHandle;
-                            memo->iboSerial = iboSerial;
-                            memo->iboFrontend = nullptr; // see Entry::frontend's note
-                            memo->iboResource = resource;
-                            memo->iboCleanEpoch =
-                                (!roleAdded && IsBufferDrawCleanResolved(iboHandle, resource)) ? iboEpoch : 0;
-                        }
+            if (twin && vao) {
+                auto& memo = twin->GetResolvedDrawBuffersMemo();
+                const Bool hasClientInputs = VertexArrayImpl::drawClientBuffers || VertexArrayImpl::drawClientIndices;
+                const Uint64 vboEpoch = CurrentVertexBufferMutationEpoch();
+                const Uint32 config = vao->GetConfigVersion();
+                if (hasClientInputs || !memo.valid || memo.configVersion != config) {
+                    memo.count = 0;
+                    memo.vboCleanEpoch = 0;
+                    const auto& attrs = vao->GetAllAttributes();
+                    for (Uint i = 0; i < attrs.size(); ++i) {
+                        const auto& attribute = attrs[i];
+                        if (!attribute.Enabled) continue;
+                        auto* buffer = attribute.Buffer.get();
+                        if (!buffer && VertexArrayImpl::drawClientBuffers)
+                            buffer = (*VertexArrayImpl::drawClientBuffers)[i];
+                        if (!buffer) continue;
+                        auto* first = memo.entries.data();
+                        if (std::any_of(first, first + memo.count, [&](const auto& e) { return e.frontend == buffer; }))
+                            continue;
+                        memo.entries[memo.count++] = {buffer, FindBufferResource(buffer)};
+                    }
+                    memo.configVersion = config;
+                    memo.valid = !hasClientInputs;
+                }
+                if (!memo.valid || memo.vboCleanEpoch != vboEpoch) {
+                    Bool clean = true;
+                    for (Uint i = 0; i < memo.count; ++i) {
+                        auto& entry = memo.entries[i];
+                        if (!IsBufferDrawClean(entry.frontend, entry.resource))
+                            entry.resource = EnsureBufferResource(entry.frontend);
+                        MarkBufferDrawRole(entry.resource, kBufferDrawRoleVertex);
+                        clean &= IsBufferDrawClean(entry.frontend, entry.resource);
+                    }
+                    memo.vboCleanEpoch = clean && memo.valid ? vboEpoch : 0;
+                }
+                if (indexed) {
+                    auto* buffer = VertexArrayImpl::BoundIndexBuffer();
+                    const Uint64 lifetime = buffer ? buffer->GetLifetimeId() : 0;
+                    const Uint64 epoch = CurrentIndexBufferMutationEpoch();
+                    if (memo.indexLifetime != lifetime || memo.iboCleanEpoch != epoch) {
+                        auto* resource = FindBufferResource(buffer);
+                        if (!IsBufferDrawClean(buffer, resource)) resource = EnsureBufferResource(buffer);
+                        MarkBufferDrawRole(resource, kBufferDrawRoleIndex);
+                        memo.iboResource = resource;
+                        memo.indexLifetime = lifetime;
+                        memo.iboCleanEpoch = IsBufferDrawClean(buffer, resource) ? epoch : 0;
                     }
                 }
             }
-
-            // Indirect Buffer Object - must also be bound to GL_DRAW_INDIRECT_BUFFER on the ES
-            // context since indirect draws now execute natively on the GPU.
-            if (includeIndirectBuffer) {
-                // P5c (hd, CONTRACT-P5C §3.5): under an active transport the buffer is the verb
-                // record's handle; the frontend binding slot and the client allocator are
-                // never read (T2). The twin's ensure is what SyncBoundBuffer's did.
-                const MG_Pipe::MGPipeHandle handle = MG_Pipe::MGPipeApplier().VerbIndirectBuffer;
-                if (!MG_Pipe::MGPipeHandleIsNull(handle)) {
-                    auto* resource = EnsureBufferResourceForHandle(handle);
-                    if (resource && resource->id != 0) {
-                        BindBufferId(GL_DRAW_INDIRECT_BUFFER, resource->id);
-                    }
-                }
+            if (indirect) {
+                auto& slot = MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::DrawIndirect);
+                if (auto* resource = EnsureBufferResource(slot.GetBoundObject().get()); resource && resource->id)
+                    BindBufferId(GL_DRAW_INDIRECT_BUFFER, resource->id);
             }
-
-            // UBO binding points are (re)established per draw by BindCurrentProgramWithResources at
-            // their compacted link-time points: CacheResourceLocations glUniformBlockBinding's the
-            // transpiled ESSL blocks to points 0,1,2,... (layout(binding=N) is stripped from the
-            // ESSL), so those compacted points are the only ones the shader reads. A frontend-indexed
-            // sync here would bind points the shader never reads and is unconditionally overwritten by
-            // the program rebind that always follows in PrepareForDraw - i.e. redundant for draws - so
-            // it is intentionally omitted (see SyncComputeBuffers for the compute path, which needs it).
-            // SSBOs are different: their block bindings are baked into the ESSL at compile time and
-            // BindCurrentProgramWithResources binds no SSBO points, so this is their sole draw-path
-            // binder (e.g. Flywheel's indirect vertex shaders pull instance data from storage buffers).
-            // P5e (sb, §5.6): the record arm, selected by transport + bit 13. Same `if (…) else`
-            // shape the indirect buffer above already uses.
-            SyncBufferBindingPointsByRecord(MG_Pipe::kMGPipeShaderBufferClassShaderStorage, GL_SHADER_STORAGE_BUFFER);
+            SyncBufferBindingPoints(BufferTarget::ShaderStorage, GL_SHADER_STORAGE_BUFFER);
         }
     } // namespace BufferImpl
 
@@ -275,16 +160,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // recording it here keeps End independent of the frontend capture state.
             const SizeT bufferCount = program->GetTransformFeedbackBufferCount();
             for (SizeT i = 0; i < bufferCount; ++i) {
-                if (!span || i >= 4) continue;
-                const auto& range = span->Targets[i];
-                if (MG_Pipe::MGPipeHandleIsNull(range.Res) || range.Size == 0) continue;
-                auto* resource = BufferImpl::EnsureBufferResourceForHandle(range.Res);
-                if (!resource || resource->id == 0) continue;
-                xfb.targets.push_back({nullptr, resource->id, static_cast<SizeT>(range.Offset),
-                                       static_cast<SizeT>(range.Offset + range.Size), i, range.Res});
+                const auto& point = MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::TransformFeedback, i);
+                const auto& buffer = point.GetBoundObject();
+                auto* resource = BufferImpl::EnsureBufferResource(buffer.get());
+                if (!resource || !resource->id) continue;
+                const auto range = point.GetRange();
+                const SizeT start = std::min(range.start, buffer->GetSize());
+                const SizeT end = std::min(range.end, buffer->GetSize());
+                if (end <= start) continue;
+                xfb.targets.push_back({buffer, resource->id, start, end, i});
                 BufferImpl::BindBufferRangeCached(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLuint>(i), resource->id,
-                                                  static_cast<GLintptr>(range.Offset),
-                                                  static_cast<GLsizeiptr>(range.Size));
+                                                  static_cast<GLintptr>(start), static_cast<GLsizeiptr>(end - start));
                 continue;
             }
 
@@ -371,24 +257,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace XfbImpl
 
     namespace VertexArrayImpl {
-        // P5e (vi): the record arm's entry, and it takes NO frontend object - CONTRACT-P5E §4.1
-        // ("the object parameter is deleted from the transport overload, not defaulted to
-        // null"). A null twin here is the null BoundVertexElements, i.e. "no VAO bound", which
-        // PrepareForDraw turns into BindBackendVAOId(0) exactly as a null frontend VAO did;
-        // logging about it would fire on every draw of a session that legitimately has no
-        // vertex-elements CSO yet.
-        void SyncCurrentVAOFromRecords(BackendVertexArrayObject* vaoTwin, const IntegerAttributePlan& plan) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            if (!vaoTwin) return;
-            vaoTwin->SyncToBackendFromApplier(plan);
-        }
-
-        // GL: a shader input whose generic attribute array is DISABLED reads that attribute's *current
-        // value* (context state set by glVertexAttrib*, default (0,0,0,1)) rather than any buffer.
-        // MobileGL stores those values in MG_State only, so without this step the ES driver would feed
-        // the shader its own current values, which MobileGL never writes -- i.e. always (0,0,0,1).
         // SyncToBackend has already issued glDisableVertexAttribArray for these locations, so the ES
         // current value is what the shader will actually read.
         void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin,
@@ -401,7 +269,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             // P5e (vi), CONTRACT-P5E §5.1: the bound-VAO row is retired here. On the record arm
             // the twin IS the bound vertex-elements CSO (the caller resolved it from
-            // st.BoundVertexElements), so "is a VAO bound" is already answered by vaoTwin being
+            // st.the bound VAO), so "is a VAO bound" is already answered by vaoTwin being
             // non-null and GetBoundVertexArray() has nothing left to add.
             //
             // WHAT IS NOT RETIRED HERE, and it is S4/pg's not vi's: the two program reads below
@@ -412,26 +280,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // does its half now rather than waiting: the VAO half is what this package owns and
             // leaving it would keep GetBoundVertexArray alive for a reason that is not the
             // program's.
-            const MG_Pipe::MGPipeVertexElementsRecord* elementsRecord = nullptr;
-            MG_Pipe::MGPipeHandle elementsHandle = MG_Pipe::kMGPipeNullHandle;
-            Uint64 elementsSerial = 0;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            elementsHandle = st.BoundVertexElements;
-            if (!MG_Pipe::MGPipeHandleIsNull(elementsHandle) && elementsHandle.Slot < st.VertexElementsCsos.size()) {
-                const auto& record = st.VertexElementsCsos[elementsHandle.Slot];
-                if (record.Live && record.Gen == elementsHandle.Gen) {
-                    elementsRecord = &record;
-                    elementsSerial = record.ContentSerial;
-                }
-            }
-            // No record is "the configuration was never described": there is nothing to
-            // decide which locations lack an array from, and guessing would either
-            // re-issue every current value every draw or silently skip the ones that need
-            // it. The next create_vertex_elements re-opens the memo by serial.
-            if (elementsRecord == nullptr) return;
-
-            const SharedPtr<MG_State::GLState::VertexArrayObject> noVao;
-            const auto& vao = noVao;
+            const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
+            if (!vao) return;
+            const Uint32 configVersion = vao->GetConfigVersion();
 
             const Uint32 activeAttribMask = program->GetActiveAttributeLocationMask();
             if (activeAttribMask == 0) return;
@@ -449,22 +300,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // client re-emits create_vertex_elements on the same handle for it, and the
             // applier ++s ContentSerial - so this key opens exactly when the old one did
             // and never wraps (Managers.h states the strictly-stronger argument).
-            if (!memo.valid || !(memo.elementsHandle == elementsHandle) || memo.elementsSerial != elementsSerial ||
-                activeAttribMask != memo.activeMask) {
+            if (!memo.valid || memo.configVersion != configVersion || activeAttribMask != memo.activeMask) {
                 Uint32 pending = 0;
                 for (Uint32 remaining = activeAttribMask; remaining != 0; remaining &= remaining - 1) {
                     const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
                     // rec->Attributes[] IS what was last pushed for this configuration; the
                     // record carries all 32 slots and zeroes the tail
-                    // (MGPipeApplyCreateVertexElements), so a location past AttributeCount
+                    // (the frontend VAO), so a location past AttributeCount
                     // reads Enabled = 0, which is the same answer the frontend's cold
                     // attribute slot gave.
-                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !elementsRecord->Attributes[location].Enabled) {
+                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !vao->IsAttributeEnabled(location)) {
                         pending |= (1u << location);
                     }
                 }
-                memo.elementsHandle = elementsHandle;
-                memo.elementsSerial = elementsSerial;
+                memo.configVersion = configVersion;
                 memo.activeMask = activeAttribMask;
                 memo.pendingMask = pending;
                 memo.valid = true;
@@ -560,22 +409,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // vi's half, unchanged in meaning and copied rather than shared (see above). The two
             // family bits are independent A/Bs, so a program on the handle arm says nothing about
             // whether the vertex-input family is - this arm has to carry both of vi's.
-            const MG_Pipe::MGPipeVertexElementsRecord* elementsRecord = nullptr;
-            MG_Pipe::MGPipeHandle elementsHandle = MG_Pipe::kMGPipeNullHandle;
-            Uint64 elementsSerial = 0;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            elementsHandle = st.BoundVertexElements;
-            if (!MG_Pipe::MGPipeHandleIsNull(elementsHandle) && elementsHandle.Slot < st.VertexElementsCsos.size()) {
-                const auto& elements = st.VertexElementsCsos[elementsHandle.Slot];
-                if (elements.Live && elements.Gen == elementsHandle.Gen) {
-                    elementsRecord = &elements;
-                    elementsSerial = elements.ContentSerial;
-                }
-            }
-            if (elementsRecord == nullptr) return;
-
-            const SharedPtr<MG_State::GLState::VertexArrayObject> noVao;
-            const auto& vao = noVao;
+            const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
+            if (!vao) return;
+            const Uint32 configVersion = vao->GetConfigVersion();
 
             // ProgramObject::GetActiveAttributeLocationMask, over the archive's own `attribs`:
             // the same 32-location bound and the same "an empty name is not an active attribute"
@@ -591,17 +427,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (activeAttribMask == 0) return;
 
             auto& memo = vaoTwin->GetPendingAttribValueMaskMemo();
-            if (!memo.valid || !(memo.elementsHandle == elementsHandle) || memo.elementsSerial != elementsSerial ||
-                activeAttribMask != memo.activeMask) {
+            if (!memo.valid || memo.configVersion != configVersion || activeAttribMask != memo.activeMask) {
                 Uint32 pending = 0;
                 for (Uint32 remaining = activeAttribMask; remaining != 0; remaining &= remaining - 1) {
                     const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
-                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !elementsRecord->Attributes[location].Enabled) {
+                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !vao->IsAttributeEnabled(location)) {
                         pending |= (1u << location);
                     }
                 }
-                memo.elementsHandle = elementsHandle;
-                memo.elementsSerial = elementsSerial;
+                memo.configVersion = configVersion;
                 memo.activeMask = activeAttribMask;
                 memo.pendingMask = pending;
                 memo.valid = true;
@@ -736,7 +570,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (Uint32 unit = 0; unit < count; ++unit) {
                 const MG_Pipe::MGPipeHandle res = st.BoundShaderImages[unit].Res;
                 const auto& memo = g_imageSweepUnitContent[unit];
-                if (!(memo.Res == res) || memo.Serial != ImageUnitContentSerial(res)) return false;
+                const auto* record = PipeTextureRecordForHandle(res);
+                if (record && record->Desc.Target == static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer))
+                    return false;
+                if (!(memo.Res == res) || memo.Serial != (record ? record->Serial : 0)) return false;
             }
             return true;
         }
@@ -845,32 +682,31 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
-        auto* vaoTwin = VertexArrayImpl::ResolveVaoTwin(MG_Pipe::MGPipeApplier().BoundVertexElements);
-        if (vaoTwin) vaoTwin->AdoptUnchangedBufferSets(MG_Pipe::MGPipeApplier());
+        const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
+        auto* vaoTwin = VertexArrayImpl::GetVaoTwin(vao);
+        const Bool indexed = Bool(syncBit & DrawSyncBit::IndexBuffer);
+        const Uint32 baseInstance =
+            VertexArrayImpl::BackendUsesNativeBaseInstance() ? 0 : VertexArrayImpl::drawBaseInstance;
         if (MG_Util::PipeStats::Enabled()) {
             MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::Draws, 1);
         }
         const TextureImpl::DrawTextureSyncKeys textureKeys = TextureImpl::CaptureDrawTextureSyncKeys();
 
-        BufferImpl::SyncNeccessaryBuffers(vaoTwin, syncBit & DrawSyncBit::IndexBuffer,
-                                          syncBit & DrawSyncBit::IndirectBuffer);
+        BufferImpl::SyncDrawBuffers(vaoTwin, vao, indexed, Bool(syncBit & DrawSyncBit::IndirectBuffer));
         // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
         const MG_Pipe::MGPipeHandle programCso = MG_Pipe::MGPipeApplier().DrawProgram;
         IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(programCso);
-        VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
+        if (vaoTwin) vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         // A draw reads and writes through its image units too, so the unit bindings have to be
         // as current as the sampled ones. Gated (see the sweep): a program with no image binding
         // pays one integer test, and one with images re-issues them only when a texture shape
         // moved under them.
         TextureImpl::SyncImageTextureBindingsForDraw(textureKeys);
-        // A draw writes through its image units too - the conformance case that found this
-        // stores into a buffer texture from the FRAGMENT stage, not from a dispatch.
-        TextureImpl::MarkWritableImageBufferTexturesGpuWritten();
         FramebufferImpl::SyncCurrentFBO();
         const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(programCso, true, &integerPlan);
-        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso))
-            VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
+        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso) && vaoTwin)
+            vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
         RenderStateImpl::SyncRenderState();
 
         BindCurrentFBO(FramebufferTarget::Draw);
@@ -1297,10 +1133,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint64 context = 0;
             Uint64 frame = 0;
             Uint64 buffers = 0;
-            Uint64 vertexBuffers = 0;
-            Uint64 indexBuffer = 0;
+            Uint64 vaoLifetime = 0;
+            Uint32 vaoConfig = 0;
+            Uint64 indexLifetime = 0;
             Uint64 constants = 0;
-            MG_Pipe::MGPipeHandle vertexElements{};
             MG_Pipe::MGPipeHandle program{};
             Uint contextGeneration = 0;
             MG_State::GLState::GLContext* frontendContext = nullptr;
@@ -1467,7 +1303,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
         if (!program || !record || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
             (record->Desc.StageMask & ~stages) || state.IsTransformFeedbackActive || state.ShaderImageCount != 0 ||
-            MG_Pipe::MGPipeHandleIsNull(state.IndexBuffer.Res) || !DrawFramebufferReady(FramebufferTarget::Draw) ||
+            !VertexArrayImpl::BoundIndexBuffer() || !DrawFramebufferReady(FramebufferTarget::Draw) ||
             !DrawFramebufferReady(FramebufferTarget::Read))
             return;
         if (program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16) return;
@@ -1475,11 +1311,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
         for (Uint32 unit = state.SamplerViewStart; unit < end; ++unit) {
             if (!DrawTextureReady(state.BoundSamplerViews[unit].Texture)) return;
         }
-        g_preparedIndexedDraw = {
-            CurrentNativeContextSerial(), CurrentFrameSerial(),    BufferImpl::CurrentBufferMutationEpoch(),
-            state.VertexBuffersSerial,    state.IndexBufferSerial, record->GlobalConstantsSerial,
-            state.BoundVertexElements,    state.DrawProgram,       g_backendContextGeneration};
         auto* context = MG_State::pGLContext.get();
+        const auto* frontendVao = context ? context->GetBoundVertexArrayRaw() : nullptr;
+        if (!frontendVao || frontendVao->UsesClientAttributes() || VertexArrayImpl::drawClientIndices) return;
+        auto* index = VertexArrayImpl::BoundIndexBuffer();
+        g_preparedIndexedDraw = {.context = CurrentNativeContextSerial(),
+                                 .frame = CurrentFrameSerial(),
+                                 .buffers = BufferImpl::CurrentBufferMutationEpoch(),
+                                 .vaoLifetime = frontendVao->GetLifetimeId(),
+                                 .vaoConfig = frontendVao->GetConfigVersion(),
+                                 .indexLifetime = index->GetLifetimeId(),
+                                 .constants = record->GlobalConstantsSerial,
+                                 .program = state.DrawProgram,
+                                 .contextGeneration = g_backendContextGeneration};
         auto* frontendProgram = context ? context->GetCurrentProgram().get() : nullptr;
         if (frontendProgram && !context->GetShareGroup()->HasSeveralContexts() &&
             !context->ConditionalRenderDiscardsCommands() && !context->IsTransformFeedbackActive() &&
@@ -1525,23 +1369,25 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
         if (!program || !record || program->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId)
             return false;
-        if (prepared.vertexElements != state.BoundVertexElements ||
-            prepared.vertexBuffers != state.VertexBuffersSerial || prepared.indexBuffer != state.IndexBufferSerial) {
-            auto* vao = VertexArrayImpl::ResolveVaoTwin(state.BoundVertexElements);
+        const auto* frontend = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
+        auto* index = VertexArrayImpl::BoundIndexBuffer();
+        if (!frontend || !index || frontend->UsesClientAttributes() || VertexArrayImpl::drawClientIndices) return false;
+        if (prepared.vaoLifetime != frontend->GetLifetimeId() || prepared.vaoConfig != frontend->GetConfigVersion() ||
+            prepared.indexLifetime != index->GetLifetimeId()) {
+            auto* vao = VertexArrayImpl::GetVaoTwin(frontend);
             if (!vao) return false;
             const auto plan = ResolveIntegerAttributePlanForDraw(state.DrawProgram);
             if (plan.NeedsSeeds() || program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16)
                 return false;
-            vao->AdoptUnchangedBufferSets(state);
-            BufferImpl::SyncNeccessaryBuffers(vao, true, false);
+            BufferImpl::SyncDrawBuffers(vao, frontend, true, false);
             if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
-            VertexArrayImpl::SyncCurrentVAOFromRecords(vao, plan);
+            vao->Sync(*frontend, plan, 0, index);
             vao->Bind();
             VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram);
             RememberNativeIndexedVao(vao);
-            prepared.vertexElements = state.BoundVertexElements;
-            prepared.vertexBuffers = state.VertexBuffersSerial;
-            prepared.indexBuffer = state.IndexBufferSerial;
+            prepared.vaoLifetime = frontend->GetLifetimeId();
+            prepared.vaoConfig = frontend->GetConfigVersion();
+            prepared.indexLifetime = index->GetLifetimeId();
         }
         if (prepared.constants != record->GlobalConstantsSerial) {
             SyncDrawGlobalConstants(*program, state.DrawProgram, *record);
@@ -1605,40 +1451,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         // this very index space. The BINDING POINT it names is sb's row (the
                         // GetBufferBindingPoint below); this line is the boundary S4 R5 named.
                         auto binding = PrgramImpl::ProgramBlockBindingFromRecord(*programRecord, i);
-                        // P5e (sb, §5.6): THE POINT HALF, by record. `binding` above is the
-                        // PROGRAM's block binding and stays exactly where it is (it is package
-                        // pg's row); what moves is the point it indexes. The index space is the
-                        // same one - Start is 0 by contract - so `binding` addresses the
-                        // applier's window directly, and a binding at or above Count means
-                        // "nothing bound", which is what the frontend array's default said too.
-                        const MG_Pipe::MGPipeApplierState& st = MG_Pipe::MGPipeApplier();
-                        const Uint32 windowStart = st.ShaderBufferStart[MG_Pipe::kMGPipeShaderBufferClassUniform];
-                        const SizeT windowEnd = static_cast<SizeT>(windowStart) +
-                                                st.ShaderBufferCount[MG_Pipe::kMGPipeShaderBufferClassUniform];
-                        if (static_cast<SizeT>(binding) < windowStart || static_cast<SizeT>(binding) >= windowEnd) {
-                            continue; // nothing bound there - the frontend arm's `if (bufferObj)`
-                        }
-                        const MG_Pipe::MGPBufferRange& entry =
-                            st.BoundShaderBuffers[MG_Pipe::kMGPipeShaderBufferClassUniform]
-                                                 [static_cast<SizeT>(binding)];
-                        if (MG_Pipe::MGPipeHandleIsNull(entry.Res)) continue;
+                        auto& ctx = *MG_State::pGLContext;
+                        if (binding >= ctx.GetTouchedBufferBindingPointCount(BufferTarget::Uniform)) continue;
+                        const auto& point = ctx.GetBufferBindingPoint(BufferTarget::Uniform, binding);
+                        auto* buffer = point.GetBoundObject().get();
+                        if (!buffer) continue;
                         // The clean probe is the SAME five questions IsBufferDrawClean asks
                         // the frontend object, asked by handle: the twin's identity, the
                         // resource record's Serial against the twin's synced one, and the
                         // pending-work sets - all server-owned (D-A4). The drawCleanEpoch
                         // short-circuit is unchanged; it was never the point read.
-                        auto* backendResource = BufferImpl::FindBufferResourceForHandle(entry.Res);
+                        auto* backendResource = BufferImpl::FindBufferResource(buffer);
                         if (!backendResource || backendResource->drawCleanEpoch != bufferEpoch) {
-                            if (backendResource && BufferImpl::IsBufferDrawCleanResolved(entry.Res, backendResource)) {
+                            if (backendResource && BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
                                 const Bool roleAdded =
                                     BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
                                 backendResource->drawCleanEpoch = roleAdded ? 0 : bufferEpoch;
                             } else {
-                                backendResource = BufferImpl::EnsureBufferResourceForHandle(entry.Res);
+                                backendResource = BufferImpl::EnsureBufferResource(buffer);
                                 const Bool roleAdded =
                                     BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
                                 if (backendResource && !roleAdded &&
-                                    BufferImpl::IsBufferDrawCleanResolved(entry.Res, backendResource)) {
+                                    BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
                                     backendResource->drawCleanEpoch = bufferEpoch;
                                 }
                             }
@@ -1648,14 +1482,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             // base binding travels as kMGPipeWholeBuffer precisely so the
                             // extent is re-resolved HERE, against the storage this server
                             // holds, rather than frozen at the client's emission.
-                            if (entry.Offset == 0 && entry.Size == MG_Pipe::kMGPipeWholeBuffer) {
+                            const auto range = point.GetRange();
+                            if (!point.HasExplicitRange()) {
                                 BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, lastUBOBinding,
                                                                  backendResource->id);
                             } else {
                                 const SizeT storage = backendResource->storageSize;
-                                const SizeT rangeStart = std::min<SizeT>(static_cast<SizeT>(entry.Offset), storage);
-                                const SizeT rangeEnd =
-                                    std::min<SizeT>(static_cast<SizeT>(entry.Offset + entry.Size), storage);
+                                const SizeT rangeStart = std::min<SizeT>(range.start, storage);
+                                const SizeT rangeEnd = std::min<SizeT>(range.end, storage);
                                 BufferImpl::BindBufferRangeCached(
                                     GL_UNIFORM_BUFFER, lastUBOBinding, backendResource->id,
                                     static_cast<GLintptr>(rangeStart), static_cast<GLsizeiptr>(rangeEnd - rangeStart));

@@ -157,9 +157,9 @@ namespace {
 
     TEST(SetHashSuppressorTest, SlotsAreIndependent) {
         MGPipeSetHashSuppressor suppressor;
-        EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetVertexBuffers, 42));
+        EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState, 42));
         EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetSamplerViews, 42));
-        EXPECT_FALSE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetVertexBuffers, 42));
+        EXPECT_FALSE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState, 42));
     }
 
     TEST(SetHashSuppressorTest, InvalidateMakesTheNextSetGoOutWhateverItHashesTo) {

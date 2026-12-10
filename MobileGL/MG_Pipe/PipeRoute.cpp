@@ -188,13 +188,10 @@ namespace MobileGL::MG_Pipe {
 
         // -- screen -------------------------------------------------------------------
         MGP_MONO_PLAIN(ResourceDestroy, MGPHandleOnly)
-        MGP_MONO_PLAIN(UnmapPersistent, MGPHandleOnly)
 
         // -- context, plain -----------------------------------------------------------
         MGP_MONO_PLAIN(BindRenderState, MGPBindRenderState)
         MGP_MONO_PLAIN(DeleteRenderState, MGPHandleOnly)
-        MGP_MONO_PLAIN(BindVertexElements, MGPHandleOnly)
-        MGP_MONO_PLAIN(DeleteVertexElements, MGPHandleOnly)
         MGP_MONO_PLAIN(DeleteSamplerState, MGPHandleOnly)
         MGP_MONO_PLAIN(CreateSamplerView, MGPSamplerView)
         MGP_MONO_PLAIN(DeleteSamplerView, MGPHandleOnly)
@@ -203,7 +200,6 @@ namespace MobileGL::MG_Pipe {
         MGP_MONO_PLAIN(SetDrawProgram, MGPHandleOnly)
         MGP_MONO_PLAIN(SetDispatchProgram, MGPHandleOnly)
         MGP_MONO_PLAIN(SetFramebufferState, MGPFramebufferState)
-        MGP_MONO_PLAIN(SetIndexBuffer, MGPIndexBuffer)
         MGP_MONO_PLAIN(SetPixelPackState, MGPPixelPackState)
         MGP_MONO_PLAIN(SetPatchState, MGPPatchState)
         // P5c (rv): dormant under monolith - PipeFill.cpp's producer is transport-gated, so
@@ -214,13 +210,10 @@ namespace MobileGL::MG_Pipe {
 
         // -- context, blob companion --------------------------------------------------
         MGP_MONO_BLOB(CreateRenderState, MGPRenderStateDesc)
-        MGP_MONO_BLOB(CreateVertexElements, MGPVertexElements)
         MGP_MONO_BLOB(SetDynamicState, MGPDynamicState)
         MGP_MONO_BLOB(SetGlobalConstants, MGPGlobalConstants)
-        MGP_MONO_BLOB(BufferSubDataResident, MGPSubData)
 
         // -- context, variable tail ---------------------------------------------------
-        MGP_MONO_TAIL(SetVertexBuffers, MGPVertexBuffers, MGPVertexBuffer)
         MGP_MONO_TAIL(SetSamplerViews, MGPSamplerViews, MGPBoundView)
         MGP_MONO_TAIL(BindSamplerStates, MGPSamplerStates, MGPipeHandle)
         MGP_MONO_TAIL(SetShaderImages, MGPShaderImages, MGPImageView)
@@ -228,7 +221,6 @@ namespace MobileGL::MG_Pipe {
         // consumer; the adapter lands with the applier's body. The generic tail shape fits
         // because the SECOND tail is absent on every Espryt configuration (HostSpanCount is 0
         // while kCapNeedsHostUboBytes is 0, which is the whole of P5).
-        MGP_MONO_TAIL(SetShaderBuffers, MGPShaderBuffers, MGPBufferRange)
         MGP_MONO_TAIL(SetVertexAttribDefaults, MGPVertexAttribDefaults, MGPAttribValue)
 
 #undef MGP_MONO_PLAIN
@@ -256,11 +248,6 @@ namespace MobileGL::MG_Pipe {
             std::abort();
         }
 
-        void Mono_ResourceReadback(const MGPReadback* payload, MGPReplySlot* reply) {
-            const Bool accepted = MGPipeApplyResourceReadback(*payload);
-            MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
-        }
-
         // The three acceptance rows that DO fit a generated signature. Each posts the
         // applier's own answer; none of them invents one.
         void Mono_ResourceCreate(const MGPResourceDesc* payload, MGPReplySlot* reply) {
@@ -285,14 +272,6 @@ namespace MobileGL::MG_Pipe {
         Bool Mono_Escape_ResourceRespecify(const MGPResourceDesc* desc, const void* initialBytes,
                                            const MGPRespecifiedLevel* level) {
             return MGPipeApplyResourceRespecify(*desc, initialBytes, level);
-        }
-
-        void Mono_Escape_ResourceFlushRange(const MGPFlushRange* record, const void* bytes) {
-            MGPipeApplyResourceFlushRange(*record, bytes);
-        }
-
-        void* Mono_Escape_MapPersistent(const MGPHandleOnly* handle, Uint64 size, const void* seedBytes) {
-            return MGPipeApplyMapPersistent(*handle, size, seedBytes);
         }
 
         void Mono_Escape_CreateShaderState(const MGPProgramDesc* desc, const MG_State::GLState::LinkArtifacts* link,
@@ -343,14 +322,10 @@ namespace MobileGL::MG_Pipe {
     void MGPipeInstallMonolithTables() {
         gMGPipeScreen.ResourceCreate = &Mono_ResourceCreate;
         gMGPipeScreen.ResourceDestroy = &Mono_ResourceDestroy;
-        gMGPipeScreen.UnmapPersistent = &Mono_UnmapPersistent;
 
         gMGPipeContext.CreateRenderState = &Mono_CreateRenderState;
         gMGPipeContext.BindRenderState = &Mono_BindRenderState;
         gMGPipeContext.DeleteRenderState = &Mono_DeleteRenderState;
-        gMGPipeContext.CreateVertexElements = &Mono_CreateVertexElements;
-        gMGPipeContext.BindVertexElements = &Mono_BindVertexElements;
-        gMGPipeContext.DeleteVertexElements = &Mono_DeleteVertexElements;
         gMGPipeContext.CreateSamplerState = &Mono_CreateSamplerState;
         gMGPipeContext.DeleteSamplerState = &Mono_DeleteSamplerState;
         gMGPipeContext.CreateSamplerView = &Mono_CreateSamplerView;
@@ -361,12 +336,9 @@ namespace MobileGL::MG_Pipe {
         gMGPipeContext.SetDispatchProgram = &Mono_SetDispatchProgram;
         gMGPipeContext.SetDynamicState = &Mono_SetDynamicState;
         gMGPipeContext.SetFramebufferState = &Mono_SetFramebufferState;
-        gMGPipeContext.SetVertexBuffers = &Mono_SetVertexBuffers;
-        gMGPipeContext.SetIndexBuffer = &Mono_SetIndexBuffer;
         gMGPipeContext.SetSamplerViews = &Mono_SetSamplerViews;
         gMGPipeContext.BindSamplerStates = &Mono_BindSamplerStates;
         gMGPipeContext.SetShaderImages = &Mono_SetShaderImages;
-        gMGPipeContext.SetShaderBuffers = &Mono_SetShaderBuffers;
         gMGPipeContext.SetGlobalConstants = &Mono_SetGlobalConstants;
         gMGPipeContext.SetVertexAttribDefaults = &Mono_SetVertexAttribDefaults;
         gMGPipeContext.SetPixelPackState = &Mono_SetPixelPackState;
@@ -375,12 +347,8 @@ namespace MobileGL::MG_Pipe {
         gMGPipeContext.SetResidualValueState = &Mono_SetResidualValueState;
         gMGPipeContext.SetTextureParams = &Mono_SetTextureParams;
         gMGPipeContext.ResourceSubData = &Mono_ResourceSubData;
-        gMGPipeContext.BufferSubDataResident = &Mono_BufferSubDataResident;
-        gMGPipeContext.ResourceReadback = &Mono_ResourceReadback;
 
         gMGPipeRouteEscapes.ResourceRespecify = &Mono_Escape_ResourceRespecify;
-        gMGPipeRouteEscapes.ResourceFlushRange = &Mono_Escape_ResourceFlushRange;
-        gMGPipeRouteEscapes.MapPersistent = &Mono_Escape_MapPersistent;
         gMGPipeRouteEscapes.CreateShaderState = &Mono_Escape_CreateShaderState;
         gMGPipeRouteEscapes.SetProgramBindings = &Mono_Escape_SetProgramBindings;
 

@@ -17,9 +17,10 @@
 
 // X(Field, Class, RetiringPhase, Why)
 #define MGP_FIELD_OWNERSHIP_LIST(X) \
-    X(GetBoundVertexArray, FATAL, "-", "server reads vertex-element handles; the legacy SharedPtr is not a wire value") \
-    X(GetBufferBindingSlot, FATAL, "-", "server reads verb buffer handles/reply scratch; legacy binding-slot pointers are forbidden") \
-    X(GetBufferBindingPoint, FATAL, "-", "server reads indexed buffer ranges or XFB Begin targets; never a client table base") \
+    X(GetBoundVertexArray, FATAL, "-", "DirectGLES reads the local VAO") \
+    X(GetBufferBindingSlot, FATAL, "-", "DirectGLES reads the local buffer binding") \
+    X(GetBufferBindingPoint, FATAL, "-", "DirectGLES reads the local indexed buffer binding") \
+    X(GetTouchedBufferBindingPointCount, FATAL, "-", "DirectGLES reads the local binding count") \
     X(GetFramebufferBindingSlot, FATAL, "-", "server reads framebuffer records; never a client BindingSlot") \
     X(GetImageTextureBinding, FATAL, "-", "server reads shader-image records; never the client image-unit array") \
     X(GetTextureUnitObject, FATAL, "-", "server reads sampler/view records or verb texture handles; never a client TextureUnit") \

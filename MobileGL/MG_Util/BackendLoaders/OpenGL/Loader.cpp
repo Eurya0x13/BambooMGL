@@ -1144,6 +1144,20 @@ namespace MobileGL::MG_Util::BackendLoader {
         MGLOG_I("GL_RENDERER: %s", gpuName);
         glesFuncs.glGetIntegerv(GL_MAJOR_VERSION, &caps.GLESVersion.Major);
         glesFuncs.glGetIntegerv(GL_MINOR_VERSION, &caps.GLESVersion.Minor);
+        if ((caps.GLESVersion.Major > 3 || (caps.GLESVersion.Major == 3 && caps.GLESVersion.Minor >= 1)) &&
+            glesFuncs.glVertexAttribFormat && glesFuncs.glVertexAttribIFormat && glesFuncs.glVertexAttribBinding &&
+            glesFuncs.glVertexBindingDivisor && glesFuncs.glBindVertexBuffer) {
+            GLint relative = 0, bindings = 0, stride = 0;
+            glesFuncs.glGetIntegerv(0x82D9, &relative); // GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET
+            glesFuncs.glGetIntegerv(0x82DA, &bindings); // GL_MAX_VERTEX_ATTRIB_BINDINGS
+            glesFuncs.glGetIntegerv(0x82E5, &stride);   // GL_MAX_VERTEX_ATTRIB_STRIDE
+            if (relative > 0 && bindings > 0 && stride > 0) {
+                caps.SupportsVertexBinding = true;
+                caps.MaxVertexRelativeOffset = static_cast<Uint>(relative);
+                caps.MaxVertexBindings = static_cast<Uint>(bindings);
+                caps.MaxVertexBindingStride = static_cast<Uint>(stride);
+            }
+        }
 
         caps.GLESVersionString = String((char*)glesFuncs.glGetString(GL_VERSION));
         caps.GLESRendererString = String((char*)gpuName);

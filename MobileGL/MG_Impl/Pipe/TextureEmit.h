@@ -160,12 +160,9 @@ namespace MobileGL::MG_Pipe {
     // emits - storage is defined lazily by the first respecify and a backend tolerates a
     // resource that has none - and true for every respecify.
     //
-    // `viewOf`, `bufferForTexBuffer` and the buffer window are handed in rather than resolved
-    // here, because resolving them needs the slot allocator and this function must stay pure.
     inline MGPResourceDesc MGPipeBuildTextureResourceDesc(const MG_State::GLState::ITextureObject& texture,
                                                           MGPipeHandle handle, Uint16 bindMask, Bool storageDefined,
-                                                          MGPipeHandle viewOf, MGPipeHandle bufferForTexBuffer,
-                                                          Uint64 bufOffset, Uint64 bufSize) {
+                                                          MGPipeHandle viewOf) {
         MGPResourceDesc desc{};
         desc.Resource = handle;
         desc.Target = static_cast<Uint8>(MGPipeResourceTargetForTextureTarget(texture.GetTarget()));
@@ -195,14 +192,9 @@ namespace MobileGL::MG_Pipe {
             // "Storage exists and is not undefined". A mipmap texture answers with its level
             // count, a buffer texture with whether a buffer is attached; both are what the
             // backend's ensure path already tests before it uploads anything.
-            desc.HasDefinedContent =
-                (mipmap != nullptr ? mipmap->GetMipmapLevelCount() > 0 : !MGPipeHandleIsNull(bufferForTexBuffer)) ? 1
-                                                                                                                  : 0;
+            desc.HasDefinedContent = mipmap != nullptr && mipmap->GetMipmapLevelCount() > 0;
         }
         desc.ViewOf = viewOf;
-        desc.BufferForTexBuffer = bufferForTexBuffer;
-        desc.BufOffset = bufOffset;
-        desc.BufSize = bufSize;
         // Diagnostics only: a GL name is never an identity, never a memo key and never part of
         // a content hash (ARCHITECTURE.md 4.2.1).
         desc.GlNameForDiag = static_cast<Uint32>(texture.GetExternalIndex());
@@ -530,7 +522,7 @@ namespace MobileGL::MG_Pipe {
         }
 
         // The texture a handle names, or null. A RAW pointer is exact here for
-        // MGPipeResourceTracker::Resolve's reason: the entry exists only between the create the
+        // the same lifetime rule: the entry exists only between the create the
         // constructor emits and the destroy the destructor emits - and since the final review's
         // C-2 that sentence is ESTABLISHED rather than assumed: the contract's death helper
         // forwards to NoteTextureDied below before it frees the slot, so a dead handle finds a
@@ -692,31 +684,9 @@ namespace MobileGL::MG_Pipe {
                 // the ROOT at creation, which is what the spec's additive min-level rule means.
                 viewOf = AcquireTexture(owner->GetLifetimeId(), owner.get());
             }
-            MGPipeHandle bufferHandle = kMGPipeNullHandle;
-            Uint64 bufOffset = 0;
-            Uint64 bufSize = 0;
-            if (texture.GetStorageType() == MobileGL::TextureStorageType::Buffer) {
-                auto& bufferTexture = static_cast<MG_State::GLState::TextureObjectBuffer&>(texture);
-                const auto& backing = bufferTexture.GetBufferBindingSlot().GetBoundObject();
-                if (backing) {
-                    // Bit 10 REQUIRES bit 7 for exactly this: only the resource subsystem puts
-                    // a twin behind a Buffer handle, and a buffer texture's descriptor names
-                    // one. The handle itself is minted whatever the bits say, because a mint is
-                    // client state.
-                    bufferHandle = MGPipeSlots().Acquire(MGPipeKind::Buffer, backing->GetLifetimeId());
-                    bufOffset = static_cast<Uint64>(bufferTexture.GetBufferRangeOffset());
-                    // RESOLVED LIVE, which is what ARCHITECTURE.md 4.5.1 asks for: glTexBuffer
-                    // attaches the whole buffer and a stored size would freeze the texture at
-                    // whatever size the buffer happened to have.
-                    bufSize = bufferTexture.GetBufferRangeOffset() == 0 &&
-                                      bufferTexture.GetBufferRangeSizeInBytes() == backing->GetSize()
-                                  ? kMGPipeWholeBuffer
-                                  : static_cast<Uint64>(bufferTexture.GetBufferRangeSizeInBytes());
-                }
-            }
             Entry& entry = EntryFor(m_textures, handle);
-            const MGPResourceDesc desc = MGPipeBuildTextureResourceDesc(
-                texture, handle, entry.BindMask, /*storageDefined=*/true, viewOf, bufferHandle, bufOffset, bufSize);
+            const MGPResourceDesc desc =
+                MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/true, viewOf);
             const Bool unchanged = entry.HasLastDesc && std::memcmp(&entry.LastDesc, &desc, sizeof(desc)) == 0;
 
             // THE KEYS THIS CALL DROPS. `keyCount == 0` is the whole resource (a null level
@@ -754,8 +724,7 @@ namespace MobileGL::MG_Pipe {
             // absence means and because the applier starts a record over on a create.
             if (!MGPipeHandleIsPublished(MGPipeKind::Texture, handle)) {
                 const MGPResourceDesc createDesc =
-                    MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false, viewOf,
-                                                   bufferHandle, bufOffset, bufSize);
+                    MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false, viewOf);
                 NoteDesc(createDesc, /*isCreate=*/true);
                 PublishCreate(MGPipeKind::Texture, handle, entry, createDesc);
             }
@@ -776,8 +745,7 @@ namespace MobileGL::MG_Pipe {
                 static_cast<Uint32>(MGPipeResourceTargetForTextureTarget(texture.GetTarget())), uploadTarget);
             Bool accepted = false;
             if (keyCount == 0) {
-                accepted =
-                    RespecifyOnce(texture, handle, entry, desc, nullptr, viewOf, bufferHandle, bufOffset, bufSize);
+                accepted = RespecifyOnce(texture, handle, entry, desc, nullptr, viewOf);
             } else {
                 for (Uint32 i = 0; i < keyCount; ++i) {
                     MGPRespecifiedLevel key{};
@@ -793,8 +761,7 @@ namespace MobileGL::MG_Pipe {
                     key.Width = static_cast<Uint32>(exactLevelExtent.x());
                     key.Height = static_cast<Uint32>(exactLevelExtent.y());
                     key.Depth = static_cast<Uint32>(exactLevelExtent.z());
-                    accepted =
-                        RespecifyOnce(texture, handle, entry, desc, &key, viewOf, bufferHandle, bufOffset, bufSize);
+                    accepted = RespecifyOnce(texture, handle, entry, desc, &key, viewOf);
                     if (!accepted) break;
                 }
             }
@@ -813,8 +780,8 @@ namespace MobileGL::MG_Pipe {
         Bool HealUnpublishedRecord(ITextureObject& texture, MGPipeHandle handle, Uint16 bindMask,
                                    const MGPTextureParams& params) {
             Entry& entry = EntryFor(m_textures, handle);
-            const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(
-                texture, handle, bindMask, /*storageDefined=*/false, kMGPipeNullHandle, kMGPipeNullHandle, 0, 0);
+            const MGPResourceDesc healDesc =
+                MGPipeBuildTextureResourceDesc(texture, handle, bindMask, /*storageDefined=*/false, kMGPipeNullHandle);
             NoteDesc(healDesc, /*isCreate=*/true);
             PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
             const auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
@@ -926,9 +893,8 @@ namespace MobileGL::MG_Pipe {
                 // deduped away), and the parameters land on the record that now exists. The
                 // same repair covers the served context's teardown scope, where the records are
                 // dropped while the objects live on. One retry, never a loop.
-                const MGPResourceDesc healDesc =
-                    MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false,
-                                                   kMGPipeNullHandle, kMGPipeNullHandle, 0, 0);
+                const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(
+                    texture, handle, entry.BindMask, /*storageDefined=*/false, kMGPipeNullHandle);
                 NoteDesc(healDesc, /*isCreate=*/true);
                 PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
                 const auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
@@ -1148,7 +1114,7 @@ namespace MobileGL::MG_Pipe {
 
         // ForgetSession is the reset of a session that replaced an ended one
         // (MGPipeForgetEndedSession: the fresh server holds none of these records), and a unit
-        // fixture's per-case reset. See MGPipeResourceTracker::ResetForTest for the rule this
+        // fixture's per-case reset. This
         // restates: a texture handle and the applier record it names are SHARE-GROUP OBJECT
         // STATE, so nothing here is per-context and no re-publication path exists or may exist.
         // Moves whenever the handle table below is dropped (ForgetSession), so a memo that skipped
@@ -1276,14 +1242,12 @@ namespace MobileGL::MG_Pipe {
         // retry, never a loop: a descriptor the applier refuses on its own merits (a target
         // that names no resource kind) is refused again and the flags stay set.
         Bool RespecifyOnce(ITextureObject& texture, MGPipeHandle handle, Entry& entry, const MGPResourceDesc& desc,
-                           const MGPRespecifiedLevel* key, MGPipeHandle viewOf, MGPipeHandle bufferHandle,
-                           Uint64 bufOffset, Uint64 bufSize) {
+                           const MGPRespecifiedLevel* key, MGPipeHandle viewOf) {
             Bool accepted = ApplyRespecify(desc, key);
             if constexpr (MGPipeTextureRecordsReachTheApplier()) {
                 if (!accepted) {
-                    const MGPResourceDesc healDesc =
-                        MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false,
-                                                       viewOf, bufferHandle, bufOffset, bufSize);
+                    const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask,
+                                                                                    /*storageDefined=*/false, viewOf);
                     NoteDesc(healDesc, /*isCreate=*/true);
                     PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
                     accepted = ApplyRespecify(desc, key);

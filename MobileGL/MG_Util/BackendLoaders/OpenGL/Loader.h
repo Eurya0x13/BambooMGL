@@ -1095,6 +1095,10 @@ namespace MobileGL {
             String GLESVendorString;
             String GLESRendererString;
             // Resolved once from the native renderer and feature settings.
+            Bool SupportsVertexBinding = false;
+            Uint MaxVertexRelativeOffset = 0;
+            Uint MaxVertexBindings = 0;
+            Uint MaxVertexBindingStride = 0;
             Bool IsMaliGRenderer = false;
             Bool MaliGNoErrorContextVerified = false;
             Bool SupportsReadDepth = false;

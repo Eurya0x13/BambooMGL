@@ -12,7 +12,6 @@
 // Set-hash suppression (ARCHITECTURE.md §5.4): every kVarTail set_* hashes the resolved set on
 // the client and is not emitted while the hash is unchanged, in place of the backends' own
 // "same set as last time" debounce. A slot's hash must cover every input its record carries,
-// not only the set: MGPipeVertexBufferSetContentHash mixes in BaseInstance, which is draw state
 // that moves without the buffer set, or a changed fetch shift would be suppressed. A latched 0
 // means "never emitted", so the first emission always goes out; a computed 0 is latched as 1,
 // costing at worst one extra emission, never a missed one.
@@ -28,34 +27,9 @@ namespace MobileGL::MG_Pipe {
     // hash is the "did any covered value move" answer. The enum is
     // CLIENT-ONLY and is not a wire opcode, so appending before Count is safe.
     enum class MGPipeSuppressorSlot : Uint32 {
-        SetVertexBuffers = 0, // P3a - wired, and its hash includes BaseInstance
-        // P4a - WIRED. The three unit sets' suppressors are not optional and were never a
-        // later phase's: MGPipeTypes.h makes the pattern mandatory for every kVarTail set_*,
-        // because GetTextureBindGeneration() bumps on a REDUNDANT rebind - MC 26.2 rebinds the
-        // same sampler at every texture-unit switch - so an unsuppressed set is a
-        // several-hundred-byte variable-length record per batch, which is the exact regression
-        // the design names. What P3b/P4b owns is the ~175-line BACKEND debounce these replace
-        // (UnitBindingsSnapshot / CaptureUnitBindings / UnitBindingsUnchanged and the two
-        // g_*SyncList tables); P4a wires the carrier, P3b/P4b deletes the backend copy.
         SetSamplerViews,   // P4a - wired (backend debounce deletion: P3b/P4b)
         BindSamplerStates, // P4a - wired (backend debounce deletion: P3b/P4b)
         SetShaderImages,   // P4a - wired (backend debounce deletion: P3b/P4b)
-                           // P5e (§1, ruling 11): THREE SLOTS, ONE PER CLASS, not one
-        // for the call. set_shader_buffers is emitted per Class (Uniform / ShaderStorage /
-        // AtomicCounter) because the record's own Class field says which binding-point array
-        // it describes - so a single slot would make every emission of one class cancel the
-        // previous emission of another, and the shader-storage set would be suppressed as
-        // "unchanged" by a uniform set that happened to hash the same way. Three slots also
-        // keep the per-family fire tally and the A/B meaningful, which one keyed on
-        // (slot, Class) would not.
-        SetShaderBuffersUniform,       // P5e (sb)
-        SetShaderBuffersShaderStorage, // P5e (sb)
-        SetShaderBuffersAtomicCounter, // P5e (sb)
-        SetStreamOutputTargets,        // P4b
-        // P5e (CONTRACT-P5E.md §1): set_program_bindings, the post-link binding record. Not
-        // kVarTail-only - it has three tails - but the same rule applies: the emitter latches
-        // on (Cso, backendStateVersion, blockBindingVersion) and the whole-record hash is what
-        // says "nothing moved".
         SetProgramBindings,      // P5e (pg)
         SetVertexAttribDefaults, // P2 - the one consumer that is wired
         SetFramebufferState,     // P4a - wired

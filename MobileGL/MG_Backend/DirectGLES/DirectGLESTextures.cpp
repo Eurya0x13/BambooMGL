@@ -709,35 +709,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                    backendTarget == TextureTarget::Texture2DMultisampleArray;
         }
 
-        // Which image units currently hold a WRITABLE buffer texture, and how many. Kept here
-        // rather than recomputed per draw because the frontend tracks 192 image units and
-        // almost every program uses none of them: the draw path pays one integer test.
-        //
-        // Maintained by SyncImageTextureBinding, which is the single funnel for an image-unit
-        // change on this backend - glBindImageTextures is a frontend loop over
-        // glBindImageTexture, and the whole-sweep SyncImageTextureBindings goes through it too.
-        // Anything that clears a binding WITHOUT coming through here (a deleted texture, a
-        // recreated context) can only leave a bit set for a unit that no longer has one; the
-        // sweep re-reads the binding, finds nothing to mark, and CLEARS the bit on its way past.
-        // So the error is self-healing, and in the direction that costs one wasted look rather
-        // than one missed write.
-        static Array<Bool, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> g_writableImageBufferUnits{};
-        static Uint g_writableImageBufferUnitCount = 0;
-
-        static void TrackWritableImageBufferUnit(Uint unit, Bool writableBufferTexture) {
-            Bool& tracked = g_writableImageBufferUnits[unit];
-            if (tracked == writableBufferTexture) return;
-            tracked = writableBufferTexture;
-            // Written as two guarded steps rather than one signed add: the count is unsigned,
-            // and a decrement that ever ran one time too many would not saturate at zero, it
-            // would wrap to four billion and defeat the early-out for the rest of the process.
-            if (writableBufferTexture) {
-                ++g_writableImageBufferUnitCount;
-            } else if (g_writableImageBufferUnitCount > 0) {
-                --g_writableImageBufferUnitCount;
-            }
-        }
-
         // Highest image unit that has ever been given a texture, plus one. Maintained by the
         // single funnel below, so it is a sound "no draw in this context can be reading an image"
         // test: nothing reaches an image unit without going through SyncImageTextureBinding.
@@ -860,18 +831,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 break;
             }
             return GL_READ_ONLY;
-        }
-
-        // A writable buffer image, said by the record: the access byte and the resource
-        // descriptor's storage kind, neither of which is a frontend read. Same question
-        // IsWritableImageBufferTexture asks of the frontend binding.
-        static Bool IsWritableImageBufferView(const MG_Pipe::MGPImageView& view) {
-            if (MG_Pipe::MGPipeHandleIsNull(view.Res)) return false;
-            if (!MGPipeImageAccessIsValid(view.Access)) return false;
-            if (!MGPipeImageAccessWrites(MGPipeDecodeImageAccess(view.Access))) return false;
-            const auto* record = PipeTextureRecordForHandle(view.Res);
-            return record != nullptr &&
-                   static_cast<TextureStorageType>(record->Desc.StorageKind) == TextureStorageType::Buffer;
         }
 
         // GL 4.6 core 8.26: an access through an image unit whose texture does not HAVE the
@@ -1035,8 +994,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
             const Uint unit = static_cast<Uint>(view.Unit);
-            if (unit >= g_writableImageBufferUnits.size()) return;
-            TrackWritableImageBufferUnit(unit, IsWritableImageBufferView(view));
+            if (unit >= MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS) return;
             if (MG_Pipe::MGPipeHandleIsNull(view.Res)) {
                 g_GLESFuncs.glBindImageTexture(unit, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
                 return;
@@ -1088,51 +1046,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             IssueImageTextureBind(unit, *backendTexture, textureTarget, textureFormat,
                                   static_cast<GLenum>(view.InternalFormat), static_cast<GLint>(view.Level),
                                   view.Layered != 0, static_cast<GLint>(view.Layer), access);
-        }
-
-        // A buffer texture bound to a WRITABLE image unit is a buffer the shader is about to
-        // write, and those writes land in the ES driver's buffer object - behind the frontend's
-        // CPU shadow, which is what MapBuffer and GetBufferSubData read. Same flag, and for the
-        // same reason, as MarkShaderStorageBuffersGpuWritten does for a storage block; the
-        // difference is only which binding the shader reaches the buffer through. A GL_READ_ONLY
-        // binding is left alone: marking it would make the next map wait on - and then re-read -
-        // a dispatch that could not have changed a byte of it.
-        //
-        // Called from the draw and dispatch preparations rather than from the eager sync
-        // glBindImageTexture performs: that one runs before any shader has touched the buffer,
-        // and flagging there would pull the driver's copy over a shadow the application may
-        // still be writing into.
-        //
-        // P5e (fb, CONTRACT-P5E.md §5.4): DELETED UNDER A TRANSPORT, and it is one edit paired
-        // with sb's deletion of the backend's storage-block GPU-write marks. The two were one
-        // mechanism: the backend told the frontend's buffer shadow "a shader wrote through
-        // this" because only the backend knew which bindings a dispatch could reach. Under a
-        // split the CLIENT owns that set and keeps it itself (MG_Impl/Pipe/GpuWritePending.h),
-        // so the mark has an owner on the side that reads it - and this body cannot run there
-        // anyway: every line of it is a frontend read (the image binding, the downcast to
-        // TextureObjectBuffer, the buffer binding slot) plus a HandleOfBuffer probe behind
-        // MarkBufferGpuWritten. The gate is at the top rather than at the two call sites so
-        // there is one statement of it, and the unit-tracking bookkeeping below stays out of
-        // reach of an apply thread entirely.
-        void MarkWritableImageBufferTexturesGpuWritten() {
-            // P8-C: the SERVER's twin of the buffer behind each writable buffer image, for
-            // this side's CPU readers (SplitHostBytesForCpuRead). Every read is a record:
-            // the unit set SyncImageTextureBinding(view) tracked, the applier's image view,
-            // and the texture descriptor's backing-store handle.
-            if (g_writableImageBufferUnitCount == 0) return;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            for (Uint unit = 0; unit < g_writableImageBufferUnits.size() && unit < st.BoundShaderImages.size();
-                 ++unit) {
-                if (!g_writableImageBufferUnits[unit]) continue;
-                const MG_Pipe::MGPImageView& view = st.BoundShaderImages[unit];
-                if (!IsWritableImageBufferView(view)) continue;
-                const auto* record = PipeTextureRecordForHandle(view.Res);
-                if (record == nullptr) continue;
-                if (auto* buffer = BufferImpl::FindBufferResourceForHandle(record->Desc.BufferForTexBuffer)) {
-                    buffer->MarkServerGpuWritten();
-                }
-            }
-            return;
         }
 
         void SyncImageTextureBindings() {

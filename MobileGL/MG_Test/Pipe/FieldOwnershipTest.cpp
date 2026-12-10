@@ -166,14 +166,9 @@ TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kApplierDerived)], kMGPipeApplierDerivedFieldCount);
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kBarrierPulled)], kMGPipeBarrierPulledFieldCount);
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kFatal)], kMGPipeFatalFieldCount);
-    // The census's own arithmetic (scout-unmigrated-census section 2.1), updated by P5c rv
-    // (CONTRACT-P5C.md §5.3): rv moved the NINE value-class rows to RECORD-SUPPLIED through
-    // set_context_values / the amended set_vertex_attrib_defaults and the three texture
-    // shutters to APPLIER-DERIVED, so 22 of the 63 fields are served by NO pushed record -
-    // 15 BARRIER-PULLED (the object class: nine non-sticky rows plus six of the seven sticky
-    // forwards), four APPLIER-DERIVED and three FATAL - and 41 are.
-    EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{41});
-    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{22});
+    // Direct buffer and VAO lookups have no record-backed fields.
+    EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{40});
+    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{23});
 }
 
 TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
@@ -193,19 +188,13 @@ TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
 TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     // Historical name retained for G14. These are retired legacy getters, not records.
     const MGPipeInputField retired[] = {
-        MGPipeInputField::GetBoundVertexArray,
-        MGPipeInputField::GetBufferBindingSlot,
-        MGPipeInputField::GetBufferBindingPoint,
-        MGPipeInputField::GetFramebufferBindingSlot,
-        MGPipeInputField::GetImageTextureBinding,
-        MGPipeInputField::GetTextureUnitObject,
-        MGPipeInputField::GetProgramForDraw,
-        MGPipeInputField::GetProgramForDispatch,
-        MGPipeInputField::GetTransformFeedbackProgram,
-        MGPipeInputField::GetProgramObject,
-        MGPipeInputField::GetTextureObject,
-        MGPipeInputField::ValidateProgramName,
-        MGPipeInputField::RecordError,
+        MGPipeInputField::GetBoundVertexArray,       MGPipeInputField::GetBufferBindingSlot,
+        MGPipeInputField::GetBufferBindingPoint,     MGPipeInputField::GetTouchedBufferBindingPointCount,
+        MGPipeInputField::GetFramebufferBindingSlot, MGPipeInputField::GetImageTextureBinding,
+        MGPipeInputField::GetTextureUnitObject,      MGPipeInputField::GetProgramForDraw,
+        MGPipeInputField::GetProgramForDispatch,     MGPipeInputField::GetTransformFeedbackProgram,
+        MGPipeInputField::GetProgramObject,          MGPipeInputField::GetTextureObject,
+        MGPipeInputField::ValidateProgramName,       MGPipeInputField::RecordError,
     };
     for (const auto field : retired)
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kFatal)
@@ -221,10 +210,9 @@ TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kApplierDerived);
     for (const auto field :
          {MGPipeInputField::GetActiveTextureUnit, MGPipeInputField::GetMaxTouchedTextureUnit,
-          MGPipeInputField::GetTouchedBufferBindingPointCount, MGPipeInputField::IsTransformFeedbackActive,
-          MGPipeInputField::IsTransformFeedbackPaused, MGPipeInputField::GetTransformFeedbackGeneration,
-          MGPipeInputField::GetBoundTransformFeedbackLifetimeId, MGPipeInputField::GetTransformFeedbackCapturedVertices,
-          MGPipeInputField::GetCurrentVertexAttribute})
+          MGPipeInputField::IsTransformFeedbackActive, MGPipeInputField::IsTransformFeedbackPaused,
+          MGPipeInputField::GetTransformFeedbackGeneration, MGPipeInputField::GetBoundTransformFeedbackLifetimeId,
+          MGPipeInputField::GetTransformFeedbackCapturedVertices, MGPipeInputField::GetCurrentVertexAttribute})
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kRecordSupplied);
 }
 

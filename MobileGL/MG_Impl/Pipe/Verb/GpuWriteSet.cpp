@@ -156,7 +156,7 @@ namespace MobileGL::MG_Record {
 
     Bool BufferWritebackIsReachable(const BufferObject& buffer) {
         if (buffer.GetSize() == 0) return false;
-        return MG_Pipe::MGPipeResourceSubsystemEnabled();
+        return MG_State::GLState::GetBufferBackendOps() != nullptr;
     }
 
 } // namespace MobileGL::MG_Record

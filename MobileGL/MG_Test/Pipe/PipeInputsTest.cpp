@@ -173,7 +173,6 @@ TEST_F(PipeInputsTest, OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
 
     MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
     EXPECT_FALSE(Fresh(MGPipeInputField::GetActiveTextureUnit));
-    EXPECT_TRUE(Fresh(MGPipeInputField::GetBoundVertexArray));
     EXPECT_TRUE(Fresh(MGPipeInputField::GetRenderStateParameters));
     // A sticky field stays fresh across every verb.
     EXPECT_TRUE(Fresh(MGPipeInputField::RecordError));

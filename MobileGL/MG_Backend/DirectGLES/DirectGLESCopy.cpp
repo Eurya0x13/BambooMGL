@@ -26,18 +26,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // is why the uniform class is emitted at all: compute does NOT go through the
             // per-program block remap in BindCurrentProgramWithResources, so these are the
             // points a compute shader actually reads.
-            SyncBufferBindingPointsByRecord(MG_Pipe::kMGPipeShaderBufferClassUniform, GL_UNIFORM_BUFFER);
-            SyncBufferBindingPointsByRecord(MG_Pipe::kMGPipeShaderBufferClassShaderStorage, GL_SHADER_STORAGE_BUFFER);
+            SyncBufferBindingPoints(BufferTarget::Uniform, GL_UNIFORM_BUFFER);
+            SyncBufferBindingPoints(BufferTarget::ShaderStorage, GL_SHADER_STORAGE_BUFFER);
             if (includeDispatchIndirectBuffer) {
-                // P5c (hd, CONTRACT-P5C §3.5): see the draw-indirect twin above - the verb
-                // record's handle, never the frontend binding slot or the client allocator.
-                const MG_Pipe::MGPipeHandle handle = MG_Pipe::MGPipeApplier().VerbDispatchIndirectBuffer;
-                if (!MG_Pipe::MGPipeHandleIsNull(handle)) {
-                    auto* resource = EnsureBufferResourceForHandle(handle);
-                    if (resource && resource->id != 0) {
-                        BindBufferId(GL_DISPATCH_INDIRECT_BUFFER, resource->id);
-                    }
-                }
+                const auto& slot = MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::DispatchIndirect);
+                if (auto* resource = EnsureBufferResource(slot.GetBoundObject().get()); resource && resource->id)
+                    BindBufferId(GL_DISPATCH_INDIRECT_BUFFER, resource->id);
             }
         }
     } // namespace BufferImpl
@@ -85,7 +79,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BufferImpl::SyncComputeBuffers(includeDispatchIndirectBuffer);
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         TextureImpl::SyncImageTextureBindings();
-        TextureImpl::MarkWritableImageBufferTexturesGpuWritten();
         // Both syncs above may have re-uploaded a texture this dispatch reads or stores
         // (Managers.h, NoteInPlaceTextureUpload), and the previous shader work may have left
         // storage writes unordered; one barrier covers whichever of the two applies.

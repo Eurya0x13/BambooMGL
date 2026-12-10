@@ -1372,6 +1372,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // and for why BOTH halves of each resync pair are read here.
         Bool BackendTextureObject::IsDrawSyncCleanByRecord(MG_Pipe::MGPipeHandle res,
                                                            const MG_Pipe::MGPipeResourceRecord& record) const {
+            // Texture-buffer contents and buffer-name changes come directly from the bound buffer.
+            if (record.Desc.Target == static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer)) return false;
             (void)res;
             // P3b/P4b D3: THE TWO STORAGE CLAUSES ARE ASKED OF THE STORAGE RECORD, which is this
             // record for every texture that owns its texels and the record named by Desc.ViewOf

@@ -1170,7 +1170,7 @@ def self_test(accessors):
     ]
     fill_text = read(os.path.join(PIPE_DIR, "FillPoints.def"))
     verb_row = re.compile(r"X\(\s*DrawArrays\s*,\s*kDraw\s*\)")
-    field_row = re.compile(r"X\(\s*kDraw\s*,\s*GetBoundVertexArray\s*\)")
+    field_row = re.compile(r"X\(\s*kDraw\s*,\s*GetFramebufferBindingSlot\s*\)")
     if not verb_row.search(fill_text) or not field_row.search(fill_text):
         sys.exit("gen_pipe: self-test: FillPoints.def lost the rows the controls edit")
     controls.append(("verb missing from FillPoints.def",

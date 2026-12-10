@@ -55,10 +55,6 @@ namespace MobileGL::MG_Pipe {
     X(GetBlendEquationIndexed,                     m_blendEquation)                  \
     X(GetBlendFuncIndexed,                         m_blendFunc)                      \
     X(GetBoundTransformFeedbackName,               m_boundTransformFeedbackName)     \
-    X(GetBoundVertexArray,                         m_boundVertexArray)               \
-    X(GetBufferBindingSlot,                        m_bufferBindingSlot)              \
-    X(GetBufferBindingPoint,                       m_bufferBindingPointBase)         \
-    X(GetTouchedBufferBindingPointCount,           m_touchedBindingPointCount)       \
     X(GetClampReadColor,                           m_clampReadColor)                 \
     X(GetClearColor,                               m_clearColor)                     \
     X(GetClearDepth,                               m_clearDepth)                     \
@@ -197,10 +193,6 @@ namespace MobileGL::MG_Pipe {
         Uint GetBoundTransformFeedbackName() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetBoundTransformFeedbackName);
             return m_boundTransformFeedbackName;
-        }
-        SizeT GetTouchedBufferBindingPointCount(BufferTarget target) const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetTouchedBufferBindingPointCount);
-            return m_touchedBindingPointCount[static_cast<SizeT>(target)];
         }
         GLenum GetClampReadColor() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetClampReadColor);
@@ -404,34 +396,9 @@ namespace MobileGL::MG_Pipe {
         }
 
         // ---- O: object references ----
-        const SharedPtr<VertexArrayObject>& GetBoundVertexArray() {
-            MGP_INPUT_CHECK(MGPipeInputField::GetBoundVertexArray);
-            return m_boundVertexArray;
-        }
         // A target the fill left null (one outside GlobalBufferTargets / BufferBindPointTargets,
         // or a read before any fill) is a read the fill cannot have served: the poison Fatal,
         // the target in a preceding MGLOG_E.
-        BindingSlot<BufferObject>& GetBufferBindingSlot(BufferTarget target) {
-            MGP_INPUT_CHECK(MGPipeInputField::GetBufferBindingSlot);
-            const auto index = static_cast<SizeT>(target);
-            if (index >= kBufferTargetCount || m_bufferBindingSlot[index] == nullptr) {
-                MGLOG_E("PipeInputs::GetBufferBindingSlot: no slot for target=%d", static_cast<int>(target));
-                MGPipeInputPoisonFatalForVerb(MGPipeInputField::GetBufferBindingSlot, m_currentVerb);
-            }
-            return *m_bufferBindingSlot[index];
-        }
-        BindingSlotRange1D<BufferObject>& GetBufferBindingPoint(BufferTarget target, Uint index) {
-            MGP_INPUT_CHECK(MGPipeInputField::GetBufferBindingPoint);
-            const auto targetIndex = static_cast<SizeT>(target);
-            if (targetIndex >= kBufferTargetCount || m_bufferBindingPointBase[targetIndex] == nullptr) {
-                MGLOG_E("PipeInputs::GetBufferBindingPoint: no binding points for target=%d (index=%u)",
-                        static_cast<int>(target), index);
-                MGPipeInputPoisonFatalForVerb(MGPipeInputField::GetBufferBindingPoint, m_currentVerb);
-            }
-            // The live storage is Array<Array<BindingSlotRange1D, BufferBindingPointCount>, N>
-            // (BufferState.h), so base[index] is the live slot GLContext would hand out.
-            return m_bufferBindingPointBase[targetIndex][index];
-        }
         BindingSlot<FramebufferObject>& GetFramebufferBindingSlot(FramebufferTarget target) {
             MGP_INPUT_CHECK(MGPipeInputField::GetFramebufferBindingSlot);
             const auto index = static_cast<SizeT>(target);
@@ -556,7 +523,6 @@ namespace MobileGL::MG_Pipe {
         BlendEquation m_blendEquation[kMGMaxDrawBuffers][2]{};
         BlendFactor m_blendFunc[kMGMaxDrawBuffers][4]{};
         Uint m_boundTransformFeedbackName = 0;
-        SizeT m_touchedBindingPointCount[kBufferTargetCount]{};
         GLenum m_clampReadColor = 0;
         FloatVec4 m_clearColor{};
         Float m_clearDepth = 0.f;
@@ -600,9 +566,6 @@ namespace MobileGL::MG_Pipe {
         Bool m_transformFeedbackPaused = false;
 
         // ---- O ----
-        SharedPtr<VertexArrayObject> m_boundVertexArray;
-        BindingSlot<BufferObject>* m_bufferBindingSlot[kBufferTargetCount]{};
-        BindingSlotRange1D<BufferObject>* m_bufferBindingPointBase[kBufferTargetCount]{};
         BindingSlot<FramebufferObject>* m_framebufferBindingSlot[kFramebufferTargetCount]{};
         ImageTextureBinding* m_imageTextureBindingBase = nullptr;
         SharedPtr<ProgramObject> m_programForDispatch;
@@ -648,7 +611,11 @@ namespace MobileGL::MG_Pipe {
 
     // Every field has storage or is forwarded, and nothing else.
 #define MGP_INPUT_COUNT_ONE(Field, Member) +1
-    static_assert(0 MGP_INPUT_STORAGE_LIST(MGP_INPUT_COUNT_ONE) + kMGPipeForwardedFieldCount == kMGPipeInputFieldCount,
+    // These historical inventory fields are read directly from GLContext.
+    inline constexpr SizeT kMGPipeDirectBufferFieldCount = 4;
+    static_assert(0 MGP_INPUT_STORAGE_LIST(MGP_INPUT_COUNT_ONE) + kMGPipeForwardedFieldCount +
+                          kMGPipeDirectBufferFieldCount ==
+                      kMGPipeInputFieldCount,
                   "MGP_INPUT_STORAGE_LIST plus the seven forwarded fields is not the PipeInputs field set");
 #undef MGP_INPUT_COUNT_ONE
     // The docs budget ~20 KB; the block is a few KB.

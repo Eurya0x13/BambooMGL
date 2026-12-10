@@ -947,6 +947,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             t_native.boundDraw = EGL_NO_SURFACE;
             t_nativeContextThread.BoundSerial = 0;
         }
+        VertexArrayImpl::OnNativeContextDestroyed(tuple->Serial);
         if (tuple->PackedPages) {
             TextureImpl::RetirePackedStagingPages(*tuple);
             const Uint64 bound = CurrentNativeContextSerial();
@@ -1650,7 +1651,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (othersLive) {
-            BufferImpl::OnServerSessionEndedWithOthersLive();
             DestroyNativeStateOfSession(endingSession);
             return;
         }
@@ -1695,6 +1695,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (auto* tuple : NativeContexts()) {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
                 TextureImpl::RetirePackedStagingPages(*tuple);
+                VertexArrayImpl::OnNativeContextDestroyed(tuple->Serial);
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
                 tuple->Objects.reset();

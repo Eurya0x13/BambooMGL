@@ -238,12 +238,12 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "SetDynamicState",
     "CreateRenderState",
     "CreateRenderState",
-    "SetStreamOutputTargets",
-    "BindVertexElements",
-    "SetIndirectBuffers",
-    "SetShaderBuffers",
-    "SetShaderBuffers",
-    "SetShaderBuffers",
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
     "SetDynamicState",
     "SetDynamicState",
     "SetDynamicState",
@@ -283,9 +283,9 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "SetSamplerViews",
     "SetSamplerViews",
     "SetContextValues",
-    "SetStreamOutputTargets",
+    "kClientResolved", // pseudo-call: not filled by a forward record
     "SetContextValues",
-    "SetStreamOutputTargets",
+    "kClientResolved", // pseudo-call: not filled by a forward record
     "SetDynamicState",
     "SetDynamicState",
     "CreateRenderState",
@@ -295,8 +295,8 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "kClientResolved", // pseudo-call: not filled by a forward record
     "kClientResolved", // pseudo-call: not filled by a forward record
     "kReverseChannel", // pseudo-call: not filled by a forward record
-    "SetStreamOutputTargets",
-    "SetStreamOutputTargets",
+    "kClientResolved", // pseudo-call: not filled by a forward record
+    "kClientResolved", // pseudo-call: not filled by a forward record
 };
 
 // P2 brief D5: the call that now SUPPLIES a field, so the residual fill loop no
@@ -306,7 +306,6 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
 enum class MGPipeFieldEmitter : Uint8 {
     kNone = 0,
     BindRenderState,
-    BindVertexElements,
     CreateRenderState,
     SetContextValues,
     SetDispatchProgram,
@@ -315,7 +314,6 @@ enum class MGPipeFieldEmitter : Uint8 {
     SetFramebufferState,
     SetPatchState,
     SetSamplerViews,
-    SetShaderBuffers,
     SetShaderImages,
     SetVertexAttribDefaults,
 };
@@ -323,7 +321,6 @@ enum class MGPipeFieldEmitter : Uint8 {
 inline constexpr const char* kMGPipeFieldEmitterNames[] = {
     "kNone",
     "BindRenderState",
-    "BindVertexElements",
     "CreateRenderState",
     "SetContextValues",
     "SetDispatchProgram",
@@ -332,7 +329,6 @@ inline constexpr const char* kMGPipeFieldEmitterNames[] = {
     "SetFramebufferState",
     "SetPatchState",
     "SetSamplerViews",
-    "SetShaderBuffers",
     "SetShaderImages",
     "SetVertexAttribDefaults",
 };
@@ -343,11 +339,11 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::CreateRenderState, // GetBlendEquationIndexed
     MGPipeFieldEmitter::CreateRenderState, // GetBlendFuncIndexed
     MGPipeFieldEmitter::kNone, // GetBoundTransformFeedbackName
-    MGPipeFieldEmitter::BindVertexElements, // GetBoundVertexArray
+    MGPipeFieldEmitter::kNone, // GetBoundVertexArray
     MGPipeFieldEmitter::kNone, // GetBufferBindingSlot
-    MGPipeFieldEmitter::SetShaderBuffers, // GetBufferBindingPoint
+    MGPipeFieldEmitter::kNone, // GetBufferBindingPoint
     MGPipeFieldEmitter::kNone, // GetBufferBindingPointCount
-    MGPipeFieldEmitter::SetContextValues, // GetTouchedBufferBindingPointCount
+    MGPipeFieldEmitter::kNone, // GetTouchedBufferBindingPointCount
     MGPipeFieldEmitter::SetDynamicState, // GetClampReadColor
     MGPipeFieldEmitter::SetDynamicState, // GetClearColor
     MGPipeFieldEmitter::SetDynamicState, // GetClearDepth
@@ -402,7 +398,7 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::SetContextValues, // GetBoundTransformFeedbackLifetimeId
     MGPipeFieldEmitter::kNone, // HasOpenTransformFeedbackSpan
 };
-inline constexpr SizeT kMGPipeEmittedFieldCount = 48;
+inline constexpr SizeT kMGPipeEmittedFieldCount = 45;
 
 struct MGPipeFilledState {
     Uint64 CurrentVerbSerial;

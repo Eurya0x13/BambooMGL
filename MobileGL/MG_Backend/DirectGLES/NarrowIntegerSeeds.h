@@ -91,7 +91,4 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // The two width globals of a seeded vertex stage, as `uniform highp uint`.
     String PromoteNarrowIntegerWidthGlobals(String source);
 
-    namespace VertexArrayImpl {
-        const MG_Pipe::MGPipeVertexElementsRecord* BoundVertexElementsRecord(const MG_Pipe::MGPipeApplierState& st);
-    } // namespace VertexArrayImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

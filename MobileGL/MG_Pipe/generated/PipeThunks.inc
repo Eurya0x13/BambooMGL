@@ -25,20 +25,12 @@ inline void MGP_ResourceCreate(const MGPResourceDesc* payload, MGPReplySlot* rep
     gMGPipeScreen.ResourceCreate(payload, reply);
 }
 
-inline void MGP_ResourceRespecify(const MGPResourceDesc* payload, MGPReplySlot* reply) {
-    gMGPipeScreen.ResourceRespecify(payload, reply);
+inline void MGP_ResourceRespecify(const MGPResourceDesc* payload) {
+    gMGPipeScreen.ResourceRespecify(payload);
 }
 
 inline void MGP_ResourceDestroy(const MGPHandleOnly* payload) {
     gMGPipeScreen.ResourceDestroy(payload);
-}
-
-inline void MGP_MapPersistent(const MGPHandleOnly* payload, MGPReplySlot* reply) {
-    gMGPipeScreen.MapPersistent(payload, reply);
-}
-
-inline void MGP_UnmapPersistent(const MGPHandleOnly* payload) {
-    gMGPipeScreen.UnmapPersistent(payload);
 }
 
 inline void MGP_FenceCreate(const MGPHandleOnly* payload) {
@@ -93,18 +85,6 @@ inline void MGP_DeleteRenderState(const MGPHandleOnly* payload) {
     gMGPipeContext.DeleteRenderState(payload);
 }
 
-inline void MGP_CreateVertexElements(const MGPVertexElements* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.CreateVertexElements(payload, blobBytes, blobByteCount);
-}
-
-inline void MGP_BindVertexElements(const MGPHandleOnly* payload) {
-    gMGPipeContext.BindVertexElements(payload);
-}
-
-inline void MGP_DeleteVertexElements(const MGPHandleOnly* payload) {
-    gMGPipeContext.DeleteVertexElements(payload);
-}
-
 inline void MGP_CreateSamplerState(const MGPSamplerDesc* payload, const void* blobBytes, Uint64 blobByteCount) {
     gMGPipeContext.CreateSamplerState(payload, blobBytes, blobByteCount);
 }
@@ -141,18 +121,6 @@ inline void MGP_SetFramebufferState(const MGPFramebufferState* payload) {
     gMGPipeContext.SetFramebufferState(payload);
 }
 
-inline void MGP_SetVertexBuffers(const MGPVertexBuffers* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetVertexBuffers(payload, varTail, varTailCount);
-}
-
-inline void MGP_SetIndexBuffer(const MGPIndexBuffer* payload) {
-    gMGPipeContext.SetIndexBuffer(payload);
-}
-
-inline void MGP_SetIndirectBuffers(const MGPIndirectBuffers* payload) {
-    gMGPipeContext.SetIndirectBuffers(payload);
-}
-
 inline void MGP_SetSamplerViews(const MGPSamplerViews* payload, const void* varTail, Uint32 varTailCount) {
     gMGPipeContext.SetSamplerViews(payload, varTail, varTailCount);
 }
@@ -163,14 +131,6 @@ inline void MGP_BindSamplerStates(const MGPSamplerStates* payload, const void* v
 
 inline void MGP_SetShaderImages(const MGPShaderImages* payload, const void* varTail, Uint32 varTailCount) {
     gMGPipeContext.SetShaderImages(payload, varTail, varTailCount);
-}
-
-inline void MGP_SetShaderBuffers(const MGPShaderBuffers* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetShaderBuffers(payload, varTail, varTailCount);
-}
-
-inline void MGP_SetStreamOutputTargets(const MGPStreamOutputTargets* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetStreamOutputTargets(payload, varTail, varTailCount);
 }
 
 inline void MGP_SetGlobalConstants(const MGPGlobalConstants* payload, const void* blobBytes, Uint64 blobByteCount) {
@@ -209,20 +169,8 @@ inline void MGP_ResourceSubData(const MGPSubData* payload, const void* blobBytes
     gMGPipeContext.ResourceSubData(payload, blobBytes, blobByteCount, varTail, varTailCount, reply);
 }
 
-inline void MGP_BufferSubDataResident(const MGPSubData* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.BufferSubDataResident(payload, blobBytes, blobByteCount);
-}
-
 inline void MGP_ResourceSubDataComplete(const MGPSubDataComplete* payload) {
     gMGPipeContext.ResourceSubDataComplete(payload);
-}
-
-inline void MGP_ResourceFlushRange(const MGPFlushRange* payload) {
-    gMGPipeContext.ResourceFlushRange(payload);
-}
-
-inline void MGP_ResourceReadback(const MGPReadback* payload, MGPReplySlot* reply) {
-    gMGPipeContext.ResourceReadback(payload, reply);
 }
 
 inline void MGP_Flush(const MGPFlush* payload) {

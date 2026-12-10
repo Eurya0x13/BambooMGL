@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/IndexedDrawFamilyScenario.cpp
 // Copyright (c) 2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -38,6 +39,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
+#include <MG_Backend/DirectGLES/ManagersInternal.h>
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -173,6 +175,65 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
         };
 
     } // namespace
+
+    TEST_F(IndexedDrawFamilyScenario, ASharedLayoutSwitchesVertexAndElementBuffers) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        ASSERT_TRUE(GLES::g_GLESCapabilities.SupportsVertexBinding);
+        struct Hooks {
+            decltype(GLES::g_GLESFuncs.glVertexAttribFormat) format = GLES::g_GLESFuncs.glVertexAttribFormat;
+            decltype(GLES::g_GLESFuncs.glBindVertexBuffer) bindVertex = GLES::g_GLESFuncs.glBindVertexBuffer;
+            decltype(GLES::g_GLESFuncs.glBindBuffer) bindBuffer = GLES::g_GLESFuncs.glBindBuffer;
+            unsigned formats = 0;
+            unsigned vertexBindings = 0;
+            unsigned indexBindings = 0;
+            ~Hooks() {
+                GLES::g_GLESFuncs.glVertexAttribFormat = format;
+                GLES::g_GLESFuncs.glBindVertexBuffer = bindVertex;
+                GLES::g_GLESFuncs.glBindBuffer = bindBuffer;
+            }
+        } hooks;
+        static Hooks* active = nullptr;
+        active = &hooks;
+        GLES::g_GLESFuncs.glVertexAttribFormat = +[](GLuint i, GLint size, GLenum type, GLboolean norm, GLuint off) {
+            if (i == 0) ++active->formats;
+            active->format(i, size, type, norm, off);
+        };
+        GLES::g_GLESFuncs.glBindVertexBuffer = +[](GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride) {
+            if (binding == 0) ++active->vertexBindings;
+            active->bindVertex(binding, buffer, offset, stride);
+        };
+        GLES::g_GLESFuncs.glBindBuffer = +[](GLenum target, GLuint buffer) {
+            if (target == GL_ELEMENT_ARRAY_BUFFER) ++active->indexBindings;
+            active->bindBuffer(target, buffer);
+        };
+
+        GLuint extra[2] = {};
+        glGenBuffers(2, extra);
+        glBindBuffer(GL_ARRAY_BUFFER, extra[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kVertices), kVertices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, extra[1]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kIndices), kIndices, GL_STATIC_DRAW);
+
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+        for (int i = 0; i < 6; ++i) {
+            const bool right = i % 2 != 0;
+            const auto image = ClearThenDrawThenRead([&] {
+                glBindVertexBuffer(0, right ? extra[0] : m_vbo, right ? 4 * sizeof(Vertex) : 0, sizeof(Vertex));
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, right ? extra[1] : m_ebo);
+                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+            });
+            EXPECT_EQ(FirstGLError(), GL_NO_ERROR) << i;
+            EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR) << i;
+            ExpectLeft(image, right ? "blue" : "green", "shared VAO");
+            ExpectRight(image, right ? "green" : "blue", "shared VAO");
+        }
+        EXPECT_EQ(hooks.formats, 1u);
+        EXPECT_EQ(hooks.vertexBindings, 6u);
+        EXPECT_EQ(hooks.indexBindings, 6u);
+        glDeleteBuffers(2, extra);
+    }
 
     // The census's own first blocker for every Minecraft trace: an element-buffer glDrawElements.
     // The byte offset selects the RIGHT quad, so an offset that crossed as 0 (or not at all)

@@ -68,12 +68,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const IntegerVertexInputMasks inputs = IntegerVertexInputsOf(*record);
         Uint32 remaining = inputs.signedInputs | inputs.unsignedInputs;
         if (remaining == 0) return {};
-        const auto* elements = VertexArrayImpl::BoundVertexElementsRecord(MG_Pipe::MGPipeApplier());
+        const auto* elements = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
         if (elements == nullptr) return {};
         IntegerAttributeDataMasks data;
         for (; remaining != 0; remaining &= remaining - 1) {
             const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
-            const auto& attrib = elements->Attributes[location];
+            const auto& attrib = elements->GetAttribute(location);
             if (attrib.Enabled && attrib.IsInteger && !attrib.IsLong)
                 data.Note(location, static_cast<DataType>(attrib.Type));
         }

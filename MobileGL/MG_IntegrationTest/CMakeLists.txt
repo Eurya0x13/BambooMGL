@@ -167,7 +167,6 @@ add_executable(MobileGLIntegrationTest
 
     Scenarios/HandleRecycleScenario.cpp
     Scenarios/CsoContentAddressingScenario.cpp
-    Scenarios/ResourceSubsystemControlScenario.cpp
     Scenarios/TextureParamsWithoutASamplerViewScenario.cpp
     # P13 W3b: the GL-level successor of the borrowed-slot unit-memo probe.
     Scenarios/DsaUpdateKeepsTheBoundUnitScenario.cpp
@@ -495,22 +494,11 @@ else()
                    "MGPipeResourceOps - HandleRecycle.Handles' buffer case will SKIP on it")
 endif()
 
-# The client-side emitter of P3a's map-persistent-roundtrips counter, which is what
-# StorageBufferRegrow, LargeArenaAdoption and ResourceSubsystemControl read. Same shape and
-# same reason as the CSO emitter probe above: the counter is minted in MG_Impl/Pipe (package
-# B), header-only today, so the question is "does any source there emit it", not "does a
-# named file exist". Until it does, mpr= is structurally zero and an assertion about it
-# would be a statement about nothing.
+# Verify that the direct buffer mapping path supplies the counter used by the GPU tests.
 mgl_itest_probe_for_symbol(MGL_ITEST_RESOURCE_EMITTER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Impl/Pipe" "MapPersistentRoundtrips")
+    "${MGL_ITEST_ROOT}/MobileGL/MG_State/GLState/BufferState" "MapPersistentRoundtrips")
 if (MGL_ITEST_RESOURCE_EMITTER)
-    message(STATUS "Integration tests: map-persistent-roundtrips has an emitter "
-                   "(${MGL_ITEST_RESOURCE_EMITTER})")
     list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_RESOURCE_EMITTER_PRESENT=1")
-else()
-    message(STATUS "Integration tests: no MG_Impl/Pipe source emits MapPersistentRoundtrips - "
-                   "StorageBufferRegrow's, LargeArenaAdoption's and ResourceSubsystemControl's "
-                   "mpr entries will SKIP")
 endif()
 
 # P4a's THIRD re-key question, per backend, and it is not either of the two above. Bits 5/6
@@ -660,7 +648,7 @@ include(GoogleTest)
 # Keep ordinary pixel/byte cases (including the other arena/regrow cases) on the
 # caller's transport. A separate label makes every exception inspectable.
 set(MGL_ITEST_MONOLITH_MECHANISM_FILTER
-    "HandleRecycleScenario.*:CsoContentAddressingScenario.*:ResourceSubsystemControlScenario.*:ObjectSubsystemControlScenario.*:StorageBufferRegrowScenario.NStorageDefinitionsCostNMapPersistentRoundtripsNotOnePerDraw:LargeArenaAdoptionScenario.AnAdoptionCostsExactlyOneMapPersistentRoundtrip")
+    "HandleRecycleScenario.*:CsoContentAddressingScenario.*:ObjectSubsystemControlScenario.*:StorageBufferRegrowScenario.NStorageDefinitionsCostNMapPersistentRoundtripsNotOnePerDraw:LargeArenaAdoptionScenario.AnAdoptionCostsExactlyOneMapPersistentRoundtrip")
 # P3b/P4b wave 2-D package D2: TextureViewAliasScenario joins this list rather than the ambient
 # one for the same reason TextureViewScenario is in it - every case it carries constructs a
 # glTextureView, which DirectGLES withholds unless MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1
@@ -878,30 +866,6 @@ function(mgl_itest_add_refused_mask_control name mask gtestFilter environment)
         RESOURCE_LOCK "refused-${name}.log"
         ENVIRONMENT "${environment}")
 endfunction()
-
-# --- Resource subsystem control and the map-persistent-roundtrip counting lanes ------------
-# DirectGLES only, as ResourceSubsystemControlScenario.cpp explains. The On lane runs the default
-# mask; 0x7f clears fixed-on subsystem bits, so it is registered as a refused-mask control
-# (mgl_itest_add_refused_mask_control above). Each log-reading entry has a private log path and a
-# single-case filter (ARCHITECTURE.md §16.1). MOBILEGL_PIPE_STATS_PERIOD=1 writes one summary line
-# per eglSwapBuffers, so two swaps bracket exactly the workload.
-mgl_itest_join_environment(MGL_ITEST_GLES_RESOURCE_SUBSYSTEM_ON_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_RESOURCE_SUBSYSTEM_LANE=on"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/resource-subsystem-on-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_RESOURCE_SUBSYSTEM_OFF_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_RESOURCE_SUBSYSTEM_LANE=off"
-    "MOBILEGL_PIPE_PUSH=0x7f" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/resource-subsystem-off-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.ResourceSubsystemControl.On." "ResourceSubsystemControlScenario.*"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_RESOURCE_SUBSYSTEM_ON_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ResourceSubsystemControlOff" "0x7f" "ResourceSubsystemControlScenario.*"
-    "${MGL_ITEST_GLES_RESOURCE_SUBSYSTEM_OFF_ENVIRONMENT}")
 
 # G10's two counting entries, one per scenario that has a claim about the counter:
 # StorageBufferRegrow asserts N definitions cost N round trips (never one per draw), and

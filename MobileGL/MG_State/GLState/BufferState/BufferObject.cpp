@@ -33,7 +33,22 @@ namespace MobileGL::MG_State::GLState {
             BufferObject* Buffer;
         };
         UnorderedMap<Uint64, PersistentReadMap> g_livePersistentReadMaps;
+        const BufferBackendOps* g_bufferOps = nullptr;
+        Vector<WeakPtr<std::atomic<Bool>>> g_residentMappings;
     } // namespace
+
+    const BufferBackendOps* GetBufferBackendOps() {
+        return g_bufferOps;
+    }
+
+    void SetBufferBackendOps(const BufferBackendOps* ops) {
+        if (g_bufferOps == ops) return;
+        for (const auto& mapping : g_residentMappings) {
+            if (auto lifetime = mapping.lock()) lifetime->store(false, std::memory_order_release);
+        }
+        g_residentMappings.clear();
+        g_bufferOps = ops;
+    }
 
     void BufferObject::NotePersistentReadMapStateChanged() {
         const Bool live = m_isMapped && (m_mappingAccess & BufferMappingAccessBit::Persistent) &&
@@ -64,13 +79,7 @@ namespace MobileGL::MG_State::GLState {
     BufferObject::BufferObject(Uint externalIndex)
         : m_externalIndex(externalIndex), m_size(0), m_usage(BufferUsage::StaticDraw), m_isMapped(false),
           m_mappingAccess(BufferMappingAccessBit::Null), m_mappedRange({0, 0}), m_ownsStagingData{} {
-        // P3a D-A2: a resource EXISTS before anything can name it, so resource_create is
-        // emitted from the constructor and carries no storage - the store is defined lazily
-        // by the first respecify and every backend already tolerates a resource with none.
-        // The handle itself is minted whatever the subsystem bitmask says, because
-        // set_vertex_buffers names this buffer by handle out of a different subsystem.
-        MG_Pipe::MGPipeMintResourceHandle(*this);
-        if (MG_Pipe::MGPipeResourceSubsystemEnabled()) MG_Pipe::MGPipeEmitResourceCreate(*this);
+
     }
 
     BufferObject::~BufferObject() {
@@ -83,24 +92,13 @@ namespace MobileGL::MG_State::GLState {
             const std::lock_guard<std::recursive_mutex> lock(g_persistentReadMapsMutex);
             g_livePersistentReadMaps.erase(m_lifetimeId);
         }
-        // P3a D-L: the buffer's death crosses as resource_destroy, which is the catalog
-        // call for it - no seventh NotifyStateObjectDestroyed raiser is added, because that
-        // header exists for kinds that have no such call. The emit-then-free ORDER is fixed
-        // inside the helper and is not negotiable.
-        // The answer is the helper's LATCH - "was resource_create emitted for this buffer" -
-        // not a second reading of MGPipeResourceSubsystemEnabled(): a buffer constructed
-        // while a backend's table was registered and destroyed after it was unregistered has
-        // a pipe record to drop and no legacy backend object, and one constructed the other
-        // way round has the opposite, so the create's answer is the only one that pairs.
-        (void)MG_Pipe::MGPipeEmitResourceDestroyAndFree(*this);
+        if (m_destroyBackend) m_destroyBackend(std::move(m_backend));
     }
 
     void BufferObject::NotifyRespecify() {
         ++m_changeSerial;
         MGP_NOTE_AGGREGATE(BufferChange);
-        if (MG_Pipe::MGPipeResourceSubsystemEnabled()) {
-            MG_Pipe::MGPipeEmitResourceRespecify(*this);
-        }
+        if (g_bufferOps && g_bufferOps->Respecify) g_bufferOps->Respecify(*this);
     }
 
     void BufferObject::NotifySubData(SizeT offset, SizeT size) {
@@ -108,9 +106,7 @@ namespace MobileGL::MG_State::GLState {
         MGP_NOTE_AGGREGATE(BufferChange);
         if (size == 0) return;
         m_hasDefinedContent = true;
-        if (MG_Pipe::MGPipeResourceSubsystemEnabled()) {
-            MG_Pipe::MGPipeEmitResourceSubData(*this, offset, size);
-        }
+        if (g_bufferOps && g_bufferOps->SubData) g_bufferOps->SubData(*this, offset, size);
     }
 
     void BufferObject::NotifyFlushMappedRange(Range1D range, Flags<BufferMappingAccessBit> appAccess) {
@@ -118,13 +114,7 @@ namespace MobileGL::MG_State::GLState {
         MGP_NOTE_AGGREGATE(BufferChange);
         if (range.start >= range.end) return;
         m_hasDefinedContent = true;
-        if (MG_Pipe::MGPipeResourceSubsystemEnabled()) {
-            static_assert(sizeof(appAccess.GetRaw()) <= sizeof(Uint32),
-                          "MGPFlushRange::AccessFlags is a Uint32 and carries the application's "
-                          "real Flags<BufferMappingAccessBit>, unnormalized");
-            MG_Pipe::MGPipeEmitResourceFlushRange(*this, range.start, range.end - range.start,
-                                                  static_cast<Uint32>(appAccess.GetRaw()));
-        }
+        if (g_bufferOps && g_bufferOps->FlushRange) g_bufferOps->FlushRange(*this, range, appAccess);
     }
 
     void BufferObject::NotifyContentWrite(SizeT offset, SizeT size) {
@@ -161,10 +151,14 @@ namespace MobileGL::MG_State::GLState {
     }
 
     Bool BufferObject::TryAdoptResidentStorage(Bool trackedMap) {
-        if (m_size == 0 || !MG_Pipe::MGPipeResourceSubsystemEnabled()) return false;
-        SharedPtr<const std::atomic<Bool>> lifetime;
-        void* base = MG_Pipe::MGPipeEmitMapPersistent(*this, lifetime);
-        if (base == nullptr) return false;
+        if (m_size == 0 || !g_bufferOps || !g_bufferOps->MapPersistent) return false;
+        SharedPtr<std::atomic<Bool>> lifetime;
+        if (MG_Util::PipeStats::Enabled())
+            MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::MapPersistentRoundtrips, 1);
+        void* base = g_bufferOps->MapPersistent(*this, lifetime);
+        if (!base || !lifetime) return false;
+        std::erase_if(g_residentMappings, [](const auto& mapping) { return mapping.expired(); });
+        g_residentMappings.push_back(lifetime);
         // Unprotect the shadow before adoption frees its pages.
         if (trackedMap) MG_Record::PersistentMapTracker::Instance().Forget(*this);
         m_resource.AdoptPersistentMap(base, std::move(lifetime));
@@ -383,9 +377,6 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void BufferObject::PushMappedSpanBlock(SizeT offset, SizeT size) {
-        // NotifySubData and not MGPipeEmitResourceSubData directly: the serial bump, the
-        // defined-content promotion and the legacy-ops fallback are what the monolith span
-        // push does, and a second route to the same record is a second thing to keep in step.
         if (size == 0) return;
         NotifySubData(offset, size);
         if (MG_Util::PipeStats::Enabled()) {
@@ -405,56 +396,13 @@ namespace MobileGL::MG_State::GLState {
 
     void BufferObject::NotePersistentMapStateChanged() {
         NotePersistentReadMapStateChanged();
-        if (!MG_Record::PersistentMapTracker::PushIsArmed()) return;
-        MG_Record::PersistentMapTracker::Instance().NoteMapStateChanged(*this);
-        // Teardown must retire membership, but only the client publishes live-host-write state.
-
-        // THE LIVE-HOST-WRITES BIT (ARCHITECTURE.md 12, CONTRACT-P5.md section 3). A live
-        // WRITE map - persistent or not - mutates the shadow with no call, no serial and no
-        // epoch, which is exactly why IsBufferDrawCleanByHandle had to ask the frontend object
-        // whether it was mapped. Under a spawn there is no object on that side, so the fact
-        // has to cross; it rides MGPSubData's pad (see MGPipeTypes.h, and b1-v1.md 3.1 for
-        // why not MGPResourceDesc's).
-        //
-        // BOTH EDGES EMIT A RECORD, AND THE RISING ONE IS NOT OPTIONAL. An earlier cut let the
-        // rising edge emit nothing on the grounds that "the next content record carries the
-        // bit anyway" - and for the single idiom this feature exists to serve, a persistently
-        // mapped streaming arena behind a static VAO, there IS no next content record. The
-        // only one is the block push, the push for a vertex/uniform/SSBO map runs inside
-        // EnsureBufferResourceForHandle, and a draw-clean answer SKIPS that ensure
-        // (SyncVaoAttributeBuffersByRecord in DirectGLESBind.cpp) and then LATCHES it (vboCleanEpoch - and a coherent
-        // persistent map bumps no mutation epoch, which is its whole point). So: draw 1
-        // pushes, draw 2 probes clean, draw 3 onward never probes again, and the frame draws
-        // frame 1's bytes for ever with no diagnostic. That is IsBufferDrawCleanByHandle's
-        // regression one layer down, and the rising-edge record is what breaks the cycle: the
-        // server learns a host writer is live BEFORE the first probe, answers dirty while the
-        // map lives, and the ensure - and with it the push - runs every draw.
+        if (MG_Record::PersistentMapTracker::PushIsArmed())
+            MG_Record::PersistentMapTracker::Instance().NoteMapStateChanged(*this);
         const Bool live = m_isMapped && (m_mappingAccess & BufferMappingAccessBit::Write) &&
                           !m_resource.IsGpuResident() && !HasLostMapping();
-        if (live == m_publishedLiveHostWrites) return;
-        m_publishedLiveHostWrites = live;
-        // AN ADOPTION ENDS THE STATE WITHOUT A RECORD. The one falling edge a resident store
-        // takes is AcquireMemoryRange adopting the store under a live persistent map. From then
-        // on the application writes the store's own memory, so a block captured here would land
-        // on the far side AFTER writes made through the map since, and put back the bytes they
-        // replaced (the seed, zeros for a fresh store). The adoption itself clears the far
-        // side's bit (MGPipeApplyMapPersistent / AdoptExternal / DonateInProcess).
-        if (!live && m_resource.IsGpuResident()) return;
-
-        // ONE BLOCK, NOT THE SPAN. On the falling edge the span's bytes have already shipped
-        // on this same path (ReleaseMemory lands the staged writes and calls
-        // NotifyFlushMappedRange before this runs); on the rising edge the span has not been
-        // written yet. Either way the record exists to carry the STATE, and the bytes it
-        // carries are real, current and the cheapest honest ones there are. A zero-length
-        // record would have been the alternative and it is illegal by contract rule A.
-        if (m_size == 0) return;
-        constexpr Uint64 blockBytes = MG_Record::PersistentMapTracker::BlockBytes();
-        const SizeT length = blockBytes >= static_cast<Uint64>(m_size) ? m_size : static_cast<SizeT>(blockBytes);
-        NotifySubData(0, length);
-    }
-
-    Bool BufferObject::HasLiveHostWritesForWire() const {
-        return m_publishedLiveHostWrites;
+        if (live == m_hasLiveHostWrites) return;
+        m_hasLiveHostWrites = live;
+        if (g_bufferOps && g_bufferOps->MapStateChanged) g_bufferOps->MapStateChanged(*this);
     }
 
     void BufferObject::WritebackFromBackend(DataPtr data, SizeT atOffset, Uint64 producedAtSeq) {
@@ -501,7 +449,7 @@ namespace MobileGL::MG_State::GLState {
     Bool BufferObject::SyncGpuWrites() {
         CheckResidentStorage();
         if (!m_gpuWritePending) return true;
-        if (m_size == 0 || !MG_Pipe::MGPipeResourceSubsystemEnabled()) {
+        if (m_size == 0 || !g_bufferOps || !g_bufferOps->Readback) {
             m_gpuWritePending = false;
             return true;
         }
@@ -511,7 +459,7 @@ namespace MobileGL::MG_State::GLState {
         m_readbackVisibleEnd = 0;
         for (SizeT offset = 0; offset < m_size;) {
             const SizeT size = std::min(slice, m_size - offset);
-            const Bool accepted = MG_Pipe::MGPipeEmitResourceReadbackRange(*this, offset, size);
+            const Bool accepted = g_bufferOps->Readback(*this, offset, size);
             offset += size;
             // A resident mapping already holds the bytes. A shadow also needs every requested byte delivered.
             if (!accepted || (!resident && m_readbackVisibleEnd < offset)) {
@@ -577,9 +525,8 @@ namespace MobileGL::MG_State::GLState {
         // deliberately does not implement it, and the frontend checks the pipe table exactly
         // as it checks the op table it replaces, so a backend without it keeps the legacy
         // ordered in-place host write below.
-        if (bytes.size > 0 && MG_Pipe::MGPipeResourceSubsystemEnabled() &&
-            MG_Pipe::MGPipeResourceOpsHaveSubDataResident()) {
-            MG_Pipe::MGPipeEmitBufferSubDataResident(*this, offset, bytes.data, bytes.size);
+        if (bytes.size > 0 && g_bufferOps && g_bufferOps->ResidentSubData &&
+            g_bufferOps->ResidentSubData(*this, offset, bytes)) {
             ++m_changeSerial;
             MGP_NOTE_AGGREGATE(BufferChange);
             MarkGpuWritten();
@@ -614,7 +561,7 @@ namespace MobileGL::MG_State::GLState {
         // for nothing.
         if (m_resource.IsGpuResident() &&
             // The same question, asked of whichever table owns the family in this build.
-            MG_Pipe::MGPipeResourceSubsystemEnabled() && MG_Pipe::MGPipeResourceOpsHaveSubDataResident()) {
+            g_bufferOps && g_bufferOps->ResidentSubData) {
             Vector<Uint8> expanded(size);
             if (pattern.size == 1) {
                 Memset(expanded.data(), *static_cast<const Uint8*>(pattern.data), size);

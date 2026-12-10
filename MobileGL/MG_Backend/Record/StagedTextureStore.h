@@ -7,7 +7,7 @@
 // End of Source File Header
 
 // P5c tx - THE SERVER'S OWN COPY OF THE STAGED TEXTURE LEVELS. The texture twin of
-// StagedShadow.h (R-11), held to its four rulings (CONTRACT-P5C.md §2.1).
+// the byte coverage helpers (R-11), held to its four rulings (CONTRACT-P5C.md §2.1).
 //
 // THE DEFECT THIS ENDS (T1/T5). resource_subdata's texture half stages the level bytes into
 // SEG_STAGE and ApplyTextureUpload (PipeApply.cpp) drops the pointer after the gate,
@@ -86,7 +86,7 @@
 // Fatal{StageSnapshotTooNarrow} case above, which is correct: the two readers that could
 // ask are both named refusals under split (§2.3).
 //
-// WHY IT IS A HEADER AND NOT A BLOCK INSIDE Managers.cpp - StagedShadow.h's reason, and it
+// WHY IT IS A HEADER AND NOT A BLOCK INSIDE Managers.cpp - the byte coverage helpers's reason, and it
 // is the one that matters here too: a block inside Managers.cpp could only ever be exercised
 // by a test that also has a GL context, a resource twin and a live session, which is exactly
 // how a rule ends up with no check that can fail for its own reason (R-16). Here `copies` is
@@ -98,11 +98,10 @@
 #include <Includes.h>
 
 #include <MG_Pipe/MGPipeTypes.h>
-// StagedShadowStore::CoverageAdd / CoverageHas: ONE spelling of the covered set, so the texture
+// CoverageAdd / CoverageHas: ONE spelling of the covered set, so the texture
 // half's runs and the buffer half's ranges cannot drift apart on what "covered" means.
-#include <MG_Backend/Record/StagedShadow.h>
 // P7 wave 0 / Ph slice (2): RequireLevelBytes' death goes through Session::Fail. Named here
-// rather than left to StagedShadow.h's copy of the same include.
+// rather than left to the byte coverage helpers's copy of the same include.
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Util/Debug/Log.h>
 #include <MG_Util/Metrics/TextureMetrics.h>
@@ -117,6 +116,51 @@
 #include <Config.h>
 
 namespace MobileGL::MG_Record {
+
+    struct StagedBucket {
+        Uint64 SessionKey = 0;
+        Uint64 ShareGroupKey = 0;
+    };
+    using StagedBucketResolver = Bool (*)(StagedBucket* outBucket);
+    inline std::atomic<StagedBucketResolver> g_stagedBucketResolver{nullptr};
+
+    inline void SetStagedBucketResolver(StagedBucketResolver resolver) {
+        g_stagedBucketResolver.store(resolver, std::memory_order_release);
+    }
+
+    inline StagedBucket CurrentStagedBucket() {
+        StagedBucket bucket;
+        const StagedBucketResolver resolver = g_stagedBucketResolver.load(std::memory_order_acquire);
+        if (resolver != nullptr && !resolver(&bucket)) bucket = StagedBucket{};
+        return bucket;
+    }
+
+    inline void CoverageAdd(Vector<Range1D>& covered, SizeT start, SizeT end) {
+        if (start >= end) return;
+        Vector<Range1D> merged;
+        merged.reserve(covered.size() + 1);
+        SizeT s = start;
+        SizeT e = end;
+        for (const auto& range : covered) {
+            if (range.end < s || range.start > e) {
+                merged.push_back(range);
+                continue;
+            }
+            s = std::min(s, range.start);
+            e = std::max(e, range.end);
+        }
+        merged.push_back({s, e});
+        std::sort(merged.begin(), merged.end(), [](const Range1D& a, const Range1D& b) { return a.start < b.start; });
+        covered = std::move(merged);
+    }
+
+    inline Bool CoverageHas(const Vector<Range1D>& covered, SizeT start, SizeT end) {
+        if (start >= end) return true;
+        for (const auto& range : covered) {
+            if (range.start <= start && end <= range.end) return true;
+        }
+        return false;
+    }
 
     // §1's server-side per-level extent (CONTRACT-P5C table 0): max(1, base_extent >> level)
     // per SHRINKING axis, with an array texture's layer count fixed - it is not a dimension of
@@ -333,7 +377,7 @@ namespace MobileGL::MG_Record {
         // and the level's extent comes from the record either way.
         //
         // THE RETURNED BASE IS ONLY VALID UNTIL THE NEXT RUN OF THE SAME LEVEL: growing the image
-        // reallocates it, which is StagedShadowStore::Adopt's note one level down. Nothing needs
+        // reallocates it, which is Adopt's note one level down. Nothing needs
         // the base while a level is still being assembled - the readers run at the barrier, after
         // the last piece - so callers here ignore it.
         // `frontendShadow`: the bytes ARE the frontend's level shadow (a client record's run) - the
@@ -503,7 +547,7 @@ namespace MobileGL::MG_Record {
         // The calling thread's SESSION's levels (every group of it - the callers are a session's
         // context teardown and its applier release), or every level on a thread that is no
         // session's. A live neighbor session's declared levels are not this caller's to drop:
-        // that is the P14 Fatal StagedShadow.h's StagedBucket describes.
+        // that is the P14 Fatal the byte coverage helpers's StagedBucket describes.
         void DropAll() {
             if (!m_any.load(std::memory_order_acquire)) return;
             const Uint64 session = CurrentStagedBucket().SessionKey;
@@ -595,7 +639,7 @@ namespace MobileGL::MG_Record {
             if (!LevelComplete(*dst)) {
                 dst->Bytes.assign(static_cast<SizeT>(dst->DeclaredByteBound), Uint8{0});
                 dst->Covered.clear();
-                StagedShadowStore::CoverageAdd(dst->Covered, 0, static_cast<SizeT>(dst->DeclaredByteBound));
+                CoverageAdd(dst->Covered, 0, static_cast<SizeT>(dst->DeclaredByteBound));
             }
             for (Int z = 0; z < size.z(); ++z) {
                 for (Int y = 0; y < size.y(); ++y) {
@@ -716,8 +760,7 @@ namespace MobileGL::MG_Record {
             for (Uint32 row = 0; row < h; ++row) {
                 const SizeT begin = TexelOffset(shadow->Extent, x, y + static_cast<Int>(row), 0, texel);
                 const SizeT end = begin + static_cast<SizeT>(w) * texel;
-                if (end > LevelBytesHeld(*shadow) || !StagedShadowStore::CoverageHas(shadow->Covered, begin, end))
-                    return nullptr;
+                if (end > LevelBytesHeld(*shadow) || !CoverageHas(shadow->Covered, begin, end)) return nullptr;
             }
             *rowTexels = shadow->Extent.x();
             return LevelData(*shadow);
@@ -733,7 +776,7 @@ namespace MobileGL::MG_Record {
                 return false;
             // THE WHOLE LEVEL, not merely the currently assembled prefix: all runs must cover
             // the server-derived bound before a reader can treat the level as complete.
-            return StagedShadowStore::CoverageHas(shadow->Covered, 0, static_cast<SizeT>(shadow->DeclaredByteBound));
+            return CoverageHas(shadow->Covered, 0, static_cast<SizeT>(shadow->DeclaredByteBound));
         }
         // How many runs this level's coverage is made of: 1 for a whole-level adoption, one per
         // piece for a level cut into stage-chunk slabs. Diagnostics for the unit cases, so a
@@ -793,7 +836,7 @@ namespace MobileGL::MG_Record {
         }
 
         // THE ENTRY KEY: the caller's key filed under the calling thread's {session, share group}
-        // (StagedShadow.h's StagedBucket). Two clients' {slot, gen} - or two non-shared groups'
+        // (the byte coverage helpers's StagedBucket). Two clients' {slot, gen} - or two non-shared groups'
         // of one client - are two textures and must be two entries; with no probe the bucket is
         // {0, 0} and this is the bare key the store always used.
         struct ShadowKey {
@@ -842,7 +885,6 @@ namespace MobileGL::MG_Record {
             Vector<Uint8> Bytes;
             // Sorted, disjoint, in the level image's byte coordinates, and EXACTLY the runs
             // adopted for this level: a gap in it is a piece that never arrived, which is the
-            // Fatal below (StagedShadowStore's coverage rules, same helpers).
             Vector<Range1D> Covered;
             Uint32 InternalFormat = 0;
             Uint8 ResourceTarget = static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Count);
@@ -955,7 +997,7 @@ namespace MobileGL::MG_Record {
                         shadow.Bytes.clear();
                         shadow.Alias = base;
                     }
-                    StagedShadowStore::CoverageAdd(shadow.Covered, begin, needed);
+                    CoverageAdd(shadow.Covered, begin, needed);
                     m_any.store(true, std::memory_order_release);
                     return shadow.Alias;
                 }
@@ -967,7 +1009,7 @@ namespace MobileGL::MG_Record {
                 }
                 if (shadow.Bytes.size() < needed) shadow.Bytes.resize(needed, 0);
                 std::memcpy(shadow.Bytes.data() + begin, raw, byteSize);
-                StagedShadowStore::CoverageAdd(shadow.Covered, begin, needed);
+                CoverageAdd(shadow.Covered, begin, needed);
             }
             m_any.store(true, std::memory_order_release);
             if (shadow.Alias != nullptr) return shadow.Alias;
@@ -993,7 +1035,7 @@ namespace MobileGL::MG_Record {
         static Bool LevelComplete(const LevelShadow& shadow) {
             return shadow.Defined && shadow.DeclaredByteBound != 0 &&
                    LevelBytesHeld(shadow) == shadow.DeclaredByteBound &&
-                   StagedShadowStore::CoverageHas(shadow.Covered, 0, static_cast<SizeT>(shadow.DeclaredByteBound));
+                   CoverageHas(shadow.Covered, 0, static_cast<SizeT>(shadow.DeclaredByteBound));
         }
         static SizeT LevelTexelBytes(const LevelShadow& shadow) {
             if (shadow.Extent.x() <= 0 || shadow.Extent.y() <= 0 || shadow.Extent.z() <= 0) return 0;
@@ -1031,8 +1073,8 @@ namespace MobileGL::MG_Record {
         std::atomic<Uint64> m_gpuDirtyClears{0};
     };
 
-    // ONE PER PROCESS, and its copying arm is decided ONCE at first use - StagedShadow's
-    // ServerStaged() ruling verbatim: the two arms hold the authoritative bytes in DIFFERENT
+    // ONE PER PROCESS, and its copying arm is decided ONCE at first use - the texture store's
+    // Texture upload staging holds the authoritative bytes in separate storage
     // places, so an answer that changed mid-run would strand every level already staged.
     // Leaked at exit like every other MG_Remote singleton (ID-8). In a header rather than in
     // Managers.cpp because TWO backends consume it: Espryt's adoption and sync

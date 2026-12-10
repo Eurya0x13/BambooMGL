@@ -39,8 +39,6 @@ namespace MGITest {
     // kinds a scenario has a reason to count, so that the enum does not travel through this
     // header and the GL headers together.
     enum class PipeSlotKind {
-        Buffer,
-        VertexElementsCso,
         // P4a's six (G8b). Every one of them is a kind the CLIENT mints and the client alone
         // frees (BRIEF-P4A.md D-I1: one death helper per kind, called from the frontend
         // object's own destructor, whatever backend is running), so every one of them can leak

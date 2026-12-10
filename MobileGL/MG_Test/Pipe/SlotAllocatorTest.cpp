@@ -55,27 +55,27 @@ namespace {
     TEST(SlotAllocator, GenMovesOnlyOnSlotReuse) {
         MGPipeSlotAllocator allocator;
 
-        const MGPipeHandle first = allocator.Allocate(MGPipeKind::Buffer);
-        const MGPipeHandle second = allocator.Allocate(MGPipeKind::Buffer);
+        const MGPipeHandle first = allocator.Allocate(MGPipeKind::Renderbuffer);
+        const MGPipeHandle second = allocator.Allocate(MGPipeKind::Renderbuffer);
         EXPECT_EQ(first.Gen, 0u) << "a slot's FIRST handout is generation 0";
         EXPECT_EQ(second.Gen, 0u);
         EXPECT_NE(first.Slot, second.Slot);
-        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Buffer, first));
+        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Renderbuffer, first));
 
         // A respecify is not an event here at all: nothing in the allocator's interface can
         // move a live handle's generation, which is the contract "gen increments only when a
         // slot is REUSED, never on a respecify" stated as an absence.
-        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Buffer, first.Slot), first.Gen);
+        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Renderbuffer, first.Slot), first.Gen);
 
-        allocator.Free(MGPipeKind::Buffer, first);
-        EXPECT_FALSE(allocator.IsLive(MGPipeKind::Buffer, first));
+        allocator.Free(MGPipeKind::Renderbuffer, first);
+        EXPECT_FALSE(allocator.IsLive(MGPipeKind::Renderbuffer, first));
         // The bump happens on the NEXT handout, not on the free, so a slot that is freed and
         // never reused keeps its generation - and a double free cannot skip one.
-        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Buffer, first.Slot), first.Gen);
-        allocator.Free(MGPipeKind::Buffer, first);
-        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Buffer, first.Slot), first.Gen);
+        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Renderbuffer, first.Slot), first.Gen);
+        allocator.Free(MGPipeKind::Renderbuffer, first);
+        EXPECT_EQ(allocator.GenOfSlot(MGPipeKind::Renderbuffer, first.Slot), first.Gen);
 
-        const MGPipeHandle reused = allocator.Allocate(MGPipeKind::Buffer);
+        const MGPipeHandle reused = allocator.Allocate(MGPipeKind::Renderbuffer);
         EXPECT_EQ(reused.Slot, first.Slot) << "the free list did not hand the slot back";
         EXPECT_NE(reused.Gen, first.Gen) << "a REUSED slot must carry a new generation";
         EXPECT_EQ(reused.Gen, first.Gen + 1);
@@ -83,10 +83,10 @@ namespace {
         // THE POINT OF THE GENERATION: the dead handle is not the live one, it does not
         // validate, and it cannot free the slot its successor now owns.
         EXPECT_FALSE(first == reused);
-        EXPECT_FALSE(allocator.IsLive(MGPipeKind::Buffer, first));
-        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Buffer, reused));
-        allocator.Free(MGPipeKind::Buffer, first);
-        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Buffer, reused)) << "a stale handle freed a live slot";
+        EXPECT_FALSE(allocator.IsLive(MGPipeKind::Renderbuffer, first));
+        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Renderbuffer, reused));
+        allocator.Free(MGPipeKind::Renderbuffer, first);
+        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Renderbuffer, reused)) << "a stale handle freed a live slot";
 
         // Kinds are independent slot spaces: a Buffer slot 1 and a Texture slot 1 are
         // different objects, and freeing one must not touch the other.
@@ -94,7 +94,7 @@ namespace {
         EXPECT_EQ(texture.Slot, kMGPipeFirstAllocatableSlot);
         EXPECT_EQ(texture.Gen, 0u);
         EXPECT_TRUE(allocator.IsLive(MGPipeKind::Texture, texture));
-        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Buffer, reused));
+        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Renderbuffer, reused));
     }
 
     // P15: a hint (the handle a frontend object was last given, kept on the object) is a shortcut
@@ -105,27 +105,28 @@ namespace {
         constexpr Uint64 kFirst = 1001, kSecond = 1002;
 
         Uint64 hint = 0;
-        const MGPipeHandle minted = allocator.AcquireHinted(MGPipeKind::Buffer, kFirst, hint);
+        const MGPipeHandle minted = allocator.AcquireHinted(MGPipeKind::Renderbuffer, kFirst, hint);
         ASSERT_FALSE(MGPipeHandleIsNull(minted));
         EXPECT_EQ(hint, MGPipePackHandleHint(minted)) << "a mint must leave the hint naming the new handle";
-        EXPECT_TRUE(allocator.FindByLifetimeIdHinted(MGPipeKind::Buffer, kFirst, hint) == minted);
+        EXPECT_TRUE(allocator.FindByLifetimeIdHinted(MGPipeKind::Renderbuffer, kFirst, hint) == minted);
 
         // The slot is freed and handed to another object. The dead object's hint must miss, even
         // when it is forged to carry the successor's exact slot and generation: the owner moved.
-        allocator.Free(MGPipeKind::Buffer, minted);
-        EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Buffer, kFirst, hint)))
+        allocator.Free(MGPipeKind::Renderbuffer, minted);
+        EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Renderbuffer, kFirst, hint)))
             << "a freed object's hint still answered";
         Uint64 staleHint = MGPipePackHandleHint(minted);
-        const MGPipeHandle successor = allocator.AcquireHinted(MGPipeKind::Buffer, kSecond, staleHint);
+        const MGPipeHandle successor = allocator.AcquireHinted(MGPipeKind::Renderbuffer, kSecond, staleHint);
         EXPECT_EQ(successor.Slot, minted.Slot) << "the free list did not hand the slot back";
         Uint64 forged = MGPipePackHandleHint(successor); // the successor's exact slot and generation
-        EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Buffer, kFirst, forged)))
+        EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Renderbuffer, kFirst, forged)))
             << "a hint naming another object's live slot answered for the dead object";
 
         // A reset forgets every handle; a hint from before it can only miss.
         Uint64 beforeReset = MGPipePackHandleHint(successor);
         allocator.Reset();
-        EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Buffer, kSecond, beforeReset)))
+        EXPECT_TRUE(
+            MGPipeHandleIsNull(allocator.FindByLifetimeIdHinted(MGPipeKind::Renderbuffer, kSecond, beforeReset)))
             << "a hint survived the allocator's reset";
     }
 
@@ -180,7 +181,7 @@ namespace {
             }
         }
         // Freeing a slot never puts 0 on the free list, so a churned kind still starts at 1.
-        const MGPipeHandle again = allocator.Allocate(MGPipeKind::Buffer);
+        const MGPipeHandle again = allocator.Allocate(MGPipeKind::Renderbuffer);
         EXPECT_EQ(again.Slot, kMGPipeFirstAllocatableSlot);
     }
 
@@ -205,12 +206,12 @@ namespace {
             const Uint64 lifetimeId = object->GetLifetimeId();
 
             // Acquire is the ordinary client path: find by lifetime id, allocate on a miss.
-            const MGPipeHandle handle = allocator.Acquire(MGPipeKind::VertexElementsCso, lifetimeId);
+            const MGPipeHandle handle = allocator.Acquire(MGPipeKind::Framebuffer, lifetimeId);
             EXPECT_FALSE(MGPipeHandleIsNull(handle));
             // Asking again with the same live object must answer the SAME handle - that is
             // what makes the map an identity rather than a counter.
-            EXPECT_TRUE(allocator.Acquire(MGPipeKind::VertexElementsCso, lifetimeId) == handle);
-            EXPECT_EQ(allocator.LifetimeIdOfSlot(MGPipeKind::VertexElementsCso, handle.Slot), lifetimeId);
+            EXPECT_TRUE(allocator.Acquire(MGPipeKind::Framebuffer, lifetimeId) == handle);
+            EXPECT_EQ(allocator.LifetimeIdOfSlot(MGPipeKind::Framebuffer, handle.Slot), lifetimeId);
 
             const auto previous = handleAtAddress.find(address);
             if (previous != handleAtAddress.end()) {
@@ -226,10 +227,10 @@ namespace {
             handleAtAddress[address] = handle;
 
             // The object dies; the client's death notification frees the slot.
-            allocator.Free(MGPipeKind::VertexElementsCso, handle);
-            EXPECT_FALSE(allocator.IsLive(MGPipeKind::VertexElementsCso, handle));
+            allocator.Free(MGPipeKind::Framebuffer, handle);
+            EXPECT_FALSE(allocator.IsLive(MGPipeKind::Framebuffer, handle));
             // And the lifetime id stops resolving, so a late lookup cannot resurrect it.
-            EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeId(MGPipeKind::VertexElementsCso, lifetimeId)));
+            EXPECT_TRUE(MGPipeHandleIsNull(allocator.FindByLifetimeId(MGPipeKind::Framebuffer, lifetimeId)));
         }
 
         // Whether the heap repeats an address is the machine's business, not the allocator's,
@@ -244,10 +245,10 @@ namespace {
 
         MGPipeSlotAllocator sharp;
         const Uint64 repeatedLifetimeId = 0x5eed'0000'0000'0001ull;
-        const MGPipeHandle first = sharp.Acquire(MGPipeKind::VertexElementsCso, repeatedLifetimeId);
+        const MGPipeHandle first = sharp.Acquire(MGPipeKind::Framebuffer, repeatedLifetimeId);
         EXPECT_FALSE(MGPipeHandleIsNull(first));
-        sharp.Free(MGPipeKind::VertexElementsCso, first);
-        const MGPipeHandle second = sharp.Acquire(MGPipeKind::VertexElementsCso, repeatedLifetimeId);
+        sharp.Free(MGPipeKind::Framebuffer, first);
+        const MGPipeHandle second = sharp.Acquire(MGPipeKind::Framebuffer, repeatedLifetimeId);
         EXPECT_FALSE(second == first) << "re-acquiring the SAME lifetime id after a free reproduced handle {slot="
                                       << first.Slot << ", gen=" << first.Gen
                                       << "}; an address-keyed or name-keyed memo would then serve the dead "
@@ -256,8 +257,8 @@ namespace {
         EXPECT_EQ(second.Gen, first.Gen + 1) << "a reused slot must carry a new generation";
         // And the dead handle stays dead, which is what makes the ABA detectable rather than
         // merely unlikely.
-        EXPECT_FALSE(sharp.IsLive(MGPipeKind::VertexElementsCso, first));
-        EXPECT_TRUE(sharp.IsLive(MGPipeKind::VertexElementsCso, second));
+        EXPECT_FALSE(sharp.IsLive(MGPipeKind::Framebuffer, first));
+        EXPECT_TRUE(sharp.IsLive(MGPipeKind::Framebuffer, second));
     }
 
     TEST(SlotAllocator, CompositeShaderBandIsNeverHandedOut) {
@@ -272,7 +273,7 @@ namespace {
         {
             MGPipeSlotAllocator plain;
             for (Uint32 i = 0; i < 4; ++i) {
-                const MGPipeHandle handle = plain.Allocate(MGPipeKind::Buffer);
+                const MGPipeHandle handle = plain.Allocate(MGPipeKind::Renderbuffer);
                 EXPECT_EQ(handle.Slot, kMGPipeFirstAllocatableSlot + i);
             }
         }

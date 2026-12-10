@@ -1390,7 +1390,6 @@ void main() { oColor = texture(uTex, vUv); }
         // the other half of the same identity contract, which no case in this file could see:
         // when the dead object is not replaced at all, does the client hand its {slot, gen}
         // back? Until C-1 the answer under DirectVulkan was NO. The mint is the client's
-        // (MGPipeVertexInputEmitter::EmitVertexElements acquires a VertexElementsCso slot at
         // every validate point with a VAO bound) and the only free in the tree was Espryt's
         // StateObjectDeathOps consumer - so under Magma, which installed none
         // (MagmaPipeArms.h: "an allocator here would grow by one SlotState plus one map node
@@ -1410,103 +1409,6 @@ void main() { oColor = texture(uTex, vUv); }
         // THE OBSERVABLE IS THE ALLOCATOR, not pixels: this leak produces correct pictures the
         // whole way to the fatal, which is exactly why the four cases above ran green over it.
         // It runs on BOTH backends' Handles lanes; DirectVulkan is where it was red.
-        TEST_F(HandleRecycleScenario, DestroyedVertexArraysReturnTheirVertexElementsSlots) {
-            if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            if (m_arm != Arm::Handles) {
-                GTEST_SKIP() << "the client mints a VertexElementsCso slot only when the vertex-input "
-                                "subsystem is on, and only the Handles arm pins it (0x1ff). The Legacy "
-                                "and AbaControl lanes run MOBILEGL_PIPE_PUSH=0, where there is no "
-                                "allocator to leak from.";
-            }
-
-            unsigned probe = 0;
-            if (!MGITest::PeekPipeSlotLiveCount(MGITest::PipeSlotKind::VertexElementsCso, &probe)) {
-                GTEST_SKIP() << "the client slot allocator is out of reach from this module (a pull "
-                                "build has none, and the Android link resolves no internal symbol), so "
-                                "'could not look' would be reported as 'did not leak'";
-            }
-
-            // One shared VBO: the case is about the VAOs, and a per-round buffer would churn the
-            // Buffer kind's slots alongside them and blur which allocator answered.
-            const GLuint buffer = MakeQuadBuffer(0.0f, 1.0f, 0.0f);
-
-            // One round: create a vertex array, DRAW with it - which is what mints the slot and
-            // publishes the applier's record; a VAO that never reaches a validate point has
-            // neither - unbind it and delete it. glGenVertexArrays hands the same name back every
-            // time, exactly as a chunk renderer's does, so a death path that keyed on the GL NAME
-            // rather than on the lifetime id would look correct here too, which is why the
-            // assertion is on the allocator and not on the name.
-            unsigned peakLive = 0;
-            const auto round = [&](const char* when, bool checkPixels) {
-                GLuint vao = 0;
-                glGenVertexArrays(1, &vao);
-                ConfigureQuadVao(vao, buffer);
-                const Image image = DrawQuadAndRead(vao);
-                if (checkPixels) {
-                    // One picture check, so a green here cannot mean "the draws never happened
-                    // and therefore nothing was ever minted".
-                    ExpectWholeViewportIs(image, "green", when);
-                }
-                unsigned live = 0;
-                if (MGITest::PeekPipeSlotLiveCount(MGITest::PipeSlotKind::VertexElementsCso, &live) &&
-                    live > peakLive) {
-                    peakLive = live;
-                }
-                glBindVertexArray(0);
-                glDeleteVertexArrays(1, &vao);
-            };
-
-            // TWO WARM-UP ROUNDS BEFORE THE BASELINE IS TAKEN, so what is measured is growth WITH
-            // the churn and not the one-off cost of drawing at all. The first draws in a process
-            // mint slots that legitimately never come back inside this case - the DEFAULT vertex
-            // array's above all, which this scenario's frames bind and which lives as long as the
-            // context does - and the second round is what proves the steady state has been
-            // reached, since a per-round leak would still be growing at that point. Sampling
-            // before them would score a one-off as the churn's leak; sampling after makes the
-            // assertion the exact one that matters: "N more create/destroy cycles cost ZERO more
-            // slots", with no slack in it.
-            round("the first warm-up draw", /*checkPixels=*/true);
-            round("the second warm-up draw", /*checkPixels=*/false);
-            peakLive = 0;
-
-            unsigned liveBefore = 0;
-            unsigned highWaterBefore = 0;
-            ASSERT_TRUE(MGITest::PeekPipeSlotLiveCount(MGITest::PipeSlotKind::VertexElementsCso, &liveBefore));
-            ASSERT_TRUE(MGITest::PeekPipeSlotHighWater(MGITest::PipeSlotKind::VertexElementsCso, &highWaterBefore));
-
-            constexpr int kChurn = 48;
-            for (int i = 0; i < kChurn; ++i)
-                round("a churn draw", /*checkPixels=*/false);
-            ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the churn left a GL error behind";
-
-            unsigned liveAfter = 0;
-            unsigned highWaterAfter = 0;
-            ASSERT_TRUE(MGITest::PeekPipeSlotLiveCount(MGITest::PipeSlotKind::VertexElementsCso, &liveAfter));
-            ASSERT_TRUE(MGITest::PeekPipeSlotHighWater(MGITest::PipeSlotKind::VertexElementsCso, &highWaterAfter));
-            std::cout << "[ HandleRecycle ] backend=" << Gl().BackendName() << " VertexElementsCso live " << liveBefore
-                      << " -> " << liveAfter << " (peak " << peakLive << "), high water " << highWaterBefore << " -> "
-                      << highWaterAfter << " over " << kChurn << " create/draw/destroy rounds" << std::endl;
-
-            EXPECT_EQ(liveAfter, liveBefore)
-                << kChurn << " vertex arrays were created, drawn with and destroyed and " << (liveAfter - liveBefore)
-                << " VertexElementsCso slots never came back. Each one holds a SlotState, a "
-                   "lifetime-id map node and the applier's ~1.3 KB record for the life of the "
-                   "process, and past kMGPipeMaxVertexElementsSlots every create_vertex_elements "
-                   "trips Fatal{ProtocolCorruption} for good. Backend "
-                << Gl().BackendName();
-            EXPECT_EQ(highWaterAfter, highWaterBefore)
-                << "the CSO slot space grew with the churn instead of recycling the one slot the "
-                   "warm-up round already handed out; the frees are not reaching the allocator's "
-                   "free list";
-            EXPECT_LE(peakLive - liveBefore, 1u)
-                << "more than one churned vertex array was live at the allocator at once, so the "
-                   "deaths are arriving late rather than at the destructor";
-
-            glDeleteBuffers(1, &buffer);
-        }
-
         // ====================================================================================
         // P4a (G8, G8b). Six more kinds, and the same two questions about each of them.
         //

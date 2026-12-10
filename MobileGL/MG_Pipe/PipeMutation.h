@@ -68,7 +68,6 @@ namespace MobileGL::MG_Pipe {
     // DECLARED here beside the two notices and DEFINED in MG_Impl/Pipe/PipeFill.cpp: this
     // header is the one MG_State already includes for exactly this, and the closure gate
     // (check_include_closure.py's mutation-header probe) keeps it a declaration - reaching
-    // MG_Impl/Pipe/ResourceTracker.h from BufferObject.cpp would pull the client's tracker
     // into the state machine that calls it.
     //
     // The forward declaration is the whole coupling: none of these needs the definition of
@@ -95,16 +94,13 @@ namespace MobileGL::MG_Pipe {
     // backend taken this family over at all". Until one has, every dispatch below falls
     // through to the BufferBackendOps table it replaces and the tree behaves exactly as it
     // did - which is what lets the client half land on its own.
-    Bool MGPipeResourceSubsystemEnabled();
     // The nullable member, asked the way the frontend asks g_bufferBackendOps->ResidentSubData
     // today: one backend deliberately does not implement it and the caller has a different
     // path when it is absent (BufferObject::FillSubData).
-    Bool MGPipeResourceOpsHaveSubDataResident();
 
     // Minted from the constructor and released from the destructor, both unconditionally in
     // a push build: a handle is CLIENT state and set_vertex_buffers names it whether or not
     // the resource family is switched on. The CALLS are what the predicate above gates.
-    void MGPipeMintResourceHandle(MG_State::GLState::BufferObject& buffer);
     // In this order, and it is not negotiable (D-L): the destroy resolves the handle, and
     // MGPipeSlotAllocator::Free erases the lifetimeId -> slot mapping it resolves through.
     //
@@ -114,10 +110,8 @@ namespace MobileGL::MG_Pipe {
     // predicate twice pairs a create emitted under one registration with a destroy gated on
     // another, and either direction leaks - a live applier record on a slot about to be
     // re-handed-out, or a backend object nobody releases.
-    Bool MGPipeEmitResourceDestroyAndFree(MG_State::GLState::BufferObject& buffer);
 
     // THE VERTEX-ELEMENTS CSO's DEATH, and it is BACKEND-NEUTRAL - which is the whole point.
-    // Before this, the only thing that ever returned a VertexElementsCso slot was DirectGLES'
     // StateObjectDeathOps table; under a backend that installed none - DirectVulkan/Magma at
     // P3a, which keeps its own age-reclaimed identity table on purpose and which P7 wave 2
     // package C gave an EMIT-only table that still frees no slot - every VAO ever created
@@ -131,7 +125,6 @@ namespace MobileGL::MG_Pipe {
     // slot allocator resolves the handle from. Returns whether delete_vertex_elements went
     // out, i.e. whether the applier actually held a record - see the definition for why that
     // is asked rather than assumed.
-    Bool MGPipeEmitVertexElementsDestroyAndFree(Uint64 lifetimeId);
 
     // ---- client-side death helpers, one per kind the client mints ----
     //
@@ -171,18 +164,8 @@ namespace MobileGL::MG_Pipe {
     // deferred to the next verb hook (the record arm's BeforeReadOnlyVerb still calls this).
     inline void MGPipeDrainDeferredDestroys() {}
 
-    void MGPipeEmitResourceCreate(MG_State::GLState::BufferObject& buffer);
-    void MGPipeEmitResourceRespecify(MG_State::GLState::BufferObject& buffer);
-    void MGPipeEmitResourceSubData(MG_State::GLState::BufferObject& buffer, SizeT offset, SizeT size);
-    void MGPipeEmitBufferSubDataResident(MG_State::GLState::BufferObject& buffer, SizeT offset, const void* bytes,
-                                         SizeT size);
-    void MGPipeEmitResourceFlushRange(MG_State::GLState::BufferObject& buffer, SizeT offset, SizeT size,
-                                      Uint32 accessFlags);
-    Bool MGPipeEmitResourceReadbackRange(MG_State::GLState::BufferObject& buffer, SizeT offset, SizeT size);
     // Returns the coherent host pointer the resource owner donated, or null for a DECLINE -
     // which is a real answer. Every call, mint or decline, is one map-persistent roundtrip.
-    void* MGPipeEmitMapPersistent(MG_State::GLState::BufferObject& buffer,
-                                  SharedPtr<const std::atomic<Bool>>& lifetime);
 
     // ================================================================================
     // Birth hooks, one per client path MG_State owns

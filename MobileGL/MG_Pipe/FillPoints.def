@@ -100,11 +100,7 @@
 // Derived from the verified reachability of every backend read (both backends, union), P1 brief D7.
 #define MGP_FILL_FIELD_LIST(X)                                         \
     /* kDraw: every draw entry of both backends */                     \
-    X(kDraw,        GetBoundVertexArray)                               \
     X(kDraw,        GetProgramForDraw)                                 \
-    X(kDraw,        GetBufferBindingSlot)                              \
-    X(kDraw,        GetBufferBindingPoint)                             \
-    X(kDraw,        GetTouchedBufferBindingPointCount)                 \
     X(kDraw,        GetTextureUnitObject)                              \
     X(kDraw,        GetTextureContextId)                               \
     X(kDraw,        GetTextureBindGeneration)                          \
@@ -150,9 +146,6 @@
     /* kDispatch: the patch fields are Espryt's SyncCurrentProgram ->  */ \
     /* AttachPassthroughTessControlStage (Managers.cpp)                */ \
     X(kDispatch,    GetProgramForDispatch)                             \
-    X(kDispatch,    GetBufferBindingSlot)                              \
-    X(kDispatch,    GetBufferBindingPoint)                             \
-    X(kDispatch,    GetTouchedBufferBindingPointCount)                 \
     X(kDispatch,    GetTextureUnitObject)                              \
     X(kDispatch,    GetTextureContextId)                               \
     X(kDispatch,    GetTextureBindGeneration)                          \
@@ -215,7 +208,6 @@
     X(kBlitOrCopy,  GetViewportIndexed)                                \
     X(kBlitOrCopy,  GetDepthRangeIndexed)                              \
     X(kBlitOrCopy,  GetProvokingVertexMode)                            \
-    X(kBlitOrCopy,  GetBufferBindingPoint)                             \
     /* kTextureOp */                                                   \
     X(kTextureOp,   GetActiveTextureUnit)                              \
     X(kTextureOp,   GetTextureUnitObject)                              \
@@ -232,10 +224,8 @@
     /* buffer-block resolvers read the frontend binding points.                    */ \
     X(kTextureOp,   IsCapabilityEnabled)                               \
     X(kTextureOp,   GetFramebufferBindingSlot)                         \
-    X(kTextureOp,   GetBufferBindingPoint)                             \
     /* kReadback */                                                    \
     X(kReadback,    GetPixelStoreParameters)                           \
-    X(kReadback,    GetBufferBindingSlot)                              \
     X(kReadback,    GetFramebufferBindingSlot)                         \
     X(kReadback,    GetActiveTextureUnit)                              \
     X(kReadback,    GetTextureUnitObject)                              \
@@ -256,8 +246,6 @@
     X(kReadback,    IsTransformFeedbackPaused)                         \
     /* kXfbSpan */                                                     \
     X(kXfbSpan,     GetTransformFeedbackProgram)                       \
-    X(kXfbSpan,     GetBufferBindingPoint)                             \
-    X(kXfbSpan,     GetTouchedBufferBindingPointCount)                 \
     X(kXfbSpan,     GetTransformFeedbackCapturedVertices)              \
     X(kXfbSpan,     IsTransformFeedbackActive)                         \
     X(kXfbSpan,     IsTransformFeedbackPaused)                         \

@@ -199,7 +199,6 @@ namespace {
     using MG_State::GLState::TextureObject2D;
     using MG_State::GLState::TextureObjectView;
 
-    // AN RAII SCOPE RATHER THAN A gtest FIXTURE, for VertexInputEmitTest's reason: both gates
     // grep `ctest -R 'TextureEmit\.'`, a TEST_F files its cases under the FIXTURE's name, and
     // gtest refuses to mix TEST and TEST_F under one suite name - so a fixture would rename
     // every case out of the gate's reach.
@@ -323,8 +322,6 @@ TEST(TextureEmit, EveryTextureTargetMapsToItsOwnResourceTarget) {
         const Uint32 resourceTarget = MGPipeResourceTargetForTextureTarget(target);
         EXPECT_NE(resourceTarget, kMGPipeResourceTargetUnmapped)
             << "TextureTarget " << i << " has no MGPResourceDesc::Target row";
-        EXPECT_NE(resourceTarget, static_cast<Uint32>(MGPipeResourceTarget::Buffer))
-            << "TextureTarget " << i << " maps onto the BUFFER row, which the ack predicate reads";
         EXPECT_NE(resourceTarget, static_cast<Uint32>(MGPipeResourceTarget::Renderbuffer))
             << "TextureTarget " << i << " maps onto the RENDERBUFFER row";
         // The one deliberate fold: an external texture (GL_OES_EGL_image_external) is a 2D texture
@@ -1036,30 +1033,6 @@ TEST(TextureEmit, WithTheSamplerBitClearTheTextureFamilyGateIsFalseAndNothingRea
 // resource slot table, so ResolveTextureResourceSubsystemArm refuses bit 10 without it - and a
 // refused family must not have had its flags cleared by an emission that already went out. This
 // is the arm the 0x5ff-shaped masks reach from the other side.
-TEST(TextureEmit, WithTheBufferResourceBitClearTheTextureFamilyGateIsFalseAndNothingReachesTheApplier) {
-    TextureScope scope;
-    MG_Config::Features.PipePush &= ~kMGPipeSubsystemResources;
-
-    EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemTextureResources, kMGPipeWiredTextureSubsystem))
-        << "bit 10 is set and bit 7 is clear; Espryt refuses this family, so the client must not "
-           "emit into it";
-
-    const auto texture = MakeTexture2D(45, 32);
-    const MGPipeHandle handle = Textures().FindTexture(*texture);
-    ASSERT_FALSE(MGPipeHandleIsNull(handle));
-    EXPECT_FALSE(MGPipeHandleIsPublished(MGPipeKind::Texture, handle));
-    EXPECT_EQ(Textures().CreateCount(), 0u);
-    EXPECT_EQ(Textures().RespecifyCount(), 0u);
-    EXPECT_TRUE(MGPipeApplier().TextureResources.empty());
-
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
-    EXPECT_EQ(Textures().DrainListSize(), 0u);
-    Textures().DrainTextureSubData(Ctx());
-    EXPECT_EQ(Textures().SubDataCount(), 0u);
-    EXPECT_TRUE(texture->IsStorageDirty(TextureUploadTarget::Texture2D, 0));
-    EXPECT_EQ(MGPipeApplier().RefusedNoConsumer, 0u);
-}
-
 // THE TABLE ITSELF, ONE ROW PER FAMILY, AND THE MIRROR PAIRS THAT STAY LIVE. The two cases above
 // drive the texture family end to end because its emitter is the one this suite owns; the
 // framebuffer, sampler and program families are asserted through the gate itself, which is the
@@ -1101,9 +1074,9 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
            "because Espryt's ResolveFramebufferSubsystemArm is";
     EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
-    // ---- ROW 2b: bit 10 requires bit 7 - the D-D1 half ----
+    // Texture publication works independently of buffer state.
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemResources;
-    EXPECT_FALSE(emits(kMGPipeSubsystemTextureResources)) << "bit 10 set, bit 7 clear";
+    EXPECT_TRUE(emits(kMGPipeSubsystemTextureResources));
     EXPECT_TRUE(emits(kMGPipeSubsystemSamplers)) << "bit 11's only row is bit 10, which is set";
     EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
@@ -2163,23 +2136,7 @@ TEST(TextureEmit, TheSubDataCallAnswersWhetherTheRecordWasAcceptedSoTheClientCan
     EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, refusedBefore + 1);
     EXPECT_EQ(TextureRecordOf(8).PendingUploads.size(), 1u);
 
-    // The buffer half answers on the same terms, and its acceptance does not depend on a
-    // backend table being registered - a unit process has none.
-    const MGPipeHandle buffer{8, 1};
-    MGPResourceDesc bufferDesc{};
-    bufferDesc.Resource = buffer;
-    bufferDesc.Target = kMGPipeResourceTargetBuffer;
-    bufferDesc.Width = 256;
-    bufferDesc.GlNameForDiag = 132;
-    MGPipeApplyResourceCreate(bufferDesc);
-    MGPipeApplyResourceRespecify(bufferDesc, nullptr);
-    MGPSubData write{};
-    write.Res = buffer;
-    write.Target = kMGPipeResourceTargetBuffer;
-    ASSERT_TRUE(MGPipeSetSubDataBufferRange(write, 0, 64));
-    EXPECT_TRUE(MGPipeApplyResourceSubData(write, texels));
-    write.Res = MGPipeHandle{8, 9};
-    EXPECT_FALSE(MGPipeApplyResourceSubData(write, texels));
+
 }
 
 // m3. MGPSubData::Target is PACKED - low byte = MGPipeResourceTarget, high byte = the cube-face
@@ -2214,7 +2171,7 @@ TEST(TextureEmit, ASubDataRecordWhoseResourceTargetNamesNoTextureIsRefusedRather
                         [&pastTheCatalog, &texels]() { MGPipeApplyResourceSubData(pastTheCatalog, texels); });
 
     MGPSubData packedBuffer = renderbuffer;
-    packedBuffer.Target = static_cast<Uint16>(0x0100u | kMGPipeResourceTargetBuffer);
+    packedBuffer.Target = static_cast<Uint16>(0x0100u | 0u);
     ExpectRefusedNaming("resource_subdata {slot=9, gen=1}: the record's resource target names no texture "
                         "to upload into",
                         [&packedBuffer, &texels]() { MGPipeApplyResourceSubData(packedBuffer, texels); });
@@ -2290,8 +2247,6 @@ TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsTh
     MGPResourceDesc masked = allocated;
     masked.BindMask = static_cast<Uint16>(allocated.BindMask | kMGPipeBindShaderImage);
     masked.ImageBindableHint = 1;
-    ASSERT_FALSE(MGPipeResourceRespecifyNeedsAck(masked))
-        << "a metadata respecify must never ask for a reallocation acknowledgment";
     ASSERT_TRUE(MGPipeApplyResourceRespecify(masked, nullptr));
 
     EXPECT_EQ(TextureRecordOf(11).Desc.BindMask, masked.BindMask)
@@ -2365,20 +2320,7 @@ TEST(TextureEmit, TheCreateAndRespecifyCallsAnswerWhetherTheRecordWasAccepted) {
     EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, refusedBefore + 1);
     EXPECT_EQ(TextureRecordOf(12).Desc.Width, 64u) << "a refused respecify moved the record anyway";
 
-    // AND THE BUFFER HALF ANSWERS ON THE SAME TERMS WITH NO BACKEND TABLE REGISTERED. Whether a
-    // backend installed MGPipeResourceOps is a property of the BUILD and not of the record; an
-    // emitter that read "not accepted" off an unregistered table would re-send a call the
-    // applier has already taken responsibility for.
-    MGPResourceDesc buffer{};
-    buffer.Resource = MGPipeHandle{13, 1};
-    buffer.Target = kMGPipeResourceTargetBuffer;
-    buffer.GlNameForDiag = 163;
-    EXPECT_TRUE(MGPipeApplyResourceCreate(buffer));
-    buffer.Width = 256;
-    EXPECT_TRUE(MGPipeApplyResourceRespecify(buffer, nullptr));
-    MGPResourceDesc deadBuffer = buffer;
-    deadBuffer.Resource.Gen = 7;
-    EXPECT_FALSE(MGPipeApplyResourceRespecify(deadBuffer, nullptr));
+
 }
 
 int main(int argc, char** argv) {

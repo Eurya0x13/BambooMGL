@@ -20,9 +20,6 @@
 // needs only the name - the deleter is captured where the archive is constructed - but the
 // program build reads through it, so the one translation unit that does needs the whole type.
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
-// R-11's server-owned staging copy. Header-only and package v1's; see its own header block for
-// why GLESBufferResource does not simply gain a member.
-#include <MG_Backend/Record/StagedShadow.h>
 #include <MG_Backend/Record/StagedTextureStore.h>
 
 #include "Utils.h"
@@ -191,45 +188,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
-        MG_Record::StagedShadowStore& ServerStaged();
-
-        namespace {
-            // THE COVERAGE RULE FOR THE THREE-TIER FLUSH DRAIN, ASSERTED BEFORE THE CALL AND NOT
-            // INSIDE IT. FlushPendingRangesFrom is a G5-pinned body (p3a_untouched_regions.sh's
-            // PINNED_FUNCTIONS, ID-41): the split arm CALLS it, it does not re-spell it, and it
-            // does not add a line to it either. Its tier-1 arm - the range-invalidating map -
-            // copies with its own Memcpy and never reaches UploadRangeFrom, so the one tier that
-            // DECLARES THE OLD BYTES DEAD is the one tier no later check can see; the only place
-            // left to say "every queued range is inside the staged coverage" is the instant before
-            // the drain takes the queue. The clamp is the drain's own (limit = the smaller of the
-            // frontend size and the backend store; bytes past either end have nowhere to land and
-            // are not this rule's subject), so the two agree about which bytes are meant.
-            //
-            // Fires only for a base that IS this resource's server shadow: RequireCoverage
-            // answers nothing for the legacy arm's MappedData(), which is valid for the whole
-            // store. `pendingMutex` is taken here and released before the drain takes it again.
-            void RequireStagedCoverageForPendingRanges(GLESBufferResource& resource, const Uint8* hostBase,
-                                                       SizeT frontendSize, const char* site) {
-                if (hostBase == nullptr) return;
-                const SizeT limit = std::min(frontendSize, resource.storageSize);
-                const std::lock_guard<std::mutex> lock(resource.pendingMutex);
-                for (const auto& range : resource.pendingRanges) {
-                    const SizeT end = std::min(range.end, limit);
-                    const SizeT start = std::min(range.start, end);
-                    if (start == end) continue;
-                    ServerStaged().RequireCoverage(&resource, hostBase, start, end, site);
-                }
-            }
-
-// The four hostBytes sites read the same in both builds. The non-split expansion is the
-// ORIGINAL EXPRESSION, character for character - `raw - offset` - so a push or verify build
-// compiles exactly what it compiled before R-11 and the split arm is the only new behavior.
-#define MGL_SERVER_STAGED_ADOPT(res, width, bytes, offset, size)                                                       \
-    ServerStaged().Adopt(&(res), (width), (bytes), (offset), (size))
-#define MGL_SERVER_STAGED_REQUIRE_PENDING(res, base, frontendSize, site)                                               \
-    RequireStagedCoverageForPendingRanges((res), (base), (frontendSize), (site))
-        } // namespace
-
         // Ring machinery shared with the UBO/unpack rings; defined further down in
         // this same unnamed namespace.
         Bool RingAllocate(PersistentRing& ring, SizeT size, SizeT& outOffset);
@@ -286,66 +244,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void DrainResidentWritesNow(GLESBufferResource& resource);
 
-        namespace {
-            // The two-argument spelling the legacy arm's call sites use, kept so those sites
-            // are the SAME text in both builds (G1). The object was never read.
-            void DrainResidentWritesNow(GLESBufferResource& resource, BufferObject& bufferObject) {
-                (void)bufferObject;
-                DrainResidentWritesNow(resource);
-            }
-
-            // ---- P3a: the same seven ops plus the create/unmap pair, BY HANDLE ------------
-            //
-            // Every body below is its Ops_* counterpart above with exactly the substitutions
-            // D-A2's table names and nothing else: the frontend object's GetSize() / GetUsage()
-            // / HasDefinedContent() / MappedData() / GetChangeSerial() become the applier
-            // record's Desc.Width / Desc.Usage / Desc.HasDefinedContent, the shadow base the
-            // call carried, and the record's server-owned Serial. Every branch survives -
-            // pendingRespecify early-out, the off-thread queue, the adopted zero-copy stamp,
-            // the upload-ring kill switch, the Mali WAR-stall queue-only default.
-            //
-            // NOTHING here reads a frontend type. The one thing a handle op cannot do is ask
-            // an object for its shadow, which is why GLESBufferResource::hostBytes exists: the
-            // three content-carrying calls hand the base over and the later drains read it.
-
-            // The applier's record for this resource, or null when the client never created it
-            // (or created it into a slot that has since been recycled).
-            const MG_Pipe::MGPipeResourceRecord* ResourceRecordOf(MG_Pipe::MGPipeHandle res) {
-                if (MG_Pipe::MGPipeHandleIsNull(res)) return nullptr;
-                const auto& records = MG_Pipe::MGPipeApplier().Resources;
-                if (res.Slot >= records.size()) return nullptr;
-                const auto& record = records[res.Slot];
-                if (!record.Live || record.Gen != res.Gen) return nullptr;
-                return &record;
-            }
-
-            // The server-owned MGGen this backend mirrors in syncedChangeSerial. Zero for a
-            // resource with no record, which is the same "never synced" answer a frontend
-            // change serial of zero gave.
-            Uint64 ResourceSerialOf(MG_Pipe::MGPipeHandle res) {
-                const auto* record = ResourceRecordOf(res);
-                return record != nullptr ? record->Serial : 0;
-            }
-            SizeT ResourceWidthOf(MG_Pipe::MGPipeHandle res) {
-                const auto* record = ResourceRecordOf(res);
-                return record != nullptr ? static_cast<SizeT>(record->Desc.Width) : 0;
-            }
-        } // namespace
-
-
         const Vector<TextureUploadTarget>& StagedUploadTargetsForPipeTarget(Uint8 pipeResourceTarget);
 
         TextureTarget StagedTextureTargetForPipeTarget(Uint8 pipeResourceTarget);
 
         void BumpBufferMutationEpoch();
-
-        GLESBufferResource* FindBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
-
-        SizeT ResourceWidthForHandle(MG_Pipe::MGPipeHandle res);
-
-        Uint64 ResourceSerialForHandle(MG_Pipe::MGPipeHandle res);
-
-        GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
 
         void BindBufferId(GLenum target, Uint id);
 
@@ -377,7 +280,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     // The release-build VOICE for StateBackendObjectRegistry::GetOrCreateByHandle's two
     // silent refusals, shared by the kinds P4a re-keys so the wording cannot drift between
-    // them. It is the shape GetOrCreateBufferResourceForHandle gives P3a's buffer family,
+    // them. It is shared across the remaining resource registries,
     // lifted into one template because a copy per kind is a chance per kind to write one of
     // them differently.
     //

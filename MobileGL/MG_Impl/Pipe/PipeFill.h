@@ -69,19 +69,6 @@ namespace MobileGL::MG_Pipe {
     Bool MGPipeResidualFillSuppliesField(MGPipeInputField field, Uint64 pushMask, Bool applierDerives,
                                          Bool contextValuesWireLive);
 
-    // PipeFill.cpp. The draw's raw vertex-fetch base instance for the next set_vertex_buffers,
-    // which carries it explicitly; the server decides whether to emulate the fetch shift or use
-    // GL_EXT_base_instance. It also feeds that record's content hash and the tracker's bit-9
-    // shutter, so a draw that changes only its base instance still goes out. GL entry points
-    // call it through MGP_SET_BASE_INSTANCE, one line above MGP_FILL in GL_Drawing.cpp's three
-    // *BaseInstance draws. The validate point clears it on both exits; the tracker's Reset()
-    // must not, because Update() resets on a context switch, after the setter and before use.
-    void MGPipeSetPendingBaseInstance(Uint32 baseInstance);
-    // What the next set_vertex_buffers will carry. The unit gate reads it to pin that a
-    // make-current between the setter and the fill does not eat it
-    // (TrackerWalk.ABaseInstanceSurvivesTheFirstWalkOnAFreshContext).
-    Uint32 MGPipePendingBaseInstance();
-
     // PipeFill.cpp. How many times set_vertex_attrib_defaults' applier failed to reproduce
     // the value the call carried, so the client wrote the mirror itself
     // (EmitVertexAttribDefaults). It is the ONE observable of that repair: the window it
@@ -108,9 +95,3 @@ namespace MobileGL::MG_Pipe {
 
 } // namespace MobileGL::MG_Pipe
 #define MGP_FILL(Verb) ::MobileGL::MG_Pipe::MGPipeValidateForVerb(::MobileGL::MG_Pipe::MGPipeVerb::Verb)
-// P3a D-H2.1. One line immediately ABOVE the MGP_FILL of a draw entry point that takes a
-// baseinstance, carrying the argument RAW. It has to be a macro for MGP_FILL's reason: the
-// three call sites are compiled in the pull build too, where MGPipeSetPendingBaseInstance is
-// neither declared nor defined.
-#define MGP_SET_BASE_INSTANCE(BaseInstance)                                                                            \
-    ::MobileGL::MG_Pipe::MGPipeSetPendingBaseInstance(static_cast<::MobileGL::Uint32>(BaseInstance))

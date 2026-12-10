@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "ManagersInternal.h"
+#include <MG_Impl/Pipe/TextureEmit.h>
 #include "DirectGLESInternal.h"
 #include "PackedTextureUploader.h"
 #include <MG_Util/Texture/PackedTextureUpload.h>
@@ -1122,7 +1123,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // survives that. Empty means every level this record ever declared has been
                 // consumed by a sync that actually uploaded it.
                 if (m_isInitialized && m_syncedResourceSerial != 0 && m_syncedResourceSerial == pushedStorage->Serial &&
-                    pushedStorage->PendingUploads.empty()) {
+                    pushedStorage->PendingUploads.empty() &&
+                    static_cast<TextureStorageType>(pushedStorage->Desc.StorageKind) != TextureStorageType::Buffer) {
                     return;
                 }
             }
@@ -2306,64 +2308,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 break;
             }
             case TextureStorageType::Buffer: {
-                auto* textureBufferObject =
-                    static_cast<MG_State::GLState::TextureObjectBuffer*>(stateTextureObject.get());
-                // P5e (tx2), scout R5 RESOLVED. THE BACKING BUFFER IS THE DESCRIPTOR'S, AND SO IS
-                // ITS WINDOW - `Desc.BufferForTexBuffer` names the store and `Desc.BufOffset /
-                // BufSize` name the range, so the frontend binding slot below is not read at all
-                // on the handle arm.
-                //
-                // WHOLE-VS-RANGE likewise stops asking the buffer object for its size: the
-                // sentinel kMGPipeWholeBuffer IS "the whole store", which is the question
-                // `rangeSize == buffer->GetSize()` was spelling the long way round.
-                MG_Pipe::MGPipeHandle pushedTexBuffer = MG_Pipe::kMGPipeNullHandle;
-                if (pushedStorage != nullptr) {
-                    pushedTexBuffer = pushedStorage->Desc.BufferForTexBuffer;
-                    if (MG_Pipe::MGPipeHandleIsNull(pushedTexBuffer)) {
-                        MGLOG_E_ONCE("MGPipe: buffer texture %u's descriptor names no backing buffer on "
-                                     "the handle arm, so it cannot be backed (handle {%u, %u})",
-                                     MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject), pushedRes.Slot,
-                                     pushedRes.Gen);
-                        return;
-                    }
-                }
-                // P5e (fix1 follow-up, ID-110): the third conjunct is the one fix1's report
-                // asked for a ruling about. This arm hands the backing-buffer lookup
-                // kNoFrontendBuffer and leans on the record answering; it was unreachable
-                // under monolith only because every writer of a handle-note is
-                // transport-gated - safe by a chain rather than by its own statement, which
-                // is exactly the shape that cost the monolith arm 137 scenarios. Under a
-                // transport the conjunct is already implied by `pushedStorage != nullptr`, so
-                // this changes no behavior and closes no door; it says the thing instead of
-                // depending on it.
-                const Bool texBufferByRecord = pushedStorage != nullptr && MGB_TEXTURE_HANDLE_ARM_OFF(*this) == false;
-                static const SharedPtr<MG_State::GLState::BufferObject> kNoFrontendBuffer{};
-                auto& buffer = texBufferByRecord ? kNoFrontendBuffer
-                                                 : textureBufferObject->GetBufferBindingSlot().GetBoundObject();
-                if (!buffer && !texBufferByRecord) {
-                    MGLOG_D("Texture buffer object with ID: %u has no bound buffer, skipping sync.",
-                            MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject));
-                    return;
-                }
-                auto bufferIndex = buffer ? buffer->GetExternalIndex() : 0u;
-                // The memo key is the HANDLE's slot on the handle arm: a GL name is never an
-                // identity (section 4.2.1), and the record's Serial covers a slot recycled at a
-                // new generation because a respecify moves it.
-                currentTextureInfo.bufferExternalIndex =
-                    pushedStorage != nullptr ? static_cast<Uint>(pushedTexBuffer.Slot) : bufferIndex;
+                auto* textureBufferObject = static_cast<MG_State::GLState::TextureObjectBuffer*>(
+                    MG_Pipe::MGPipeTextureEmitterInstance().ResolveTexture(pushedRes));
+                if (!textureBufferObject) return;
+                auto* buffer = textureBufferObject->GetBufferBindingSlot().GetBoundObject().get();
+                auto* resource = BufferImpl::FindBufferResource(buffer);
+                if (!BufferImpl::IsBufferDrawClean(buffer, resource))
+                    resource = BufferImpl::EnsureBufferResource(buffer);
+                if (!resource || !resource->id) return;
 
-                Bool needsRegeneration = !m_isInitialized || (currentTextureInfo != m_prevTextureInfo);
-
-                // Need to sync texture buffer if not synced yet
-                auto* backendBufferResource = BufferImpl::EnsureBufferResourceForHandle(pushedTexBuffer);
-                if (!backendBufferResource || backendBufferResource->id == 0) {
-                    MGLOG_E_ONCE("Failed to sync backing buffer for texture buffer with ID: %u",
-                                 MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject));
-                    return;
-                }
-
-                // Bind buffer to texture
-                auto backendId = backendBufferResource->id;
+                const Uint backendId = resource->id;
+                currentTextureInfo.bufferExternalIndex = backendId;
+                const SizeT rangeOffset = textureBufferObject->GetBufferRangeOffset();
+                const SizeT rangeSize = textureBufferObject->GetBufferRangeSizeInBytes();
+                const Bool wholeBufferRange = textureBufferObject->IsWholeBufferRange();
+                const Bool needsRegeneration = !m_isInitialized || currentTextureInfo != m_prevTextureInfo ||
+                                               m_bufferRangeOffset != rangeOffset || m_bufferRangeSize != rangeSize ||
+                                               m_wholeBufferRange != wholeBufferRange;
 
                 GLenum glInternalFormat, glType, glFormat;
                 TextureImpl::GenerateTextureFormatInfo(MGB_STORAGE_FORMAT(textureBufferObject), &glInternalFormat,
@@ -2423,23 +2384,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // why the whole-buffer arm still asks the BUFFER for its size. That is the
                     // buffer family's own object (P3a's, not this record's), and resolving it
                     // here is exactly what the sentinel is documented to mean.
-                    const SizeT rangeOffset = pushedStorage != nullptr
-                                                  ? static_cast<SizeT>(pushedStorage->Desc.BufOffset)
-                                                  : textureBufferObject->GetBufferRangeOffset();
-                    // P5e (tx2): "the whole store" is the SENTINEL on the handle arm, not a size
-                    // compare against a frontend BufferObject this arm may not name. The monolith
-                    // arm keeps resolving the sentinel live, exactly as its comment says.
-                    const Bool wholeBufferRange =
-                        pushedStorage != nullptr
-                            ? (pushedStorage->Desc.BufOffset == 0 &&
-                               pushedStorage->Desc.BufSize == MG_Pipe::kMGPipeWholeBuffer)
-                            : (textureBufferObject->GetBufferRangeOffset() == 0 &&
-                               textureBufferObject->GetBufferRangeSizeInBytes() == buffer->GetSize());
-                    const SizeT rangeSize = pushedStorage == nullptr
-                                                ? textureBufferObject->GetBufferRangeSizeInBytes()
-                                                : (pushedStorage->Desc.BufSize == MG_Pipe::kMGPipeWholeBuffer
-                                                       ? (buffer ? buffer->GetSize() : 0u)
-                                                       : static_cast<SizeT>(pushedStorage->Desc.BufSize));
+                    m_bufferRangeOffset = rangeOffset;
+                    m_bufferRangeSize = rangeSize;
+                    m_wholeBufferRange = wholeBufferRange;
                     // Through CallTexBuffer/CallTexBufferRange rather than g_GLESFuncs directly:
                     // the unsuffixed entry points are the ES 3.2 core spelling, and a driver
                     // whose buffer textures come from EXT/OES_texture_buffer exports the

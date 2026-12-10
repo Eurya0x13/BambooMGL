@@ -15,7 +15,7 @@
 // WaitClass (MGPipeWaitClass) is what the client does after publishing under run-ahead;
 // kWaitReply goes with kReplySlot, which gen_pipe.py enforces (ARCHITECTURE.md §3.2.1).
 
-#define MGP_CALL_LIST_DOCUMENTED_COUNT 64
+#define MGP_CALL_LIST_DOCUMENTED_COUNT 51
 
 // clang-format off
 #define MGP_CALL_LIST(X)                                                                            \
@@ -41,10 +41,8 @@
     /* cost is one extra record. NOTE the SECOND uncarried companion on this call, the      */  \
     /* MGPRespecifiedLevel* scope (PipeApply.h) - it is NOT bytes and NOT covered by        */  \
     /* this ruling; table 1 row 19 gives it the two pad fields of MGPResourceDesc.          */  \
-    X(ResourceRespecify,        MGPResourceDesc,            kScreen,    kNeedsAck|kReplySlot,       kWaitReply)       \
+    X(ResourceRespecify,        MGPResourceDesc,            kScreen,    kNone,                    kWaitNone)       \
     X(ResourceDestroy,          MGPHandleOnly,              kScreen,    kNone,                      kWaitNone)        \
-    X(MapPersistent,            MGPHandleOnly,              kScreen,    kReplySlot|kOptional,       kWaitReply)       \
-    X(UnmapPersistent,          MGPHandleOnly,              kScreen,    kOptional,                  kWaitNone)        \
     X(FenceCreate,              MGPHandleOnly,              kScreen,    kNone,                      kWaitNone)        \
     X(FenceStatus,              MGPHandleOnly,              kScreen,    kReplySlot,                 kWaitReply)       \
     X(FenceWait,                MGPFenceWait,               kScreen,    kReplySlot,                 kWaitReply)       \
@@ -60,9 +58,6 @@
     X(CreateRenderState,        MGPRenderStateDesc,         kCtxCso,    kHasBlob,                   kWaitNone)        \
     X(BindRenderState,          MGPBindRenderState,         kCtxCso,    kNone,                      kWaitNone)        \
     X(DeleteRenderState,        MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
-    X(CreateVertexElements,     MGPVertexElements,          kCtxCso,    kHasBlob,                   kWaitNone)        \
-    X(BindVertexElements,       MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
-    X(DeleteVertexElements,     MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
     /* kHasBlob because MGPSamplerDesc owns an MGPBlobRef member, `Parameters` - the        */  \
     /* SamplerParameters POD byte for byte, borderColorForm included (P5 R-13.1). The       */  \
     /* companion pointer beside the record today is a TYPED frontend pointer               */  \
@@ -77,14 +72,9 @@
     /* ---- context: set_* (plan 4.4.3) ---- */                                                     \
     X(SetDynamicState,          MGPDynamicState,            kCtxState,  kHasBlob,                   kWaitNone)        \
     X(SetFramebufferState,      MGPFramebufferState,        kCtxState,  kNone,                      kWaitNone)        \
-    X(SetVertexBuffers,         MGPVertexBuffers,           kCtxState,  kVarTail,                   kWaitNone)        \
-    X(SetIndexBuffer,           MGPIndexBuffer,             kCtxState,  kNone,                      kWaitNone)        \
-    X(SetIndirectBuffers,       MGPIndirectBuffers,         kCtxState,  kNone,                      kWaitNone)        \
     X(SetSamplerViews,          MGPSamplerViews,            kCtxState,  kVarTail,                   kWaitNone)        \
     X(BindSamplerStates,        MGPSamplerStates,           kCtxState,  kVarTail,                   kWaitNone)        \
     X(SetShaderImages,          MGPShaderImages,            kCtxState,  kVarTail,                   kWaitNone)        \
-    X(SetShaderBuffers,         MGPShaderBuffers,           kCtxState,  kVarTail|kHostSpan,         kWaitNone)        \
-    X(SetStreamOutputTargets,   MGPStreamOutputTargets,     kCtxState,  kVarTail,                   kWaitNone)        \
     X(SetGlobalConstants,       MGPGlobalConstants,         kCtxState,  kHasBlob,                   kWaitNone)        \
     X(SetVertexAttribDefaults,  MGPVertexAttribDefaults,    kCtxState,  kVarTail,                   kWaitNone)        \
     X(SetPixelPackState,        MGPPixelPackState,          kCtxState,  kNone,                      kWaitNone)        \
@@ -97,7 +87,6 @@
     /* ---- context: per-object state and transfer (plan 4.4.3 set_texture_params, 4.4.4) ---- */   \
     X(SetTextureParams,         MGPTextureParams,           kCtxObject, kReplySlot,                 kWaitReply)       \
     X(ResourceSubData,          MGPSubData,                 kCtxObject, kHasBlob|kVarTail|kReplySlot, kWaitReply)     \
-    X(BufferSubDataResident,    MGPSubData,                 kCtxObject, kHasBlob|kOptional,         kWaitNone)        \
     X(ResourceSubDataComplete,  MGPSubDataComplete,         kCtxObject, kNone,                      kWaitNone)        \
     /* NO kHasBlob AND NO MGPBlobRef, BY RULING (P5 R-13.2; CONTRACT-P5.md table 1 row 21). */  \
     /* It takes a content pointer today, but under split it CARRIES NO BYTES AT ALL: it is  */  \
@@ -106,8 +95,6 @@
     /* drives rewrites its range "from the authoritative shadow" (FlushPendingRangesFrom),   */  \
     /* and under split the authoritative shadow is server-owned (R-11), so subdata is the    */  \
     /* only way bytes reach it - a blobref here would be a SECOND way to say the same thing. */  \
-    X(ResourceFlushRange,       MGPFlushRange,              kCtxObject, kNone,                      kWaitNone)        \
-    X(ResourceReadback,         MGPReadback,                kCtxObject, kReplySlot,                 kWaitReply)       \
     X(Flush,                    MGPFlush,                   kCtxVerb,   kNone,                      kWaitNone)        \
     X(Present,                  MGPPresent,                 kCtxVerb,   kNone,                      kWaitPresent)     \
     X(SetSwapInterval,          MGPSwapInterval,            kCtxVerb,   kOptional,                  kWaitNone)        \

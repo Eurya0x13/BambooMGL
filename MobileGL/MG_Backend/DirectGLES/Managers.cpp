@@ -163,8 +163,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // answers false. A false here is idempotency, never a leak - the view twin owns
             // no driver id of its own.
             return SamplerViewImpl::BackendSamplerViewTable::ReleaseTwinByHandle(handle);
-        case MG_Pipe::MGPipeKind::VertexElementsCso:
-            return VertexArrayImpl::g_backendVertexArrayObjects.ReleaseByHandle(handle);
         default:
             // Buffer's death crosses as resource_destroy (P3a), exactly as the notice
             // switch's default arm rules; every other kind has no twin table here.

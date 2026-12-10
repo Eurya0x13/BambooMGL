@@ -50,8 +50,8 @@
     F(Resource) F(Target) F(StorageKind) F(BindMask) F(InternalFormat) F(Width) F(Height) F(Depth) \
     F(ArrayLayers) F(Levels) F(Samples) F(FixedSampleLocations) F(Immutable) F(Usage) F(StorageFlags) \
     F(HasDefinedContent) F(ImageBindableHint) F(HasRespecifiedLevel) F(GlNameForDiag) \
-    F(RespecifiedUploadTarget) F(RespecifiedLevel) F(ViewOf) F(BufferForTexBuffer) \
-    F(BufOffset) F(BufSize)
+    F(RespecifiedUploadTarget) F(RespecifiedLevel) F(ViewOf) \
+    F(LevelWidthHeight) F(LevelDepth)
 
 #define MGP_FIELDS_MGPFenceWait(F) \
     F(Fence) F(TimeoutNs) F(Flags)
@@ -74,8 +74,6 @@
 #define MGP_FIELDS_MGPDynamicState(F) \
     F(ChunkMask) F(Version) F(Blob)
 
-#define MGP_FIELDS_MGPVertexElements(F) \
-    F(Cso) F(AttributeCount) F(BindingPointCount) F(Blob)
 
 #define MGP_FIELDS_MGPSamplerDesc(F) \
     F(Cso) F(Parameters)
@@ -109,17 +107,9 @@
     F(Fbo) F(Color) F(Depth) F(Stencil) F(ReadSurface) F(DrawBuffers) F(Width) F(Height) F(Layers) \
     F(Samples) F(FixedSampleLocations) F(IsDefault) F(Complete) F(Target) F(ContentHash)
 
-#define MGP_FIELDS_MGPVertexBuffer(F) \
-    F(Res) F(Offset) F(Stride) F(Divisor) F(BindingIndex)
 
-#define MGP_FIELDS_MGPVertexBuffers(F) \
-    F(Start) F(Count) F(BaseInstance) F(ContentHash)
 
-#define MGP_FIELDS_MGPIndexBuffer(F) \
-    F(Res) F(Offset) F(IndexSize)
 
-#define MGP_FIELDS_MGPIndirectBuffers(F) \
-    F(DrawIndirect) F(Parameter)
 
 #define MGP_FIELDS_MGPBoundView(F) \
     F(View) F(Texture) F(Unit)
@@ -136,14 +126,8 @@
 #define MGP_FIELDS_MGPShaderImages(F) \
     F(Start) F(Count) F(ContentHash)
 
-#define MGP_FIELDS_MGPBufferRange(F) \
-    F(Res) F(Offset) F(Size)
 
-#define MGP_FIELDS_MGPShaderBuffers(F) \
-    F(Class) F(Start) F(Count) F(WritableMask) F(HostSpanCount) F(ContentHash)
 
-#define MGP_FIELDS_MGPStreamOutputTargets(F) \
-    F(Count) F(Generation) F(ContentHash)
 
 // P5e (docs/archive/contracts/CONTRACT-P5E.md §1): set_program_bindings and its two tail element types. The
 // third tail's element embeds an MGHostSpan, which has a list of its own below, so the
@@ -195,17 +179,13 @@
 // payload rides the wire as one POD memcpy - MGP_ASSERT_POD(MGPSubData, 88) is the whole
 // record, with no untransferred tail - so both sides of a comparison read the same zero.
 #define MGP_FIELDS_MGPSubData(F) \
-    F(Res) F(Target) F(Level) F(SourceIsVerbatimLevelShadow) F(HasLiveHostWrites) F(UnionBox) \
+    F(Res) F(Target) F(Level) F(SourceIsVerbatimLevelShadow) F(UnionBox) \
     F(RegionCount) F(Blob) F(LevelWidth) F(LevelHeight) F(LevelDepth) F(LevelPad)
 
 #define MGP_FIELDS_MGPSubDataComplete(F) \
     F(Res) F(Target) F(FirstLevel) F(LevelCount) F(PullSerial)
 
-#define MGP_FIELDS_MGPFlushRange(F) \
-    F(Res) F(Offset) F(Size) F(AccessFlags)
 
-#define MGP_FIELDS_MGPReadback(F) \
-    F(Res) F(Offset) F(Size)
 
 // P5b (CONTRACT-P5B.md i1): the two GL names are the barrier-pulled lookup keys the sink
 // rebuilds the CopyImageEndpoints from; listed like any member, so a verify build sees them.
@@ -242,7 +222,7 @@
 // P5c rv (CONTRACT-P5C.md §5.3): set_context_values' POD, one row per member. The 15-entry
 // array is one field, exactly as MGPFramebufferState's Color[8] is one.
 #define MGP_FIELDS_MGPContextValues(F) \
-    F(ActiveTextureUnit) F(MaxTouchedTextureUnit) F(TouchedBufferBindingPointCount) \
+    F(ActiveTextureUnit) F(MaxTouchedTextureUnit) \
     F(IsTransformFeedbackActive) F(IsTransformFeedbackPaused) \
     F(TransformFeedbackGeneration) F(BoundTransformFeedbackLifetimeId) \
     F(TransformFeedbackCapturedVertices)
@@ -344,40 +324,29 @@
 // P3a's two vertex wire views (MGPipeValueTypes.h). They are not call payloads either: they
 // are the ELEMENTS of create_vertex_elements' blob, and the comparator has to see into them
 // for the same reason it sees into the value structs - a blob compared with memcmp would
-// false-differ on MGPVertexAttribWire::Pad0. Divisor is deliberately not in the attribute
-// list (it travels in MGPVertexBuffer) and the two Legacy* query answers are deliberately not
 // on the wire at all; both absences are argued in MGPipeValueTypes.h and both are enforced
 // here by gen_pipe.py's "every list names exactly its struct's direct members" rule.
 
-#define MGP_FIELDS_MGPVertexAttribWire(F) \
-    F(Offset) F(Stride) F(Type) F(Size) F(Enabled) F(Normalized) F(IsInteger) F(IsLong) F(IsBgra) \
-    F(BindingIndex)
 
-#define MGP_FIELDS_MGPVertexBindingPointWire(F) \
-    F(Offset) F(Stride) F(Divisor)
 
 // Every payload above, in the order the comparator is generated. Keep in sync with the
 // macros; gen_pipe.py reads THIS list to know what to emit.
 #define MGP_CALL_PAYLOAD_LIST(P) \
     P(MGPBlobRef) P(MGPRange) P(MGPBox) P(MGPReplySlot) P(MGPStateChunk) P(MGPHandleOnly) P(MGPCaps) \
     P(MGPResourceDesc) P(MGPFenceWait) P(MGPQueryDesc) P(MGPQueryResultRequest) P(MGPTimestampRequest) P(MGPRenderStateDesc) \
-    P(MGPBindRenderState) P(MGPDynamicState) P(MGPVertexElements) P(MGPSamplerDesc) P(MGPSamplerView) \
-    P(MGPTextureParams) P(MGPProgramDesc) P(MGPSurface) P(MGPFramebufferState) P(MGPVertexBuffer) \
-    P(MGPVertexBuffers) P(MGPIndexBuffer) P(MGPIndirectBuffers) P(MGPBoundView) P(MGPSamplerViews) \
-    P(MGPSamplerStates) P(MGPImageView) P(MGPShaderImages) P(MGPBufferRange) P(MGPShaderBuffers) \
-    P(MGPStreamOutputTargets) P(MGPGlobalConstants) P(MGPAttribValue) P(MGPVertexAttribDefaults) \
+    P(MGPBindRenderState) P(MGPDynamicState) P(MGPSamplerDesc) P(MGPSamplerView) \
+    P(MGPTextureParams) P(MGPProgramDesc) P(MGPSurface) P(MGPFramebufferState) \
+    P(MGPBoundView) P(MGPSamplerViews) \
+    P(MGPSamplerStates) P(MGPImageView) P(MGPShaderImages) \
+    P(MGPGlobalConstants) P(MGPAttribValue) P(MGPVertexAttribDefaults) \
     P(MGPPixelPackState) P(MGPPatchState) P(MGPResidualValueState) \
-    P(MGPSubRegion) P(MGPSubData) P(MGPSubDataComplete) P(MGPFlushRange) P(MGPReadback) \
-    \
-    \
+    P(MGPSubRegion) P(MGPSubData) P(MGPSubDataComplete) \
     P(MGPFlush) P(MGPPresent) P(MGPSwapInterval) \
     P(MGPSurfaceInfo) \
-    \
     P(MGPApplierReset) P(MGPBindContext) P(MGPSharedImageOp) P(MGPContextValues) \
     P(MGPProgramBindings) P(MGPProgramSamplerUnit) P(MGPProgramStorageOverride) \
     P(RenderStateParameters) P(PixelStoreParameters) P(SamplerParameters) P(PerBufferBlendState) \
     P(StencilFaceState) \
-    P(DynamicBackendParameters) P(MGHostSpan) \
-    P(MGPVertexAttribWire) P(MGPVertexBindingPointWire)
+    P(DynamicBackendParameters) P(MGHostSpan)
 
 // clang-format on

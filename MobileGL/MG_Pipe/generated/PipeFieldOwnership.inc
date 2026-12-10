@@ -43,7 +43,7 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kFatal, // GetBufferBindingSlot
     MGPipeFieldOwnership::kFatal, // GetBufferBindingPoint
     MGPipeFieldOwnership::kApplierDerived, // GetBufferBindingPointCount
-    MGPipeFieldOwnership::kRecordSupplied, // GetTouchedBufferBindingPointCount
+    MGPipeFieldOwnership::kFatal, // GetTouchedBufferBindingPointCount
     MGPipeFieldOwnership::kRecordSupplied, // GetClampReadColor
     MGPipeFieldOwnership::kRecordSupplied, // GetClearColor
     MGPipeFieldOwnership::kRecordSupplied, // GetClearDepth
@@ -418,8 +418,8 @@ static_assert(MGPipeEveryAdmittedPullIsADebtOfItsVerbsClass(),
               "(CONTRACT-P5E section 7, ID-84 / ID-116)");
 
 // The class sizes, as constants a test can pin without recounting the table.
-inline constexpr SizeT kMGPipeRecordSuppliedFieldCount = 41;
+inline constexpr SizeT kMGPipeRecordSuppliedFieldCount = 40;
 inline constexpr SizeT kMGPipeApplierDerivedFieldCount = 6;
 inline constexpr SizeT kMGPipeBarrierPulledFieldCount = 0;
-inline constexpr SizeT kMGPipeFatalFieldCount = 16;
+inline constexpr SizeT kMGPipeFatalFieldCount = 17;
 static_assert(kMGPipeRecordSuppliedFieldCount + kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount == kMGPipeInputFieldCount, "the four class sizes do not partition the field set");

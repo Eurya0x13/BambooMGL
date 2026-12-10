@@ -526,11 +526,9 @@ namespace {
     using MG_State::GLState::ITextureObject;
     using MG_State::GLState::SamplerObject;
 
-    // AN RAII SCOPE RATHER THAN A gtest FIXTURE, for VertexInputEmitTest's reason: both gates
     // grep `ctest -R 'SamplerEmit\.'`, a TEST_F files its cases under the FIXTURE's name, and
     // gtest refuses to mix TEST and TEST_F under one suite name.
     //
-    // UNLIKE VertexInputEmitTest's, this scope does NOT replace pGLContext: half these cases
     // need a really linked program, so the process is initialized once in main() and the cases
     // share that context, each using GL names of its own. What the scope does is put the
     // emitter, its counters and the suppressor back to a known state.

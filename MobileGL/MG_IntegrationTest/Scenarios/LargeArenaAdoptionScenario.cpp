@@ -247,7 +247,7 @@ void main() { word = 0xC0FFEEu; }
                 }
                 if (!BuildMarkerIsSet("MGITEST_PIPE_RESOURCE_EMITTER_PRESENT")) {
                     GTEST_SKIP() << "subsystem not implemented on this tree: no source under "
-                                    "MobileGL/MG_Impl/Pipe/ names MapPersistentRoundtrips, so nothing "
+                                    "the direct buffer mapping path reports MapPersistentRoundtrips, so nothing "
                                     "emits map_persistent and mpr= is structurally zero. P3a package B "
                                     "owns that emitter; this entry arms itself when it lands.";
                     return;

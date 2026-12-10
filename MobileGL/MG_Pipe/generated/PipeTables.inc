@@ -12,15 +12,13 @@
 // Regenerate with `python3 scripts/gen_pipe.py`; CI runs it and diffs the result.
 // This file is included from MG_Pipe/MGPipe.h inside namespace MobileGL::MG_Pipe.
 
-// share group: 14 calls. A null entry means the backend does not implement this
+// share group: 12 calls. A null entry means the backend does not implement this
 // call and the frontend keeps its own path (plan B section 4.1).
 struct MGPipeScreen {
     void (*GetCaps)(const MGPCaps* payload, const void* blobBytes, Uint64 blobByteCount, MGPReplySlot* reply);
     void (*ResourceCreate)(const MGPResourceDesc* payload, MGPReplySlot* reply);
-    void (*ResourceRespecify)(const MGPResourceDesc* payload, MGPReplySlot* reply);
+    void (*ResourceRespecify)(const MGPResourceDesc* payload);
     void (*ResourceDestroy)(const MGPHandleOnly* payload);
-    void (*MapPersistent)(const MGPHandleOnly* payload, MGPReplySlot* reply);
-    void (*UnmapPersistent)(const MGPHandleOnly* payload);
     void (*FenceCreate)(const MGPHandleOnly* payload);
     void (*FenceStatus)(const MGPHandleOnly* payload, MGPReplySlot* reply);
     void (*FenceWait)(const MGPFenceWait* payload, MGPReplySlot* reply);
@@ -31,7 +29,7 @@ struct MGPipeScreen {
     void (*SharedImage)(const MGPSharedImageOp* payload, MGPReplySlot* reply);
 };
 
-// context: 50 calls. A null entry means the backend does not implement this
+// context: 39 calls. A null entry means the backend does not implement this
 // call and the frontend keeps its own path (plan B section 4.1).
 struct MGPipeContext {
     void (*QueryCreate)(const MGPQueryDesc* payload);
@@ -43,9 +41,6 @@ struct MGPipeContext {
     void (*CreateRenderState)(const MGPRenderStateDesc* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*BindRenderState)(const MGPBindRenderState* payload);
     void (*DeleteRenderState)(const MGPHandleOnly* payload);
-    void (*CreateVertexElements)(const MGPVertexElements* payload, const void* blobBytes, Uint64 blobByteCount);
-    void (*BindVertexElements)(const MGPHandleOnly* payload);
-    void (*DeleteVertexElements)(const MGPHandleOnly* payload);
     void (*CreateSamplerState)(const MGPSamplerDesc* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*DeleteSamplerState)(const MGPHandleOnly* payload);
     void (*CreateSamplerView)(const MGPSamplerView* payload);
@@ -55,14 +50,9 @@ struct MGPipeContext {
     void (*DeleteShaderState)(const MGPHandleOnly* payload);
     void (*SetDynamicState)(const MGPDynamicState* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetFramebufferState)(const MGPFramebufferState* payload);
-    void (*SetVertexBuffers)(const MGPVertexBuffers* payload, const void* varTail, Uint32 varTailCount);
-    void (*SetIndexBuffer)(const MGPIndexBuffer* payload);
-    void (*SetIndirectBuffers)(const MGPIndirectBuffers* payload);
     void (*SetSamplerViews)(const MGPSamplerViews* payload, const void* varTail, Uint32 varTailCount);
     void (*BindSamplerStates)(const MGPSamplerStates* payload, const void* varTail, Uint32 varTailCount);
     void (*SetShaderImages)(const MGPShaderImages* payload, const void* varTail, Uint32 varTailCount);
-    void (*SetShaderBuffers)(const MGPShaderBuffers* payload, const void* varTail, Uint32 varTailCount);
-    void (*SetStreamOutputTargets)(const MGPStreamOutputTargets* payload, const void* varTail, Uint32 varTailCount);
     void (*SetGlobalConstants)(const MGPGlobalConstants* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetVertexAttribDefaults)(const MGPVertexAttribDefaults* payload, const void* varTail, Uint32 varTailCount);
     void (*SetPixelPackState)(const MGPPixelPackState* payload);
@@ -72,10 +62,7 @@ struct MGPipeContext {
     void (*SetResidualValueState)(const MGPResidualValueState* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetTextureParams)(const MGPTextureParams* payload, MGPReplySlot* reply);
     void (*ResourceSubData)(const MGPSubData* payload, const void* blobBytes, Uint64 blobByteCount, const void* varTail, Uint32 varTailCount, MGPReplySlot* reply);
-    void (*BufferSubDataResident)(const MGPSubData* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*ResourceSubDataComplete)(const MGPSubDataComplete* payload);
-    void (*ResourceFlushRange)(const MGPFlushRange* payload);
-    void (*ResourceReadback)(const MGPReadback* payload, MGPReplySlot* reply);
     void (*Flush)(const MGPFlush* payload);
     void (*Present)(const MGPPresent* payload);
     void (*SetSwapInterval)(const MGPSwapInterval* payload);
@@ -86,9 +73,9 @@ struct MGPipeContext {
     void (*SetProgramBindings)(const MGPProgramBindings* payload, const void* varTail, Uint32 varTailCount);
 };
 
-inline constexpr SizeT kMGPipeScreenCallCount = 14;
-inline constexpr SizeT kMGPipeContextCallCount = 50;
-inline constexpr SizeT kMGPipeCallCount = 64;
+inline constexpr SizeT kMGPipeScreenCallCount = 12;
+inline constexpr SizeT kMGPipeContextCallCount = 39;
+inline constexpr SizeT kMGPipeCallCount = 51;
 
 // A table that is not exactly its call count of function pointers has grown a
 // member that no generator knows about.

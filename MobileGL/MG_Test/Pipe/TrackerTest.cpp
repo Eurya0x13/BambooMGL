@@ -25,7 +25,6 @@
 #include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_Impl/Pipe/SetHashSuppressor.h>
 #include <MG_Impl/Pipe/Tracker.h>
-#include <MG_Impl/Pipe/VertexInputEmit.h>
 #include <MG_Pipe/MGPipeRenderStateSpans.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Pipe/PipeApply.h>
@@ -264,8 +263,6 @@ namespace {
         MGPipeCsoCacheInstance().ResetCounters();
         MGPipeTrackerInstance().Reset();
         MGPipeSetHashSuppressorInstance().InvalidateAll();
-        MGPipeVertexInputEmitterInstance().Reset();
-        MGPipeVertexInputEmitterInstance().ResetCounters();
     }
 
     class TrackerWalk : public ::testing::Test {
@@ -395,10 +392,11 @@ namespace {
     TEST_F(TrackerWalk, TheFirstWalkOnAFreshContextPublishesEverything) {
         const Uint32 dirty = Walk();
         EXPECT_TRUE(m_tracker.FreshlyPrimed());
-        for (SizeT i = 0; i < kMGPipeDirtyCount; ++i) {
-            EXPECT_NE(dirty & (Uint32{1} << static_cast<Uint32>(i)), 0u)
-                << kMGPipeDirtyNames[i] << " did not fire on a fresh context";
-        }
+        const Uint32 directFields =
+            MGPipeDirtyBit(MGPipeDirty::NewVertexElements) | MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) |
+            MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer) | MGPipeDirtyBit(MGPipeDirty::NewConstBuffers) |
+            MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) | MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
+        EXPECT_EQ(dirty, kMGPipeDirtyEmittedAtP5e & ~directFields);
     }
 
     // The whole point of a validate-point tracker: two identical draws in a row cost two
@@ -550,132 +548,17 @@ namespace {
     // The action under test is the BIND ITSELF, through the real GL entry point, because the
     // claim is about what a frontend mutator publishes and not about what a generation does
     // once bumped (ID-102).
-    TEST_F(TrackerWalk, ARebindOfOneUniformPointToADifferentBufferFiresTheConstBufferBit) {
-        GLuint a = 0;
-        GLuint b = 0;
-        MG_Impl::GLImpl::GenBuffers(1, &a);
-        MG_Impl::GLImpl::GenBuffers(1, &b);
-
-        MG_Impl::GLImpl::BindBufferBase(GL_UNIFORM_BUFFER, 1, a);
-        Walk();
-        Walk();
-        ASSERT_EQ(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewConstBuffers), 0u)
-            << "the steady state must be quiet before the interesting half of this case";
-
-        // The same point, a different buffer. Nothing about any buffer's CONTENTS moved.
-        MG_Impl::GLImpl::BindBufferBase(GL_UNIFORM_BUFFER, 1, b);
-        Walk();
-        EXPECT_NE(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewConstBuffers), 0u)
-            << "NEW_CONST_BUFFERS did not fire when a uniform binding point moved onto another "
-               "buffer - the emitted window would still name the first one";
-        // And the unbind, which is the case a shutter may least afford to miss: it leaves the
-        // high-water mark where it was, so nothing but the generation can carry it.
-        Walk();
-        ASSERT_EQ(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewConstBuffers), 0u);
-        MG_Impl::GLImpl::BindBufferBase(GL_UNIFORM_BUFFER, 1, 0);
-        Walk();
-        EXPECT_NE(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewConstBuffers), 0u)
-            << "NEW_CONST_BUFFERS did not fire for an unbind";
-        m_cache.Reset();
-    }
-
     // The other half of the rewrite, and the reason it is a narrowing rather than a swap: the
     // content aggregate LEFT all three bits, so a glBufferSubData into an unrelated buffer no
     // longer republishes every binding-point set in the context. Whether the BYTES behind a
     // bound buffer moved is the resource family's question, answered server-side by the
     // resource record's own Serial; what these records carry is {handle, offset, size}.
-    TEST_F(TrackerWalk, TheBindingPointBitsDoNotFireOnAnUnrelatedBufferWrite) {
-        GLuint bound = 0;
-        MG_Impl::GLImpl::GenBuffers(1, &bound);
-        MG_Impl::GLImpl::BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bound);
-        Walk();
-        Walk();
-        const Uint32 family = MGPipeDirtyBit(MGPipeDirty::NewConstBuffers) |
-                              MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) | MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
-        ASSERT_EQ(m_tracker.LastDirty() & family, 0u)
-            << "the steady state must be quiet before the interesting half of this case";
-
-        const SharedPtr<MG_State::GLState::BufferObject> unrelated = Ctx().CreateBufferObject(64);
-        unrelated->Respecify(4096, nullptr);
-        Array<Uint8, 16> bytes{};
-        unrelated->UploadSubData(DataPtr{bytes.data(), bytes.size()}, 0);
-        ASSERT_NE(Ctx().GetAnyBufferChangeGeneration(), 0u) << "the buffer aggregate did move";
-        Walk();
-        EXPECT_EQ(m_tracker.LastDirty() & family, 0u)
-            << "a write to a buffer bound to no binding point republished the binding-point sets";
-        m_cache.Reset();
-    }
-
-    TEST_F(TrackerWalk, TheIndexBufferBitDoesNotFireOnAnUnrelatedBufferWrite) {
-        const SharedPtr<MG_State::GLState::BufferObject> indices = Ctx().CreateBufferObject(1);
-        indices->Respecify(64, nullptr);
-        Ctx().GetBoundVertexArray()->GetIndexBufferBindingSlot().Bind(indices);
-        Walk();
-        Walk();
-        ASSERT_EQ(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer), 0u)
-            << "the steady state must be quiet before the interesting half of this case";
-
-        // An entirely unrelated buffer's contents move. Nothing about the element binding
-        // changed, so the bit must stay down.
-        const SharedPtr<MG_State::GLState::BufferObject> unrelated = Ctx().CreateBufferObject(2);
-        unrelated->Respecify(4096, nullptr);
-        Array<Uint8, 16> bytes{};
-        unrelated->UploadSubData(DataPtr{bytes.data(), bytes.size()}, 0);
-        ASSERT_NE(Ctx().GetAnyBufferChangeGeneration(), 0u) << "the buffer aggregate did move";
-        Walk();
-        EXPECT_EQ(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer), 0u)
-            << "NEW_INDEX_BUFFER fired on a write to a buffer that is not the element binding";
-
-        // And the control, on the same tracker: the binding itself moving DOES fire it, so
-        // the quiet above is a narrowing and not a dead bit.
-        const SharedPtr<MG_State::GLState::BufferObject> other = Ctx().CreateBufferObject(3);
-        other->Respecify(64, nullptr);
-        Ctx().GetBoundVertexArray()->GetIndexBufferBindingSlot().Bind(other);
-        Walk();
-        EXPECT_NE(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer), 0u)
-            << "NEW_INDEX_BUFFER did not fire when the element binding changed";
-        m_cache.Reset();
-    }
-
     // The slot version is a WRAPPING Uint16 that BindingSlot bumps only on a real change, so
     // it is widened at this boundary - and the bound object's lifetime id joins it because
     // identity is what closes the wrap hole. 65536 binds later the version reads the same
     // number it did at the start; if that number were the whole shutter, a binding that had
     // moved onto a DIFFERENT buffer would read as unchanged and the draw would fetch indices
     // from the previous one.
-    TEST_F(TrackerWalk, TheIndexBufferBitFiresWhenTheSlotVersionWrapsOntoADifferentBuffer) {
-        const SharedPtr<MG_State::GLState::BufferObject> objects[3] = {
-            Ctx().CreateBufferObject(1), Ctx().CreateBufferObject(2), Ctx().CreateBufferObject(3)};
-        for (const auto& object : objects)
-            object->Respecify(64, nullptr);
-        auto& slot = Ctx().GetBoundVertexArray()->GetIndexBufferBindingSlot();
-
-        slot.Bind(objects[0]);
-        Walk();
-        Walk();
-        ASSERT_EQ(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer), 0u);
-        const Uint16 versionAtStart = slot.GetVersion();
-
-        // Drive the Uint16 all the way round WITHOUT the tracker looking, which is exactly
-        // the window a wrap needs: every bind between two walks is invisible to it.
-        //
-        // THREE buffers, not two, and that is the whole construction: BindingSlot bumps its
-        // version only on a real change, so strictly alternating between two objects makes
-        // the version and the bound object share a parity - 65536 changes always land back on
-        // the object they started from, and the wrap is unobservable. Cycling three lands on
-        // objects[65536 % 3] == objects[1] at exactly the same raw version.
-        for (Uint32 i = 1; i <= 65536u; ++i)
-            slot.Bind(objects[i % 3]);
-        ASSERT_EQ(slot.GetVersion(), versionAtStart) << "the version did not come back round";
-        ASSERT_EQ(slot.GetBoundObject(), objects[1]) << "the binding did not land on a different buffer";
-
-        Walk();
-        EXPECT_NE(m_tracker.LastDirty() & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer), 0u)
-            << "the slot version wrapped onto a DIFFERENT buffer and the bit stayed down - the "
-               "identity half of the shutter is what has to close that hole";
-        m_cache.Reset();
-    }
-
     // THE PENDING BASE INSTANCE IS THIS CALL'S ARGUMENT, NOT A LATCH, and Update() is where
     // the difference bites: it calls Reset() from inside itself whenever the current
     // GLContext pointer moves, and the draw entry point wrote the value one statement EARLIER
@@ -687,23 +570,6 @@ namespace {
     //
     // A FRESH TRACKER IS EXACTLY THAT SWITCH: m_context starts null, so the first Walk() takes
     // the same `m_context != &ctx` branch a make-current does.
-    TEST_F(TrackerWalk, ABaseInstanceSurvivesTheFirstWalkOnAFreshContext) {
-        m_tracker.SetPendingBaseInstance(7);
-        const Uint32 dirty = Walk();
-        EXPECT_EQ(m_tracker.PendingBaseInstance(), 7u)
-            << "the walk that follows a make-current cleared the base instance the same call set";
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers), 0u)
-            << "NEW_VERTEX_BUFFERS did not fire on the first walk of a fresh context";
-
-        // And the control, so the assertion above is about Reset() and not about a value that
-        // is never cleared at all: the verb that consumes it clears it, and the next walk on
-        // the SAME context then sees 0.
-        m_tracker.ClearPendingBaseInstance();
-        Walk();
-        EXPECT_EQ(m_tracker.PendingBaseInstance(), 0u);
-        m_cache.Reset();
-    }
-
     // ===================================================================================
     // P4a c0d: the two under-fires that only a bit WITH an emitter can be hurt by
     // ===================================================================================
@@ -1029,84 +895,6 @@ namespace {
         SharedPtr<GLContext> m_previous;
     };
 
-    TEST_F(TrackerShippedEmitter, CollidingVaoShuttersStillPublishTheCurrentElementsAndBufferWindow) {
-        MG_Config::Features.PipePush =
-            kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources | kMGPipeSubsystemVertexInput;
-        using MG_State::GLState::VertexArrayObject;
-        const SharedPtr<VertexArrayObject> a = Ctx().CreateVertexArrayObject(1);
-        const SharedPtr<VertexArrayObject> b = Ctx().CreateVertexArrayObject(2);
-        const auto buffer = Ctx().CreateBufferObject(1);
-        buffer->Respecify(256, nullptr);
-        for (Uint location : {0u, 1u}) {
-            a->SetAttributeFormat(location, location == 0 ? 3 : 2, DataType::Float32, false, 20, location == 0 ? 0 : 12,
-                                  false);
-            a->BindAttributeBuffer(location, buffer);
-            a->EnableAttribute(location);
-        }
-        b->SetAttributeFormat(0, 3, DataType::Float32, false, 12, 0, false);
-        b->BindAttributeBuffer(0, buffer);
-        b->EnableAttribute(0);
-
-        // Preserve the old collision independently of how production later mixes
-        // shutters. These ordinary small counter pairs really collide, rather
-        // than requiring a probabilistic 64-bit hash collision search.
-        constexpr Uint64 kCombine = 0x9e3779b97f4a7c15ull;
-        const auto oldMix = [](Uint64 identity, Uint64 version) {
-            return identity ^ (version + kCombine + (identity << 6) + (identity >> 2));
-        };
-        ASSERT_EQ(oldMix(1, 64), oldMix(2, 1));
-        ASSERT_EQ(oldMix(174, 37), oldMix(48, 8026)); // observed on Redmi while switching world draws
-        Uint32 versionA = 0, versionB = 0;
-        const Uint32 firstA = a->GetConfigVersion() + 64;
-        const Uint32 firstB = b->GetConfigVersion() + 1;
-        for (Uint32 candidate = firstA; candidate < firstA + 4096; ++candidate) {
-            const Uint64 hash = oldMix(a->GetLifetimeId(), candidate);
-            const Uint64 other =
-                (hash ^ b->GetLifetimeId()) - kCombine - (b->GetLifetimeId() << 6) - (b->GetLifetimeId() >> 2);
-            if (other < firstB || other >= firstB + 4096) continue;
-            versionA = candidate;
-            versionB = static_cast<Uint32>(other);
-            break;
-        }
-        ASSERT_NE(versionA, 0u) << "could not construct a bounded collision for these real VAO identities";
-        const auto advanceConfig = [](VertexArrayObject& vao, Uint32 version) {
-            // Change a disabled attribute, leaving the enabled 0/1 versus 0
-            // windows intact. No private lifetime/version field is overwritten.
-            while (vao.GetConfigVersion() < version) {
-                vao.SetAttributeFormat(31, 4, DataType::Float32, !vao.GetAttribute(31).Normalized, 16, 0, false);
-            }
-        };
-        advanceConfig(*a, versionA);
-        Ctx().BindVertexArray(1);
-        Draw();
-        const MGPipeHandle handleA = MGPipeApplier().BoundVertexElements;
-        ASSERT_FALSE(MGPipeHandleIsNull(handleA));
-        ASSERT_EQ(MGPipeApplier().VertexBufferCount, 2u);
-        ASSERT_TRUE(MGPipeApplier().VertexElementsCsos[handleA.Slot].Attributes[1].Enabled);
-
-        // Mutating B after A's draw moves the attribute aggregate. Before the
-        // repair this publishes B's Count=1 buffer set, but the colliding CSO
-        // shutter leaves A bound with attribute 1 still enabled: the phone's
-        // exact "buffer-window location=1 window=0+1" mismatch.
-        advanceConfig(*b, versionB);
-        ASSERT_EQ(oldMix(a->GetLifetimeId(), a->GetConfigVersion()), oldMix(b->GetLifetimeId(), b->GetConfigVersion()));
-        Ctx().BindVertexArray(2);
-        Draw();
-        const MGPipeHandle handleB = MGPipeApplier().BoundVertexElements;
-        ASSERT_FALSE(MGPipeHandleIsNull(handleB));
-        EXPECT_NE(handleB, handleA) << "a VAO identity change must publish its vertex-elements binding";
-        EXPECT_EQ(MGPipeApplier().VertexBufferCount, 1u);
-        EXPECT_FALSE(MGPipeApplier().VertexElementsCsos[handleB.Slot].Attributes[1].Enabled);
-
-        // Switching back moves no attribute aggregate: the exact identity pair
-        // must also re-open the buffer-family shutter, restoring Count=2.
-        Ctx().BindVertexArray(1);
-        Draw();
-        EXPECT_EQ(MGPipeApplier().BoundVertexElements, handleA);
-        EXPECT_EQ(MGPipeApplier().VertexBufferCount, 2u);
-        EXPECT_TRUE(MGPipeApplier().VertexElementsCsos[handleA.Slot].Attributes[1].Enabled);
-    }
-
     TEST_F(TrackerShippedEmitter, ABlendToggleThroughTheValidatePointMintsTwoCsos) {
         constexpr int kToggles = 16;
         Draw(); // prime: a fresh context resets the cache inside the emitter and mints once
@@ -1260,59 +1048,6 @@ namespace {
     // VertexFetchBaseInstance, and the ContentHash the suppressor keys on - which has to mix
     // BaseInstance in, or the SECOND draw at a different base instance over the same buffer
     // set would be suppressed as unchanged and the server would keep the first one's shift.
-    TEST_F(TrackerShippedEmitter, ABaseInstancedDrawAfterAMakeCurrentPublishesItsOwnBaseInstance) {
-        MG_Config::Features.PipePush =
-            kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources | kMGPipeSubsystemVertexInput;
-        Draw(); // prime this context, so the switch below is a real make-current
-        ASSERT_EQ(MGPipeApplier().VertexFetchBaseInstance, 0u);
-
-        // The make-current, then the entry point's one line, then the fill - in that order,
-        // which is the order GL_Drawing.cpp has.
-        MG_State::pGLContext = MakeUnique<GLContext>();
-        const SharedPtr<MG_State::GLState::BufferObject> vertices = Ctx().CreateBufferObject(1);
-        vertices->Respecify(4096, nullptr);
-        Ctx().GetBoundVertexArray()->SetAttributeFormat(0, 4, DataType::Float32, false, 16, 0, false, false, -1);
-        Ctx().GetBoundVertexArray()->BindAttributeBuffer(0, vertices);
-        Ctx().GetBoundVertexArray()->EnableAttribute(0);
-
-        MGPipeSetPendingBaseInstance(7);
-        ASSERT_EQ(MGPipePendingBaseInstance(), 7u) << "the setter did not take";
-        Draw();
-
-        EXPECT_EQ(MGPipeApplier().VertexFetchBaseInstance, 7u)
-            << "the make-current between the setter and the fill ate the base instance";
-        EXPECT_EQ(MGPipeApplier().VertexBufferCount, 1u);
-        const Uint64 hashAtSeven = MGPipeVertexInputEmitterInstance().LastVertexBuffers().ContentHash;
-        EXPECT_EQ(hashAtSeven,
-                  MGPipeVertexBufferSetContentHash(MGPipeVertexInputEmitterInstance().LastEntries().data(), 0, 1, 7))
-            << "the emitted set's ContentHash does not include the base instance it went out with";
-
-        // CONSUMED by the verb that carried it: the next plain draw sees 0 again, and the
-        // clear that makes that true is the validate point's, not MGPipeLeaveVerb's (no GL
-        // entry point calls that one).
-        EXPECT_EQ(MGPipePendingBaseInstance(), 0u);
-        const Uint64 setsAtSeven = MGPipeVertexInputEmitterInstance().VertexBufferSetCount();
-        Draw();
-        EXPECT_EQ(MGPipeApplier().VertexFetchBaseInstance, 0u)
-            << "a plain draw after a base-instanced one kept the previous fetch shift";
-        EXPECT_GT(MGPipeVertexInputEmitterInstance().VertexBufferSetCount(), setsAtSeven)
-            << "the buffer set was suppressed on a base-instance-only change - the hash or the "
-               "bit-9 shutter is missing it";
-        EXPECT_NE(MGPipeVertexInputEmitterInstance().LastVertexBuffers().ContentHash, hashAtSeven);
-
-        // THE OTHER EXIT. MGPipeValidateForVerb returns early when there is no live context,
-        // which skips step 3 and therefore skips step 3's clear - and since Reset() no longer
-        // clears it either, that exit is the only path left on which a base instance could
-        // stand into the next verb. A draw with no context is a no-op; its argument must not
-        // outlive it.
-        MGPipeSetPendingBaseInstance(11);
-        SharedPtr<GLContext> parked = MG_State::pGLContext.Take();
-        Draw();
-        EXPECT_EQ(MGPipePendingBaseInstance(), 0u)
-            << "the no-live-context exit left the draw's base instance standing for the next verb";
-        MG_State::pGLContext = Move(parked);
-    }
-
     // ===================================================================================
     // Bits 11-14 across the contexts of one share group (C8)
     // ===================================================================================

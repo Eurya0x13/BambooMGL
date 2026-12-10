@@ -138,10 +138,9 @@ endif()
 # in a shipped push build and std::abort() in a poison or verify one, so a case that drives
 # one reads the line back out of a file the process names before anything logs. Deciding that
 # HERE is what keeps the later packages out of this file.
-foreach(pipeTest ResourceEmitTest VertexInputEmitTest
+foreach(pipeTest
                  FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
-                 ProgramEmitTest CompositeResolverTest
-                 ShaderBufferEmitTest)
+                 ProgramEmitTest CompositeResolverTest)
         add_executable(${pipeTest} ${pipeTest}.cpp)
 
         target_include_directories(${pipeTest} PRIVATE
@@ -210,10 +209,9 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
     "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogSourceRoot.cmake")
 
 gtest_discover_tests(FieldOwnershipTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
-foreach(pipeTest ResourceEmitTest VertexInputEmitTest
+foreach(pipeTest
                  FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
-                 ProgramEmitTest CompositeResolverTest
-                 ShaderBufferEmitTest)
+                 ProgramEmitTest CompositeResolverTest)
         gtest_discover_tests(${pipeTest} DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 endforeach()
 gtest_discover_tests(PipeInputsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)

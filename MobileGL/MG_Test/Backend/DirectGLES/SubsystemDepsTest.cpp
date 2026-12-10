@@ -106,8 +106,8 @@ TEST(SubsystemDepsTest, EveryRowNamesExactlyOneFamilyAndNoRowRequiresItself) {
     }
     // The families the rule is about. Bit 8 and bit 13 are in the table too, which is the half
     // MGPipe.h's old "THREE OF THEM" comment was missing.
-    EXPECT_EQ(seen, kMGPipeSubsystemVertexInput | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
-                        kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms | kMGPipeSubsystemBufferBindings);
+    EXPECT_EQ(seen, kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers |
+                        kMGPipeSubsystemPrograms);
 }
 
 TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine) {

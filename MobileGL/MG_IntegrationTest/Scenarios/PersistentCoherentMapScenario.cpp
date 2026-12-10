@@ -468,7 +468,7 @@ void main() { oColor = vec4(vColor, 1.0); }
                             "under MOBILEGL_PIPE_PUSH, so the summary line does not carry it";
         }
         if (!BuildMarkerIsSet("MGITEST_PIPE_RESOURCE_EMITTER_PRESENT")) {
-            GTEST_SKIP() << "no MG_Impl/Pipe source emits MapPersistentRoundtrips on this tree, so "
+            GTEST_SKIP() << "the direct mapping path does not report MapPersistentRoundtrips on this tree, so "
                             "mpr= is structurally zero and an assertion about it would be a "
                             "statement about nothing";
         }

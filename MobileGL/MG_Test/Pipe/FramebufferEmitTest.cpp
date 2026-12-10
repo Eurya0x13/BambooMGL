@@ -28,7 +28,6 @@
 // renderbuffer publishing its new extent) are the client package's - and neither of them has
 // to come back to MG_Test/Pipe/CMakeLists.txt to add one.
 //
-// IT HAS ITS OWN main() for the same reason ResourceEmitTest and VertexInputEmitTest do: the
 // applier's bounds and protocol trip wires report through a log line in a shipped push build
 // and std::abort() in a poison or verify one, so a case that drives one reads the line back
 // out of a file this process names before anything logs.
@@ -230,7 +229,6 @@ namespace {
     using MG_State::GLState::TextureObject2D;
     using MG_State::GLState::TextureObject2DCube;
 
-    // AN RAII SCOPE RATHER THAN A gtest FIXTURE, for VertexInputEmitTest's reason, and it arms
     // BOTH bits this family needs: the framebuffer bit for the emission itself, and the
     // texture-resource bit because MGPSurface::Res names a texture or renderbuffer handle and
     // bit 9 requires bit 10 for exactly that reason.

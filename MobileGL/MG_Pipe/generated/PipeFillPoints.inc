@@ -283,20 +283,20 @@ inline constexpr Bool MGPipeFieldMaskHas(const MGPipeFieldMask& mask, MGPipeInpu
 }
 
 inline constexpr MGPipeFieldMask kMGPipeClassFieldMask[kMGPipeVerbClassCount] = {
-    // kDraw: 54 fields (47 own + 7 sticky)
-    {{0x7ffbfff7bfffc3eeull, 0x0000000000000000ull}},
-    // kDispatch: 22 fields (15 own + 7 sticky)
-    {{0x5c40f2281d3003c0ull, 0x0000000000000000ull}},
+    // kDraw: 50 fields (43 own + 7 sticky)
+    {{0x7ffbfff7bfffc10eull, 0x0000000000000000ull}},
+    // kDispatch: 19 fields (12 own + 7 sticky)
+    {{0x5c40f2281d300100ull, 0x0000000000000000ull}},
     // kClear: 25 fields (18 own + 7 sticky)
     {{0x5c50ffa001347900ull, 0x0000000000000000ull}},
-    // kBlitOrCopy: 29 fields (22 own + 7 sticky)
-    {{0x5f70ffe0013c4181ull, 0x0000000000000000ull}},
-    // kTextureOp: 17 fields (10 own + 7 sticky)
-    {{0x5c40f22001300181ull, 0x0000000000000000ull}},
-    // kReadback: 24 fields (17 own + 7 sticky)
-    {{0x5f50f3a041300541ull, 0x0000000000000000ull}},
-    // kXfbSpan: 15 fields (8 own + 7 sticky)
-    {{0x7f0b402000000380ull, 0x0000000000000000ull}},
+    // kBlitOrCopy: 28 fields (21 own + 7 sticky)
+    {{0x5f70ffe0013c4101ull, 0x0000000000000000ull}},
+    // kTextureOp: 16 fields (9 own + 7 sticky)
+    {{0x5c40f22001300101ull, 0x0000000000000000ull}},
+    // kReadback: 23 fields (16 own + 7 sticky)
+    {{0x5f50f3a041300501ull, 0x0000000000000000ull}},
+    // kXfbSpan: 13 fields (6 own + 7 sticky)
+    {{0x7f0b402000000100ull, 0x0000000000000000ull}},
     // kProgramOp: 18 fields (11 own + 7 sticky)
     {{0x5c50f3a001300100ull, 0x0000000000000000ull}},
     // kQuery: 8 fields (1 own + 7 sticky)

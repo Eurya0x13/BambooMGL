@@ -60,9 +60,19 @@ namespace MobileGL {
     namespace MG_State::GLState {
         class BufferObject;
 
-        // BackendBufferResource and PipeResource (the storage abstraction that holds
-        // either the CPU shadow or the backend's persistently-mapped GPU memory) live
-        // in PipeResource.h.
+        struct BufferBackendOps {
+            void (*Respecify)(BufferObject&) = nullptr;
+            void (*SubData)(BufferObject&, SizeT offset, SizeT size) = nullptr;
+            Bool (*ResidentSubData)(BufferObject&, SizeT offset, DataPtr bytes) = nullptr;
+            void (*FlushRange)(BufferObject&, Range1D, Flags<BufferMappingAccessBit>) = nullptr;
+            Bool (*Readback)(BufferObject&, SizeT offset, SizeT size) = nullptr;
+            void* (*MapPersistent)(BufferObject&, SharedPtr<std::atomic<Bool>>& lifetime) = nullptr;
+            void (*Destroy)(SharedPtr<BackendBufferResource>) = nullptr;
+            void (*MapStateChanged)(BufferObject&) = nullptr;
+        };
+
+        const BufferBackendOps* GetBufferBackendOps();
+        void SetBufferBackendOps(const BufferBackendOps* ops);
 
         class BufferObject {
         public:
@@ -173,12 +183,13 @@ namespace MobileGL {
             // rides every event that can move the predicate, on every transport.
             void NotePersistentReadMapStateChanged();
 
-            // What MGPipeEmitResourceSubData and MGPipeEmitBufferSubDataResident write into
-            // MGPSubData::HasLiveHostWrites. The PUBLISHED value, not the live predicate: the
-            // two are the same by the time any content record is built, and reading the
-            // published one is what makes a record and the edge that announced it agree by
-            // construction.
-            Bool HasLiveHostWritesForWire() const;
+            Bool HasLiveHostWrites() const { return m_hasLiveHostWrites; }
+            const SharedPtr<BackendBufferResource>& GetBackendResource() const { return m_backend; }
+            void AttachBackendResource(SharedPtr<BackendBufferResource> resource,
+                                       void (*destroy)(SharedPtr<BackendBufferResource>)) {
+                m_backend = std::move(resource);
+                m_destroyBackend = destroy;
+            }
 
             // Is a GPU write still unreconciled? Under split this is the THIRD STATE made
             // readable: SyncGpuWrites no longer clears optimistically, so between the readback
@@ -224,9 +235,6 @@ namespace MobileGL {
             // glGenBuffers) and never the heap address (recycled by the allocator): both
             // let a deleted-and-recreated buffer answer to a dead one's cache entry.
             Uint64 GetLifetimeId() const { return m_lifetimeId; }
-            // P15: the pipe client's last Buffer handle for this object (MGPipeSlotAllocator::
-            // AcquireHinted). Only a hint: it is checked against the allocator on every use.
-            Uint64& PipeHandleHint() const { return m_pipeHandleHint; }
             // Monotonic counter bumped on every shadow mutation; backends use it to
             // validate cached transient slices.
             Uint64 GetChangeSerial() const;
@@ -267,7 +275,8 @@ namespace MobileGL {
 
             const Uint m_externalIndex = 0;
             const Uint64 m_lifetimeId = AllocateLifetimeId();
-            mutable Uint64 m_pipeHandleHint = 0;
+            SharedPtr<BackendBufferResource> m_backend;
+            void (*m_destroyBackend)(SharedPtr<BackendBufferResource>) = nullptr;
             SizeT m_size = 0;
             BufferUsage m_usage = BufferUsage::StaticDraw;
             // Owns the buffer's bytes (CPU shadow or backend persistent GPU map) and
@@ -294,7 +303,7 @@ namespace MobileGL {
             // The last value of MGPResourceDesc::HasLiveHostWrites this object published.
             // Behind the option so the pull build's layout - and therefore every inlined
             // constructor and accessor in it - does not move (G1).
-            Bool m_publishedLiveHostWrites = false;
+            Bool m_hasLiveHostWrites = false;
             Range1D m_mappedRange;
             // The write-map staging store. MapAlignedData because the application is handed a
             // pointer into it, and biased by m_stagingBias because ARB_map_buffer_alignment

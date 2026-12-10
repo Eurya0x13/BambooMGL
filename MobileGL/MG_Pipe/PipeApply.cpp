@@ -380,9 +380,6 @@ namespace MobileGL::MG_Pipe {
         static void SetContextValues(PipeInputs& inputs, const MGPContextValues& values) {
             inputs.m_activeTextureUnit = static_cast<Int>(values.ActiveTextureUnit);
             inputs.m_maxTouchedTextureUnit = static_cast<Int>(values.MaxTouchedTextureUnit);
-            for (SizeT i = 0; i < PipeInputs::kBufferTargetCount; ++i) {
-                inputs.m_touchedBindingPointCount[i] = static_cast<SizeT>(values.TouchedBufferBindingPointCount[i]);
-            }
             inputs.m_transformFeedbackActive = values.IsTransformFeedbackActive != 0;
             inputs.m_transformFeedbackPaused = values.IsTransformFeedbackPaused != 0;
             inputs.m_transformFeedbackGeneration = values.TransformFeedbackGeneration;
@@ -841,20 +838,6 @@ namespace MobileGL::MG_Pipe {
         // Null means "this applier does not have that resource": an out-of-range slot, a slot
         // that is not live, or a handle whose generation has moved on because the slot was
         // recycled under it. FindCso above is the same three questions for the CSO store.
-        MGPipeResourceRecord* FindResource(MGPipeHandle res) {
-            if (res.Slot >= MGPipeApplier().Resources.size()) return nullptr;
-            MGPipeResourceRecord& record = MGPipeApplier().Resources[res.Slot];
-            if (!record.Live || record.Gen != res.Gen) return nullptr;
-            return &record;
-        }
-
-        MGPipeVertexElementsRecord* FindVertexElements(MGPipeHandle cso) {
-            if (cso.Slot >= MGPipeApplier().VertexElementsCsos.size()) return nullptr;
-            MGPipeVertexElementsRecord& record = MGPipeApplier().VertexElementsCsos[cso.Slot];
-            if (!record.Live || record.Gen != cso.Gen) return nullptr;
-            return &record;
-        }
-
         // ----------------------------------------------------------------------------
         // P4a: THE SAME THREE QUESTIONS, ASKED OF A TABLE RATHER THAN OF THE ONE TABLE.
         //
@@ -877,11 +860,11 @@ namespace MobileGL::MG_Pipe {
         // respecify or destroy an unrelated LIVE object that happens to hold the same slot in
         // another kind's space, and that is the "act outside its own storage" class.
         Vector<MGPipeResourceRecord>* ResourceTableForTarget(Uint8 target) {
-            if (target == kMGPipeResourceTargetBuffer) return &MGPipeApplier().Resources;
             if (target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer)) {
                 return &MGPipeApplier().RenderbufferResources;
             }
-            if (target < static_cast<Uint8>(MGPipeResourceTarget::Count)) {
+            if (target >= static_cast<Uint8>(MGPipeResourceTarget::Tex1D) &&
+                target < static_cast<Uint8>(MGPipeResourceTarget::Count)) {
                 // Every remaining enumerator is a texture target, and they share one table
                 // because they share one kind: MGPipeKind::Texture. Tex1D..TexCubeArray,
                 // Tex2DMS/MSArray, TexBuffer and TexRect are all one slot space.
@@ -893,8 +876,6 @@ namespace MobileGL::MG_Pipe {
         // resource_destroy carries no descriptor, so its discriminator is the handle's KIND.
         Vector<MGPipeResourceRecord>* ResourceTableForKind(Uint32 kind) {
             switch (static_cast<MGPipeKind>(kind)) {
-            case MGPipeKind::Buffer:
-                return &MGPipeApplier().Resources;
             case MGPipeKind::Texture:
                 return &MGPipeApplier().TextureResources;
             case MGPipeKind::Renderbuffer:
@@ -911,10 +892,6 @@ namespace MobileGL::MG_Pipe {
         // kMGPipeResourceTargetBuffer is 0, a buffer has no upload target to pack beside it, and
         // no texture emission leaves the whole field 0: that is the contract the emitter is
         // held to.
-        Bool SubDataNamesABuffer(const MGPSubData& record) {
-            return record.Target == kMGPipeResourceTargetBuffer;
-        }
-
         // THE VALUE SPACE OF MGPSubData::Target IS THE CONTRACT'S, AND THIS FILE NO LONGER
         // RESTATES IT. c0c (ID-12, the DV-3 seam) moved the encoding into MGPipeTypes.h as
         // MGPipePackSubDataTarget / MGPipeSubDataResourceTargetOf / MGPipeSubDataUploadTargetOf,
@@ -935,7 +912,6 @@ namespace MobileGL::MG_Pipe {
         // uploads on a call the client never sends, too narrow keeps boxes for a level that no
         // longer exists. A buffer is never metadata-only: same-size glBufferData orphans its store.
         Bool RespecifyRedefinesNoStorage(const MGPResourceDesc& stored, const MGPResourceDesc& next) {
-            if (next.Target == kMGPipeResourceTargetBuffer) return false;
             if (stored.Target != next.Target) return false;
             if (stored.StorageKind != next.StorageKind) return false;
             if (stored.InternalFormat != next.InternalFormat) return false;
@@ -954,8 +930,7 @@ namespace MobileGL::MG_Pipe {
             // texture's backing range are its storage exactly as an extent is one, and
             // re-pointing either is a redefinition however unchanged the extent looks.
             if (!(stored.ViewOf == next.ViewOf)) return false;
-            if (!(stored.BufferForTexBuffer == next.BufferForTexBuffer)) return false;
-            if (stored.BufOffset != next.BufOffset || stored.BufSize != next.BufSize) return false;
+            if (stored.LevelWidthHeight != next.LevelWidthHeight || stored.LevelDepth != next.LevelDepth) return false;
             return true;
         }
 
@@ -972,14 +947,6 @@ namespace MobileGL::MG_Pipe {
 
         // The two resolvers every entry point below uses. One place resolves, asserts and
         // counts, so a call that forgets one of the three cannot exist.
-        MGPipeResourceRecord* ResolveResource(const char* call, MGPipeHandle res) {
-            MGPipeResourceRecord* record = FindResource(res);
-            MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, res.Slot, res.Gen,
-                            kResourceRefusalNote);
-            if (record == nullptr) ++MGPipeApplier().RefusedResourceCalls;
-            return record;
-        }
-
         // P4a: the same resolver over a chosen table. A texture's and a renderbuffer's
         // resource_* calls are RESOURCE calls and count into the resource counter, exactly as a
         // buffer's do; the object counter beside it is for the five families that have no
@@ -1006,23 +973,9 @@ namespace MobileGL::MG_Pipe {
             return record;
         }
 
-        MGPipeVertexElementsRecord* ResolveVertexElements(const char* call, MGPipeHandle cso) {
-            MGPipeVertexElementsRecord* record = FindVertexElements(cso);
-            MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, cso.Slot, cso.Gen,
-                            kResourceRefusalNote);
-            if (record == nullptr) ++MGPipeApplier().RefusedVertexInputCalls;
-            return record;
-        }
-
         // Returns the fault, or null when [offset, offset+size) lies inside `width` bytes.
         // Written so nothing can overflow: `offset > width` is answered before the subtraction
         // that the second question needs.
-        const char* BufferRangeFault(Uint64 offset, Uint64 size, Uint64 width) {
-            if (offset > width) return "the offset starts past the resource's declared storage";
-            if (size > width - offset) return "the range runs past the resource's declared storage";
-            return nullptr;
-        }
-
         // The buffer half of MGPSubData is a CONVENTION over a texture record's box
         // (MGPipeTypes.h): offset in UnionBox.X, size in UnionBox.W, no level and no regions.
         // MGPipeSetSubDataBufferRange is its only encoder, so every field it writes is a field
@@ -1036,29 +989,6 @@ namespace MobileGL::MG_Pipe {
         // predicate that tried to hold both would have to be right about which record it was
         // looking at anyway, so the branch is at the call and each half states only what it
         // can actually check. SubDataTextureFault is the other half.
-        const char* SubDataBoxFault(const MGPSubData& record) {
-            // The box's first coordinate is a signed Int32 on the wire and the encoder never
-            // writes a negative one; read back as unsigned (which is what the decoder does,
-            // deliberately, rather than sign-extending) a corrupt one lands above the
-            // encodable bound and is refused here.
-            if (MGPipeSubDataBufferOffset(record) > 0x7FFFFFFFull) {
-                return "the destination offset is above the bound one record can encode";
-            }
-            if (record.Level != 0) return "the buffer half carries a mip level";
-            if (record.RegionCount != 0) return "the buffer half carries sub-regions";
-            // THE BLOB RULE, and it is the SAME rule create_vertex_elements is held to
-            // (MGPipeTypes.h states it on both records): a declared blob length must be
-            // exactly the byte length the record's other fields describe, and a length of 0
-            // means "this record does not declare its blob" - which is what a monolith
-            // emission is, because the bytes travel beside the record through the entry
-            // point's companion pointer. So the gate is inert while the client leaves the
-            // field zero and becomes a real one on the first record a transport truncates.
-            if (record.Blob.Size != 0 && record.Blob.Size != MGPipeSubDataBufferSize(record)) {
-                return "the declared blob length is not the record's own byte size";
-            }
-            return nullptr;
-        }
-
         // ----------------------------------------------------------------------------
         // P4a: the texture half of the sub-data validator, and the pending-upload set.
         // ----------------------------------------------------------------------------
@@ -1195,12 +1125,8 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-        void PinNoLiveHostWrites(const MGPipeResourceRecord&, MGPipeHandle, const char*) {}
-
         void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc&, const MGPRespecifiedLevel*, MGPipeHandle,
                                                    const char*) {}
-
-        void PinLiveHostWritesNamesABuffer(const MGPSubData&, const char*) {}
 
         // The one gate every content-carrying buffer write goes through. resource_subdata and
         // buffer_subdata_resident differ only in which backend hook takes the bytes and in the
@@ -1210,61 +1136,6 @@ namespace MobileGL::MG_Pipe {
         // state on the strength of this answer and neither refusal path is otherwise visible
         // from the call site (a dead handle is a counted no-op, a corrupt record is a Fatal
         // that deliberately moves no counter).
-        Bool ApplyBufferWrite(const char* call, const MGPSubData& record, const void* bytes, Bool resident) {
-            MGPipeResourceRecord* stored = ResolveResource(call, record.Res);
-            if (stored == nullptr) return false;
-
-            const Uint64 offset = MGPipeSubDataBufferOffset(record);
-            const Uint64 size = MGPipeSubDataBufferSize(record);
-            const char* fault = SubDataBoxFault(record);
-            if (fault == nullptr) fault = BufferRangeFault(offset, size, stored->Desc.Width);
-            if (fault == nullptr && size != 0 && bytes == nullptr) {
-                fault = "a non-empty write carries no bytes";
-            }
-            if (fault != nullptr) {
-                MGP_TRIP_WIRE_REPORT(
-                    "MGPipe: " MGP_TRIP_WIRE_TAG(
-                        "ProtocolCorruption") " %s {slot=%u, gen=%u, glName=%u}: %s (offset=%llu, size=%llu, "
-                                              "storage=%u bytes)",
-                    call, record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
-                    static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size), stored->Desc.Width);
-                return false;
-            }
-            PinNoLiveHostWrites(*stored, record.Res, call);
-            // P5 (b1): THE PRODUCER. The record's own statement about the resource, applied
-            // before the serial moves so that a probe re-entered from inside the backend hook
-            // below already sees it. It is an assignment and not an OR: the bit is a STATE,
-            // and a content record emitted while nothing maps the buffer is exactly how the
-            // state goes back to false - which is why the falling edge pushes one block
-            // (BufferObject::NotePersistentMapStateChanged) rather than relying on the next
-            // ordinary write to arrive.
-            stored->HasLiveHostWrites = record.HasLiveHostWrites != 0;
-
-            // THE SERIAL MOVES BEFORE THE BACKEND IS TOLD, and that order is load-bearing:
-            // the backend stamps its own synced serial from this record inside the hook, so a
-            // bump afterwards would leave the twin stamped one mutation behind and the next
-            // draw would re-upload what it had just landed.
-            ++stored->Serial;
-
-            // THE RANGE IS LANDED FROM HERE ON, so every path below returns true: whether a
-            // backend table is registered, and whether it implements the optional resident
-            // hook, is a property of the BUILD and not of the record. An emitter that read
-            // "not accepted" off an unregistered table would keep re-sending a write the
-            // applier has already taken responsibility for.
-            if (g_resourceOps == nullptr) return true;
-            if (resident) {
-                // kOptional, and the frontend already checks the same way for the table this
-                // one replaces: a backend that does not implement the resident path leaves the
-                // member null and the write is landed by its ordinary sub-data route instead.
-                if (g_resourceOps->SubDataResident != nullptr) {
-                    g_resourceOps->SubDataResident(record.Res, record, bytes);
-                }
-                return true;
-            }
-            if (g_resourceOps->SubData != nullptr) g_resourceOps->SubData(record.Res, record, bytes);
-            return true;
-        }
-
         // Texture records can have a server consumer without the buffer ops table (Magma).
         // Their staged bytes still belong to the server before SEG_STAGE retires. Keep the
         // existing backend hooks authoritative when present, and use this fallback otherwise.
@@ -1512,7 +1383,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeSetResourceOps(const MGPipeResourceOps* ops) {
-        if (g_resourceOps != ops) MGPipeRevokeAllResidentBuffers();
         g_resourceOps = ops;
     }
     const MGPipeResourceOps* MGPipeGetResourceOps() {
@@ -1539,16 +1409,6 @@ namespace MobileGL::MG_Pipe {
         // of member (the framebuffer family's four). The SERIAL is deliberately NOT touched
         // here - each caller advances it beside its own siblings, where the "advance, never
         // zero" rule is written out.
-        void ClearShaderBufferWindows() {
-            for (Uint32 cls = 0; cls < kMGPipeShaderBufferClassCount; ++cls) {
-                MGPipeApplier().BoundShaderBuffers[cls] = {};
-                MGPipeApplier().ShaderBufferStart[cls] = 0;
-                MGPipeApplier().ShaderBufferCount[cls] = 0;
-                for (Uint32 w = 0; w < kMGPipeShaderBufferWritableMaskWords; ++w) {
-                    MGPipeApplier().ShaderBufferWritableMask[cls][w] = 0;
-                }
-            }
-        }
     } // namespace
 
     void MGPipeApplierReset() {
@@ -1557,61 +1417,9 @@ namespace MobileGL::MG_Pipe {
         MGPipeApplier().ScatteredChunkBits = 0;
         MGPipeApplier().PatchCarrierComparisons = 0;
         MGPipeApplier().PatchCarrierDivergences = 0;
-        // This runs at every change of the current context, including a make-current back to a
-        // live context (MGPipeTracker::Update resets whenever the current context changes), so it
-        // clears only what a returning context may not inherit. Object records stay: GL objects
-        // live in the share group, and a buffer's record holds the extent and mutation serial its
-        // later writes and IsBufferDrawClean need. They go at the object's own death and at
-        // MGPipeApplierReleaseObjectRecords. The op table stays too; the backend installs and
-        // removes it at bring-up and teardown.
         MGPipeApplier().RefusedResourceCalls = 0;
-        MGPipeApplier().RefusedVertexInputCalls = 0;
         MGPipeApplier().RefusedObjectCalls = 0;
         MGPipeApplier().RefusedNoConsumer = 0;
-        MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
-        MGPipeApplier().VertexBuffers = {};
-        MGPipeApplier().VertexBufferStart = 0;
-        MGPipeApplier().VertexBufferCount = 0;
-        MGPipeApplier().VertexFetchBaseInstance = 0;
-        MGPipeApplier().IndexBuffer = MGPIndexBuffer{};
-        // m6 / wire n6, written down rather than left to be rediscovered: THIS counter is
-        // per-applier and is zeroed at every make-current, while MG_Util::PipeStats' `mpr` -
-        // emitted from the CLIENT at MG_Impl/Pipe/PipeFill.cpp's MGPipeEmitMapPersistent - is
-        // process-wide and is windowed by EndFrame. The two therefore disagree across a context
-        // switch, by design and not by accident: this one answers "how many round trips has THIS
-        // applier been asked for since it was last reset", which is what a unit case driving the
-        // applier directly wants, and PipeStats' answers "how many did the process take in this
-        // window", which is what a lane reading a log line wants.
-        //
-        // WHICH ONE THE GATES ASSERT ON, because that was the open question: G10
-        // (StorageBufferRegrow) and G12 read PipeStats' `mpr` out of the lane's own log through
-        // MG_IntegrationTest/Harness/PipeStatsWindow.h - they cannot link this symbol at all, on
-        // Android or anywhere else - so a make-current inside a scenario cannot silently reset
-        // what they measure. Nothing outside MG_Test reads the member below.
-        MGPipeApplier().MapPersistentRoundtrips = 0;
-        // THE TWO SERIALS ADVANCE; THEY ARE NOT ZEROED. They are MGGens, and an MGGen that
-        // walks backwards is not one. There are exactly three things a reset can do to a
-        // version whose data it has just cleared:
-        //   - carry the count over: the twin's memo still matches state that is now empty, so
-        //     the very next draw reads clean over a cleared window. Wrong immediately;
-        //   - restart at 0: the counter then walks back up through every value it has already
-        //     stamped into a twin, and a VAO twin does NOT die with a make-current
-        //     (OnBackendContextDestroyed runs on destroy) and has no context generation beside
-        //     the serial - D-G4 deletes the identity patch that used to close exactly this
-        //     hole. Wrong later, and reliably, because a context whose per-activation call
-        //     count is stable lands on a stamped value every time;
-        //   - advance: the clearing is itself announced, no stamped value can ever recur, and
-        //     the first compare after the switch is a mismatch, which is the safe direction.
-        ++MGPipeApplier().VertexBuffersSerial;
-        MGPipeApplier().VertexBuffersOriginSerial = 0;
-        MGPipeApplier().VertexBuffersContentHash = 0;
-        ++MGPipeApplier().IndexBufferSerial;
-        MGPipeApplier().IndexBufferOriginSerial = 0;
-        // P5c (rv): a make-current is a fresh server, and the two shutter serials are what the
-        // PipeInputs texture-shutter accessors answer with - so both ADVANCE here, for the
-        // serials' own reason: a counter that restarts walks back through values already
-        // stamped into a memo that outlived the switch. ContextSerial's move is also
-        // GetTextureContextId's whole job (the backends key their per-context memos on it).
         ++MGPipeApplier().TextureShutterSerial;
         ++MGPipeApplier().ContextSerial;
 
@@ -1654,13 +1462,11 @@ namespace MobileGL::MG_Pipe {
         // switch. The EMITTER's latch resets with it (PipeFill.cpp's FreshlyPrimed arm
         // invalidates the three suppressor slots), or the first emission after a make-current
         // would be suppressed as unchanged and the server would draw with a cleared window.
-        ClearShaderBufferWindows();
         ++MGPipeApplier().FramebufferSerial;
         ++MGPipeApplier().SamplerViewsSerial;
         ++MGPipeApplier().SamplerStatesSerial;
         ++MGPipeApplier().ShaderImagesSerial;
         ++MGPipeApplier().ProgramBindingSerial;
-        ++MGPipeApplier().ShaderBuffersSerial;
     }
 
     void MGPipeObjectRecords::UpdatePendingTexture(MGPipeResourceRecord& record) {
@@ -1692,14 +1498,6 @@ namespace MobileGL::MG_Pipe {
         // context, so nothing wires this - see PipeApply.h. The two serials advance here for
         // MGPipeApplierReset's reason: state was cleared, and a twin that outlives it must not
         // be able to match a value it has already seen.
-        MGPipeApplier().Resources.clear();
-        MGPipeApplier().VertexElementsCsos.clear();
-        MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
-        ++MGPipeApplier().VertexBuffersSerial;
-        MGPipeApplier().VertexBuffersOriginSerial = 0;
-        MGPipeApplier().VertexBuffersContentHash = 0;
-        ++MGPipeApplier().IndexBufferSerial;
-        MGPipeApplier().IndexBufferOriginSerial = 0;
         // P5c (rv): same rule for the shutter serials - the served context is going away, and
         // a memo that outlives it must not match a value these have already answered with.
         ++MGPipeApplier().TextureShutterSerial;
@@ -1751,13 +1549,11 @@ namespace MobileGL::MG_Pipe {
         // just dropped, so a window left populated here is a set of handles into an empty
         // table, which the next resolve either refuses or answers with somebody else's record
         // on a slot the next context re-mints.
-        ClearShaderBufferWindows();
         ++MGPipeApplier().FramebufferSerial;
         ++MGPipeApplier().SamplerViewsSerial;
         ++MGPipeApplier().SamplerStatesSerial;
         ++MGPipeApplier().ShaderImagesSerial;
         ++MGPipeApplier().ProgramBindingSerial;
-        ++MGPipeApplier().ShaderBuffersSerial;
     }
 
     void MGPipeApplyCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
@@ -1866,9 +1662,6 @@ namespace MobileGL::MG_Pipe {
     // whole-record hash suppression) and a suppressed record means "nothing moved", never
     // "field invalid" (§1).
     void MGPipeApplySetContextValues(const MGPContextValues& values) {
-        static_assert(std::extent_v<decltype(MGPContextValues::TouchedBufferBindingPointCount)> ==
-                          PipeInputs::kBufferTargetCount,
-                      "the record's per-target array and PipeInputs' have drifted");
         MGPipeApplyAccess::SetContextValues(gPipeInputs, values);
         // P5e (CONTRACT-P5E.md §2.1, escalation (i)): mirror the XFB-active flag into the
         // applier state as well. The barriered predicate has to be computable on the SERVER
@@ -1989,11 +1782,6 @@ namespace MobileGL::MG_Pipe {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceCreate.RespecifyScope\"} - "
                                  "resource_create cannot carry a per-level respecify extent");
         }
-        if (desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer) &&
-            (desc.BufOffset != 0 || desc.BufSize != 0)) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceCreate.BufferRange\"} - "
-                                 "only a texture-buffer resource may carry BufOffset/BufSize");
-        }
         MOBILEGL_ASSERT(desc.Resource.Slot >= kMGPipeFirstAllocatableSlot, "resource_create named the reserved slot 0");
         if (desc.Resource.Slot < kMGPipeFirstAllocatableSlot) return false;
 
@@ -2032,7 +1820,7 @@ namespace MobileGL::MG_Pipe {
         // rule in the one path that runs. A texture or renderbuffer create declined here leaves
         // the client's publication latch at false, which is what makes the next respecify's
         // self-healing create do the right thing if a table appears later.
-        if (desc.Target != kMGPipeResourceTargetBuffer && NoP4aConsumer()) return false;
+        if (NoP4aConsumer()) return false;
 
         MGPipeApplier().Objects.ForgetPendingTexture(*record);
         *record = MGPipeResourceRecord{};
@@ -2044,14 +1832,6 @@ namespace MobileGL::MG_Pipe {
         // that has none - and a fresh backend twin starts its own synced serial at 0, so the
         // two agree from the first instant without either side publishing anything.
         //
-        // EVERY NON-BUFFER TARGET STORES AND RETURNS. Espryt allocates a texture's storage
-        // lazily inside SyncMipmapsToBackend and a renderbuffer's inside its own SyncToBackend,
-        // so there is no GL-call-time hook to dispatch to and P4a adds none: the record IS the
-        // publication, and the backend reads it at the sync point it already has.
-        if (desc.Target != kMGPipeResourceTargetBuffer) return true;
-        if (g_resourceOps != nullptr && g_resourceOps->Create != nullptr) {
-            g_resourceOps->Create(desc.Resource, desc);
-        }
         return true;
     }
 
@@ -2065,8 +1845,7 @@ namespace MobileGL::MG_Pipe {
         return true;
     }
 
-    Bool MGPipeApplyResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
-                                      const MGPRespecifiedLevel* level) {
+    Bool MGPipeApplyResourceRespecify(const MGPResourceDesc& desc, const void*, const MGPRespecifiedLevel* level) {
         Vector<MGPipeResourceRecord>* table = ResourceTableForTarget(desc.Target);
         if (table == nullptr) {
             MGP_TRIP_WIRE_REPORT(
@@ -2080,26 +1859,19 @@ namespace MobileGL::MG_Pipe {
         // rather than after it: with no consumer no create was ever accepted, so resolving
         // first would report the absence as RefusedResourceCalls - the counter that means "a
         // seam defect" - for a state that is by design.
-        if (desc.Target != kMGPipeResourceTargetBuffer && NoP4aConsumer()) return false;
+        if (NoP4aConsumer()) return false;
 
         MGPipeResourceRecord* record = ResolveResourceIn(*table, "resource_respecify", desc.Resource);
         if (record == nullptr) return false;
-        PinNoLiveHostWrites(*record, desc.Resource, "resource_respecify");
         PinRespecifyScopeCoversItsDeclaration(desc, level, desc.Resource, "resource_respecify");
-        if (level != nullptr && (desc.Target == kMGPipeResourceTargetBuffer ||
-                                 desc.Target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) ||
+        if (level != nullptr && (desc.Target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) ||
                                  desc.Target == static_cast<Uint8>(MGPipeResourceTarget::TexBuffer))) {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.Target\"} - "
                                  "this resource target cannot name a texture mip level");
         }
         if (!MGPipeRespecifyIsWholeResource(desc) && !MGPipeRespecifiedExtentCarrierIsCanonical(desc)) {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.ExtentCarrier\"} - "
-                                 "a named image level's depth word must fit in 32 bits (no high BufSize bits)");
-        }
-        if (level == nullptr && desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer) &&
-            (desc.BufOffset != 0 || desc.BufSize != 0)) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.BufferRange\"} - "
-                                 "a whole non-buffer resource may not carry BufOffset/BufSize");
+                                 "a named image level's depth word must fit in 32 bits (no high LevelDepth bits)");
         }
 
         // IS THIS A REDEFINITION AT ALL? Asked BEFORE the descriptor is replaced, because the
@@ -2123,10 +1895,10 @@ namespace MobileGL::MG_Pipe {
             record->SharedImageId = 0;
         }
         if (level != nullptr && desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer)) {
-            // Scope and BufOffset/BufSize are transient respecify carriers, not resource state.
+            // Scope and LevelWidthHeight/LevelDepth are transient respecify carriers, not resource state.
             MGPipeClearRespecifiedLevel(record->Desc);
-            record->Desc.BufOffset = 0;
-            record->Desc.BufSize = 0;
+            record->Desc.LevelWidthHeight = 0;
+            record->Desc.LevelDepth = 0;
         }
         // THE SERIAL MOVES EITHER WAY, and for a metadata update it is the entire publication:
         // the twin re-derives its storage flags from the new mask at its next sync and decides
@@ -2167,8 +1939,7 @@ namespace MobileGL::MG_Pipe {
         // whole-resource respecify would leave levels keyed against a replaced coordinate
         // system. Textures only: a buffer's storage is the ops table's own Respecify hook, and
         // a renderbuffer has no levels.
-        if (desc.Target != kMGPipeResourceTargetBuffer &&
-            desc.Target != static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) &&
+        if (desc.Target != static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) &&
             (level != nullptr || !metadataOnly)) {
             if (g_resourceOps != nullptr && g_resourceOps->TextureRespecify != nullptr)
                 g_resourceOps->TextureRespecify(desc.Resource, desc, level);
@@ -2176,16 +1947,6 @@ namespace MobileGL::MG_Pipe {
                 DefineTextureWithoutBackendHook(desc, level);
         }
 
-        // resource_respecify is the only kNeedsAck call, and MGPipeResourceRespecifyNeedsAck(desc)
-        // narrows the ack to an immutable buffer, i.e. glBufferStorage (ARCHITECTURE.md §8.3). In
-        // process the ack is this function's return, so the predicate is not branched on;
-        // PipeCatalog.ResourceRespecifyAcksOnlyImmutableStorage pins it. A metadata-only update
-        // never acks: the predicate is false for every non-buffer target, and
-        // RespecifyRedefinesNoStorage never classifies a buffer as metadata-only.
-        if (desc.Target != kMGPipeResourceTargetBuffer) return true;
-        if (g_resourceOps != nullptr && g_resourceOps->Respecify != nullptr) {
-            g_resourceOps->Respecify(desc.Resource, desc, initialBytes);
-        }
         return true;
     }
 
@@ -2195,11 +1956,6 @@ namespace MobileGL::MG_Pipe {
         // backend's to land - so its whole job is the gate and the serial. For a texture there
         // is no backend hook at all and the whole job is the gate, the accumulated shape and
         // the serial.
-        if (SubDataNamesABuffer(record)) {
-            MOBILEGL_ASSERT(regions == nullptr,
-                            "resource_subdata: the buffer half declares no sub-regions and carries none");
-            return ApplyBufferWrite("resource_subdata", record, bytes, /*resident=*/false);
-        }
         // AND THE TEXTURE HALF IS NOT "EVERYTHING ELSE". The table selector's own argument -
         // acting on the wrong table would have this applier act outside the storage the record
         // names - is exactly the argument for refusing a resource-target half that names no
@@ -2208,9 +1964,8 @@ namespace MobileGL::MG_Pipe {
         // accumulate a pending upload onto whatever TEXTURE holds slot N in the texture slot
         // space. Renderbuffers have no sub-data path at all, so no correct client can produce
         // one and this is a protocol fault rather than a dropped call.
-        PinLiveHostWritesNamesABuffer(record, "resource_subdata");
         const Uint8 resourceTarget = MGPipeSubDataResourceTargetOf(record.Target);
-        if (resourceTarget == kMGPipeResourceTargetBuffer ||
+        if (resourceTarget < static_cast<Uint8>(MGPipeResourceTarget::Tex1D) ||
             resourceTarget == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) ||
             resourceTarget >= static_cast<Uint8>(MGPipeResourceTarget::Count)) {
             // BOTH HALVES GO IN THE LINE. The packed field alone leaves a reader doing the
@@ -2232,12 +1987,6 @@ namespace MobileGL::MG_Pipe {
         return ApplyTextureUpload(record, bytes, regions);
     }
 
-    void MGPipeApplyBufferSubDataResident(const MGPSubData& record, const void* bytes) {
-        // `bytes` is the application's staging store and is valid for THE DURATION OF THE CALL
-        // ONLY, which is why the backend hook copies rather than remembering the pointer.
-        ApplyBufferWrite("buffer_subdata_resident", record, bytes, /*resident=*/true);
-    }
-
     // THE FOUR BUFFER-ONLY CALLS, AND WHAT POLICES THAT. resource_flush_range,
     // resource_readback and map_persistent resolve through ResolveResource - i.e. against
     // MGPipeApplier().Resources and never the texture or renderbuffer table - which is right, because
@@ -2247,69 +1996,6 @@ namespace MobileGL::MG_Pipe {
     // to compare and a mistyped record can only be caught where a discriminator exists.
     // unmap_persistent is that place, and it Fatals - see there. If a later phase gives any of
     // these three a kind, the gate belongs beside that field on the same terms.
-    void MGPipeApplyResourceFlushRange(const MGPFlushRange& record, const void* bytes) {
-        MGPipeResourceRecord* stored = ResolveResource("resource_flush_range", record.Res);
-        if (stored == nullptr) return;
-
-        const char* fault = BufferRangeFault(record.Offset, record.Size, stored->Desc.Width);
-        // item-12 / R-13.2 / ID-37: the "a non-empty flush carries no bytes" fault is a MONOLITH
-        // rule. Under an ACTIVE TRANSPORT resource_flush_range carries no companion pointer AT ALL
-        // (contract table 1 row 20 / R-13.2): the covering resource_subdata already staged those
-        // bytes into the server-owned StagedShadowStore (R-11), and Ops_H_FlushRange reads that
-        // shadow, not the record. So a null `bytes` on a non-empty flush is the NORMAL split case,
-        // not corruption - and a flush whose bytes were genuinely never staged is caught more
-        // precisely downstream by R-11's Fatal{StageSnapshotTooNarrow}, which names the missing
-        // subdata rather than the flush. The check stays exact under monolith
-        // (MG_Config::Transport is a constexpr Monolith in a non-disaggregated build, so this is
-        // `&& true` there and the codegen is unchanged). This was the only seam between the joint
-        // inproc lane's 14/21 and 21/21: all seven PersistentCoherentMapScenario entries aborted
-        // here (c1-v2.md 6).
-        if (fault == nullptr && record.Size != 0 && bytes == nullptr && true) {
-            fault = "a non-empty flush carries no bytes";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
-                                     "ProtocolCorruption") " resource_flush_range {slot=%u, gen=%u, glName=%u}: %s "
-                                                           "(offset=%llu, size=%llu, storage=%u bytes)",
-                                 record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
-                                 static_cast<unsigned long long>(record.Offset),
-                                 static_cast<unsigned long long>(record.Size), stored->Desc.Width);
-            return;
-        }
-        PinNoLiveHostWrites(*stored, record.Res, "resource_flush_range");
-        ++stored->Serial;
-
-        // record.AccessFlags are the application's REAL mapping flags and this applier does
-        // not normalize them: the backend reads INVALIDATE_RANGE / INVALIDATE_BUFFER /
-        // UNSYNCHRONIZED per call to choose its upload shape, and merging them here would take
-        // that choice away from the side that pays for it.
-        if (g_resourceOps != nullptr && g_resourceOps->FlushRange != nullptr) {
-            g_resourceOps->FlushRange(record.Res, record, bytes);
-        }
-    }
-
-    Bool MGPipeApplyResourceReadback(const MGPReadback& record) {
-        MGPipeResourceRecord* stored = ResolveResource("resource_readback", record.Res);
-        if (stored == nullptr) return false;
-
-        const char* fault = BufferRangeFault(record.Offset, record.Size, stored->Desc.Width);
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
-                                     "ProtocolCorruption") " resource_readback {slot=%u, gen=%u, glName=%u}: %s "
-                                                           "(offset=%llu, size=%llu, storage=%u bytes)",
-                                 record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
-                                 static_cast<unsigned long long>(record.Offset),
-                                 static_cast<unsigned long long>(record.Size), stored->Desc.Width);
-            return false;
-        }
-        PinNoLiveHostWrites(*stored, record.Res, "resource_readback");
-
-        // Readback changes no resource serial. The synchronous hook delivers the bytes or
-        // synchronizes shared memory before reporting success.
-        return g_resourceOps != nullptr && g_resourceOps->Readback != nullptr &&
-               g_resourceOps->Readback(record.Res, record);
-    }
-
     void MGPipeApplyResourceDestroy(const MGPHandleOnly& handle) {
         // THE KIND IS THE DISCRIMINATOR HERE, because a destroy carries no descriptor, and it is
         // a Fatal rather than an assertion for the reason resource_create's target is: the three
@@ -2360,78 +2046,7 @@ namespace MobileGL::MG_Pipe {
                 MG_Record::ServerStagedTexture().Drop(MG_Record::StagedTextureStore::KeyForHandle(handle.Handle));
             }
         }
-        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) return;
-        if (g_resourceOps != nullptr && g_resourceOps->Destroy != nullptr) {
-            g_resourceOps->Destroy(handle.Handle);
-        }
     }
-
-    void* MGPipeApplyMapPersistent(const MGPHandleOnly& handle, Uint64 size, const void* seedBytes) {
-        // COUNTED FIRST AND UNCONDITIONALLY, because the counter is acquisition ATTEMPTS and
-        // not acquisitions: every one of them - mint or decline - needs an answer from the
-        // resource owner, and under a transport a decline costs the same round trip as a mint.
-        // Defined that way the number is identical in both modes, equals "one per storage
-        // definition", and is non-zero and assertable today; defined as "round trips actually
-        // taken" it would be 0 by construction in monolith and could never go red.
-        ++MGPipeApplier().MapPersistentRoundtrips;
-
-        MGPipeResourceRecord* record = ResolveResource("map_persistent", handle.Handle);
-        if (record == nullptr) return nullptr;
-        // THE ONE CALL A LATER PHASE ATTACHES THE PRODUCER TO. D-A4 and ARCHITECTURE.md name
-        // the persistent-map push as exactly where HasLiveHostWrites gets set, so this is the
-        // call the pin must sit on: a producer landing under it here is the semantic change
-        // the flag exists to announce, and the wire is what refuses to let it arrive unnamed.
-        PinNoLiveHostWrites(*record, handle.Handle, "map_persistent");
-
-
-        // NO SERIAL MOVES and NO DESCRIPTOR CHANGES: the donation re-mints the backend's own
-        // driver object, which is a server-local event that the backend's own id generation
-        // already catches, and the client's view of the store's extent is untouched by it.
-        //
-        // A NULL RETURN IS A DECLINE, not a failure - the acquisition is allowed to say no,
-        // the caller already has that branch, and that is why the call is kOptional as well as
-        // kReplySlot. An unregistered table declines every acquisition, which is exactly the
-        // answer a build with no migrated backend should give.
-        if (g_resourceOps == nullptr || g_resourceOps->MapPersistent == nullptr) return nullptr;
-        void* base = g_resourceOps->MapPersistent(handle.Handle, size, seedBytes);
-        // An adopted store has no live host writer to announce: the client writes the store's
-        // own memory and tells the applier nothing (BufferObject::NotePersistentMapStateChanged
-        // sends no falling edge for it), so the rising edge the map published ends here.
-        if (base != nullptr) {
-            record->HasLiveHostWrites = false;
-            MGPipeNoteResidentMapBase(handle.Handle, base);
-        }
-        return base;
-    }
-
-    void MGPipeApplyUnmapPersistent(const MGPHandleOnly& handle) {
-        // THE SAME VERDICT resource_destroy GIVES, AND FOR THE SAME REASON. This is the only
-        // one of the four buffer-only calls that carries a discriminator at all, and an
-        // assertion is not a check: MOBILEGL_ASSERT compiles out at INFO, which is what all
-        // three gate builds and every shipped build are, so a mistyped record used to walk
-        // straight into ResolveResource and alias whatever BUFFER holds that slot - the three
-        // slot spaces being independent - which is exactly the failure resource_destroy's
-        // ResourceTableForKind Fatal exists to stop. Acting on another kind's storage is the
-        // corrupt-record verdict, not the dropped-call one, so it moves no refusal counter.
-        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " unmap_persistent {slot=%u, gen=%u}: the persistent donation is the "
-                                          "buffer family's and the handle names another kind (%u)",
-                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
-            return;
-        }
-        MGPipeResourceRecord* record = ResolveResource("unmap_persistent", handle.Handle);
-        if (record == nullptr) return;
-
-        // Never emitted by this phase's own paths - the donation is permanent for the store's
-        // life and the retire happens inside the backend - so this exists to keep the pair
-        // complete and to give the transport both halves.
-        if (g_resourceOps != nullptr && g_resourceOps->UnmapPersistent != nullptr) {
-            g_resourceOps->UnmapPersistent(handle.Handle);
-        }
-    }
-
 
     // ================================================================================
     // The five vertex-input entry points.
@@ -2440,222 +2055,6 @@ namespace MobileGL::MG_Pipe {
     // and compares the three Uint64 serials kept here (ContentSerial, VertexBuffersSerial,
     // IndexBufferSerial) instead of a wrapping frontend version.
     // ================================================================================
-
-    void MGPipeApplyCreateVertexElements(const MGPVertexElements& desc, const void* blobBytes) {
-        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot,
-                        "create_vertex_elements named the reserved slot 0");
-        if (desc.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
-
-        // The counts are checked before any blob byte is read, against the record's own layout:
-        // MGPVertexAttribWire[AttributeCount] then MGPVertexBindingPointWire[BindingPointCount].
-        // Both are bounded by kMGPipeMaxVertexAttribs, which also sizes the destination arrays, so
-        // the counts bound the read. Blob.Size follows resource_subdata's rule (SubDataBoxFault):
-        // non-zero must equal the length the counts describe; zero means the record does not
-        // declare its blob, as with in-process emission, which passes the bytes in blobBytes.
-        const Uint64 attributeBytes = Uint64{desc.AttributeCount} * sizeof(MGPVertexAttribWire);
-        const Uint64 bindingBytes = Uint64{desc.BindingPointCount} * sizeof(MGPVertexBindingPointWire);
-        const Uint64 declared = attributeBytes + bindingBytes;
-        const char* fault = nullptr;
-        if (desc.AttributeCount > kMGPipeMaxVertexAttribs) {
-            fault = "the declared attribute count is above GL's attribute limit";
-        } else if (desc.BindingPointCount > kMGPipeMaxVertexAttribs) {
-            fault = "the declared binding-point count is above GL's attribute limit";
-        } else if (desc.Blob.Size != 0 && desc.Blob.Size != declared) {
-            fault = "the declared blob length is not the byte length the two counts describe";
-        } else if (declared != 0 && blobBytes == nullptr) {
-            fault = "a non-empty blob carries no bytes";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " create_vertex_elements {slot=%u, gen=%u}: %s (attributes=%u, "
-                                          "bindingPoints=%u, that describes %llu bytes, blob declares %llu)",
-                desc.Cso.Slot, desc.Cso.Gen, fault, desc.AttributeCount, desc.BindingPointCount,
-                static_cast<unsigned long long>(declared), static_cast<unsigned long long>(desc.Blob.Size));
-            return;
-        }
-
-        MGPipeVertexElementsRecord* recordAt =
-            RecordAt(MGPipeApplier().VertexElementsCsos, desc.Cso.Slot, kMGPipeMaxVertexElementsSlots);
-        if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " create_vertex_elements {slot=%u, gen=%u}: the slot is outside the record "
-                                          "table's bound (%u)",
-                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxVertexElementsSlots);
-            return;
-        }
-        MGPipeVertexElementsRecord& record = *recordAt;
-        // A RE-CREATE ON THE SAME HANDLE IS HOW A CONFIGURATION CHANGE TRAVELS - the handle is
-        // minted per frontend vertex array and a generation moves only when a slot is reused -
-        // so an existing record of the same identity keeps its serial and counts up from it. A
-        // record of a DIFFERENT identity is a recycled slot and starts over, or the walks below
-        // would read the previous occupant's attributes out of the array's tail.
-        if (!record.Live || record.Gen != desc.Cso.Gen) {
-            record = MGPipeVertexElementsRecord{};
-            record.Gen = desc.Cso.Gen;
-        }
-
-        // Zeroed first, so a configuration that shrinks does not leave the entries above its
-        // new count describing the one before it. memcpy rather than a typed store because a
-        // blob pointer carries no alignment guarantee.
-        record.Attributes = {};
-        record.BindingPoints = {};
-        const Uint8* blob = static_cast<const Uint8*>(blobBytes);
-        if (attributeBytes != 0) {
-            std::memcpy(record.Attributes.data(), blob, static_cast<SizeT>(attributeBytes));
-        }
-        if (bindingBytes != 0) {
-            std::memcpy(record.BindingPoints.data(), blob + attributeBytes, static_cast<SizeT>(bindingBytes));
-        }
-        record.AttributeCount = desc.AttributeCount;
-        record.BindingPointCount = desc.BindingPointCount;
-        record.Live = true;
-        // A new configuration starts without kept bindings (see the record): the client drops
-        // its mirror of them at the same create.
-        record.StoredBuffersValid = false;
-        record.StoredIndexValid = false;
-        record.StoredBuffersOriginSerial = 0;
-        record.StoredIndexOriginSerial = 0;
-        // Serial 0 means "never created", so the first create of an identity lands on 1 and a
-        // backend twin that has synced nothing can never accidentally match a live record.
-        ++record.ContentSerial;
-        // AND IT DOES NOT REBIND. A create on the bound handle changes what the binding points
-        // AT, which the serial already says; a create on any other handle must not steal the
-        // binding.
-    }
-
-    void MGPipeApplyBindVertexElements(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::VertexElementsCso),
-                        "bind_vertex_elements on kind %u", handle.Kind);
-        // The null handle is legal and means "no vertex array bound" - GL's unbound state is a
-        // state, not an error, and the backend has a branch for it.
-        if (MGPipeHandleIsNull(handle.Handle)) {
-            MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
-            return;
-        }
-        // A dead handle leaves the PREVIOUS binding untouched, which is bind_render_state's
-        // precedent for the same question, and is counted like every other refusal.
-        const MGPipeVertexElementsRecord* record = ResolveVertexElements("bind_vertex_elements", handle.Handle);
-        if (record == nullptr) return;
-        MGPipeApplier().BoundVertexElements = handle.Handle;
-        // The array's kept bindings come back with it, through the same two applies their
-        // records take, so every serial and field moves exactly as it would for the records.
-        // The window copy and the serial bumps are the two applies' own (the kept set passed
-        // their gates when it arrived); only the store-back into this same record is skipped.
-        auto& applier = MGPipeApplier();
-        if (record->StoredBuffersValid && (record->StoredBuffersOriginSerial == 0 ||
-                                           applier.VertexBuffersOriginSerial != record->StoredBuffersOriginSerial)) {
-            const MGPVertexBuffers& header = record->StoredBuffersHeader;
-            if (header.Count != 0) {
-                std::memcpy(applier.VertexBuffers.data() + header.Start, record->StoredBuffers.data(),
-                            static_cast<SizeT>(header.Count) * sizeof(MGPVertexBuffer));
-            }
-            applier.VertexBufferStart = header.Start;
-            applier.VertexBufferCount = header.Count;
-            applier.VertexFetchBaseInstance = header.BaseInstance;
-            applier.VertexBuffersOriginSerial = record->StoredBuffersOriginSerial;
-            applier.VertexBuffersContentHash = header.ContentHash;
-            ++applier.VertexBuffersSerial;
-        }
-        if (record->StoredIndexValid && (record->StoredIndexOriginSerial == 0 ||
-                                         applier.IndexBufferOriginSerial != record->StoredIndexOriginSerial)) {
-            applier.IndexBuffer = record->StoredIndex;
-            applier.IndexBufferOriginSerial = record->StoredIndexOriginSerial;
-            ++applier.IndexBufferSerial;
-        }
-    }
-
-    void MGPipeApplyDeleteVertexElements(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::VertexElementsCso),
-                        "delete_vertex_elements on kind %u", handle.Kind);
-        // A death notice on a record this applier does not have is the SAME refusal every
-        // other entry point makes, with the same verdict and the same counter: n1's
-        // inconsistency (a bare `return` with no assertion and no reason) is closed by routing
-        // it through the resolver rather than by giving it a private answer. It is also the
-        // one refusal a legal sequence produces - the teardown order beside
-        // kResourceRefusalNote - which is why it stays a no-op.
-        MGPipeVertexElementsRecord* record = ResolveVertexElements("delete_vertex_elements", handle.Handle);
-        if (record == nullptr) return;
-
-        // Dropped whole, generation kept, for resource_destroy's reason: the client allocator
-        // owns the Gen bump and takes it on the next handout of the slot. Emitted from ONE
-        // place - the frontend object's death notice - so there is no second path to keep in
-        // step with this one.
-        const Uint32 gen = record->Gen;
-        *record = MGPipeVertexElementsRecord{};
-        record->Gen = gen;
-        if (MGPipeApplier().BoundVertexElements == handle.Handle) {
-            MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
-        }
-    }
-
-    void MGPipeApplySetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail) {
-        // The window is the bound: Start + Count entries land in an array of exactly GL's
-        // attribute limit, and a var-tail header that describes more than its destination can
-        // hold is the same class of fault as a blob outside its segment.
-        const Uint64 end = Uint64{hdr.Start} + Uint64{hdr.Count};
-        const char* fault = nullptr;
-        if (end > kMGPipeMaxVertexAttribs) {
-            fault = "the window runs past GL's attribute limit";
-        } else if (hdr.Count != 0 && tail == nullptr) {
-            fault = "a non-empty set carries no entries";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " set_vertex_buffers {start=%u, count=%u, hash=%llu}: %s (the applier holds "
-                                          "%u entries)",
-                hdr.Start, hdr.Count, static_cast<unsigned long long>(hdr.ContentHash), fault, kMGPipeMaxVertexAttribs);
-            return;
-        }
-
-        auto& applier = MGPipeApplier();
-        if (hdr.Count != 0) {
-            std::memcpy(applier.VertexBuffers.data() + hdr.Start, tail,
-                        static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
-        }
-        applier.VertexBufferStart = hdr.Start;
-        applier.VertexBufferCount = hdr.Count;
-        applier.VertexFetchBaseInstance = hdr.BaseInstance;
-        ++applier.VertexBuffersSerial;
-        applier.VertexBuffersOriginSerial = applier.VertexBuffersSerial;
-        applier.VertexBuffersContentHash = hdr.ContentHash;
-        if (MGPipeVertexElementsRecord* bound = FindVertexElements(applier.BoundVertexElements)) {
-            bound->StoredBuffersValid = hdr.Start == 0 && hdr.Count <= kMGPipeVaoStoredVertexBuffers;
-            if (bound->StoredBuffersValid) {
-                bound->StoredBuffersHeader = hdr;
-                bound->StoredBuffersOriginSerial = applier.VertexBuffersOriginSerial;
-                if (hdr.Count != 0) {
-                    std::memcpy(bound->StoredBuffers.data(), tail,
-                                static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
-                }
-            }
-        }
-    }
-
-    void MGPipeApplySetIndexBuffer(const MGPIndexBuffer& record) {
-        // Stored verbatim, with no gate over it, and each of the three fields has its own
-        // reason to be taken as sent:
-        //   - Res may legitimately be the null handle: no element-array buffer is bound, which
-        //     is the state a client-memory index draw is in;
-        //   - Offset and IndexSize are the DRAW's, not the binding's, and are 0 and 0 until a
-        //     draw supplies them - so there is no extent here to check a range against, and
-        //     the draw verb overrides them anyway;
-        //   - it is an INDEPENDENT call and NOT a subset of the vertex-elements configuration
-        //     (D5): a rebind of the index slot must move this serial without touching the
-        //     configuration's, which is exactly what the backend's two separate compares need.
-        auto& applier = MGPipeApplier();
-        applier.IndexBuffer = record;
-        ++applier.IndexBufferSerial;
-        applier.IndexBufferOriginSerial = applier.IndexBufferSerial;
-        // Kept by the bound array (MGPipeVertexElementsRecord's P14 note).
-        if (MGPipeVertexElementsRecord* bound = FindVertexElements(applier.BoundVertexElements)) {
-            bound->StoredIndex = record;
-            bound->StoredIndexOriginSerial = applier.IndexBufferOriginSerial;
-            bound->StoredIndexValid = true;
-        }
-    }
 
     void MGPipeDeriveRenderStateFields(PipeInputs& inputs) {
         // The derivation itself lives in MGPipeApplyAccess above, because that is the one
@@ -3087,44 +2486,6 @@ namespace MobileGL::MG_Pipe {
     // the client sends these only to a server that publishes the buffer-binding consumer
     // (PipeFill.cpp's P5eFamilyIsLive), and an unread window loses nothing because the emitter
     // latches only its set-hash suppressor.
-    void MGPipeApplySetShaderBuffers(const MGPShaderBuffers& hdr, const MGPBufferRange* tail) {
-        if (hdr.Class >= kMGPipeShaderBufferClassCount) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
-                                     "ProtocolCorruption") " SetShaderBuffers.Class - class %u names no binding-point "
-                                                           "array; the three are Uniform=0, ShaderStorage=1, "
-                                                           "AtomicCounter=2",
-                                 hdr.Class);
-            return;
-        }
-        const Uint64 end = Uint64{hdr.Start} + Uint64{hdr.Count};
-        if (end > kMGPipeMaxBufferBindingPoints || (hdr.Count != 0 && tail == nullptr)) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " SetShaderBuffers.Count {class=%u, start=%u, count=%u}: the "
-                                          "window runs past the %u binding points the wire carries, or a "
-                                          "non-empty set carries no ranges",
-                hdr.Class, hdr.Start, hdr.Count, static_cast<unsigned>(kMGPipeMaxBufferBindingPoints));
-            return;
-        }
-        // THE WINDOW IS THE BOUND AND ENTRIES OUTSIDE IT ARE NOT CLEARED, exactly as the three
-        // unit sets and set_vertex_buffers work: the record is "the last set as received", and
-        // a binding at or above Count means "nothing bound" to every reader (the frontend
-        // array's default says the same thing, which is what makes the two pictures agree).
-        auto& destination = MGPipeApplier().BoundShaderBuffers[hdr.Class];
-        for (Uint32 i = 0; i < hdr.Count; ++i)
-            destination[hdr.Start + i] = tail[i];
-        MGPipeApplier().ShaderBufferStart[hdr.Class] = hdr.Start;
-        MGPipeApplier().ShaderBufferCount[hdr.Class] = hdr.Count;
-        for (Uint32 w = 0; w < kMGPipeShaderBufferWritableMaskWords; ++w) {
-            MGPipeApplier().ShaderBufferWritableMask[hdr.Class][w] = hdr.WritableMask[w];
-        }
-        // ONE SERIAL FOR ALL THREE CLASSES, and it moves on EVERY applied record - a backend
-        // memo that asks "have the binding points moved since I last bound them" must hear
-        // about a uniform set exactly as it hears about a storage set, and splitting the serial
-        // per class would make each of the four consumers pick which one to read.
-        ++MGPipeApplier().ShaderBuffersSerial;
-    }
-
     // P5e (pg) WRITES THE SECOND BODY. The three post-link mutable reflection fields -
     // glUniformBlockBinding's block-to-point map, glUniform1i's sampler unit per uniform
     // LOCATION, and glShaderStorageBlockBinding's name-keyed override set - all live INSIDE
@@ -3462,18 +2823,8 @@ namespace MobileGL::MG_Pipe {
     // on hot paths. Product code has no call sites; scripts/ci/unmigrated_emulation_sites.py
     // and PipeCatalog.EveryUnmigratedEmulationIsNamedOnce keep the names and sites equal.
     namespace {
-        thread_local Bool tl_serverOriginatedWrite = false;
     } // namespace
 
-    Bool MGPipeApplyingServerOriginatedWrite() {
-        return tl_serverOriginatedWrite;
-    }
-    MGPipeServerOriginatedWriteScope::MGPipeServerOriginatedWriteScope() : m_previous(tl_serverOriginatedWrite) {
-        tl_serverOriginatedWrite = true;
-    }
-    MGPipeServerOriginatedWriteScope::~MGPipeServerOriginatedWriteScope() {
-        tl_serverOriginatedWrite = m_previous;
-    }
 
     void MGPipeUnmigratedEmulation(const char* name) {
         (void)name;

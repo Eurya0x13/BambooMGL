@@ -65,8 +65,6 @@ namespace MobileGL::MG_Pipe {
     struct MGPipeRouteEscapes {
         Bool (*ResourceRespecify)(const MGPResourceDesc* desc, const void* initialBytes,
                                   const MGPRespecifiedLevel* level);
-        void (*ResourceFlushRange)(const MGPFlushRange* record, const void* bytes);
-        void* (*MapPersistent)(const MGPHandleOnly* handle, Uint64 size, const void* seedBytes);
         // P5e (pg) grew this row by the STAGE LIST, and it belongs on the route rather than in
         // the two structs: `SpirvArtifacts::generatedSpirv` is one module per shader object and
         // the stage of each lives in `ProgramObject::m_linkedShaderSnapshot`, which is GL-thread
@@ -142,13 +140,6 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteResourceDestroy(const MGPHandleOnly& handle) {
         MGP_ResourceDestroy(&handle);
     }
-    inline void* MGPipeRouteMapPersistent(const MGPHandleOnly& handle, Uint64 size, const void* seedBytes) {
-        return gMGPipeRouteEscapes.MapPersistent(&handle, size, seedBytes);
-    }
-    inline void MGPipeRouteUnmapPersistent(const MGPHandleOnly& handle) {
-        MGP_UnmapPersistent(&handle);
-    }
-
     // ---- resources ---------------------------------------------------------------------
 
     inline Bool MGPipeRouteResourceSubData(const MGPSubData& record, const void* bytes, Uint64 byteCount,
@@ -157,20 +148,8 @@ namespace MobileGL::MG_Pipe {
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceSubData(&record, bytes, byteCount, regions, record.RegionCount, &reply);
         const Bool accepted = MGPipeTakeReplyBool(reply, "resource_subdata");
-        return record.Target == kMGPipeResourceTargetBuffer || accepted;
+        return accepted;
     }
-    inline void MGPipeRouteBufferSubDataResident(const MGPSubData& record, const void* bytes, Uint64 byteCount) {
-        MGP_BufferSubDataResident(&record, bytes, byteCount);
-    }
-    inline void MGPipeRouteResourceFlushRange(const MGPFlushRange& record, const void* bytes) {
-        gMGPipeRouteEscapes.ResourceFlushRange(&record, bytes);
-    }
-    inline Bool MGPipeRouteResourceReadback(const MGPReadback& record) {
-        MGPReplySlot reply = MGPipeMintReplySlot();
-        MGP_ResourceReadback(&record, &reply);
-        return MGPipeTakeReplyBool(reply, "resource_readback");
-    }
-
     // ---- render state ------------------------------------------------------------------
     inline void MGPipeRouteCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
         MGP_CreateRenderState(&desc, chunkBytes, desc.Blob.Size);
@@ -203,22 +182,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     // ---- vertex input ------------------------------------------------------------------
-    inline void MGPipeRouteCreateVertexElements(const MGPVertexElements& desc, const void* blobBytes) {
-        MGP_CreateVertexElements(&desc, blobBytes, desc.Blob.Size);
-    }
-    inline void MGPipeRouteBindVertexElements(const MGPHandleOnly& handle) {
-        MGP_BindVertexElements(&handle);
-    }
-    inline void MGPipeRouteDeleteVertexElements(const MGPHandleOnly& handle) {
-        MGP_DeleteVertexElements(&handle);
-    }
-    inline void MGPipeRouteSetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail) {
-        MGP_SetVertexBuffers(&hdr, tail, hdr.Count);
-    }
-    inline void MGPipeRouteSetIndexBuffer(const MGPIndexBuffer& record) {
-        MGP_SetIndexBuffer(&record);
-    }
-
     // ---- framebuffer, samplers, images -------------------------------------------------
     inline void MGPipeRouteSetFramebufferState(const MGPFramebufferState& state) {
         MGP_SetFramebufferState(&state);
@@ -260,10 +223,6 @@ namespace MobileGL::MG_Pipe {
     // kCapNeedsHostUboBytes is 0 for the whole of P5 - so this wrapper states one tail, and the
     // codec's honesty pass is the guard that says so out loud if a backend ever asks for the
     // other one.
-    inline void MGPipeRouteSetShaderBuffers(const MGPShaderBuffers& hdr, const MGPBufferRange* tail) {
-        MGP_SetShaderBuffers(&hdr, tail, hdr.Count);
-    }
-
     // ---- programs ----------------------------------------------------------------------
     inline void MGPipeRouteCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
                                              const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,

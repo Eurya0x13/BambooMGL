@@ -24,10 +24,6 @@ namespace MGITest {
         // it never looked at. The trailing return is the unreachable one the compiler needs.
         MobileGL::MG_Pipe::MGPipeKind Translate(PipeSlotKind kind) {
             switch (kind) {
-            case PipeSlotKind::Buffer:
-                return MobileGL::MG_Pipe::MGPipeKind::Buffer;
-            case PipeSlotKind::VertexElementsCso:
-                return MobileGL::MG_Pipe::MGPipeKind::VertexElementsCso;
             case PipeSlotKind::Texture:
                 return MobileGL::MG_Pipe::MGPipeKind::Texture;
             case PipeSlotKind::Renderbuffer:

@@ -10,7 +10,7 @@
 #pragma once
 
 #include <MG_Impl/Pipe/ClientFetchPlan.h>
-#include <MG_Impl/Pipe/VertexInputEmit.h>
+#include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <algorithm>
 #include <cstring>
@@ -28,10 +28,10 @@ namespace MobileGL::MG_Pipe {
         using Context = MG_State::GLState::GLContext;
 
         explicit MGPipeOwnedDrawInputs(Context& context) : m_context(context) {}
+        const Array<Buffer*, kMGPipeMaxVertexAttribs>& VertexBuffers() const { return m_vertexSources; }
+        Buffer* IndexBuffer() const { return m_indexBuffer.get(); }
+
         ~MGPipeOwnedDrawInputs() {
-            if (m_vertexBindingsChanged)
-                MGPipeVertexInputEmitterInstance().EmitVertexBuffers(m_context, m_baseInstance);
-            if (m_indexBindingChanged) MGPipeVertexInputEmitterInstance().EmitIndexBuffer(m_context);
             // The bindings no longer name them: the buffers go back to the share group for the
             // next client-array draw. Their next respecify orphans the store this draw reads.
             auto& group = *m_context.GetShareGroup();
@@ -42,7 +42,6 @@ namespace MobileGL::MG_Pipe {
 
         Bool Prepare(MGPipeClientDrawInputs inputs, Bool hasClientVertices, const void* clientIndices,
                      Uint64 clientIndexBytes) {
-            m_baseInstance = inputs.BaseInstance;
             const auto& vao = m_context.GetBoundVertexArray();
             if (!vao) return !hasClientVertices && clientIndexBytes == 0;
 
@@ -50,14 +49,7 @@ namespace MobileGL::MG_Pipe {
             // MultiDraw passes the original pointers to its GLES index upload path.
             if (clientIndexBytes != 0) {
                 if (!clientIndices || clientIndexBytes > std::numeric_limits<Uint32>::max()) return false;
-                m_indexBuffer = MakeOwnedBuffer(m_context, clientIndices, static_cast<SizeT>(clientIndexBytes),
-                                                BufferTarget::Index);
-                MGPIndexBuffer binding{};
-                binding.Res = MGPipeResourceTrackerInstance().Find(*m_indexBuffer);
-                binding.IndexSize = inputs.IndexSize;
-                MGPipeRouteSetIndexBuffer(binding);
-                MGPipeVertexInputEmitterInstance().NoteIndexBufferRoutedElsewhere(m_context);
-                m_indexBindingChanged = true;
+                m_indexBuffer = MakeOwnedBuffer(m_context, clientIndices, static_cast<SizeT>(clientIndexBytes));
             }
 
             if (!hasClientVertices) return true;
@@ -85,7 +77,6 @@ namespace MobileGL::MG_Pipe {
             inputs.WantVertices = needsVertexIndices;
             if (!m_plan.Build(inputs, &ReadBytes, &sources)) return false;
 
-            Array<MGPipeHandle, kMGPipeMaxVertexAttribs> handles{};
             Vector<Uint64> referenced;
             for (SizeT location = 0; location < attributes.size(); ++location) {
                 const auto& attribute = attributes[location];
@@ -119,12 +110,9 @@ namespace MobileGL::MG_Pipe {
                         }
                     }
                 }
-                m_vertexBuffers[location] =
-                    MakeOwnedBuffer(m_context, bytes.data(), bytes.size(), BufferTarget::Vertex);
-                handles[location] = MGPipeResourceTrackerInstance().Find(*m_vertexBuffers[location]);
+                m_vertexBuffers[location] = MakeOwnedBuffer(m_context, bytes.data(), bytes.size());
+                m_vertexSources[location] = m_vertexBuffers[location].get();
             }
-            MGPipeVertexInputEmitterInstance().EmitVertexBuffers(m_context, inputs.BaseInstance, &handles);
-            m_vertexBindingsChanged = true;
             return true;
         }
 
@@ -181,13 +169,11 @@ namespace MobileGL::MG_Pipe {
             return attribute.Size > 0 && attribute.Size <= 4 ? component * attribute.Size : 0;
         }
 
-        static UniquePtr<Buffer> MakeOwnedBuffer(Context& context, const void* bytes, SizeT size, BufferTarget target) {
+        static UniquePtr<Buffer> MakeOwnedBuffer(Context& context, const void* bytes, SizeT size) {
             // A kept buffer is already a published resource: respecifying it is fire-and-forget,
             // where a new one costs a blocking create (and a destroy after the draw).
             auto buffer = context.GetShareGroup()->TakeClientArrayBuffer();
             if (!buffer) buffer = MakeUnique<Buffer>(0);
-            const auto handle = MGPipeResourceTrackerInstance().Find(*buffer);
-            MGPipeResourceTrackerInstance().NoteBoundAs(handle, target);
             buffer->SetUsage(BufferUsage::StreamDraw);
             buffer->Respecify(size, bytes);
             return buffer;
@@ -197,8 +183,6 @@ namespace MobileGL::MG_Pipe {
         MGPipeClientFetchPlan m_plan;
         Array<UniquePtr<Buffer>, kMGPipeMaxVertexAttribs> m_vertexBuffers{};
         UniquePtr<Buffer> m_indexBuffer;
-        Uint32 m_baseInstance = 0;
-        Bool m_vertexBindingsChanged = false;
-        Bool m_indexBindingChanged = false;
+        Array<Buffer*, kMGPipeMaxVertexAttribs> m_vertexSources{};
     };
 } // namespace MobileGL::MG_Pipe

@@ -734,40 +734,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // is therefore not counted here.
         Uint64 BufferMutationEpochBumpsOffTheApplyThread();
 
-        // ---- P5e (vi): THE TWO SOURCE DECISIONS OF THE DRAW'S BUFFER SYNC ------------------
-        //
-        // CONTRACT-P5E §5.1 is, for this family, two substitutions and nothing else: the
-        // attribute walk's buffer set comes from st.VertexBuffers[Start..+Count) instead of the
-        // frontend VAO's GetAllAttributes(), and the index buffer comes from st.IndexBuffer.Res
-        // + IndexBufferSerial instead of the VAO's element slot. Both are lifted out of
-        // SyncNeccessaryBuffers' arms and given names HERE, and the reason is the red-once:
-        // these take the applier state AND NOTHING ELSE, so the only way to revert the
-        // substitution is to put a frontend read back inside one of them, and
-        // MG_Test/SanityTest.cpp drives exactly these two with a frontend VAO deliberately
-        // pointing somewhere else. A test that drove a copy of the decision instead would stay
-        // green through that revert, which is the fake-green ID-102 names.
-        //
-        // The ensure, the memo and the clean probe stay where they are: they need an ES context
-        // and are the integration lane's to exercise.
-        struct DrawVertexBufferRequest {
-            MG_Pipe::MGPipeHandle Res = MG_Pipe::kMGPipeNullHandle;
-            // MGPVertexBuffer::BindingIndex, carried for the memo's diagnostics only.
-            Uint32 BindingIndex = 0;
-        };
-        // The DISTINCT buffers the draw's enabled attributes fetch from, deduped on {slot, gen}.
-        // A null Res is skipped: it is a disabled slot below the window's high-water mark, or a
-        // client-memory array whose bytes have no store to ensure (P8 stages those).
-        Uint ResolveDrawVertexBuffersFromRecord(const MG_Pipe::MGPipeApplierState& st, DrawVertexBufferRequest* out,
-                                                Uint capacity);
-
-        struct DrawIndexBufferRequest {
-            MG_Pipe::MGPipeHandle Res = MG_Pipe::kMGPipeNullHandle;
-            // IndexBufferSerial, which joins the identity compare because this arm has no live
-            // frontend slot to re-read - see ResolvedDrawBuffers::iboSerial.
-            Uint64 Serial = 0;
-        };
-        DrawIndexBufferRequest ResolveDrawIndexBufferFromRecord(const MG_Pipe::MGPipeApplierState& st);
-
         // The DirectGLES storage behind one frontend buffer. Owned (refcounted) by
         // the frontend BufferObject; immediate BufferBackendOps keep it current, so
         // draw-time "sync" reduces to ensuring the storage exists.
@@ -784,10 +750,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             void InvalidateNativeIndexedDraws() {
                 if (directDirtyGen) directDirtyGen->fetch_add(1, std::memory_order_release);
-            }
-            void MarkServerGpuWritten() {
-                serverGpuWritten = true;
-                InvalidateNativeIndexedDraws();
             }
 
             Uint id = 0;
@@ -853,126 +815,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // no map, and a respecification then has to retire the id rather than hand it
             // to glBufferData, which the driver would silently refuse.
             Bool immutableStorage = false;
-            // P3a: the client's shadow base as the last content-carrying resource call left
-            // it. The handle-shaped ops carry `shadow + offset` beside their record, so the
-            // base is recovered by subtracting the record's own offset once, here.
-            //
-            // IT IS A RAW POINTER INTO AN ALLOCATION THIS SIDE DOES NOT OWN, so its lifetime
-            // rule is written here and enforced at the three events that end it - a cached
-            // base with no invalidation is a use-after-free waiting for an ordinary call:
-            //
-            //   * a content-carrying call (respecify / sub-data / flush-range) REFRESHES it;
-            //   * an ORPHANING respecify (HasDefinedContent clear) CLEARS it, because that is
-            //     also the call that resizes the shadow - reserve + resize reallocates and
-            //     frees the old block - and it brings no replacement base;
-            //   * a successful map_persistent CLEARS it, because the client then adopts the
-            //     coherent pointer and drops the shadow (PipeResource::AdoptPersistentMap does
-            //     clear() + shrink_to_fit()). For such a resource the bytes are persistentPtr.
-            //
-            // Every reader treats null as "no bytes to move". And any path that STILL HOLDS the
-            // frontend object - the ensure path does, because D-N keeps SyncPersistentMappedRange
-            // there for all of P3a - re-reads MappedData() instead of reading this, exactly as
-            // the legacy arm did; this member exists for the drains that have no object, which
-            // in P3a is the readback flush and the fp64 narrowing.
-            const Uint8* hostBytes = nullptr;
-            // P11 B2 (T0): the client's AHardwareBuffer this store IS - imported with
-            // glBufferStorageExternalEXT, so `id` is immutable, persistentMapped and
-            // persistentPtr is this server's own coherent map of the client's pages. The
-            // reference is this twin's own, released only after a fence that follows the
-            // store's last use has signaled (RetireT0Import). Survives an ES context loss:
-            // the next ensure re-imports it. Null for every store T0 did not adopt.
-            void* externalAhb = nullptr;
-            // P8-C: A SHADER WROTE THIS STORE ON THIS SIDE since the R-11 staged copy (or, for
-            // T0, the coherent map) was last known to match it - set by the draw / dispatch that
-            // bound it writable (storage block, atomic counter, writable buffer image), cleared
-            // by SplitHostBytesForCpuRead's refresh and by a respecify. Only the server's own
-            // CPU readers consult it; the client keeps its own set (GpuWritePending.h).
-            Bool serverGpuWritten = false;
-            // P13 W4a: content-carrying records (sub-data, flush-range) arrived since the last
-            // respecify. A copying store answers this with its coverage; an ALIASING one (monolith's
-            // record arm) keeps no coverage, so the twin says it - the streaming idiom (orphan, then
-            // glBufferSubData) defines content no descriptor declares.
-            Bool contentSinceRespecify = false;
+            TwinKey owner{};
+            SharedPtr<std::atomic<Bool>> mapLifetime;
         };
 
-        // P3a (D-A4): the SEVENTH Espryt slot table, and the first one keyed by a handle the
-        // CALL carried rather than one this backend minted off a frontend object's lifetime
-        // id. That is what discharges, for this kind, the debt SlotTables.h records against
-        // itself: GLESBufferResource stops hanging off PipeResource::m_backend and lives here
-        // instead, so the resource table is the server's own and a frontend heap reference is
-        // no longer part of resolving it.
-        //
-        // The StateObject parameter is BufferObject only because the template names one; not
-        // one member that touches it is instantiated on this table (no Find(StateObject*), no
-        // HandleOf, no ForEachLive), and the handle overloads never look at it. Death is
-        // announced by the family's own ResourceDestroy call, not by the shared death notice
-        // (D-L), and the slot is freed by the CLIENT after that call returns.
-        //
-        // P14 S6: A BUCKET REGISTRY, like the six TwinRegistry tables. A buffer twin owns a
-        // driver buffer id, so the SAME {slot, gen} in two contexts that do not share a group
-        // must be two resources - and it was one process-wide table until this slice. The
-        // handle-keyed member-for-member forwarding in SlotTables.h is what leaves every
-        // `g_backendBufferResources.X(...)` call site below untouched.
-        using BackendBufferResourceTable =
-            SlotTableRegistry<MG_State::GLState::BufferObject, GLESBufferResource, MG_Pipe::MGPipeKind::Buffer>;
-        extern BackendBufferResourceTable g_backendBufferResources;
-
-        // Resolve-or-create / resolve-only, by the handle the call carried. Neither touches
-        // MGPipeSlots(): the handle ARRIVED already minted by the side that owns minting.
-        GLESBufferResource* GetOrCreateBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
-        GLESBufferResource* FindBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
-
-        // P5c (hd): the staged-coverage assertion (StagedShadowStore::RequireCoverage) for a
-        // read of the server shadow outside the upload ladders - the indirect command-byte
-        // resolver. A no-op for a base that is not this resource's server shadow.
-        void RequireStagedCoverage(GLESBufferResource& resource, const Uint8* hostBase, SizeT start, SizeT end,
-                                   const char* site);
-
-        // P11 B2: THE CPU-READABLE BYTES OF A SPLIT SERVER'S BUFFER TWIN, for the handle-arm
-        // readers that have no frontend object (indirect commands, primitive-restart
-        // substitution, the multi-draw index rebase): the R-11 staged copy, or - for a T0 store,
-        // which has none - this server's own coherent map of the client's AHardwareBuffer, read
-        // exactly as the monolith arm reads the adopted map through MappedData().
+        GLESBufferResource* FindBufferResource(const MG_State::GLState::BufferObject* buffer);
+        GLESBufferResource* EnsureBufferResource(MG_State::GLState::BufferObject* buffer);
+        Bool IsBufferDrawClean(const MG_State::GLState::BufferObject* buffer, const GLESBufferResource* resource);
+        const Uint8* ReadBufferBytes(MG_State::GLState::BufferObject* buffer);
         Uint CurrentBufferContextGeneration();
-
-        inline const Uint8* SplitHostBytes(const GLESBufferResource& resource) {
-            if (resource.hostBytes != nullptr) return resource.hostBytes;
-            // P13 W4a: any coherent persistent store, not only T0's - monolith's record arm donates
-            // its maps in-process (Ops_H_MapPersistent), and such a store keeps no shadow at all.
-            // Under split the wire's map_persistent declines, so there this is still T0 alone.
-            return resource.persistentMapped && resource.persistentPtr != nullptr &&
-                           resource.contextGeneration == CurrentBufferContextGeneration()
-                       ? static_cast<const Uint8*>(resource.persistentPtr)
-                       : nullptr;
-        }
-
-        // P8-C: THE SAME BYTES, MADE CURRENT FIRST - for a reader that CONSUMES them (the restart
-        // rewrite, the multi-draw rebase, the *IndirectCount count, an indirect command's
-        // CPU-fed fields, the XFB scatter's pre-capture bytes). SplitHostBytes above is only
-        // "what uploads staged": a store a shader wrote on this side (serverGpuWritten) is
-        // refreshed from this server's own GL buffer - queued uploads flushed into it first,
-        // then the whole store read back into the staged copy, which also gives an orphaned
-        // store its first copy - and a T0 store lands its queued resident writes and finishes
-        // before its coherent map is read. A clean staged store costs one flag test.
-        // `res` names the record whose descriptor width the copy takes; `site` names the
-        // reader in the one-time diagnostic when the refresh cannot run.
-        const Uint8* SplitHostBytesForCpuRead(GLESBufferResource& resource, MG_Pipe::MGPipeHandle res,
-                                              const char* site);
-        // P8-C: bytes the SERVER itself put into a store's GL buffer and already holds on the CPU
-        // (an XFB capture it mapped for the client's writeback, a scatter it composed) go into
-        // the staged copy as well, so no refresh is owed for them. A T0 store has no copy.
-        void StageServerWrittenRange(GLESBufferResource& resource, MG_Pipe::MGPipeHandle res, const void* bytes,
-                                     SizeT offset, SizeT size);
-
-        // M-3's WHOLE-STORE predicate, and the GUARD every caller of RequireStagedCoverage over
-        // a whole-store read has to carry: true when the application DECLARED the store's
-        // content (glBufferData(size, data)), so a coverage gap is a missing record; false when
-        // it ORPHANED the store (glBufferData(size, NULL)), where every byte it has not staged
-        // since is undefined by its own declaration and the shadow's zero-fill is exactly what
-        // the monolith arm would have uploaded from MappedData(). Managers.cpp's pool-reuse
-        // ladder and DirectGLES.cpp's XFB scatter are its two callers and they must not be able
-        // to answer it differently.
-        Bool ResourceContentIsDeclared(MG_Pipe::MGPipeHandle res);
 
         // TIER 1 OF THE THREE-TIER FLUSH LADDER, AS A PURE FUNCTION (P5 b1).
         //
@@ -1061,29 +912,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return storageSize - queuedBytes <= kEsprytWholeStoreRenameMaxExtraBytes;
         }
 
-        // The handle arms of the two draw-path entry points below. IsBufferDrawCleanByHandle
-        // asks the applier the same five questions IsBufferDrawClean asks the frontend object,
-        // with identical semantics (D-A4); EnsureBufferResourceForHandle is the ensure path
-        // driven by the applier's descriptor and the shadow base the call carried.
-        //
-        // `frontend` supplies the ONE question the applier's record cannot answer in P3a: an
-        // emulated (non-adopted) persistent map is written through its pointer with no call, so
-        // MGPipeResourceRecord::HasLiveHostWrites - the field that will carry it - is pinned
-        // false and the probe still has to ask the object. It retires with P5. See the long note
-        // at the definition; passing null means "no live map", not "unknown".
-        Bool IsBufferDrawCleanResolved(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource);
-        Bool IsBufferDrawCleanByHandle(MG_Pipe::MGPipeHandle res, const GLESBufferResource* resource,
-                                       const MG_State::GLState::BufferObject* frontend);
-        GLESBufferResource* EnsureBufferResourceForHandle(MG_Pipe::MGPipeHandle res);
-
-        // The applier's stored extent for this resource, 0 when it has no record. The one
-        // thing outside BufferImpl that needs it is the fp64 narrowing, whose source extent
-        // used to be BufferObject::GetSize().
-        SizeT ResourceWidthForHandle(MG_Pipe::MGPipeHandle res);
-        // The applier's server-owned mutation serial for this resource, 0 when it has no
-        // record. It is what the narrowed-fp64 memo keys its freshness on now that the
-        // frontend change serial is gone from the backend's view.
-        Uint64 ResourceSerialForHandle(MG_Pipe::MGPipeHandle res);
         // Registered as the frontend's BufferBackendOps at backend init and on
         // every MakeCurrent (the ES context can be destroyed and recreated, e.g.
         // by the trace replayer's probe context).
@@ -1093,10 +921,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // (they belonged to the dead context) and drop deferred deletes.
         // P14: a server session ended while another session's native context is still alive (one
         // process-wide share group): drops only the ending session's own staged bytes.
-        void OnServerSessionEndedWithOthersLive();
         void OnBackendContextDestroyed();
         void OnShareGroupDestroyed(Uint64 sessionKey, Uint64 shareGroupToken);
-        Uint32 DropBuffersForEndedServerSession(const TwinKey* key);
         void RevokeResidentBuffersForCurrentSession();
 
         // Deletes GL buffers whose owning frontend objects died (possibly on a
@@ -1263,292 +1089,120 @@ namespace MobileGL::MG_Backend::DirectGLES {
         public:
             BackendVertexArrayObject();
             ~BackendVertexArrayObject();
-            // PUBLIC AS OF P5e (vi), and the move is the point rather than a convenience: with
-            // a live transport there is no frontend VAO on this side to hand to the overload
-            // above, so VertexArrayImpl::SyncCurrentVAOFromRecords calls this ENTRY directly
-            // instead of passing a null SharedPtr into a function whose signature promises one.
-            // CONTRACT-P5E §4.1's rule ("the object parameter is deleted from the transport
-            // overload, not defaulted to null") is what this obeys. `plan`: IntegerAttributePlan.h.
-            void SyncToBackendFromApplier(const IntegerAttributePlan& plan);
-            // P14: the applier's buffer-set serials move whenever ANY VAO's set is published, so
-            // switching between two VAOs moves them although neither twin's buffers changed. Called
-            // before the draw's syncs: when the window this twin last emitted is the applier's
-            // window value for value, take the new serials as already synced (and carry the
-            // resolved-buffers memo along) instead of re-emitting a driver VAO that already holds
-            // exactly that. Only within the applier context the twin last synced against.
-            // Inline fast path for adopting unchanged VAO buffer sets on the hot header; falls
-            // back to field-by-field comparison only when origin serials differ and hashes match.
-            inline void AdoptUnchangedBufferSets(const MG_Pipe::MGPipeApplierState& st) {
-                if (!m_hasSyncedElements || m_syncedContextSerial != st.ContextSerial) return;
-                if (m_syncedBuffersValid && m_syncedVertexBuffersSerial != st.VertexBuffersSerial) {
-                    if (st.VertexBuffersOriginSerial != 0 &&
-                        st.VertexBuffersOriginSerial == m_syncedVertexBuffersOriginSerial) {
-                        if (m_resolvedDrawBuffers.valid &&
-                            m_resolvedDrawBuffers.buffersSerial == m_syncedVertexBuffersSerial)
-                            m_resolvedDrawBuffers.buffersSerial = st.VertexBuffersSerial;
-                        m_syncedVertexBuffersSerial = st.VertexBuffersSerial;
-                    } else if (st.VertexBuffersContentHash == 0 || m_syncedBuffersHash == 0 ||
-                               st.VertexBuffersContentHash == m_syncedBuffersHash) {
-                        AdoptUnchangedBufferSetsSlow(st);
-                    }
-                }
-                if (m_syncedIndexValid && m_syncedIndexSerial != st.IndexBufferSerial &&
-                    m_syncedIndexRes == st.IndexBuffer.Res) {
-                    if (m_resolvedDrawBuffers.iboSerial == m_syncedIndexSerial)
-                        m_resolvedDrawBuffers.iboSerial = st.IndexBufferSerial;
-                    m_syncedIndexSerial = st.IndexBufferSerial;
-                }
-            }
-            void SyncClientSideAttributesForDrawArrays(
-                const SharedPtr<MG_State::GLState::VertexArrayObject>& stateVAOObject, GLint first, GLsizei count,
-                Uint32 fetchBaseInstance = 0);
-            Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
+            using Frontend = MG_State::GLState::VertexArrayObject;
+            using Buffer = MG_State::GLState::BufferObject;
+            void Sync(const Frontend& vao, const IntegerAttributePlan& plan, Uint32 baseInstance, Buffer* index);
             void Bind() const;
+            Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
             Uint64 NativeBindingRevision() const { return m_nativeBindingRevision; }
             Bool CanBindForNativeIndexedDraw() const {
-                return m_backendVAOId != 0 && m_lastWalkWasPlain && m_syncedIndexValid && !m_syncedRetypeMask &&
-                       !m_syncedFetchBaseInstance && !m_disabledEnabledAttribMask;
+                return m_backendVAOId && m_plain && m_indexId && !m_retypeMask && !m_baseInstance;
             }
+            void RetireContext();
 
-            // Draw-path memo of SyncNeccessaryBuffers' attribute walk for this VAO: the
-            // distinct enabled-attribute buffers (deduped) and the index buffer, resolved
-            // to their backend resources once. Valid while the VAO's config version is
-            // unchanged — every attach/enable/disable/format mutation bumps it (the same
-            // invariant SyncToBackend's gate already leans on), and the VAO's attribute
-            // SharedPtrs pin each memoed frontend buffer for exactly that long, so the raw
-            // pointers cannot dangle on a hit. Per-buffer cleanliness is NOT memoed here:
-            // each hit re-checks IsBufferDrawClean (resource identity, context generation,
-            // pending ops, change serial) and falls back to EnsureBufferResource for just
-            // the dirty entries via their attribute index. The IBO entry is keyed on the
-            // slot's bound-object identity instead (its slot version is a wrapping Uint16
-            // and is not covered by the config version).
             struct ResolvedDrawBuffers {
                 struct Entry {
-                    // The record path identifies buffers by handle and does not retain a frontend pointer.
-                    MG_State::GLState::BufferObject* frontend = nullptr;
-                    // The registry owns the twin and can destroy it while this memo still points to it.
-                    // Before reading the pointer, resolve its handle or certify the memo's clean epochs.
-                    // The indexed draw cache holds only an independent generation stamp.
+                    Buffer* frontend = nullptr;
                     BufferImpl::GLESBufferResource* resource = nullptr;
-                    Uint8 attribIndex = 0;
-                    MG_Pipe::MGPipeHandle handle = MG_Pipe::kMGPipeNullHandle;
                 };
                 Bool valid = false;
                 Uint32 configVersion = 0;
                 Uint count = 0;
-                MG_Pipe::MGPipeHandle elementsHandle = MG_Pipe::kMGPipeNullHandle;
-                Uint64 elementsSerial = 0;
-                Uint64 buffersSerial = 0;
                 Uint64 vboCleanEpoch = 0;
-                MG_Pipe::MGPipeHandle iboHandle = MG_Pipe::kMGPipeNullHandle;
-                Uint64 iboSerial = 0;
                 Uint64 iboCleanEpoch = 0;
+                Uint64 indexLifetime = 0;
                 BufferImpl::GLESBufferResource* iboResource = nullptr;
-                MG_State::GLState::BufferObject* iboFrontend = nullptr;
-                Array<Entry, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> entries;
+                Array<Entry, Frontend::MAX_VERTEX_ATTRIBS> entries;
             };
             ResolvedDrawBuffers& GetResolvedDrawBuffersMemo() { return m_resolvedDrawBuffers; }
 
-            // Memo for SyncCurrentVertexAttributeValues: which of a program's ACTIVE
-            // attribute locations lack an enabled array in this VAO (those read the
-            // context's current generic value instead of a buffer). Keyed on the VAO
-            // config version (enable/disable bumps it) and the program's active-location
-            // mask. Hosted per twin — the former function-static single entry missed on
-            // every draw once the app cycled VAOs, re-reading the cold attribute slots.
             struct PendingAttribValueMask {
                 Bool valid = false;
                 Uint32 configVersion = 0;
                 Uint32 activeMask = 0;
                 Uint32 pendingMask = 0;
-                // P5e (vi), CONTRACT-P5E §5.1: the record arm's half of the key. It replaces
-                // the frontend VAO's configuration version with the bound vertex-elements CSO's
-                // identity and its server-owned content serial, and the substitution is
-                // STRICTLY STRONGER rather than merely equivalent: GetConfigVersion() is a
-                // wrapping Uint16-derived counter shared by every VAO, while every
-                // configuration change re-creates the record on the same handle and ++s
-                // ContentSerial (PipeApply.h's MGPipeVertexElementsRecord), and a DIFFERENT VAO
-                // is a different {slot, gen} rather than another value of the same counter.
-                MG_Pipe::MGPipeHandle elementsHandle = MG_Pipe::kMGPipeNullHandle;
-                Uint64 elementsSerial = 0;
             };
             PendingAttribValueMask& GetPendingAttribValueMaskMemo() { return m_pendingAttribValueMask; }
-            // Attributes the configuration ENABLES but the last walk had to disable in the driver
-            // VAO (a GL_DOUBLE or GL_BGRA array whose converted stream could not be built). Those
-            // read the current generic value too, so the value sync pushes it for them as well -
-            // without that they read the driver's untouched (0,0,0,1) instead of what the
-            // application last set.
             Uint32 GetDisabledEnabledAttribMask() const { return m_disabledEnabledAttribMask; }
 
         private:
-            // Narrows one enabled GL_DOUBLE array into a tightly packed float32 stream held in
-            // this VAO's own scratch buffer and declares the attribute against it. ES has no
-            // 64-bit vertex format, but the source bytes are ordinary IEEE-754 doubles and every
-            // fp64 value in every shader is already narrowed to 32 bits (DemoteFloat64Pass), so
-            // narrowing the ARRAY is the coherent completion of that decision rather than
-            // dropping it. Returns false when the stream cannot be built, in which case the
-            // caller must DISABLE the array - leaving a 64-bit array enabled with no pointer is
-            // what the Adreno driver turns into a SIGSEGV at the next draw.
-            //
-            // The same stream carries the second format ES has no spelling for: a GL_BGRA-sized
-            // array (GL_UNSIGNED_BYTE or either 2_10_10_10_REV type) is swizzled into RGBA order
-            // element by element and declared as an ordinary size-4 array of its own type
-            // (KHR-GL43.vertex_attrib_binding.basic-input-case5). Passing GL_BGRA through is
-            // GL_INVALID_VALUE on ES, which left the array enabled with no pointer.
-
-            // The handle arm of the whole vertex-elements half. Everything it needs arrives in
-            // the applier's records - the bound CSO's two views, the vertex-buffer set, the
-            // index buffer and the resolved fetch base instance - so it takes no argument at
-            // all and touches no frontend type. The legacy arm above it is unchanged and both
-            // compile in every push build (ARCHITECTURE.md 9.6). DECLARED IN THE PUBLIC SECTION
-            // as of P5e (vi) - see the note there.
-            // Same narrowing, same memo, same Adreno disable; the source bytes are the shadow
-            // base the resource call carried and the memo key is the buffer's {slot, gen}.
-            Bool SyncConvertedAttributeByHandle(Uint attribIndex, const MGPVertexAttribWire& attrib,
-                                                const MG_Pipe::MGPVertexBuffer& binding, Uint32 fetchBaseInstance);
-
-            // What the converted stream in m_convertedAttributeBufferIds[i] was built from. A
-            // hit skips the CPU conversion and the re-upload; the buffer's change serial is part
-            // of the key, so a glBufferSubData into the source invalidates it.
-            struct ConvertedAttributeStream {
-                Bool valid = false;
-                // What replaces it: the source buffer's {slot, gen}. It is the SAME identity
-                // the rest of the backend now keys on, it cannot be reproduced by a recycled
-                // frontend address, and it costs the walk no allocator probe - the handle is
-                // already in the vertex-buffer entry that named the source.
-                MG_Pipe::MGPipeHandle sourceHandle = MG_Pipe::kMGPipeNullHandle;
-                // On the handle arm this is the applier's server-owned Serial rather than the
-                // frontend change serial; both answer the same question - "have the source
-                // bytes moved since the conversion" - and neither is trusted for a
-                // persistently mapped buffer, which is written with no call at all.
-                Uint64 sourceChangeSerial = 0;
-                SizeT sourceOffset = 0;
-                SizeT sourceStride = 0;
-                // The conversion: a BGRA swizzle of `sourceType` elements, or the fp64 narrowing.
-                Bool bgra = false;
-                Uint32 sourceType = 0;
-                SizeT componentCount = 0;
-                SizeT elementCount = 0;
-            };
-
-            void AdoptUnchangedBufferSetsSlow(const MG_Pipe::MGPipeApplierState& st);
-
-            // Hot per-draw state packed together in the first cache lines so AdoptUnchangedBufferSets,
-            // SyncVaoAttributeBuffersByRecord, SyncToBackendFromApplier, and Bind avoid scattered misses.
-            Uint m_backendVAOId = 0;
-            Bool m_hasSyncedElements = false;
-            Bool m_syncedBuffersValid = false;
-            Bool m_syncedIndexValid = false;
-            Bool m_hasConvertedAttribute = false;
-            Bool m_lastWalkWasPlain = false;
-            Uint64 m_nativeBindingRevision = 0;
-            Bool m_isInitialized = false;
-            Uint64 m_syncedContextSerial = 0;
-            MG_Pipe::MGPipeHandle m_syncedElementsHandle = MG_Pipe::kMGPipeNullHandle;
-            Uint64 m_syncedElementsSerial = 0;
-            Uint64 m_syncedVertexBuffersSerial = 0;
-            Uint64 m_syncedVertexBuffersOriginSerial = 0;
-            Uint64 m_syncedBuffersHash = 0;
-            Uint64 m_syncedIndexSerial = 0;
-            MG_Pipe::MGPipeHandle m_syncedIndexRes = MG_Pipe::kMGPipeNullHandle;
-            Uint64 m_syncedBufferIdGeneration = 0;
-            Uint32 m_syncedFetchBaseInstance = 0;
-            Uint32 m_syncedRetypeMask = 0;
-            Uint32 m_disabledEnabledAttribMask = 0;
-            Uint32 m_syncedBufferStart = 0, m_syncedBufferCount = 0, m_syncedBufferBaseInstance = 0;
-            PendingAttribValueMask m_pendingAttribValueMask;
-            ResolvedDrawBuffers m_resolvedDrawBuffers;
-
-            // Cold state touched only on VAO creation, teardown, format changes, or conversion paths.
-            Uint64 m_nativeContextSerial = 0;
-            Uint32 m_hostEnabledMask = 0;
-            Uint32 m_hostEnabledKnownMask = ~0u;
-            Uint32 m_hostDivisorKnownMask = ~0u;
-            Uint64 m_hostPointerBufferGeneration = 0;
-            struct HostAttribPointer {
-                Uint bufferId = 0;
-                Int32 size = 0;
-                Uint32 type = 0;
-                Int32 stride = 0;
-                SizeT offset = 0;
-                Bool normalized = false, integer = false, valid = false;
-            };
+            Bool SyncConvertedAttribute(Uint index, const MG_State::GLState::VertexAttribute& attribute, Buffer& buffer,
+                                        Uint32 baseInstance);
+            Bool SyncSeparateBindings(const Frontend& vao, Uint32 baseInstance, Uint32 retypeMask);
             void HostSetEnabled(Uint index, Bool enabled);
             void HostSetDivisor(Uint index, Uint32 divisor);
             void HostForgetAll();
-            Array<MG_Pipe::MGPVertexBuffer, MG_Pipe::kMGPipeMaxVertexAttribs> m_syncedBuffers{};
-            Array<Uint32, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostDivisor{};
-            Array<HostAttribPointer, MG_Pipe::kMGPipeMaxVertexAttribs> m_hostPointer{};
-            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_clientAttributeBufferIds;
-            Array<Uint, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_convertedAttributeBufferIds;
-            Array<ConvertedAttributeStream, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>
-                m_convertedAttributeStreams;
+            void ReleaseDriverObjects(Bool contextDead);
+
+            struct AttributeFormat {
+                GLint size = 0;
+                GLenum type = 0;
+                Bool normalized = false;
+                Bool integer = false;
+                Uint relativeOffset = 0;
+                Uint binding = 0;
+                bool operator==(const AttributeFormat&) const = default;
+            };
+            struct VertexBinding {
+                Uint id = 0;
+                SizeT offset = 0;
+                GLint stride = -1;
+                Uint divisor = ~0u;
+            };
+            struct ConvertedAttributeStream {
+                Uint64 sourceLifetime = 0;
+                Uint64 sourceChangeSerial = 0;
+                SizeT sourceOffset = 0;
+                SizeT sourceStride = 0;
+                DataType sourceType = DataType::Float32;
+                SizeT componentCount = 0;
+                SizeT elementCount = 0;
+                Bool valid = false;
+                Bool bgra = false;
+            };
+
+            Uint m_backendVAOId = 0;
+            Uint m_indexId = 0;
+            Uint64 m_nativeContextSerial = 0;
+            TwinKey m_owner{};
+            Uint64 m_nativeBindingRevision = 0;
+            Uint64 m_bufferIdGeneration = 0;
+            Uint32 m_configVersion = 0;
+            Uint32 m_baseInstance = 0;
+            Uint32 m_retypeMask = 0;
+            Uint32 m_disabledEnabledAttribMask = 0;
+            Uint32 m_hostEnabledMask = 0;
+            Uint32 m_hostEnabledKnownMask = 0;
+            Uint32 m_hostDivisorKnownMask = 0;
+            Bool m_synced = false;
+            Bool m_plain = false;
+            Bool m_separate = false;
+            Bool m_conversion = false;
+            Bool m_client = false;
+            PendingAttribValueMask m_pendingAttribValueMask;
+            ResolvedDrawBuffers m_resolvedDrawBuffers;
+            Array<AttributeFormat, Frontend::MAX_VERTEX_ATTRIBS> m_formats{};
+            Array<VertexBinding, Frontend::MAX_VERTEX_ATTRIB_BINDINGS> m_bindings{};
+            Array<Uint32, Frontend::MAX_VERTEX_ATTRIBS> m_hostDivisor{};
+            Array<Uint, Frontend::MAX_VERTEX_ATTRIBS> m_convertedAttributeBufferIds{};
+            Array<ConvertedAttributeStream, Frontend::MAX_VERTEX_ATTRIBS> m_convertedAttributeStreams{};
         };
 
-        extern TwinRegistry<MG_State::GLState::VertexArrayObject, BackendVertexArrayObject,
-                            MG_Pipe::MGPipeKind::VertexElementsCso>
-            g_backendVertexArrayObjects;
-
-        // P5e (id), CONTRACT-P5E §4.1 / §4.2: THE VAO TWIN, RESOLVED BY THE HANDLE THE RECORD
-        // CARRIED - `MGPipeApplierState::BoundVertexElements` at a draw, never
-        // `Find(vao.get())`. One of the three resolvers the identity package lands so the
-        // per-family packages have a by-handle door from day one; SamplerImpl's
-        // ResolveSamplerCsoTwin is the shape all four share.
-        //
-        // WHAT IT DOES AND, AS IMPORTANTLY, WHAT IT DOES NOT. Record first (a handle with no
-        // applier record is a seam defect, and adopting a slot for it would leave a twin that
-        // syncs nothing), then AdoptTwinByHandle, then a twin if the slot is empty. It never
-        // touches a frontend object and never probes the client's slot allocator - those two
-        // absences ARE the deliverable - and it does not SYNC: which serials gate a VAO sync,
-        // and what the sync reads, is the vi package's, and a resolver that synced would have
-        // to know. Null, loudly, for a handle with no record or a generation behind the live
-        // twin's; null silently for the null handle.
-        BackendVertexArrayObject* ResolveVaoTwin(MG_Pipe::MGPipeHandle elements);
-
-        // Shadowed glBindVertexArray: every backend VAO bind goes through here so a
-        // draw's second bind of the same VAO (SyncToBackend, then PrepareForDraw's
-        // re-bind) reaches the driver once. Invalidate whenever the ES context is
-        // replaced - ids restart and the resting binding is 0 again.
+        // Client arrays are snapshotted into owned buffer objects for the duration of a draw.
+        using ClientBuffers =
+            Array<MG_State::GLState::BufferObject*, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>;
+        extern thread_local const ClientBuffers* drawClientBuffers;
+        extern thread_local MG_State::GLState::BufferObject* drawClientIndices;
+        extern thread_local Uint32 drawBaseInstance;
+        BackendVertexArrayObject* GetVaoTwin(const MG_State::GLState::VertexArrayObject* vao);
+        MG_State::GLState::BufferObject* BoundIndexBuffer();
+        void OnNativeContextDestroyed(Uint64 contextSerial);
+        void OnShareGroupDestroyed(const TwinKey& key);
         void BindBackendVAOId(Uint id);
         void InvalidateVAOBindingCache();
         extern std::atomic<Uint64> g_vaoTwinDestructionGeneration;
-        // ES resets the binding to 0 when the currently bound VAO is deleted.
         void NoteVAOIdDeleted(Uint id);
-
-        // baseInstance emulation for drivers without GL_EXT_base_instance. GL fetches an
-        // instanced array at element "floor(instance / divisor) + baseInstance", and ES has no
-        // way to say the "+ baseInstance" part - so it is folded into the attribute's own byte
-        // offset (baseInstance * stride) for every divisor'd array, which is exactly equivalent.
-        //
-        // P3a RETIRES THE AMBIENT GLOBAL (D-H2): an ambient process global cannot cross a
-        // pushed boundary, so on the handle arm the draw's RAW base instance rides in
-        // MGPVertexBuffers::BaseInstance and the SERVER decides whether to shift - the answer
-        // lands in MGPipeApplierState::VertexFetchBaseInstance and the VAO sync reads it there.
-        // The three declarations below and the three scopes in DirectGLES.cpp are the legacy
-        // arm's, kept compiled because a cleared subsystem bit has to run a real pre-handle
-        // path and because removing them would delete two symbols from the PULL build (G1).
-
-        // The server-owned half of the same decision, and the reason the client never
-        // pre-shifts an offset: emulation ownership is the server's (ARCHITECTURE.md 5.7).
-        // True when the driver applies baseInstance to the vertex fetch itself, in which case
-        // the attribute-offset emulation must stay out of the way. Applied to whatever the
-        // applier stored, so the answer is the same whichever side resolved it first.
         Bool BackendUsesNativeBaseInstance();
-
-        // ---- P5e SEAM (§4.2; declared by c0e, bodied by id/vi) ----
-        //
-        // THE VAO TWIN, RESOLVED FROM THE HANDLE THE RECORD CARRIED - MGPipeApplierState::
-        // BoundVertexElements - instead of from the frontend VertexArrayObject the draw's
-        // BARRIER_PULLED row hands over. The frontend overload above it stays as the
-        // monolith-glue half, in the shape ResolveSamplerCsoTwin already established for the
-        // sampler CSO family: two overloads, not an #if inside one body, so which arm a caller
-        // is on is visible at the call site.
-        //
-        // It is declared HERE, with a body that aborts by name, because the packages that fill
-        // it in land in parallel worktrees: id rekeys the registry under it, vi moves
-        // PrepareForDraw's call onto it, and neither may edit the other's file. A missing
-        // declaration would make that a merge conflict; a declaration with a quiet body would
-        // make it a null twin and a blank draw.
-        BackendVertexArrayObject* ResolveVaoTwin(MG_Pipe::MGPipeHandle vertexElements);
     } // namespace VertexArrayImpl
 
     namespace TextureImpl {
@@ -1857,6 +1511,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // it was asked to apply - so without the latch the texture stays permanently dirty
             // and every draw of every frame logs the same line.
             Bool m_bufferTextureUnsupportedReported = false;
+            SizeT m_bufferRangeOffset = 0;
+            SizeT m_bufferRangeSize = 0;
+            Bool m_wholeBufferRange = false;
             StateTextureBasicInfo m_prevTextureInfo;
             // Frontend content version at the last completed mipmap sync. The per-draw
             // clean probe compares this before rebuilding shape info and scanning

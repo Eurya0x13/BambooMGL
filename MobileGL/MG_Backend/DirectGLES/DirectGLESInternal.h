@@ -125,14 +125,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                    TextureInternalFormat textureFormat);
 
     namespace BufferImpl {
-        Uint ResolveDrawVertexBuffersFromRecord(const MG_Pipe::MGPipeApplierState& st, DrawVertexBufferRequest* out,
-                                                Uint capacity);
-
-        DrawIndexBufferRequest ResolveDrawIndexBufferFromRecord(const MG_Pipe::MGPipeApplierState& st);
-
         extern Bool g_shaderStorageWritesUnordered;
 
-        void SyncBufferBindingPointsByRecord(Uint32 shaderBufferClass, GLenum glTarget);
+        void SyncBufferBindingPoints(BufferTarget target, GLenum glTarget);
 
         void SyncAtomicCounterBuffers(const Vector<Int>& glBindings, Int esslBindingTop);
     } // namespace BufferImpl
@@ -166,7 +161,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // gl_NextBuffer is the shape that makes them differ: buffer 0 has stride 0
             // and nothing bound, so target 0 describes buffer 1.
             SizeT bufferIndex = 0;
-            MG_Pipe::MGPipeHandle handle = MG_Pipe::kMGPipeNullHandle;
         };
 
         struct XfbProgramSource {
@@ -294,7 +288,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void SyncImageTextureBinding(const MG_Pipe::MGPImageView& view);
 
-        void MarkWritableImageBufferTexturesGpuWritten();
 
         void SyncImageTextureBindings();
     } // namespace TextureImpl

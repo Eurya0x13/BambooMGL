@@ -279,7 +279,6 @@ namespace MobileGL::MG_Pipe {
                 m_lastAttribDefGen = attribDefGen;
             }
 
-            UpdateVertexInput(ctx, dirty);
 
             const auto& program = ctx.GetCurrentProgram();
             Bool shaderChanged = false;
@@ -294,8 +293,8 @@ namespace MobileGL::MG_Pipe {
                 const Uint64 progWrite = program->GetUniformWriteSetVersion();
                 const Uint64 progUbo = program->GetUBOContentVersion();
                 if (!m_primed || !m_lastProgramValid || progId != m_lastProgId || progLink != m_lastProgLink) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
                     shaderChanged = true;
+                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
                     opaqueUnitsChanged = true;
                     programImagesChanged = true;
                 }
@@ -353,7 +352,6 @@ namespace MobileGL::MG_Pipe {
                 const Uint64 pipeOpaque = MGPipeMixShutter(stageLinks, stageOpaque);
                 if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || stageLinks != m_lastShader) {
                     dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
-                    shaderChanged = true;
                 }
                 if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeBindings != m_lastBindings) {
                     dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBindings);
@@ -378,7 +376,6 @@ namespace MobileGL::MG_Pipe {
                 if (!m_primed || m_lastProgramValid || m_lastPipelineValid) {
                     dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader) | MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) |
                              MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-                    shaderChanged = true;
                     opaqueUnitsChanged = true;
                     programImagesChanged = true;
                     m_lastProgramValid = false;
@@ -420,26 +417,6 @@ namespace MobileGL::MG_Pipe {
                 m_lastTexParams = textureParams;
                 m_lastTexBind = textureBind;
                 m_lastSamplingRes = samplingRes;
-            }
-
-            const Uint64 uboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::Uniform);
-            if (!m_primed || uboBindGen != m_lastUboBindGen || shaderChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewConstBuffers);
-                m_lastUboBindGen = uboBindGen;
-            }
-            const Uint64 ssboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::ShaderStorage);
-            const Uint64 acboBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::AtomicCounter);
-            if (!m_primed || ssboBindGen != m_lastSsboBindGen || acboBindGen != m_lastAcboBindGen) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers);
-                m_lastSsboBindGen = ssboBindGen;
-                m_lastAcboBindGen = acboBindGen;
-            }
-            const Uint64 xfbBindGen = ctx.GetBufferBindPointGeneration(BufferTarget::TransformFeedback);
-            const Uint64 xfbGen = ctx.GetTransformFeedbackGeneration();
-            if (!m_primed || xfbBindGen != m_lastXfbBindGen || xfbGen != m_lastXfbGen) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
-                m_lastXfbBindGen = xfbBindGen;
-                m_lastXfbGen = xfbGen;
             }
 
             const Int maxTextureUnit = ctx.GetMaxTouchedTextureUnit();
@@ -511,9 +488,7 @@ namespace MobileGL::MG_Pipe {
         // The caller has proved that only vertex bindings and ordinary vec3 uniforms
         // could change. Check program versions too, including first writes and relinks.
         Bool IndexedDrawProgramMatches(const GLContext& ctx, const MG_State::GLState::ProgramObject& program) const {
-            if (!m_primed || m_contextId != ctx.GetTextureContextId() || !m_lastProgramValid ||
-                m_pendingBaseInstance != 0)
-                return false;
+            if (!m_primed || m_contextId != ctx.GetTextureContextId() || !m_lastProgramValid) return false;
             return program.GetLifetimeId() == m_lastProgId && program.GetLinkVersion() == m_lastProgLink &&
                    program.GetImageUnitVersion() == m_lastProgImage &&
                    program.GetBackendStateVersion() == m_lastProgBackend &&
@@ -527,7 +502,6 @@ namespace MobileGL::MG_Pipe {
 
             m_lastDirty = 0;
             m_freshlyPrimed = false;
-            UpdateVertexInput(ctx, m_lastDirty);
             const Uint64 constants = program->GetUBOContentVersion();
             if (constants != m_lastProgUbo) {
                 m_lastProgUbo = constants;
@@ -541,23 +515,10 @@ namespace MobileGL::MG_Pipe {
         // complete state rather than an increment. Deliberately does NOT clear the fire
         // tallies: they are a per-run measurement, not per-context state.
         //
-        // AND IT DELIBERATELY DOES NOT CLEAR m_pendingBaseInstance. Everything else this
-        // function clears is a LATCH describing what the server was last told; the pending
-        // base instance is THIS CALL'S ARGUMENT, written by the draw entry point one
-        // statement before MGP_FILL and not yet read by anybody. Update() calls Reset() from
-        // inside itself whenever the current GLContext pointer moves, so clearing it here
-        // meant that `eglMakeCurrent(ctxB); glDrawArraysInstancedBaseInstance(..., 7)` put a
-        // BaseInstance of 0 on the wire - one silently mis-shifted instanced draw per context
-        // switch, on the emulation path, with nothing to catch it. The value is cleared by the
-        // verb that consumes it (PipeFill.cpp's step 3, and its no-context early return) and
-        // by MGPipeLeaveVerb, which is where a per-call argument belongs.
         void Reset() {
             m_lastRenderVer = 0;
             m_lastPipeVer = 0;
             m_lastAttribDefGen = 0;
-            m_lastVaoLifetime = 0;
-            m_lastVaoConfig = 0;
-            m_lastIndexObjKnown = false;
             m_lastProgramValid = false;
             m_lastPipelineValid = false;
             m_lastPackVersion = ~Uint64{0};
@@ -567,7 +528,6 @@ namespace MobileGL::MG_Pipe {
             m_pipelineStateVersion.Reset();
             m_framebufferBind.Reset();
             m_readFramebufferBind.Reset();
-            m_indexSlotVersion.Reset();
             m_pack = PixelStoreParameters{};
             m_patch = PatchTrio{};
             m_staged = RenderStateParameters{};
@@ -622,61 +582,7 @@ namespace MobileGL::MG_Pipe {
         AttribDefaults& StagedAttribDefaults() { return m_stagedAttribs; }
         const AttribDefaults& StagedAttribDefaults() const { return m_stagedAttribs; }
 
-        // The draw's vertex-fetch base instance, held here because bit 9's shutter mixes it in:
-        // it is a field of set_vertex_buffers and an input to its content hash. The three
-        // *BaseInstance draw entry points set it just before the fill. In production only the
-        // validate point clears it, on both exits of PipeFill.cpp (after emission and on the
-        // no-live-context early return); MGPipeLeaveVerb also clears it, but only tests call
-        // that. Reset() must not clear it: it is the current call's argument, not a latch.
-        void SetPendingBaseInstance(Uint32 baseInstance) { m_pendingBaseInstance = baseInstance; }
-        Uint32 PendingBaseInstance() const { return m_pendingBaseInstance; }
-        void ClearPendingBaseInstance() { m_pendingBaseInstance = 0; }
-
     private:
-        void UpdateVertexInput(GLContext& ctx, Uint32& dirty) {
-            const auto& vao = ctx.GetBoundVertexArray();
-            const Uint64 vaoLifetime = vao ? vao->GetLifetimeId() : 0;
-            const Uint32 vaoConfig = vao ? vao->GetConfigVersion() : 0;
-            const Bool vaoChanged = !m_primed || vaoLifetime != m_lastVaoLifetime || vaoConfig != m_lastVaoConfig;
-            if (vaoChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
-                         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
-                m_lastVaoLifetime = vaoLifetime;
-                m_lastVaoConfig = vaoConfig;
-            }
-
-            const Uint64 vaoAttrGen = ctx.GetAnyVaoAttributeGeneration();
-            if (!m_primed || vaoChanged || vaoAttrGen != m_lastVaoAttrGen ||
-                m_pendingBaseInstance != m_lastBaseInstance) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers);
-                m_lastVaoAttrGen = vaoAttrGen;
-                m_lastBaseInstance = m_pendingBaseInstance;
-            }
-
-            if (vao) {
-                const auto& indexSlot = vao->GetIndexBufferBindingSlot();
-                const Uint64 indexSlotVer = m_indexSlotVersion.Observe(indexSlot.GetVersion());
-                if (vaoChanged) {
-                    m_lastIndexSlotVer = indexSlotVer;
-                    m_lastIndexObjKnown = false;
-                } else {
-                    const auto& indexObject = indexSlot.GetBoundObject();
-                    const Uint64 indexObjLifetime = indexObject ? indexObject->GetLifetimeId() : 0;
-                    if (!m_primed || indexSlotVer != m_lastIndexSlotVer ||
-                        (m_lastIndexObjKnown && indexObjLifetime != m_lastIndexObjLifetime)) {
-                        dirty |= MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
-                    }
-                    m_lastIndexSlotVer = indexSlotVer;
-                    m_lastIndexObjLifetime = indexObjLifetime;
-                    m_lastIndexObjKnown = true;
-                }
-            } else if (!m_primed || vaoChanged) {
-                m_lastIndexSlotVer = 0;
-                m_lastIndexObjLifetime = 0;
-                m_lastIndexObjKnown = true;
-            }
-        }
-
         static constexpr SizeT Index(MGPipeDirty bit) { return static_cast<SizeT>(bit); }
 
         struct PatchTrio {
@@ -695,23 +601,14 @@ namespace MobileGL::MG_Pipe {
         Uint64 m_lastRenderVer = 0;
         Uint64 m_lastPipeVer = 0;
         Uint64 m_lastAttribDefGen = 0;
-        Uint64 m_lastVaoLifetime = 0;
-        Uint32 m_lastVaoConfig = 0;
-        Bool m_lastIndexObjKnown = false;
         Bool m_lastProgramValid = false;
         Bool m_lastPipelineValid = false;
         Uint64 m_lastProgId = 0, m_lastProgLink = 0, m_lastProgImage = 0, m_lastProgBackend = 0;
         Uint64 m_lastProgBlock = 0, m_lastProgWrite = 0, m_lastProgUbo = 0;
         Uint64 m_lastShader = 0, m_lastBindings = 0, m_lastConstants = 0;
         Uint64 m_lastProgramImages = 0, m_lastOpaqueUnits = 0;
-        Uint64 m_lastVaoAttrGen = 0;
-        Uint32 m_lastBaseInstance = 0;
-        Uint64 m_lastIndexSlotVer = 0, m_lastIndexObjLifetime = 0;
         Uint64 m_lastFbAttach = 0, m_lastFbDraw = 0, m_lastFbRead = 0;
         Uint64 m_lastTexContent = 0, m_lastTexParams = 0, m_lastTexBind = 0, m_lastSamplingRes = 0;
-        Uint64 m_lastUboBindGen = 0;
-        Uint64 m_lastSsboBindGen = 0, m_lastAcboBindGen = 0;
-        Uint64 m_lastXfbBindGen = 0, m_lastXfbGen = 0;
         Uint64 m_lastPackVersion = ~Uint64{0};
         Int m_lastMaxTextureUnit = -1;
         SharedClocks m_lastSharedClocks{};
@@ -730,8 +627,6 @@ namespace MobileGL::MG_Pipe {
         // counter over a slot that changes with the bound VAO: a stale high word can only
         // ADD a fire, never drop one, and the VAO identity in the same mix is what makes a
         // switch between two VAOs differ whatever their slot versions read.
-        MGPipeWidenedCounter m_indexSlotVersion;
-        Uint32 m_pendingBaseInstance = 0;
         // Bits 2 and 3 are BitwiseEqual shutters, not counters.
         PixelStoreParameters m_pack{};
         PatchTrio m_patch{};

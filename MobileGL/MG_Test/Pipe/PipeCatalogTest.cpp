@@ -141,12 +141,12 @@ TEST(PipeCatalog, GeneratedTablesHoldTheWholeCatalog) {
     // + P14 S1's bind_context (docs/Disaggregated/design/11-state-ownership.md), the in-band
     // context binding - a kScreen row for applier_reset's reason: a context switch is a
     // whole-session edge, not a context-family verb.
-    EXPECT_EQ(ClassCount<kScreen>(), 14u); // + shared_image (opcode 85), a kScreen table row
+    EXPECT_EQ(ClassCount<kScreen>(), 12u); // + shared_image (opcode 85), a kScreen table row
     EXPECT_EQ(ClassCount<kCtxQuery>(), 8u);
-    EXPECT_EQ(ClassCount<kCtxCso>(), 13u);
-    EXPECT_EQ(ClassCount<kCtxState>(), 19u);
+    EXPECT_EQ(ClassCount<kCtxCso>(), 10u);
+    EXPECT_EQ(ClassCount<kCtxState>(), 14u);
     // + P9's get_texture_image_to_buffer (§1), beside get_texture_image.
-    EXPECT_EQ(ClassCount<kCtxObject>(), 7u);
+    EXPECT_EQ(ClassCount<kCtxObject>(), 4u);
     EXPECT_EQ(ClassCount<kCtxVerb>(), 3u);
 }
 
@@ -185,8 +185,6 @@ TEST(PipeCatalog, UninstalledTablesAreAllNull) {
     // route landed - the row was pinned null "since P4a" by two cases, and its applier, its
     // adapter and its emitter all arrive together. SetStreamOutputTargets stays, because XFB
     // stays lockstep for the whole of P5e (CONTRACT-P5E.md §5.7).
-    EXPECT_NE(gMGPipeContext.SetShaderBuffers, nullptr);
-    EXPECT_EQ(gMGPipeContext.SetStreamOutputTargets, nullptr);
     EXPECT_EQ(gMGPipeContext.Present, nullptr);
     EXPECT_EQ(gMGPipeContext.SetSwapInterval, nullptr);
     EXPECT_EQ(gMGPipeScreen.GetCaps, nullptr);
@@ -247,8 +245,8 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     // BOTH NUMBERS ARE ASSERTED. If the escape table were left out of this case, moving a row
     // out of the generated tables and forgetting to install its escape would read as a smaller
     // "installed" count and nothing else - and the call site would take a null.
-    EXPECT_EQ(installed, 35u) << "the routed rows and the applier's entry points disagree";
-    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 35u);
+    EXPECT_EQ(installed, 26u) << "the routed rows and the applier's entry points disagree";
+    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 26u);
     const void* const* escapes = reinterpret_cast<const void* const*>(&gMGPipeRouteEscapes);
     SizeT escapesInstalled = 0;
     for (SizeT i = 0; i < sizeof(MGPipeRouteEscapes) / sizeof(void*); ++i) {
@@ -259,9 +257,9 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     // express - so opcode 80's `gMGPipeContext` slot stays null (pinned below, unchanged) and
     // its adapter lives in the escape table beside create_shader_state's. The applier's entry
     // points are 40 with it and with sb's generated row.
-    EXPECT_EQ(escapesInstalled, 5u) << "an escape row is null; its call site would take a null "
+    EXPECT_EQ(escapesInstalled, 3u) << "an escape row is null; its call site would take a null "
                                        "pointer rather than fall back to anything";
-    EXPECT_EQ(installed + escapesInstalled, 40u)
+    EXPECT_EQ(installed + escapesInstalled, 29u)
         << "the two tables plus the escapes must be exactly PipeApply.h's bodied entry points";
 
     // And the rows that MUST still be null, named rather than counted: these are calls with no
@@ -271,8 +269,6 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     //
     // P5e (sb): row 13 (set_shader_buffers) is no longer one of them - see the sibling case
     // above. Row 14 (set_stream_output_targets) still is.
-    EXPECT_NE(gMGPipeContext.SetShaderBuffers, nullptr);
-    EXPECT_EQ(gMGPipeContext.SetStreamOutputTargets, nullptr);
     EXPECT_EQ(gMGPipeContext.Present, nullptr);
     EXPECT_EQ(gMGPipeContext.SetSwapInterval, nullptr);
     EXPECT_EQ(gMGPipeScreen.GetCaps, nullptr);
@@ -293,7 +289,7 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
 // RETIRED ROW: op 46 keeps its number, because opcodes only ever grow, and its record keeps its
 // layout so a decoder can bounds-check what it then declines.
 TEST(PipeCatalog, ResidualBlockSizeIsPinned) {
-    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 46u);
+    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 36u);
     EXPECT_EQ(sizeof(MGPResidualValueState), 32u);
 }
 
@@ -402,16 +398,6 @@ TEST(PipeCatalog, EveryTextureTargetMapsToItsOwnResourceTarget) {
             << "TextureTarget " << i << " has no MGPResourceDesc::Target row";
         EXPECT_LT(MGPipeResourceTargetForTextureTarget(target), static_cast<Uint32>(MGPipeResourceTarget::Count));
     }
-    // Buffer is 0 and stays 0: P3a's constant is what a zero-initialized record already says,
-    // and the narrowed ack predicate below compares against it.
-    EXPECT_EQ(static_cast<Uint32>(MGPipeResourceTarget::Buffer), 0u);
-    EXPECT_EQ(kMGPipeResourceTargetBuffer, 0u);
-    // No texture target may collide with the buffer target, or a texture descriptor would ask
-    // for a synchronous acknowledgment.
-    for (SizeT i = 0; i < static_cast<SizeT>(TextureTarget::TextureTargetCount); ++i) {
-        EXPECT_NE(MGPipeResourceTargetForTextureTarget(static_cast<TextureTarget>(i)),
-                  static_cast<Uint32>(kMGPipeResourceTargetBuffer));
-    }
     // A rectangle texture is NOT a 2D texture on the wire. Espryt lowers both to GL_TEXTURE_2D
     // at bind time and lowers Texture1D the same way, and Tex1D still has an enumerator of its
     // own; folding rectangle onto Tex2D here would erase a distinction both backends switch on.
@@ -452,27 +438,6 @@ TEST(PipeCatalog, SubDataTargetPacksAResourceTargetAndAnUploadTarget) {
                 << "resource target " << resource << " upload target " << upload;
         }
     }
-
-    // THE BUFFER INVARIANT, at compile time in MGPipeTypes.h and again here so a failure names
-    // itself: a buffer record's Target is exactly kMGPipeResourceTargetBuffer, whole field,
-    // upload byte and all, so P3a's records are unchanged on the wire.
-    static_assert(MGPipePackSubDataTarget(kMGPipeResourceTargetBuffer, 0u) == kMGPipeResourceTargetBuffer);
-    EXPECT_EQ(MGPipePackSubDataTarget(kMGPipeResourceTargetBuffer, 0u), kMGPipeResourceTargetBuffer);
-    EXPECT_EQ(MGPipePackSubDataTarget(kMGPipeResourceTargetBuffer, static_cast<Uint32>(TextureUploadTarget::Texture1D)),
-              kMGPipeResourceTargetBuffer);
-    MGPSubData zeroed{};
-    EXPECT_EQ(zeroed.Target, kMGPipeResourceTargetBuffer);
-
-    // ...and the other side of it: a 1D texture's upload target IS 0, and packed it still
-    // cannot be mistaken for a buffer, because no texture's resource target is 0.
-    EXPECT_EQ(static_cast<Uint32>(TextureUploadTarget::Texture1D), 0u);
-    for (Uint32 resource = 1; resource < static_cast<Uint32>(MGPipeResourceTarget::Count); ++resource) {
-        EXPECT_NE(MGPipePackSubDataTarget(resource, 0u), kMGPipeResourceTargetBuffer)
-            << "resource target " << resource << " collides with a buffer record";
-    }
-    EXPECT_NE(MGPipePackSubDataTarget(MGPipeResourceTargetForTextureTarget(TextureTarget::Texture1D),
-                                      static_cast<Uint32>(TextureUploadTarget::Texture1D)),
-              kMGPipeResourceTargetBuffer);
 
     // What a real cube-face record reads back as, through the field rather than a local.
     MGPSubData record{};
@@ -663,33 +628,6 @@ TEST(PipeCatalog, HostSpanResolvesTheMonolithPointer) {
 // The buffer half of resource_subdata has no level and no box of its own: [offset, size)
 // rides in UnionBox.X / UnionBox.W, and only through the two helpers, which also say where
 // one record stops and the emitter has to split.
-TEST(PipeCatalog, SubDataBufferRangeRidesInTheUnionBox) {
-    MGPSubData record{};
-    record.Level = 3;
-    record.RegionCount = 2;
-    ASSERT_TRUE(MGPipeSetSubDataBufferRange(record, 4096, 65536));
-    EXPECT_EQ(record.UnionBox.X, 4096);
-    EXPECT_EQ(record.UnionBox.W, 65536u);
-    EXPECT_EQ(record.UnionBox.Y, 0);
-    EXPECT_EQ(record.UnionBox.Z, 0);
-    EXPECT_EQ(record.UnionBox.H, 1u);
-    EXPECT_EQ(record.UnionBox.D, 1u);
-    EXPECT_EQ(record.Level, 0);
-    EXPECT_EQ(record.RegionCount, 0u);
-    EXPECT_EQ(MGPipeSubDataBufferOffset(record), 4096u);
-    EXPECT_EQ(MGPipeSubDataBufferSize(record), 65536u);
-
-    // The largest range one record expresses...
-    ASSERT_TRUE(MGPipeSetSubDataBufferRange(record, 0x7FFFFFFFull, 0xFFFFFFFFull));
-    EXPECT_EQ(MGPipeSubDataBufferOffset(record), 0x7FFFFFFFull);
-    EXPECT_EQ(MGPipeSubDataBufferSize(record), 0xFFFFFFFFull);
-    // ...and beyond it the emitter splits: refused, record untouched.
-    EXPECT_FALSE(MGPipeSetSubDataBufferRange(record, 0x80000000ull, 1));
-    EXPECT_FALSE(MGPipeSetSubDataBufferRange(record, 0, 0x100000000ull));
-    EXPECT_EQ(MGPipeSubDataBufferOffset(record), 0x7FFFFFFFull);
-    EXPECT_EQ(MGPipeSubDataBufferSize(record), 0xFFFFFFFFull);
-}
-
 // P3a, D-H1: set_vertex_buffers carries the vertex-FETCH base instance explicitly, one per
 // emitted set rather than one per entry, and the header grew 16 -> 24 bytes to hold it.
 //
@@ -718,113 +656,6 @@ TEST(PipeCatalog, SubDataBufferRangeRidesInTheUnionBox) {
 // This is the negative control for a future flag that over-acks: in monolith the ack is a
 // no-op, so the mistake cannot be shipped from here, and the phase where it would bite
 // inherits this pin rather than the guess.
-TEST(PipeCatalog, ResourceRespecifyAcksOnlyImmutableStorage) {
-    Uint32 flags = 0;
-#define MGP_FLAGS_OF_RESOURCE_RESPECIFY(Name, Payload, Class, Flags, Wait)                                             \
-    if (std::strcmp(#Name, "ResourceRespecify") == 0) flags = static_cast<Uint32>(Flags);
-    MGP_CALL_LIST(MGP_FLAGS_OF_RESOURCE_RESPECIFY)
-#undef MGP_FLAGS_OF_RESOURCE_RESPECIFY
-    EXPECT_EQ(flags & static_cast<Uint32>(kNeedsAck), static_cast<Uint32>(kNeedsAck));
-    // And it is the ONLY call that carries it: a second one would be a second decision, and
-    // this predicate answers for exactly one call.
-    Uint32 ackingCalls = 0;
-#define MGP_COUNT_ACKING_CALLS(Name, Payload, Class, Flags, Wait)                                                      \
-    if ((static_cast<Uint32>(Flags) & static_cast<Uint32>(kNeedsAck)) != 0) ++ackingCalls;
-    MGP_CALL_LIST(MGP_COUNT_ACKING_CALLS)
-#undef MGP_COUNT_ACKING_CALLS
-    EXPECT_EQ(ackingCalls, 1u);
-
-    // Framebuffer and texture reads execute locally. Pin the slots still used
-    // by resource operations, queries, fences, and shared images.
-    Uint32 replySlotCalls = 0;
-#define MGP_COUNT_REPLY_SLOT_CALLS(Name, Payload, Class, Flags, Wait)                                                  \
-    if ((static_cast<Uint32>(Flags) & static_cast<Uint32>(kReplySlot)) != 0) ++replySlotCalls;
-    MGP_CALL_LIST(MGP_COUNT_REPLY_SLOT_CALLS)
-#undef MGP_COUNT_REPLY_SLOT_CALLS
-    EXPECT_EQ(replySlotCalls, 13u);
-
-    // And the four by name, because a count alone would let a row lose the flag while another
-    // gained one. These are exactly the MGPipeApply* entry points that return Bool
-    // (ResourceCreate, ResourceRespecify, ResourceSubData, SetTextureParams in PipeApply.h);
-    // map_persistent's void* is the fifth answer and was already declared.
-    Uint32 acceptanceWithSlot = 0;
-#define MGP_COUNT_ACCEPTANCE_ROWS(Name, Payload, Class, Flags, Wait)                                                   \
-    if ((std::strcmp(#Name, "ResourceCreate") == 0 || std::strcmp(#Name, "ResourceRespecify") == 0 ||                  \
-         std::strcmp(#Name, "ResourceSubData") == 0 || std::strcmp(#Name, "SetTextureParams") == 0) &&                 \
-        (static_cast<Uint32>(Flags) & static_cast<Uint32>(kReplySlot)) != 0) {                                         \
-        ++acceptanceWithSlot;                                                                                          \
-    }
-    MGP_CALL_LIST(MGP_COUNT_ACCEPTANCE_ROWS)
-#undef MGP_COUNT_ACCEPTANCE_ROWS
-    EXPECT_EQ(acceptanceWithSlot, 4u);
-
-    // glBufferStorage: an immutable store, and the one entry point allowed a synchronous ack.
-    MGPResourceDesc immutable{};
-    immutable.Immutable = 1;
-    EXPECT_TRUE(MGPipeResourceRespecifyNeedsAck(immutable));
-
-    // glBufferData through the same call: never acknowledged, whatever else the descriptor
-    // says. The usage hint and a defined initial content are the two things a "well it looks
-    // synchronous" reading would key on, so both are set here on purpose.
-    MGPResourceDesc mutableStore{};
-    mutableStore.Immutable = 0;
-    mutableStore.Usage = 0x88E4; // GL_STATIC_DRAW, i.e. the most "final-looking" hint there is
-    mutableStore.HasDefinedContent = 1;
-    mutableStore.Width = 64u * 1024u;
-    EXPECT_FALSE(MGPipeResourceRespecifyNeedsAck(mutableStore));
-
-    // P4a: THE TWO IDIOMS THAT MADE THE PREDICATE HAVE TO NARROW. Textures travel on the same
-    // resource_respecify row as buffers, and glTexStorage* sets Immutable for a real reason -
-    // it is a descriptor fact the backend reads - so an Immutable-only predicate would have
-    // started acknowledging every immutable texture allocation the moment P4a's texture family
-    // landed. Texture allocation is already deferred to sync time in monolith (glTexImage* and
-    // glTexStorage* only mark the storage dirty, and even glRenderbufferStorage* allocates
-    // lazily inside SyncToBackend), so splitting changes no observable behavior and this batch
-    // must not ack. glBufferStorage stays the only entry point allowed a synchronous one.
-    //
-    // This is the negative control for a future widening, in both directions: a predicate that
-    // stopped naming the buffer target would turn these two green-and-wrong.
-    MGPResourceDesc immutableTexture{};
-    immutableTexture.Immutable = 1; // glTexStorage2D
-    immutableTexture.Target = static_cast<Uint8>(MGPipeResourceTargetForTextureTarget(TextureTarget::Texture2D));
-    immutableTexture.Width = 256;
-    immutableTexture.Height = 256;
-    immutableTexture.Levels = 9;
-    EXPECT_FALSE(MGPipeResourceRespecifyNeedsAck(immutableTexture));
-
-    MGPResourceDesc renderbuffer{};
-    renderbuffer.Immutable = 1; // glRenderbufferStorage: one shot, and still lazy in the backend
-    renderbuffer.Target = static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer);
-    renderbuffer.Width = 1920;
-    renderbuffer.Height = 1080;
-    EXPECT_FALSE(MGPipeResourceRespecifyNeedsAck(renderbuffer));
-
-    // And the buffer half still answers true with the target spelled explicitly rather than
-    // relying on a zero-initialized record to mean "buffer".
-    MGPResourceDesc immutableBuffer{};
-    immutableBuffer.Immutable = 1;
-    immutableBuffer.Target = kMGPipeResourceTargetBuffer;
-    EXPECT_TRUE(MGPipeResourceRespecifyNeedsAck(immutableBuffer));
-
-    // And the opcode did not move: a flag-word edit is not a catalog edit.
-    EXPECT_EQ(static_cast<Uint16>(MGPipeOp::ResourceRespecify), 3);
-
-    // P4a, ID-18 M4. The metadata-update rule is a PROSE contract stated beside the predicate
-    // above - it compares an incoming descriptor against the applier's stored one, which this
-    // header cannot do - so what is pinnable here is the thing that would make the prose lie:
-    // a field added to MGPResourceDesc and classified into neither list. The size is the
-    // tripwire, and the two metadata fields are named so the classification cannot be lost to
-    // a rename either.
-    EXPECT_EQ(sizeof(MGPResourceDesc), 88u);
-    EXPECT_EQ(sizeof(MGPResourceDesc::BindMask), 2u);
-    EXPECT_EQ(sizeof(MGPResourceDesc::ImageBindableHint), 1u);
-    // HasDefinedContent sits next to ImageBindableHint and is deliberately on the OTHER side
-    // of the line: glBufferData(size, NULL) at an unchanged size is an orphaning
-    // reallocation, so a record that moves only it must still clear, and must never be read
-    // as a mask change.
-    EXPECT_NE(offsetof(MGPResourceDesc, HasDefinedContent), offsetof(MGPResourceDesc, ImageBindableHint));
-}
-
 // G13b, D-M: "emulations are an explicit Fatal under split until P8" costs P4a a NAMED, GREPPABLE call site
 // per unmigrated emulation and nothing else - in monolith MGPipeUnmigratedEmulation is a no-op
 // and the emulation still runs on exactly the code path it runs on today. What this pins is

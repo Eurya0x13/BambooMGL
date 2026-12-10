@@ -1194,8 +1194,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Bool groupLives = std::any_of(m_contexts.begin(), m_contexts.end(), [shareGroup](const auto& entry) {
             return entry.second.ShareGroup == shareGroup;
         });
-        if (!groupLives) BufferImpl::OnShareGroupDestroyed(0, shareGroup);
         DirectGLES::DestroyNativeContextFor(token);
+        if (!groupLives) {
+            BufferImpl::OnShareGroupDestroyed(0, shareGroup);
+            VertexArrayImpl::OnShareGroupDestroyed({0, shareGroup});
+        }
     }
 
     Uint64 BackendObject_DirectGLES::SetEGLObjectShareGroup(Uint64 shareGroup) {

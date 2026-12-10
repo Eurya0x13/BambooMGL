@@ -1655,11 +1655,17 @@ TEST_F(GeneralBufferTest, General_GeneralTest_1) {
 // that corrupted UBO/vertex data - and (c) a long map/write/draw loop drives ZERO
 // per-draw backend transfer ops.
 namespace {
+    using MG_State::GLState::BufferBackendOps;
+    using MG_State::GLState::BufferObject;
+    using MG_State::GLState::GetBufferBackendOps;
+    using MG_State::GLState::SetBufferBackendOps;
+
     struct ZeroCopyMockBackend {
         Vector<Uint8> gpu; // stand-in for host-visible coherent GPU storage
         int acquireMapCalls = 0;
         Bool receivedMapSeed = false;
-        MG_Pipe::MGPipeHandle mappedHandle{};
+        BufferObject* mappedBuffer = nullptr;
+        SharedPtr<std::atomic<Bool>> mappedLifetime;
         int subDataCalls = 0;
         int respecifyCalls = 0;
         int flushCalls = 0;
@@ -1677,13 +1683,12 @@ namespace {
 
     ZeroCopyMockBackend* g_zeroCopyMock = nullptr;
 
-    // P13: the mock is a MGPipeResourceOps table - the live resource family every backend
-    // registers - and no longer the deleted BufferBackendOps table. The frontend reaches it the
-    // way it reaches a real backend in monolith: the emitters build the records and the applier
-    // dispatches them synchronously.
-    void* ZeroCopyMock_MapPersistent(MG_Pipe::MGPipeHandle handle, Uint64 size, const void* seedBytes) {
+    void* ZeroCopyMock_MapPersistent(BufferObject& buffer, SharedPtr<std::atomic<Bool>>& lifetime) {
+        const auto size = buffer.GetSize();
+        const auto* seedBytes = buffer.HasDefinedContent() ? buffer.MappedData() : nullptr;
         if (!g_zeroCopyMock || !g_zeroCopyMock->provideMap) return nullptr;
-        g_zeroCopyMock->mappedHandle = handle;
+        g_zeroCopyMock->mappedBuffer = &buffer;
+        lifetime = g_zeroCopyMock->mappedLifetime = MakeShared<std::atomic<Bool>>(true);
         g_zeroCopyMock->receivedMapSeed = seedBytes != nullptr;
         if (g_zeroCopyMock->gpu.size() != size) {
             g_zeroCopyMock->gpu.assign(static_cast<SizeT>(size), 0);
@@ -1696,45 +1701,41 @@ namespace {
         return g_zeroCopyMock->gpu.data();
     }
 
-    void ResetMockStore(MG_Pipe::MGPipeHandle handle) {
-        if (!g_zeroCopyMock || g_zeroCopyMock->mappedHandle != handle) return;
+    void ResetMockStore(BufferObject& buffer) {
+        if (!g_zeroCopyMock || g_zeroCopyMock->mappedBuffer != &buffer) return;
         g_zeroCopyMock->gpu = {};
         g_zeroCopyMock->residentWrites.clear();
-        g_zeroCopyMock->mappedHandle = {};
+        g_zeroCopyMock->mappedBuffer = nullptr;
     }
-    void ZeroCopyMock_Respecify(MG_Pipe::MGPipeHandle handle, const MG_Pipe::MGPResourceDesc&, const void*) {
-        ResetMockStore(handle);
+    void ZeroCopyMock_Respecify(BufferObject& buffer) {
+        ResetMockStore(buffer);
         if (g_zeroCopyMock) ++g_zeroCopyMock->respecifyCalls;
     }
-    void ZeroCopyMock_SubData(MG_Pipe::MGPipeHandle, const MG_Pipe::MGPSubData&, const void*) {
+    void ZeroCopyMock_SubData(BufferObject&, SizeT, SizeT) {
         if (g_zeroCopyMock) ++g_zeroCopyMock->subDataCalls;
     }
-    void ZeroCopyMock_Flush(MG_Pipe::MGPipeHandle, const MG_Pipe::MGPFlushRange&, const void*) {
+    void ZeroCopyMock_Flush(BufferObject&, Range1D, Flags<BufferMappingAccessBit>) {
         if (g_zeroCopyMock) ++g_zeroCopyMock->flushCalls;
     }
-    void ZeroCopyMock_Destroy(MG_Pipe::MGPipeHandle handle) {
-        ResetMockStore(handle);
-    }
-
-    const MG_Pipe::MGPipeResourceOps kZeroCopyMockOps = {
+    const BufferBackendOps kZeroCopyMockOps = {
         .Respecify = ZeroCopyMock_Respecify,
         .SubData = ZeroCopyMock_SubData,
         .FlushRange = ZeroCopyMock_Flush,
-        .Destroy = ZeroCopyMock_Destroy,
         .MapPersistent = ZeroCopyMock_MapPersistent,
     };
 
     // The same backend with the GPU-ordered landing ops a staging-ring backend offers: a
     // CPU write into an adopted store is queued (the mapping is NOT written through), and
     // a readback is what lands the queue before the application reads.
-    void ZeroCopyMock_ResidentSubData(MG_Pipe::MGPipeHandle, const MG_Pipe::MGPSubData& record, const void* bytes) {
-        if (!g_zeroCopyMock) return;
+    Bool ZeroCopyMock_ResidentSubData(BufferObject&, SizeT offset, DataPtr bytes) {
+        if (!g_zeroCopyMock) return false;
         auto& write = g_zeroCopyMock->residentWrites.emplace_back();
-        write.offset = static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferOffset(record));
-        const auto* first = static_cast<const Uint8*>(bytes);
-        write.bytes.assign(first, first + static_cast<SizeT>(MG_Pipe::MGPipeSubDataBufferSize(record)));
+        write.offset = offset;
+        const auto* first = static_cast<const Uint8*>(bytes.data);
+        write.bytes.assign(first, first + bytes.size);
+        return true;
     }
-    Bool ZeroCopyMock_Readback(MG_Pipe::MGPipeHandle, const MG_Pipe::MGPReadback&) {
+    Bool ZeroCopyMock_Readback(BufferObject&, SizeT, SizeT) {
         if (!g_zeroCopyMock) return false;
         ++g_zeroCopyMock->readbackCalls;
         Bool success = true;
@@ -1750,13 +1751,12 @@ namespace {
         return success;
     }
 
-    const MG_Pipe::MGPipeResourceOps kResidentSubDataMockOps = {
+    const BufferBackendOps kResidentSubDataMockOps = {
         .Respecify = ZeroCopyMock_Respecify,
         .SubData = ZeroCopyMock_SubData,
-        .SubDataResident = ZeroCopyMock_ResidentSubData,
+        .ResidentSubData = ZeroCopyMock_ResidentSubData,
         .FlushRange = ZeroCopyMock_Flush,
         .Readback = ZeroCopyMock_Readback,
-        .Destroy = ZeroCopyMock_Destroy,
         .MapPersistent = ZeroCopyMock_MapPersistent,
     };
 
@@ -1764,17 +1764,17 @@ namespace {
     // subsystem bit (a fixture that never ran Initialize() has not loaded the fixed mask), and
     // puts both back afterwards.
     struct ScopedBackendOps {
-        explicit ScopedBackendOps(const MG_Pipe::MGPipeResourceOps* ops) {
+        explicit ScopedBackendOps(const BufferBackendOps* ops) {
             m_savedPush = MG_Config::Features.PipePush;
             MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemResources;
-            m_savedResourceOps = MG_Pipe::MGPipeGetResourceOps();
-            MG_Pipe::MGPipeSetResourceOps(ops);
+            m_savedResourceOps = GetBufferBackendOps();
+            SetBufferBackendOps(ops);
         }
         ~ScopedBackendOps() {
-            MG_Pipe::MGPipeSetResourceOps(m_savedResourceOps);
+            SetBufferBackendOps(m_savedResourceOps);
             MG_Config::Features.PipePush = m_savedPush;
         }
-        const MG_Pipe::MGPipeResourceOps* m_savedResourceOps = nullptr;
+        const BufferBackendOps* m_savedResourceOps = nullptr;
         Uint64 m_savedPush = 0;
     };
 } // namespace
@@ -2189,14 +2189,14 @@ TEST_F(BufferTest, ReacquiresAnAdoptedStoreAfterResourceOpsAreUnregistered) {
     const auto* oldBase = object->MappedData();
     ASSERT_NE(oldBase, nullptr);
 
-    MG_Pipe::MGPipeSetResourceOps(&kZeroCopyMockOps);
+    SetBufferBackendOps(&kZeroCopyMockOps);
     EXPECT_TRUE(object->EnsureGpuResidentStorage());
     EXPECT_EQ(object->MappedData(), oldBase);
     EXPECT_EQ(first.acquireMapCalls, 1);
 
-    MG_Pipe::MGPipeSetResourceOps(nullptr);
+    SetBufferBackendOps(nullptr);
     g_zeroCopyMock = &replacement;
-    MG_Pipe::MGPipeSetResourceOps(&kZeroCopyMockOps);
+    SetBufferBackendOps(&kZeroCopyMockOps);
     EXPECT_FALSE(object->IsBackendPersistentMapped());
     EXPECT_FALSE(object->HasDefinedContent());
     const auto* shadow = object->MappedData();
@@ -2233,9 +2233,9 @@ TEST_F(BufferTest, RevocationInvalidatesAnApplicationMapping) {
     ASSERT_TRUE(object->IsBackendPersistentMapped());
     EXPECT_EQ(object->GetMappedPointer(), mapping);
 
-    MG_Pipe::MGPipeRevokeResidentBuffer(mock.mappedHandle, &seed);
+    if (static_cast<const void*>(&seed) == mock.gpu.data()) mock.mappedLifetime->store(false);
     EXPECT_EQ(object->GetMappedPointer(), mapping);
-    MG_Pipe::MGPipeRevokeResidentBuffer(mock.mappedHandle, mapping);
+    if (mapping == mock.gpu.data()) mock.mappedLifetime->store(false);
     EXPECT_EQ(object->GetMappedPointer(), nullptr);
     EXPECT_FALSE(object->EnsureGpuResidentStorage());
     EXPECT_EQ(UnmapBuffer(GL_ARRAY_BUFFER), GL_FALSE);

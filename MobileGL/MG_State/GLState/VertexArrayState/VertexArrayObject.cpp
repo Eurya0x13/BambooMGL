@@ -40,29 +40,7 @@ namespace MobileGL::MG_State::GLState {
         }
     }
 
-    VertexArrayObject::~VertexArrayObject() {
-        // P2 step e2 / P3a C-1: ANNOUNCE the death instead of leaving the backend to discover
-        // it in a garbage sweep, and RETURN THE CLIENT'S OWN SLOT while doing it. This is the
-        // last SharedPtr to this object dropping - not the glDelete* that only marks the name
-        // and leaves a still-bound object very much alive - so it is the exact moment the
-        // backend's twin, the driver storage that twin owns, the applier's vertex-elements
-        // record and the {slot, gen} that names all three stop being reachable.
-        //
-        // ALL FOUR OF THOSE GO THROUGH ONE HELPER, and it is the client's rather than a
-        // backend's: the handle is minted by MGPipeVertexInputEmitter on every backend, so a
-        // death path that only exists inside a backend's death-ops table is no path at all
-        // under a backend that installs none - which DirectVulkan/Magma did, and what made
-        // every VAO leak a slot and a ~1.3 KB applier record for the life of the process on
-        // the shipped mask. P7 wave 2 package C gave Magma a table (CONTRACT-P7 §5.5) and the
-        // argument is UNCHANGED, because that table emits the wire death record and frees no
-        // slot: the client's helper is still the only path any of the four take. The helper
-        // emits delete_vertex_elements,
-        // raises the notice (a no-op unless a backend registered the ops) and frees the slot,
-        // in that fixed order; MG_Pipe/PipeMutation.h and its definition say why each position
-        // is where it is. The buffer's death has exactly this shape one file over
-        // (BufferObject.cpp -> MGPipeEmitResourceDestroyAndFree).
-        MG_Pipe::MGPipeEmitVertexElementsDestroyAndFree(m_lifetimeId);
-    }
+    VertexArrayObject::~VertexArrayObject() = default;
 
     void VertexArrayObject::EnableAttribute(Uint index) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
@@ -320,8 +298,18 @@ namespace MobileGL::MG_State::GLState {
         ResolveAttributeFromBinding(attribIndex);
     }
 
+    void VertexArrayObject::UpdateClientAttribute(Uint index) {
+        const auto& attribute = m_attributes[index];
+        const Uint32 bit = 1u << index;
+        if (attribute.Enabled && !attribute.Buffer)
+            m_clientAttributeMask |= bit;
+        else
+            m_clientAttributeMask &= ~bit;
+    }
+
     void VertexArrayObject::BumpAttributeFormatVersion(Uint index) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
+        UpdateClientAttribute(index);
         ++m_attributeVersions[index].FormatVersion;
         ++m_configVersion;
         ++m_elementsVersion;
@@ -330,6 +318,7 @@ namespace MobileGL::MG_State::GLState {
 
     void VertexArrayObject::BumpAttributeBufferVersion(Uint index, Bool presenceChanged) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
+        UpdateClientAttribute(index);
         ++m_attributeVersions[index].BufferVersion;
         ++m_configVersion;
         // The record zeroes an attribute's offset when it has no buffer, so presence is part
@@ -340,6 +329,7 @@ namespace MobileGL::MG_State::GLState {
 
     void VertexArrayObject::BumpAttributeSwitchVersion(Uint index) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
+        UpdateClientAttribute(index);
         ++m_attributeVersions[index].SwitchVersion;
         ++m_configVersion;
         ++m_elementsVersion;

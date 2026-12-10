@@ -26,9 +26,7 @@
 #include <MG_State/GLState/FramebufferState/FramebufferObject.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
 #include <MG_Test/ScopedPipeVerb.h>
-// P5 b1: MGPipeResourceTrackerInstance(), so the split probe case can ask the PRODUCTION
 // tracker for a buffer's handle instead of minting one by hand.
-#include <MG_Impl/Pipe/ResourceTracker.h>
 #include <MG_Util/Math/HalfFloat.h>
 #include <MG_Util/ShaderTranspiler/ShaderCompiler.h>
 #include <MG_Util/ShaderTranspiler/CompileEnv.h>
@@ -39,6 +37,7 @@
 #include <MG_Util/Types.h>
 #include <Config.h>
 #include <MG_Pipe/MGPipe.h>
+#include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_State/GLState/ProgramState/ProgramObject.h>
 #include <MG_State/GLState/RenderbufferState/RenderbufferObject.h>
 #include <MG_State/GLState/SamplerState/SamplerObject.h>
@@ -2916,40 +2915,23 @@ TEST(DirectGLESSlotTable, EveryReKeyedObjectClassAnnouncesItsOwnDeath) {
     MG_State::GLState::SetStateObjectDeathOps(&recording);
 
     Vector<std::pair<MG_Pipe::MGPipeKind, Uint64>> expected;
-    Uint64 bufferLifetimeId = 0;
     {
         auto program = MakeShared<MG_State::GLState::ProgramObject>(0u);
         auto renderbuffer = MakeShared<MG_State::GLState::RenderbufferObject>(0u);
         auto texture = MakeShared<MG_State::GLState::TextureObject2D>(0u);
         auto framebuffer = MakeShared<MG_State::GLState::FramebufferObject>(1u);
         auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
-        auto vertexArray = MakeShared<MG_State::GLState::VertexArrayObject>(0u);
 
         expected.emplace_back(MG_Pipe::MGPipeKind::ShaderCso, program->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId());
-        expected.emplace_back(MG_Pipe::MGPipeKind::VertexElementsCso, vertexArray->GetLifetimeId());
-
-        // P3a, and it is DELIBERATELY NOT in `expected`: the buffer is the seventh re-keyed
-        // class and the only one whose death does not travel on this notice. The catalog
-        // has a call for it - resource_destroy - so no seventh NotifyStateObjectDestroyed
-        // raiser was added (D-L). StateObjectDeathNotice.h exists for kinds that have NO
-        // such call, and a buffer raising one too would be two death signals for one object,
-        // i.e. a slot freed twice and a successor's twin dropped under it.
-        auto bufferObject = MakeShared<MG_State::GLState::BufferObject>(0u);
-        bufferLifetimeId = bufferObject->GetLifetimeId();
 
         EXPECT_TRUE(notices.empty()) << "a live object announced its own death";
     }
 
     MG_State::GLState::SetStateObjectDeathOps(previous);
-
-    EXPECT_EQ(std::find(notices.begin(), notices.end(), std::make_pair(MG_Pipe::MGPipeKind::Buffer, bufferLifetimeId)),
-              notices.end())
-        << "a BufferObject raised a state-object death notice; P3a routes buffer death through "
-           "resource_destroy instead (D-L), and both firing would free the slot twice";
 
     // Membership rather than a count or an order: every TextureObjectBase owns a private
     // SamplerObject (TextureObject.cpp), so tearing a texture down legitimately raises a
@@ -3091,65 +3073,6 @@ TEST(DirectGLESSlotTable, EverySwitchedOverKindResolvesItsTwinThroughTheHandleAr
                                      [] { return MakeShared<SamplerObject>(0u); });
     ExpectTheHandleArmDrivesThisKind("ShaderCso", MG_Pipe::MGPipeKind::ShaderCso, PrgramImpl::g_backendProgramObjects,
                                      [] { return MakeShared<ProgramObject>(0u); });
-    ExpectTheHandleArmDrivesThisKind("VertexElementsCso", MG_Pipe::MGPipeKind::VertexElementsCso,
-                                     VertexArrayImpl::g_backendVertexArrayObjects,
-                                     [] { return MakeShared<VertexArrayObject>(0u); });
-
-    // P3a: the SEVENTH table, and the only one the helper above cannot drive - which is the
-    // point of it. Every other kind is a TwinRegistry whose GetOrCreate MINTS the handle off a
-    // frontend object's lifetime id from inside MG_Backend; this one is a bare BackendSlotTable
-    // that only ever receives a handle the CALL carried, so there is no HandleOf, no
-    // Find(object), no stateRef and no death notice. Its walk is the family's own:
-    // client mints -> backend twins by handle -> resource_destroy retires the twin -> the
-    // CLIENT frees the slot, in that order (D-L), and a successor at the recycled slot gets a
-    // Gen that leaves the predecessor's handle resolving to nothing.
-    {
-        using MobileGL::MG_Backend::DirectGLES::BufferImpl::g_backendBufferResources;
-        using MobileGL::MG_Backend::DirectGLES::BufferImpl::GLESBufferResource;
-        auto& table = g_backendBufferResources;
-
-        auto owner = MakeShared<BufferObject>(0u);
-        const MG_Pipe::MGPipeHandle first =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, owner->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(first))
-            << "Buffer: the client allocator minted no handle for a live buffer";
-        auto& firstTwin = table.GetOrCreate(first);
-        firstTwin = MakeShared<GLESBufferResource>();
-        const GLESBufferResource* const firstRaw = firstTwin.get();
-        EXPECT_EQ(table.FindByHandle(first), &firstTwin)
-            << "Buffer: the handle does not address the twin GetOrCreate handed back";
-
-        // resource_destroy: the twin comes OUT first (so the pool / delete / deferred-release
-        // decision is reached with the entry already retired), and only then does the client
-        // free the slot - the allocator forgets the lifetime id on Free.
-        const SharedPtr<GLESBufferResource> released = table.ReleaseByHandle(first);
-        EXPECT_NE(released, nullptr) << "Buffer: resource_destroy found no twin to retire";
-        EXPECT_EQ(table.FindByHandle(first), nullptr) << "Buffer: the twin outlived its resource_destroy";
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, first);
-
-        auto successor = MakeShared<BufferObject>(0u);
-        const MG_Pipe::MGPipeHandle second =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, successor->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(second)) << "Buffer";
-        EXPECT_EQ(second.Slot, first.Slot)
-            << "Buffer: the freed slot was not handed back, so this walk did not exercise the "
-               "recycle it exists to test";
-        EXPECT_NE(second.Gen, first.Gen)
-            << "Buffer: Gen did not move on slot reuse - the predecessor's handle would resolve "
-               "to the successor's storage, which is the ABA the {slot, gen} key exists to stop";
-        EXPECT_EQ(table.FindByHandle(first), nullptr) << "Buffer: the STALE handle resolved to a twin";
-
-        auto& secondTwin = table.GetOrCreate(second);
-        EXPECT_EQ(secondTwin, nullptr)
-            << "Buffer: a resource at a recycled slot inherited its predecessor's backend storage";
-        secondTwin = MakeShared<GLESBufferResource>();
-        EXPECT_EQ(table.FindByHandle(second), &secondTwin) << "Buffer";
-        EXPECT_NE(table.FindByHandle(second)->get(), firstRaw) << "Buffer";
-
-        table.ReleaseByHandle(second);
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, second);
-    }
-
     // P4a: the EIGHTH table and the SIXTH kind - the sampler view, which is the only kind in
     // the phase with no frontend object at all. MobileGL has no sampler-view class: GL binds a
     // texture to a unit and the sampler uniform's type plus the two completeness predicates
@@ -3413,20 +3336,35 @@ TEST(DirectGLESSlotTable, ASavedCopyOfARealRegistryDropsTheTwinOnTheSameNotice) 
 TEST(DirectGLESBufferDrawProbe, CpuReadsRejectStaleMappedBacking) {
     using namespace MobileGL;
     using namespace MobileGL::MG_Backend::DirectGLES::BufferImpl;
-    Uint8 mapByte = 1, shadowByte = 2;
-    GLESBufferResource resource;
-    resource.persistentMapped = true;
-    resource.persistentPtr = &mapByte;
-    resource.contextGeneration = CurrentBufferContextGeneration();
-    EXPECT_EQ(SplitHostBytesForCpuRead(resource, {}, "test"), &mapByte);
-    --resource.contextGeneration;
-    EXPECT_EQ(SplitHostBytes(resource), nullptr);
-    EXPECT_EQ(SplitHostBytesForCpuRead(resource, {}, "test"), nullptr);
-    resource.hostBytes = &shadowByte;
-    EXPECT_EQ(SplitHostBytesForCpuRead(resource, {}, "test"), &shadowByte);
+    using namespace MobileGL::MG_State::GLState;
+
+    static Uint8 mappedByte = 1;
+    const BufferBackendOps fakeBackend{
+        .MapPersistent = [](BufferObject&, SharedPtr<std::atomic<Bool>>& lifetime) -> void* {
+            lifetime = MakeShared<std::atomic<Bool>>(true);
+            return &mappedByte;
+        },
+    };
+    struct RestoreBackend {
+        const BufferBackendOps* previous = GetBufferBackendOps();
+        ~RestoreBackend() { SetBufferBackendOps(previous); }
+    } restore;
+    SetBufferBackendOps(&fakeBackend);
+
+    BufferObject buffer(1);
+    buffer.Resize(1);
+    ASSERT_TRUE(buffer.EnsureGpuResidentStorage());
+    EXPECT_EQ(ReadBufferBytes(&buffer), &mappedByte);
+
+    SetBufferBackendOps(nullptr);
+    EXPECT_NE(ReadBufferBytes(&buffer), &mappedByte);
+    EXPECT_FALSE(buffer.HasDefinedContent());
+    const Uint8 shadowByte = 2;
+    buffer.Respecify(1, &shadowByte);
+    const Uint8* bytes = ReadBufferBytes(&buffer);
+    ASSERT_NE(bytes, nullptr);
+    EXPECT_EQ(*bytes, shadowByte);
 }
-
-
 
 // R-8's NEGATIVE CONTROL, at the level of the probe above rather than at the level of the
 // accessor. `CapsMirrorTest.AMaskWithoutAFamilyRefusesItAndNamesIt` already pins that

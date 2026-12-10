@@ -135,142 +135,32 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
             const Uint8* HostBytes = nullptr; // HostBytes: null when there is no CPU copy
         };
 
-        // A missing record on the handle arm is a NAMED refusal and never a quiet fall-back to
-        // the frontend (TASK-mv requirement 2; the shape is Managers.cpp's
-        // RefuseNullFrontendTextureOffTheHandleArm). The frontend element slot is not a second
-        // opinion on this side: it answers for whatever the CLIENT has bound NOW, which is a
-        // later draw than the one being applied. Drawing a batch from it would be a silently
-        // wrong picture, which is precisely what MultiDrawScenario's batch-matches-unrolled
-        // assertions exist to catch and what a fall-back would hide from them.
-        [[noreturn]] void RefuseMissingIndexBufferRecord(const char* entry, MG_Pipe::MGPipeHandle res,
-                                                         const char* missing) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"multidraw-index-buffer-arm\"} - %s found no %s for "
-                    "the index buffer {%u, %u} this batch's record named. The index buffer of this "
-                    "family is MGPipeApplier().IndexBuffer.Res (CONTRACT-P5E §5.1) and the arm is "
-                    "selected by Transport != Monolith AND the vertex-input subsystem bit (§5.8, "
-                    "ID-81); falling back to the frontend VAO's element slot here would draw this "
-                    "multi-draw from whatever the CLIENT has bound now",
-                    entry, missing, res.Slot, res.Gen);
-            std::abort();
-        }
-
-        // ---- P5e (ra2), ID-136: THE SAME REFUSAL FOR THE INDIRECT TARGET -------------------
-        //
-        // A sibling of mv's rather than a second idiom, because it is the same sentence about
-        // the other buffer target: a missing record on the handle arm aborts by name and never
-        // falls back to the frontend binding slot, which answers for whatever the CLIENT has
-        // bound NOW - a later verb than the one being applied.
-        [[noreturn]] void RefuseMissingIndirectBufferRecord(const char* entry, MG_Pipe::MGPipeHandle res) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"multidraw-indirect-buffer-arm\"} - %s found no "
-                    "backend resource for the indirect buffer {%u, %u} this verb's record named. "
-                    "The indirect buffer of this family is MGPipeApplier().VerbIndirectBuffer "
-                    "(CONTRACT-P5E §2.1) and the arm is selected by Transport != Monolith "
-                    "(ID-81); falling back to the frontend GL_DRAW_INDIRECT_BUFFER slot here "
-                    "would restore whatever the CLIENT has bound now",
-                    entry, res.Slot, res.Gen);
-            std::abort();
-        }
-
-        // Does the applier's record say the application SUPPLIED this store's content? The M-3
-        // rule ScopedRestartIndexSubstitution spells: for a supplied store a coverage gap in the
-        // server shadow is a missing record and Fatal by name; for one the application ORPHANED
-        // the gap is its own undefined content, and reading the shadow's zero-fill is exactly
-        // what the monolith arm's MappedData() hands back.
-        Bool IndexBufferRecordHasDefinedContent(const MG_Pipe::MGPipeApplierState& st, MG_Pipe::MGPipeHandle res) {
-            if (res.Slot >= st.Resources.size()) return false;
-            const auto& candidate = st.Resources[res.Slot];
-            if (!candidate.Live || candidate.Gen != res.Gen) return false;
-            return candidate.Desc.HasDefinedContent != 0;
-        }
-
-        BoundIndexBufferView ResolveBoundIndexBuffer(IndexBufferQuestion question, const char* entry) {
+        BoundIndexBufferView ResolveBoundIndexBuffer(IndexBufferQuestion question, const char*) {
             BoundIndexBufferView view;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const MG_Pipe::MGPipeHandle res = BufferImpl::ResolveDrawIndexBufferFromRecord(st).Res;
-            // A null Res is "no element array buffer bound", exactly as a null frontend slot
-            // is on the arm below - the batch's indices are a client array, and every caller
-            // already has an arm for that. It is NOT the arm test; the arm was decided above.
-            if (MG_Pipe::MGPipeHandleIsNull(res)) return view;
+            auto* buffer = VertexArrayImpl::BoundIndexBuffer();
+            if (!buffer) return view;
             view.Present = true;
             if (question == IndexBufferQuestion::Presence) return view;
 
             if (question == IndexBufferQuestion::HostBytes) {
-                // The applier has already consumed the persistent-map blocks for this
-                // resource before the draw verb replayed; the one Sync* this arm owes is the
-                // monolith's SyncGpuWrites, and (P8-C) SplitHostBytesForCpuRead is it: a store
-                // a shader wrote on this side is read back from this server's own GL buffer,
-                // because no writeback ever reaches the server's staged copy. That is also why
-                // this arm cannot be expressed as "find the object and run the monolith body".
-                auto* resource = BufferImpl::FindBufferResourceForHandle(res);
-                if (resource == nullptr) RefuseMissingIndexBufferRecord(entry, res, "backend resource");
-                view.Size = BufferImpl::ResourceWidthForHandle(res);
-                view.HostBytes = BufferImpl::SplitHostBytesForCpuRead(*resource, res, "multidraw_index_rebase");
-                if (view.HostBytes != nullptr && IndexBufferRecordHasDefinedContent(st, res)) {
-                    BufferImpl::RequireStagedCoverage(*resource, view.HostBytes, 0, view.Size,
-                                                      "multidraw_index_rebase");
-                }
-                // A null HostBytes is not a refusal: MappedData() on the monolith arm is
-                // equally allowed to be null (an adopted coherent map keeps its bytes
-                // elsewhere), and the one caller that asks declines the tier for it.
+                view.Size = buffer->GetSize();
+                view.HostBytes = BufferImpl::ReadBufferBytes(buffer);
                 return view;
             }
 
-            auto* resource = BufferImpl::EnsureBufferResourceForHandle(res);
-            if (resource == nullptr) RefuseMissingIndexBufferRecord(entry, res, "backend resource");
-            view.Id = resource->id;
-            if (question == IndexBufferQuestion::DriverNameAndSize) {
-                view.Size = BufferImpl::ResourceWidthForHandle(res);
-            }
+            if (const auto* resource = BufferImpl::EnsureBufferResource(buffer)) view.Id = resource->id;
+            if (question == IndexBufferQuestion::DriverNameAndSize) view.Size = buffer->GetSize();
             return view;
         }
 
-        // The GL name PrepareForDraw left on GL_ELEMENT_ARRAY_BUFFER, i.e. what a tier
-        // that swaps in a scratch index buffer has to put back. Restoring the exact name
-        // matters beyond tidiness: the VAO twin memoises that it already synced this
-        // index binding and will not re-issue it on the next draw.
         Uint BoundIndexBufferId() {
-            return ResolveBoundIndexBuffer(IndexBufferQuestion::DriverName, "BoundIndexBufferId").Id;
+            return ResolveBoundIndexBuffer(IndexBufferQuestion::DriverName, __func__).Id;
         }
 
-        // The GL name on GL_DRAW_INDIRECT_BUFFER, i.e. what a tier that swaps in its own scratch
-        // COMMAND buffer has to put back - the exact twin of BoundIndexBufferId above, and now
-        // with the same two arms.
-        //
-        // ---- P5e (ra2), ID-136: THE SEAT THIS FILE'S OWN RULE HAD MISSED -------------------
-        //
-        // This was the LAST unguarded frontend read on the multi-draw apply path, and it sat
-        // twenty lines above the function that retired its neighbor. It asked
-        // `gPipeInputs->GetBufferBindingSlot(BufferTarget::DrawIndirect)` and then
-        // `EnsureBufferResource(<frontend object>)` - a registry lookup keyed by the client's
-        // identity, which is §4.4's rule and not only the allocator's. Under run-ahead that is
-        // `Fatal{UnmigratedPipeInput, "GetBufferBindingSlot@DrawArrays"}` on every batch the
-        // indirect tiers execute: 18 lane entries, and the only thing standing between the flip
-        // and a green lane once the fill race was fixed.
-        //
-        // WHAT IT IS NOT: a data dependency. The tier does not want the client's indirect
-        // buffer - it never reads a byte of it. It binds its OWN scratch command buffer
-        // (g_indirectCommands) and wants to put back the name that was there. So the answer is
-        // not "migrate the value" (which is what P8 owes for the ordinary indirect draw path);
-        // it is "ask the side that did the binding". ID-133's escalation (iii) legalised the
-        // pull instead, at the price of a rendezvous on every plain glMultiDraw* on the DEFAULT
-        // tier - a real cost on the shipping arm, paid to make a lane green. ID-136 withdraws
-        // that escalation and retires the read, in the commit that adds this arm.
-        //
-        // WHY MGPipeApplier().VerbIndirectBuffer IS THE WHOLE ANSWER ON THIS ARM: with a
-        // transport, the ONLY writer of this process's GL_DRAW_INDIRECT_BUFFER outside this
-        // function is DirectGLES.cpp's DrawSyncBit::IndirectBuffer arm, which binds from exactly
-        // that handle and nothing else. So "what was bound" IS "what the verb's record named",
-        // and a null handle is "this verb bound none" - the same 0 the monolith arm returns for
-        // an empty slot, and not the arm test (ID-110: the arm was decided by the transport
-        // above, never inferred from a null).
         Uint BoundDrawIndirectBufferId() {
-            const MG_Pipe::MGPipeHandle res = MG_Pipe::MGPipeApplier().VerbIndirectBuffer;
-            if (MG_Pipe::MGPipeHandleIsNull(res)) return 0;
-            auto* resource = BufferImpl::EnsureBufferResourceForHandle(res);
-            if (resource == nullptr) {
-                RefuseMissingIndirectBufferRecord("BoundDrawIndirectBufferId", res);
-            }
-            return resource->id;
+            auto& slot = MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::DrawIndirect);
+            const auto* resource = BufferImpl::EnsureBufferResource(slot.GetBoundObject().get());
+            return resource ? resource->id : 0u;
         }
 
         // ---------------------------------------------------------------------------

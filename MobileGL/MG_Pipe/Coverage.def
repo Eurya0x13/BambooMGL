@@ -22,8 +22,8 @@
     X(GetBlendEquationIndexed,                  CreateRenderState)       \
     X(GetBlendFuncIndexed,                      CreateRenderState)       \
     /* dead: no backend reads it since D21; kept for inventory row 594 */  \
-    X(GetBoundTransformFeedbackName,            SetStreamOutputTargets)  \
-    X(GetBoundVertexArray,                      BindVertexElements)      \
+    X(GetBoundTransformFeedbackName,            kClientResolved)  \
+    X(GetBoundVertexArray,                      kClientResolved)      \
     /* Polymorphic over BufferTarget; the emitters supply the target, so the calls     */  \
     /* split it: Vertex (and a VAO's attribute buffers) -> set_vertex_buffers,         */  \
     /* Index -> set_index_buffer, DrawIndirect and Parameter -> set_indirect_buffers,  */  \
@@ -32,10 +32,10 @@
     /* set_* carrier; on the server, verbs carry the handles they need. The field is   */  \
     /* one array, so it stays one row, and it has no emitted row: no call supplies all */  \
     /* of it (FieldOwnership.def).                                                     */  \
-    X(GetBufferBindingSlot,                     SetIndirectBuffers)      \
-    X(GetBufferBindingPoint,                    SetShaderBuffers)        \
-    X(GetBufferBindingPointCount,               SetShaderBuffers)        \
-    X(GetTouchedBufferBindingPointCount,        SetShaderBuffers)        \
+    X(GetBufferBindingSlot,                     kClientResolved)      \
+    X(GetBufferBindingPoint,                    kClientResolved)        \
+    X(GetBufferBindingPointCount,               kClientResolved)        \
+    X(GetTouchedBufferBindingPointCount,        kClientResolved)        \
     X(GetClampReadColor,                        SetDynamicState)         \
     X(GetClearColor,                            SetDynamicState)         \
     X(GetClearDepth,                            SetDynamicState)         \
@@ -79,9 +79,9 @@
     X(GetTextureObject,                         SetSamplerViews)         \
     X(GetTextureUnitObject,                     SetSamplerViews)         \
     X(GetTransformFeedbackCapturedVertices,     SetContextValues)                 \
-    X(GetTransformFeedbackGeneration,           SetStreamOutputTargets)  \
+    X(GetTransformFeedbackGeneration,           kClientResolved)  \
     X(GetTransformFeedbackPausedPrimitiveCounter, SetContextValues)       \
-    X(GetTransformFeedbackProgram,              SetStreamOutputTargets)  \
+    X(GetTransformFeedbackProgram,              kClientResolved)  \
     X(GetViewport,                              SetDynamicState)         \
     X(GetViewportIndexed,                       SetDynamicState)         \
     X(IsCapabilityEnabled,                      CreateRenderState)       \
@@ -93,8 +93,8 @@
     X(RecordError,                              kReverseChannel)         \
     /* The D21 XFB counter-slot rekey's reads (VulkanRenderer.cpp); the calls they   */  \
     /* map to are GetTransformFeedbackGeneration's.                                 */  \
-    X(GetBoundTransformFeedbackLifetimeId,      SetStreamOutputTargets)  \
-    X(HasOpenTransformFeedbackSpan,             SetStreamOutputTargets)
+    X(GetBoundTransformFeedbackLifetimeId,      kClientResolved)  \
+    X(HasOpenTransformFeedbackSpan,             kClientResolved)
 
 // X(Accessor, Reason) - the STICKY fields (P1 brief D6): the only PipeInputs fields whose
 // value is valid across verbs, so the poison's per-verb generation does not apply to them.
@@ -120,7 +120,7 @@
 // inventory's own free-text labels, not C tokens.
 #define MGP_COVERAGE_DELTA_LIST(X)                                       \
     X(handle-ify (wire handle),                 kStructuralHandle)       \
-    X(Buffer ops delta,                         ResourceRespecify)
+    X(Buffer ops delta,                         kClientResolved)
 
 // X(Accessor, PipeCall) - the emitted list: the call that supplies each PipeInputs field, so
 // the residual fill loop may skip it. gen_pipe.py turns it into kMGPipeFieldEmittedBy[]
@@ -136,8 +136,6 @@
     X(GetBlendEquationIndexed,                  CreateRenderState)       \
     X(GetBlendFuncIndexed,                      CreateRenderState)       \
     X(GetBoundTransformFeedbackLifetimeId,      SetContextValues)        \
-    X(GetBoundVertexArray,                      BindVertexElements)      \
-    X(GetBufferBindingPoint,                    SetShaderBuffers)        \
     X(GetClampReadColor,                        SetDynamicState)         \
     X(GetClearColor,                            SetDynamicState)         \
     X(GetClearDepth,                            SetDynamicState)         \
@@ -170,7 +168,6 @@
     X(GetScissorBox,                            SetDynamicState)         \
     X(GetStencilState,                          CreateRenderState)       \
     X(GetTextureUnitObject,                     SetSamplerViews)         \
-    X(GetTouchedBufferBindingPointCount,        SetContextValues)        \
     X(GetTransformFeedbackCapturedVertices,     SetContextValues)        \
     X(GetTransformFeedbackGeneration,           SetContextValues)        \
     X(GetViewport,                              SetDynamicState)         \
