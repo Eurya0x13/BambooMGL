@@ -35,7 +35,6 @@ namespace MobileGL::MG_Pipe {
     struct PipeInputs;
     // P5c (tx): MGPipeResourceOps::TextureRespecify names it; the definition is beside the
     // applier entry point that produces one (below, with MGPipeApplyResourceRespecify).
-    struct MGPRespecifiedLevel;
 
     // ---------------------------------------------------------------------------------
     // The CSO store
@@ -55,15 +54,8 @@ namespace MobileGL::MG_Pipe {
     // P3a: the handle-shaped resource op table (D-A1)
     // ---------------------------------------------------------------------------------
 
-    struct MGPipeResourceOps {
-        void (*TextureSubData)(MGPipeHandle res, const MGPSubData& record, const void* bytes,
-                               const MGPSubRegion* regions);
-        void (*TextureRespecify)(MGPipeHandle res, const MGPResourceDesc& desc, const MGPRespecifiedLevel* level);
-        void (*TextureDestroy)(MGPipeHandle res);
-    };
+    struct MGPipeResourceOps {};
 
-    // Install / read the table. A null argument uninstalls, which is what a backend does at
-    // context teardown and what every build that has not migrated the family sits at.
     void MGPipeSetResourceOps(const MGPipeResourceOps* ops);
     const MGPipeResourceOps* MGPipeGetResourceOps();
 
@@ -136,7 +128,7 @@ namespace MobileGL::MG_Pipe {
     inline constexpr Uint32 kMGPipeMaxPendingUploads = 256;
 
     // The rect list behind one pending entry, and the most regions one record may carry. The
-    // list is the level's EXACT dirty footprint since P11 M2 (TextureEmit.h, dev 9524c688): one
+
     // box per disjoint piece of the writes, however many, where it used to be MipmapStorage's
     // bounded cover (kMaxDirtyRects = 96, "0 rects" past it). An accumulation that would exceed
     // this still collapses to BOX ONLY - never a dropped region, since the box covers every
@@ -162,52 +154,6 @@ namespace MobileGL::MG_Pipe {
         // mirror, and no MGPipe call may require the client to provide or know one.
         Uint64 Serial = 0;
         // SHARED IMAGES. Nonzero: this
-        // texture's level-0 storage IS the server's shared image of this id (an EGLImage target),
-        // set by shared_image's Attach and cleared by the next respecify that redefines storage.
-        // The backend resolves the id at its texture sync (MG_Remote::Server::SharedImages::Find)
-        // and binds that buffer instead of allocating storage; Serial moves with it.
-        Uint64 SharedImageId = 0;
-
-        // ---- P4a. Only a record of kind Texture ever carries these; a buffer's stay at
-        // their defaults, which is what keeps ONE record type for the discriminated
-        // descriptor rather than a second one that would have to be kept in step with it.
-
-        // set_texture_params, per texture OBJECT and independent of any binding - which is
-        // the whole point of addressing it by resource: a texture that is only an FBO
-        // attachment, only an image-unit binding or only a glCopyImageSubData endpoint has no
-        // sampler view to hang its parameters on, and today the READ-attachment case reaches
-        // no parameter push at all. ParamsSerial replaces the twin's
-        // m_syncedTextureParamsVersion + m_forceTextureParamsResync pair.
-        //
-        // Params.BuiltinSampler MAY NAME A CSO WHOSE RECORD IS GONE. set_texture_params
-        // deliberately does not resolve it (the sampler CSO is content-addressed and shared,
-        // D-F1, and the ordering between the two families is the emitter's), and
-        // delete_sampler_state does not sweep the textures that name the CSO it drops. So a
-        // consumer that follows this handle must expect SamplerCsos[slot] to be dead or
-        // recycled and treat that as it treats any other stale handle - it is an ordering fact
-        // about the two emitters, not a corrupt record.
-        MGPTextureParams Params{};
-        Uint64 ParamsSerial = 0;
-        // The SamplerViewCso minted for this texture (P4a D-F2: one per ITextureObject,
-        // re-issued on the same handle whenever the restrictions move).
-        MGPipeHandle ViewCso = kMGPipeNullHandle;
-        // The pending-upload set, server-side state (ARCHITECTURE.md §6). The client clears a
-        // level's dirty flags once the applier accepts its record, but a backend's upload loop
-        // may bail without uploading (an incomplete texture, a multisample target), so emitted
-        // shapes accumulate here and the backend consumes and clears an entry only where it
-        // uploads. Keys (UploadTarget, Level) are independent: a per-level respecify drops only
-        // its own key. Regions concatenate successive emissions and may overlap; staging them
-        // uploads some texels twice, which costs time but stays correct, so no consumer may
-        // assume them disjoint.
-        struct PendingUpload {
-            Uint16 UploadTarget = 0;
-            Uint16 Level = 0;
-            MGPBox UnionBox{};
-            Vector<MGPSubRegion> Regions;
-        };
-        Vector<PendingUpload> PendingUploads;
-        // One-based position in the share group's pending texture list.
-        Uint32 PendingTextureIndex = 0;
     };
 
     // ---------------------------------------------------------------------------------
@@ -228,49 +174,6 @@ namespace MobileGL::MG_Pipe {
 
     // MGP_FIELDS_SamplerParameters), because the struct has three bytes of trailing padding
     // and a byte comparison of it is a coin flip rather than a gate.
-    struct MGPipeSamplerCsoRecord {
-        Uint32 Gen = 0;
-        Bool Live = false;
-        SamplerParameters Params{};
-        Uint64 Serial = 0;
-    };
-
-    // create_sampler_view / delete_sampler_view: ONLY the view restrictions. Everything a
-    // glTexParameter writes lives on set_texture_params instead. Re-issuing on the same
-    // handle is how a restriction change travels (Gen moves only on slot reuse); it bumps
-    // Serial and does not rebind anything.
-    struct MGPipeSamplerViewRecord {
-        Uint32 Gen = 0;
-        Bool Live = false;
-        MGPSamplerView View{};
-        Uint64 Serial = 0;
-    };
-
-    // The vertex-elements CSO as the applier holds it: the unpacked blob, both views, plus
-    // the serial the backend's per-VAO twin compares against instead of a wrapping Uint16
-    // configuration version plus an identity patch.
-    //
-    // The 32 is GL's MAX_VERTEX_ATTRIBS as MobileGL advertises it (kMGPipeMaxVertexAttribs,
-    // MGPipeTypes.h), which is also the bound the record's two declared counts are checked
-    // against before the blob is unpacked.
-    // The widest vertex-buffer set a vertex-elements record keeps as its own (see below). A
-    // wider set is not kept, and the client, which mirrors this rule, then re-sends it after
-    // every bind of that array.
-    // set_framebuffer_state's record, HELD PER FRAMEBUFFER OBJECT and indexed by the handle's
-    // slot (ID-19(b)). It is the one record kind in this file whose object has NO WIRE LIFETIME:
-    // the catalog has no framebuffer create and no framebuffer destroy, because a framebuffer
-    // is state and set_framebuffer_state is the only call that names one (D-I2). So there is
-    // nothing to mark dead and nothing to refuse against, and a slot is simply OVERWRITTEN by
-    // its successor's record - which is correct rather than merely tolerable, since the record
-    // that reaches this table is the description of whatever object holds the slot NOW.
-    //
-    // `Live` is therefore NOT a lifetime. It means "a record has been written at this slot",
-    // which is the only question a reader can ask: it separates a table entry that exists
-    // because the vector grew past it from one an emission actually wrote. The GENERATION is
-    // still checked on every lookup (P3a contract-review M2), and a mismatch is a LOUD refusal -
-    // it means an emitter handed a stale handle, or minted a successor without describing it,
-    // which is exactly the seam defect the DSA arm would otherwise turn into a blit into a
-    // driver framebuffer with no attachments.
     struct MGPipeFramebufferRecord {
         Uint32 Gen = 0;
         Bool Live = false;
@@ -295,13 +198,7 @@ namespace MobileGL::MG_Pipe {
         //
         // Like the two above they are share-group state: MGPipeApplierReset does not touch
         // them, and only the object's own death signal and the group's teardown clear them.
-        Vector<MGPipeResourceRecord> TextureResources;
-        Vector<MGPipeHandle> PendingTextureUploads;
-        void UpdatePendingTexture(MGPipeResourceRecord& record);
-        void ForgetPendingTexture(MGPipeResourceRecord& record);
         Vector<MGPipeResourceRecord> RenderbufferResources;
-        Vector<MGPipeSamplerCsoRecord> SamplerCsos;
-        Vector<MGPipeSamplerViewRecord> SamplerViewCsos;
         // Framebuffer records, keyed by the framebuffer handle's slot (see
         // MGPipeFramebufferRecord), so a framebuffer bound to neither binding - the target of a
         // DSA blit or clear - still has one. MGPipeApplierReset keeps this table: on a fresh
@@ -395,29 +292,6 @@ namespace MobileGL::MG_Pipe {
         // through a `const auto&` and must keep doing so.
         mutable Uint64 StaleFramebufferRecordLookups = 0;
 
-        // The three kVarTail unit sets, as received. NO STAGE DIMENSION: MobileGL's
-        // texture-unit space is one merged array of 192, the same unit may be sampled from two
-        // stages, and stage is derived server-side from the reflection archive only where the
-        // target API needs it.
-        //
-        // THE VAR-TAIL WINDOW IS THE BOUND AND ENTRIES OUTSIDE IT ARE NOT CLEARED - the
-        // record is "the last set as received", exactly as set_vertex_buffers is, and
-        // Start + Count above the bound is Fatal{ProtocolCorruption}.
-        Array<MGPBoundView, kMGPipeMaxTextureUnits> BoundSamplerViews{};
-        Uint32 SamplerViewStart = 0;
-        Uint32 SamplerViewCount = 0;
-        Uint64 SamplerViewsSerial = 0;
-
-        Array<MGPipeHandle, kMGPipeMaxTextureUnits> BoundSamplerStates{};
-        Uint32 SamplerStateStart = 0;
-        Uint32 SamplerStateCount = 0;
-        Uint64 SamplerStatesSerial = 0;
-
-        Array<MGPImageView, kMGPipeMaxImageUnits> BoundShaderImages{};
-        Uint32 ShaderImageStart = 0;
-        Uint32 ShaderImageCount = 0;
-        Uint64 ShaderImagesSerial = 0;
-
         // ---- P5e: the applied value the barriered predicate's XFB escalation reads ---------
         //
         // MGPContextValues::IsTransformFeedbackActive as set_context_values last delivered it.
@@ -427,27 +301,11 @@ namespace MobileGL::MG_Pipe {
         // both roles evaluate the same predicate over the same value (§2.1, escalation (i)).
         Bool IsTransformFeedbackActive = false;
 
-        // ---- Server-side answers for the three texture shutters (FieldOwnership.def,
-        // APPLIER_DERIVED): the PipeInputs accessors answer from these serials under a
-        // server-stamped verb. TextureShutterSerial answers GetSamplingResolutionGeneration and
-        // GetTextureBindGeneration; it moves on every applied record that can change what they
-        // guard (the unit sets, set_texture_params, a resource respecify or destroy,
-        // bind_shader_image) and resets advance it, never zero it. Over-firing only costs a
-        // re-sync. ContextSerial answers GetTextureContextId; every MGPipeApplierReset moves it.
-        Uint64 TextureShutterSerial = 0;
         Uint64 ContextSerial = 0;
 
-        // ---- P5c (hd, CONTRACT-P5C §3.2): THE CURRENT VERB'S OWN HANDLES. ----------------
-        //
-        // Handles for operations on explicitly named objects.
-        MGPipeHandle VerbCopyTexDst = kMGPipeNullHandle;
         Uint64 BoundStreamOutputLifetimeId = 0;
         Uint64 VerbDeleteStreamOutputLifetimeId = 0;
         std::unordered_set<Uint64> StreamOutputSpans;
-        // generate_mipmap's texture (MGPMipPlan::Res).
-        MGPipeHandle VerbMipRes = kMGPipeNullHandle;
-        Uint16 VerbMipBaseLevel = 0;
-        Uint16 VerbMipLevelCount = 0;
         // P5e: "is the record being applied barriered?" is NOT a member of this struct. It is
         // thread_local beside MGPipeApplierCurrentRecordIsBarriered() in PipeApply.cpp, because
         // it describes which record THIS THREAD is inside rather than per-context state the
@@ -496,20 +354,13 @@ namespace MobileGL::MG_Pipe {
         // keying change into a renaming change. `Objects.X` and `X` therefore name the same
         // vector; this file spells the group half explicitly where it CREATES the two halves,
         // the backend keeps the name it has.
-        Vector<MGPipeResourceRecord>& TextureResources;
         Vector<MGPipeResourceRecord>& RenderbufferResources;
-        Vector<MGPipeSamplerCsoRecord>& SamplerCsos;
-        Vector<MGPipeSamplerViewRecord>& SamplerViewCsos;
         Vector<MGPipeFramebufferRecord>& FramebufferRecords;
 
         explicit MGPipeApplierState(MGPipeObjectRecords& objects)
-            : Objects(objects), TextureResources(objects.TextureResources),
-              RenderbufferResources(objects.RenderbufferResources), SamplerCsos(objects.SamplerCsos),
-              SamplerViewCsos(objects.SamplerViewCsos), FramebufferRecords(objects.FramebufferRecords) {
-            const Uint64 base = MGPipeNextApplierSerialBase();
-            FramebufferSerial = SamplerViewsSerial = base;
-            SamplerStatesSerial = ShaderImagesSerial = base;
-            TextureShutterSerial = ContextSerial = base;
+            : Objects(objects), RenderbufferResources(objects.RenderbufferResources),
+              FramebufferRecords(objects.FramebufferRecords) {
+            FramebufferSerial = ContextSerial = MGPipeNextApplierSerialBase();
         }
 
         // ---- The framebuffer accessors. DrawFramebuffer() / ReadFramebuffer() resolve
@@ -604,12 +455,11 @@ namespace MobileGL::MG_Pipe {
     // server-stamped verb (FieldOwnership.def, APPLIER_DERIVED). Free functions rather than
     // member reads so PipeInputs.h needs this header's DECLARATIONS only... and because the
     // bump rule - advance, never zero - is stated once, beside the state.
-    Uint64 MGPipeApplierTextureShutterSerial();
+
     Uint64 MGPipeApplierContextSerial();
     // The one writer-side helper: every applier entry point that can move what the frontend's
     // texture bind / sampling-resolution generations guard bumps the shutter serial through
     // this, so the bump rule lives in exactly one place.
-    void MGPipeApplierNoteTextureStateMoved();
 
     // A make-current, not a teardown: runs on every change of the current context (the tracker
     // resets when the context moves), including a switch back to a live context. It clears the
@@ -676,88 +526,9 @@ namespace MobileGL::MG_Pipe {
     // The bodies are in PipeApply.cpp. The signatures are what the client, the backend and the
     // gates compile against, and the records above are what they write into.
 
-    // The scope of one resource_respecify, and it is an APPLIER-SIDE ARGUMENT and not a wire
-    // record: it is not in PipeFields.def, it crosses no payload, and the transport reads the
-    // scope off the call it is replaying rather than off a field. The two members mirror
-    // MGPipeResourceRecord::PendingUpload's key exactly, which is the only thing the applier
-    // does with them - so UploadTarget is MGPSubData::Target VERBATIM, the whole packed field
-    // (ID-12: low byte = MGPipeResourceTarget, high byte = the cube-face upload target), the
-    // same value the emission of that level put in the record. A per-face respecify therefore
-    // drops the face it redefines and leaves the other five standing, and a caller that packs
-    // the pair differently here than it packs it there simply matches nothing.
-    // A NAMED LEVEL IS DROPPED EVEN WHEN EVERY STORAGE-DEFINING FIELD IS UNCHANGED (P4a final
-    // review C-1): the pointer is the caller's statement that it reallocated that level, and
-    // a non-base level's extent is not in the descriptor. Only a NULL level with unchanged
-    // fields is the metadata update that drops nothing (ID-18 M4); the client's mask republish
-    // is the one caller of that shape and passes null on purpose.
-    struct MGPRespecifiedLevel {
-        Uint16 UploadTarget = 0;
-        Uint16 Level = 0;
-        // P7 PH-4: mutable mip dimensions do not follow from the base descriptor. These fields
-        // are carried by the split resource_respecify record; the pull helper remains 4 bytes.
-        Uint32 Width = 0;
-        Uint32 Height = 0;
-        Uint32 Depth = 0;
-    };
-
-    inline MGPRespecifiedLevel MGPipeMakeRespecifiedLevel(Uint16 uploadTarget, Uint16 level, Uint32 width = 0,
-                                                          Uint32 height = 0, Uint32 depth = 0) {
-        MGPRespecifiedLevel value{};
-        value.UploadTarget = uploadTarget;
-        value.Level = level;
-        value.Width = width;
-        value.Height = height;
-        value.Depth = depth;
-        return value;
-    }
-
-    // THE THREE ACCEPTANCE RETURNS, AND WHY ALL THREE (ID-18 M3, clientfb review M3). D-D5
-    // step 1 says the client clears a level's dirty flags "for the levels whose record the
-    // applier ACCEPTED", and the emitter cannot answer that for itself: an `if constexpr` that
-    // discarded the call, a dead or stale handle (a counted no-op) and a corrupt record (a Fatal
-    // that deliberately moves no counter) are all invisible from the call site, so a client that
-    // clears on the strength of having EMITTED drops those texels for good. resource_subdata
-    // returns it, and so must the two calls that DEFINE the storage a subsequent upload lands
-    // in - a create or a respecify the applier refused leaves no record for the upload to
-    // accumulate onto, and B's own bookkeeping (its per-entry descriptor dedupe, its drain list)
-    // must not advance past a call that never landed.
-    //
-    // ALL THREE ARE SOURCE-COMPATIBLE: a Bool return is ignorable, P3a's call sites in
-    // MG_Impl/Pipe/PipeFill.cpp discard it, and gen_pipe.py never parses this header - the wire
-    // path calls no MGPipeApply* at all (wire review W1), so PipeCalls.def and
-    // MobileGL/MG_Pipe/generated do not move.
-
-    // resource_create: mints the record and marks the slot Live. Emitted from the buffer
-    // object's CONSTRUCTOR, so a resource exists before anything can name it; storage is
-    // defined lazily by the first respecify and a backend tolerates a resource with none.
-    //
-    // Returns true when the record was minted. False for the three refusals: the reserved slot
-    // 0, a descriptor whose target names no resource kind, and a slot at or above
-    // kMGPipeMaxResourceSlots.
+    // These calls publish renderbuffer storage to the framebuffer applier.
     Bool MGPipeApplyResourceCreate(const MGPResourceDesc& desc);
-    // MGPipeApplyResourceRespecify (below) replaces the stored descriptor and bumps Serial;
-    // `initialBytes` is the shadow when desc.HasDefinedContent, else null, and only an immutable
-    // buffer store acks (MGPipeResourceRespecifyNeedsAck). A null `level` redefines the whole
-    // resource and drops every pending upload; a named level drops only its own key. A null
-    // level with unchanged storage-defining fields is a metadata update (how a BindMask or
-    // ImageBindableHint change reaches an immutable texture): it drops nothing, moves Serial.
-    // Returns false when refused. MGPipeApplyAttachSharedImage makes `texture`'s level-0 storage
-    // shared image `imageId` (MGPipeResourceRecord::SharedImageId); false without a live record.
-    Bool MGPipeApplyAttachSharedImage(MGPipeHandle texture, Uint64 imageId);
-
-    Bool MGPipeApplyResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
-                                      const MGPRespecifiedLevel* level = nullptr);
-    // MGPipeApplyResourceSubData (below): the buffer half takes its range from the record's box
-    // (MGPipeSetSubDataBufferRange); the texture half adds `regions` (MGPSubRegion[RegionCount])
-    // to the pending-upload set. record.Target packs the resource target (low byte) and the
-    // cube-face upload target; a buffer is the whole field 0, and a non-texture target on the
-    // texture half is Fatal{ProtocolCorruption}. Emitters clear dirty flags only on a true return.
-    Bool MGPipeApplyResourceSubData(const MGPSubData& record, const void* bytes, const MGPSubRegion* regions = nullptr);
-    // buffer_subdata_resident: same shape; `bytes` is the application's staging store and is
-    // valid for the duration of the call only. The op-table entry may be null.
-    // resource_destroy: clears Live and drops the record, then the backend frees its twin.
-    // The CLIENT frees the slot afterwards, in that order, because the allocator forgets the
-    // lifetime id on free and a notice resolved twice finds nothing the second time.
+    Bool MGPipeApplyResourceRespecify(const MGPResourceDesc& desc);
     void MGPipeApplyResourceDestroy(const MGPHandleOnly& handle);
     // coherent host pointer the resource owner donated, or null for a DECLINE - which is a
     // real answer and the reason the call is kOptional as well as kReplySlot. `seedBytes` is
@@ -809,16 +580,13 @@ namespace MobileGL::MG_Pipe {
 
     // create_sampler_state. `parameters` is the client's canonical SamplerParameters copy,
     // beside the record for the one Blob rule's reason; the applier stores it by value.
-    void MGPipeApplyCreateSamplerState(const MGPSamplerDesc& desc, const SamplerParameters* parameters);
+
     // delete_sampler_state: emitted by the CSO cache's LRU eviction and by the frontend
     // sampler object's death helper. Clears Live and drops the record; the client frees the
     // slot afterwards.
-    void MGPipeApplyDeleteSamplerState(const MGPHandleOnly& handle);
 
     // create_sampler_view. Re-issued on the SAME handle whenever the view restrictions move,
     // which is legal because Gen increments only on slot reuse and never on a respecify.
-    void MGPipeApplyCreateSamplerView(const MGPSamplerView& view);
-    void MGPipeApplyDeleteSamplerView(const MGPHandleOnly& handle);
 
     // set_texture_params: addressed by RESOURCE and independent of any binding, which is what
     // lets a texture that is only an attachment, only an image-unit binding or only a
@@ -832,14 +600,10 @@ namespace MobileGL::MG_Pipe {
     // record for the handle, a null sampler - is re-sent at the next call rather than at the
     // next glTexParameter*. Source-compatible for the same reason the three resource returns
     // are: a Bool is ignorable and gen_pipe never parses this header.
-    Bool MGPipeApplySetTextureParams(const MGPTextureParams& params);
 
     // set_sampler_views / bind_sampler_states / set_shader_images: `tail` is hdr.Count entries
     // starting at hdr.Start, and hdr.Start + hdr.Count above the unit bound is
     // Fatal{ProtocolCorruption}. Entries outside the declared window are NOT cleared.
-    void MGPipeApplySetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail);
-    void MGPipeApplyBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail);
-    void MGPipeApplySetShaderImages(const MGPShaderImages& hdr, const MGPImageView* tail);
 
     // ---------------------------------------------------------------------------------
     // P5e's two entry points: DECLARED BY c0e, BODIED BY sb AND pg

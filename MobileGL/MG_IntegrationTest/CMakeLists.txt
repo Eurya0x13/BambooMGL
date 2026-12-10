@@ -54,7 +54,6 @@ add_executable(MobileGLIntegrationTest
     # The client texture emitter's own counters, for TextureViewAliasScenario's half of the
     # owner-keyed emission cursor gate: a drain that ran and emitted nothing is invisible in
     # pixels and is exactly the two-cursor regression's signature.
-    Harness/TextureEmitPeek.cpp
     Scenarios/OrientationScenario.cpp
     Scenarios/CrossFrameBufferScenario.cpp
     Scenarios/ResidentIndexScenario.cpp
@@ -564,33 +563,6 @@ else()
                    "ObjectSubsystemControl's emission case will SKIP")
 endif()
 
-# ...and the CLIENT half of the texture-upload shape, separately, because it is a different
-# question with a different owner's file behind it (review F-m7). ctu= is emitted by PipeStats
-# in EVERY push build whether or not anything increments it, so "the counter read zero" and
-# "no client emitter exists" are the same number and TextureUploadShape cannot tell them apart
-# from the summary line alone. An emitter that STOPPED emitting reads exactly like no emitter
-# at all in that field, and the two-sided assertion the scenario exists for would pass while
-# comparing nothing. This probe is what separates them.
-#
-# THAT EMITTER HAS LANDED (P3b/P4b wave 2-D corrects this comment's tense):
-# MG_Impl/Pipe/TextureEmit.h's EmitOneLevel increments
-# CallClass::ClientTextureUploadEmissions on every piece it emits, so the probe hits and the
-# else() arm below is unreachable on this tree. It is KEPT rather than deleted because it is
-# what makes the arming decision falsifiable in both directions - a probe that cannot report
-# "absent" cannot be shown to be looking for the right symbol.
-mgl_itest_probe_for_symbol(MGL_ITEST_CLIENT_TEXTURE_UPLOAD_EMITTER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Impl/Pipe" "ClientTextureUploadEmissions")
-if (MGL_ITEST_CLIENT_TEXTURE_UPLOAD_EMITTER)
-    message(STATUS "Integration tests: the client texture-upload counter has an emitter "
-                   "(${MGL_ITEST_CLIENT_TEXTURE_UPLOAD_EMITTER}) - TextureUploadShape's "
-                   "two-sided assertion is live")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_CLIENT_TEXTURE_UPLOAD_EMITTER_PRESENT=1")
-else()
-    message(STATUS "Integration tests: no MG_Impl/Pipe source emits "
-                   "ClientTextureUploadEmissions - TextureUploadShape records the SERVER shape "
-                   "only and asserts that ctu= is zero")
-endif()
-
 mgl_itest_join_environment(MGL_ITEST_GLES_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" ${MGL_ITEST_COMMON_ENV})
 mgl_itest_join_environment(MGL_ITEST_GLES_FORCED_DS_ENVIRONMENT
@@ -935,18 +907,6 @@ mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_OFF_ENVIRONMENT
     "MOBILEGL_PIPE_PUSH=0x1ff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
     "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-off-DirectGLES.log"
     ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_REFUSED_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=refused"
-    "MOBILEGL_PIPE_PUSH=0x9ff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-refused-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_REFUSED_TEXTURE_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=refused-texture"
-    "MOBILEGL_PIPE_PUSH=0x5ff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-refused-texture-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
 mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_CONSUMER_ENVIRONMENT
 
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=consumer"
@@ -954,14 +914,15 @@ mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_CONSUMER_ENVIRONMENT
     "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-consumer-DirectGLES.log"
     ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
 
-mgl_itest_lane("DirectGLES.ObjectSubsystemControl.On." "ObjectSubsystemControlScenario.ClearingTheP4aBitsStopsTheEmissionsAndNotThePixels"
+mgl_itest_lane("DirectGLES.ObjectSubsystemControl.On." "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
     LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_ON_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ObjectSubsystemControlOff" "0x1ff" "ObjectSubsystemControlScenario.ClearingTheP4aBitsStopsTheEmissionsAndNotThePixels"
+mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ObjectSubsystemControlOff" "0x1ff" "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
     "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_OFF_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ObjectSubsystemControlRefused" "0x9ff" "ObjectSubsystemControlScenario.ASamplerBitWithoutTheTextureBitIsRefusedAndNamed"
-    "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_REFUSED_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ObjectSubsystemControlRefusedTexture" "0x5ff" "ObjectSubsystemControlScenario.ATextureBitWithoutTheSamplerBitIsRefusedAndNamed"
-    "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_REFUSED_TEXTURE_ENVIRONMENT}")
+string(REPLACE "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_PUSH=0x3bff"
+    MGL_ITEST_GLES_FRAMEBUFFER_WITHOUT_RENDERBUFFERS_ENVIRONMENT "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_ON_ENVIRONMENT}")
+mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.FramebufferWithoutRenderbuffers" "0x3bff"
+    "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
+    "${MGL_ITEST_GLES_FRAMEBUFFER_WITHOUT_RENDERBUFFERS_ENVIRONMENT}")
 mgl_itest_lane("DirectGLES.ObjectSubsystemControl.Consumer." "ObjectSubsystemControlScenario.TheAppliersNoConsumerBeltNeverFiresBehindTheClientsGate"
     LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_CONSUMER_ENVIRONMENT}")
 
@@ -979,7 +940,7 @@ mgl_itest_join_environment(MGL_ITEST_GLES_TEXTURE_UPLOAD_SHAPE_ENVIRONMENT
     "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/texture-upload-shape-DirectGLES.log"
     ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
 
-mgl_itest_lane("DirectGLES.TextureUploadShape." "TextureUploadShapeScenario.TheEmittedUploadShapeIsRecordedAndTheTwoSidesAgree"
+mgl_itest_lane("DirectGLES.TextureUploadShape." "TextureUploadShapeScenario.DirectUploadsPreserveTheExpectedShape"
     LOCK texture-upload-shape-DirectGLES.log ENV "${MGL_ITEST_GLES_TEXTURE_UPLOAD_SHAPE_ENVIRONMENT}")
 
 # Package b1's client-side persistent-map tracker, which is what Harness/PersistentMapPeek.cpp

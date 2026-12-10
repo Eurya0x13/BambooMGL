@@ -27,7 +27,6 @@ namespace MGITest {
         unsigned Levels;
         unsigned PendingUploads;
     };
-    bool PeekPipeTextureResourceRecord(unsigned glTextureName, PipeTextureResourceRecordPeek* out);
 
     // The process-wide texture re-mint count (PipeStats "tex-remint-pulls", `trp=` on the
     // summary line; ROADMAP open question 2). Arms the PipeStats counters for this process on

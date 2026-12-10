@@ -102,10 +102,8 @@ namespace MobileGL::MG_Pipe {
     // 0-13 are fixed on (ConfigLoader.cpp refuses a cleared one at startup); the dependencies
     // between bits are in SubsystemDeps.def.
     inline constexpr Uint64 kMGPipeSubsystemFramebuffer = 1ull << 9;       // set_framebuffer_state
-    inline constexpr Uint64 kMGPipeSubsystemTextureResources = 1ull << 10; // texture + renderbuffer
+    inline constexpr Uint64 kMGPipeSubsystemRenderbuffers = 1ull << 10;    // texture + renderbuffer
                                                                            // resource_*, set_texture_params
-    inline constexpr Uint64 kMGPipeSubsystemSamplers = 1ull << 11;         // sampler CSO, sampler view,
-                                                                           // the three unit sets
     // Bit 12 is reserved so existing MOBILEGL_PIPE_PUSH masks still work.
     // P5e's one (§1). The INDEXED BUFFER BINDING POINTS: the three
     // dirty bits NewConstBuffers / NewShaderBuffers / NewSoTargets, the set_shader_buffers
@@ -131,10 +129,6 @@ namespace MobileGL::MG_Pipe {
     // P4a's, and the two above are NOT edited: 0x1ff is P4a's T2 arm and its "everything P3a
     // had and nothing of mine" control, exactly as 0x7f was P3a's.
     inline constexpr Uint64 kMGPipeSubsystemsMigratedAtP4a = 0x1fffull; // bits 0..12
-    static_assert(kMGPipeSubsystemsMigratedAtP4a ==
-                      (kMGPipeSubsystemsMigratedAtP3a | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
-                       kMGPipeSubsystemSamplers | (1ull << 12)),
-                  "the P4a phase constant and P4a's retained subsystem bits have drifted");
     // P5e's, and P4a's is NOT edited: 0x1fff stays P5e's "everything P4a had and nothing of
     // mine" control, exactly as 0x1ff was P4a's and 0x7f was P3a's. The push default becomes
     // 0x3fff, so the A/B that reproduces today's picture is one bit cleared.
@@ -177,7 +171,7 @@ namespace MobileGL::MG_Pipe {
     // NOT TRANSITIVE, and that is load-bearing: each reader tests the required BITS against
     // MOBILEGL_PIPE_PUSH alone and never the other family's liveness, because Espryt's
     // resolvers classify their arms from that mask alone (PipeFill.cpp's own argument;
-    // TextureEmitTest.cpp pins it). A transitive closure here would make the two sides disagree
+
     // at some mask - the failure this table exists to prevent.
     inline constexpr Bool MGPipeSubsystemDependenciesAreSet(Uint64 subsystem, Uint64 pushMask) {
         const Uint64 required = MGPipeSubsystemRequires(subsystem);
@@ -200,11 +194,7 @@ namespace MobileGL::MG_Pipe {
     // the bit-7 tests were hard-coded in Managers.cpp and DirectGLES.cpp and these rows were
     // dead data). An edit that drops either row now makes BOTH readers agree, so nothing
     // downstream can catch it; these two lines can.
-    static_assert(MGPipeSubsystemRequires(kMGPipeSubsystemTextureResources) == kMGPipeSubsystemSamplers,
-                  "D-K2's fourth row (bit 10 requires bit 11) has gone missing again");
-    static_assert(!MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x7ffull),
-                  "0x7ff is the mask whose texture family Espryt refuses; the table must agree");
-    static_assert(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x1fffull),
+    static_assert(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemRenderbuffers, 0x1fffull),
                   "0x1fff is P4a's own arm and every row of it must be satisfied");
 
     // The catalog itself. Only macros, so it is safe to expand inside the namespace, and

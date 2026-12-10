@@ -154,7 +154,7 @@ TEST_F(FieldOwnershipTest, EveryFieldAndForwardIsInExactlyOneClass) {
         EXPECT_NE(kMGPipeFieldOwnershipForward[i], MGPipeFieldOwnership::kUnclassified)
             << "sticky forward " << i << " is in none of the four ownership classes";
     }
-    EXPECT_EQ(kMGPipeFieldOwnershipRowCount, SizeT{63});
+    EXPECT_EQ(kMGPipeFieldOwnershipRowCount, SizeT{54});
 }
 
 TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
@@ -167,8 +167,8 @@ TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kBarrierPulled)], kMGPipeBarrierPulledFieldCount);
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kFatal)], kMGPipeFatalFieldCount);
     // Direct buffer and VAO lookups have no record-backed fields.
-    EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{40});
-    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{18});
+    EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{38});
+    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{12});
 }
 
 TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
@@ -188,15 +188,9 @@ TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
 TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     // Historical name retained for G14. These are retired legacy getters, not records.
     const MGPipeInputField retired[] = {
-        MGPipeInputField::GetBoundVertexArray,
-        MGPipeInputField::GetBufferBindingSlot,
-        MGPipeInputField::GetBufferBindingPoint,
-        MGPipeInputField::GetTouchedBufferBindingPointCount,
-        MGPipeInputField::GetFramebufferBindingSlot,
-        MGPipeInputField::GetImageTextureBinding,
-        MGPipeInputField::GetTextureUnitObject,
-        MGPipeInputField::GetTextureObject,
-        MGPipeInputField::RecordError,
+        MGPipeInputField::GetBoundVertexArray,       MGPipeInputField::GetBufferBindingSlot,
+        MGPipeInputField::GetBufferBindingPoint,     MGPipeInputField::GetTouchedBufferBindingPointCount,
+        MGPipeInputField::GetFramebufferBindingSlot, MGPipeInputField::RecordError,
     };
     for (const auto field : retired)
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kFatal)
@@ -206,13 +200,11 @@ TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetPixelStoreParameters, 0),
               MGPipeFieldOwnership::kApplierDerived);
     EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetPixelStoreParameters, 1), MGPipeFieldOwnership::kFatal);
-    for (const auto field : {MGPipeInputField::GetBufferBindingPointCount,
-                             MGPipeInputField::HasOpenTransformFeedbackSpan, MGPipeInputField::GetTextureBindGeneration,
-                             MGPipeInputField::GetSamplingResolutionGeneration, MGPipeInputField::GetTextureContextId})
+    for (const auto field :
+         {MGPipeInputField::GetBufferBindingPointCount, MGPipeInputField::HasOpenTransformFeedbackSpan})
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kApplierDerived);
     for (const auto field :
-         {MGPipeInputField::GetActiveTextureUnit, MGPipeInputField::GetMaxTouchedTextureUnit,
-          MGPipeInputField::IsTransformFeedbackActive, MGPipeInputField::IsTransformFeedbackPaused,
+         {MGPipeInputField::IsTransformFeedbackActive, MGPipeInputField::IsTransformFeedbackPaused,
           MGPipeInputField::GetTransformFeedbackGeneration, MGPipeInputField::GetBoundTransformFeedbackLifetimeId,
           MGPipeInputField::GetTransformFeedbackCapturedVertices, MGPipeInputField::GetCurrentVertexAttribute})
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kRecordSupplied);
@@ -330,8 +322,10 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
     // 3. P5c rv's WIRE GATE (CONTRACT-P5C.md §5.3). set_context_values has no producer without a
     //    live wire, so its eight value-class fields keep being pulled under monolith - G1's
     //    byte-for-byte rule - and are skipped only when the record really crosses.
-    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit, kEverySubsystem, true, false));
-    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit, kEverySubsystem, true, true))
+    EXPECT_FALSE(
+        MGPipeResidualFillSuppliesField(MGPipeInputField::IsTransformFeedbackActive, kEverySubsystem, true, false));
+    EXPECT_TRUE(
+        MGPipeResidualFillSuppliesField(MGPipeInputField::IsTransformFeedbackActive, kEverySubsystem, true, true))
         << "the memo answered the previous wire state: contextValuesWireLive is not in its key, "
            "and the emission's half of the gate and the fill's half would then disagree";
 

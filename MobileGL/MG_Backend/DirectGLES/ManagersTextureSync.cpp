@@ -7,13 +7,13 @@
 // End of Source File Header
 
 #include "ManagersInternal.h"
-#include <MG_Impl/Pipe/TextureEmit.h>
 #include "DirectGLESInternal.h"
 #include "PackedTextureUploader.h"
 #include <MG_Util/Texture/PackedTextureUpload.h>
 #include <MG_Util/Texture/TextureUploadBoxes.h>
 
 #include <new>
+#include <numeric>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace TextureImpl {
@@ -107,48 +107,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
         namespace {
             using MG_Util::TextureUploadBoxes::Box;
 
-            static std::optional<Box> MipUploadBounds(const MG_Pipe::MGPipeResourceRecord::PendingUpload& pending,
-                                                      const IntVec3& levelSize) {
-                const auto& bounds = pending.UnionBox;
-                if (bounds.X < 0 || bounds.Y < 0 || bounds.Z != 0 || bounds.D != 1 || bounds.W == 0 || bounds.H == 0 ||
-                    bounds.X >= levelSize.x() || bounds.Y >= levelSize.y() ||
-                    bounds.W > static_cast<Uint>(levelSize.x() - bounds.X) ||
-                    bounds.H > static_cast<Uint>(levelSize.y() - bounds.Y)) {
-                    return std::nullopt;
-                }
-                return Box{bounds.X, bounds.Y, bounds.X + static_cast<Int>(bounds.W),
-                           bounds.Y + static_cast<Int>(bounds.H)};
-            }
-
-            static Bool SplitMipUpload(const MG_Pipe::MGPipeResourceRecord::PendingUpload& pending, Box unionBox,
+            static Bool SplitMipUpload(const MG_State::GLState::MipmapDirtyRegion& dirty,
+                                       const Vector<MG_State::GLState::MipmapDirtyRegion>& rects,
                                        MG_State::GLState::MipmapDirtyRegion* boxes) {
                 using namespace MG_Util::TextureUploadBoxes;
-                if (!WorthSearching(unionBox, pending.Regions.size())) return false;
-                std::array<Box, MaxRegions> regions;
-                for (SizeT i = 0; i < pending.Regions.size(); ++i) {
-                    const auto& region = pending.Regions[i];
-                    if (region.X < unionBox.left || region.X >= unionBox.right || region.Y < unionBox.top ||
-                        region.Y >= unionBox.bottom || region.Z != 0 || region.D != 1 || region.W == 0 ||
-                        region.H == 0 || region.W > static_cast<Uint>(unionBox.right - region.X) ||
-                        region.H > static_cast<Uint>(unionBox.bottom - region.Y)) {
-                        return false;
-                    }
-                    regions[i] = {region.X, region.Y, region.X + static_cast<Int>(region.W),
-                                  region.Y + static_cast<Int>(region.H)};
+                const Box bounds{dirty.lo.x(), dirty.lo.y(), dirty.hi.x(), dirty.hi.y()};
+                if (!WorthSearching(bounds, rects.size())) return false;
+                Array<Box, MaxRegions> regions;
+                for (SizeT i = 0; i < rects.size(); ++i) {
+                    const auto& rect = rects[i];
+                    regions[i] = {rect.lo.x(), rect.lo.y(), rect.hi.x(), rect.hi.y()};
                 }
-                const auto split = Split(unionBox, regions, pending.Regions.size());
+                const auto split = Split(bounds, regions, rects.size());
                 if (!split) return false;
                 for (SizeT i = 0; i < split->size(); ++i) {
                     const auto& box = (*split)[i];
                     boxes[i] = {IntVec3{box.left, box.top, 0}, IntVec3{box.right, box.bottom, 1}};
                 }
                 return true;
-            }
-
-            static Bool SplitMipUpload(const MG_Pipe::MGPipeResourceRecord::PendingUpload& pending,
-                                       const IntVec3& levelSize, MG_State::GLState::MipmapDirtyRegion* boxes) {
-                const auto bounds = MipUploadBounds(pending, levelSize);
-                return bounds && SplitMipUpload(pending, *bounds, boxes);
             }
 
             namespace Packed = MG_Util::PackedTextureUpload;
@@ -654,229 +630,54 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             return false;
         }
-// True while this twin has NO noted handle, i.e. it is the monolith-glue half and the frontend
-// object below is the only thing that can answer. A macro and not a member function because the
-// pull build has no such member at all and this has to fold to a constant there (D-P: the pull
-// build's preprocessed text may not gain a call).
-#define MGB_TEXTURE_HANDLE_ARM_OFF(twin) (MG_Pipe::MGPipeHandleIsNull((twin).PushedSyncHandle()))
-// The ~20 GetExternalIndex() reads this family makes in LOG LINES (scout G-S2-4). The pull
-// expansion is the pre-P5e expression with one pair of parentheses around the receiver.
-#define MGB_TEXTURE_DIAG_NAME(rec, obj) (TextureDiagName((obj), (rec)))
-// The storage KIND, from the descriptor whenever one was resolved - the backstop arm of the
-// storage switch used to ask the frontend object for a value it had just read from the record.
-#define MGB_TEXTURE_STORAGE_KIND(rec, obj)                                                                             \
-    ((rec) != nullptr ? static_cast<TextureStorageType>((rec)->Desc.StorageKind) : (obj)->GetStorageType())
-
-        // P4a (D-D5), the dirty-ownership inversion, applied at the two places the upload loops
-        // below actually ask: "does this (uploadTarget, level) owe an upload" and "it has been
-        // uploaded". ARCHITECTURE.md §6 puts the rect model and the emission cursor on the
-        // CLIENT, which clears its own flags AT EMISSION - so on the handle arm the frontend's
-        // IsStorageDirty is already false for every level the applier accepted, and asking it
-        // would upload nothing at all. The applier's pending set is what these two read instead;
-        // it is server-side state, it survives this function's bail arms (an incomplete texture
-        // returns early, a multisample target refreshes and skips), and an entry is consumed
-        // ONLY where the level actually uploaded.
-        //
-        // THE UPLOAD-TARGET ENCODING is static_cast<Uint16>(TextureUploadTarget), which is what
-        // package B must emit into MGPSubData::Target's cube-face half; it is recorded as a
-        // deviation because the contract left it unstated.
-        //
-        // MACROS AND NOT LAMBDAS, and that is a G1 requirement rather than a style choice:
-        // SyncMipmapsToBackend already holds nine ErrorLopper lambdas whose mangled names are
-        // ...::$_N BY POSITION, so inserting two more renumbered every one of them - measured as
-        // eight symbols added, eight removed and four std::function thunks resized in the PULL
-        // build, whose symbol set P4a may not move by one byte (D-P). A macro expands to the
-        // pre-P4a expression exactly when MOBILEGL_PIPE_PUSH is off, so the pull build's
-        // preprocessed text, and therefore its object code, is unchanged. Both are #undef'd
-        // immediately after the function.
-// P5c (tx): THE READS THE FOUR UPLOAD ARMS MAKE, re-sourced. With an active transport the
-// apply thread may not name the client's TextureObjectMipmap at all (rule E), so on the
-// handle arm:
-//
-//   * the level TEXELS come from the server's staged-texture store, adopted at apply time
-//     (MGB_LEVEL_TEXELS - Fatal{StageSnapshotTooNarrow} when no record covered the level,
-//     which is the data-correctness refusal of the texture half);
-//   * the per-level EXTENT and DEFINED-NESS come from the same store (fed by the sub-data
-//     adoption and the respecify hook; {0,0,0} for a level nothing defined, which is exactly
-//     GetMipmapTexelSize's answer for one);
-//   * the level BYTE SIZE is the adopted run's length;
-//   * the texture TARGET and the UPLOAD-TARGET list come from the descriptor.
-//
-// Every macro keeps the P4a discipline: the non-disaggregated expansion is the original
-// frontend read, character for character modulo one pair of parentheses, so the pull and
-// push builds compile exactly what they compiled before tx, and every disaggregated arm
-// falls back to the frontend read when there is no active transport (the legacy arm, and
-// monolith). MGB_STAGED_TEXTURE_LIVE is the runtime discriminator; pushedStorage/pushedRes
-// are the function's own locals. All are #undef'd with the rest after the function.
-#define MGB_STAGED_TEXTURE_LIVE (pushedStorage != nullptr && MG_Record::ServerStagedTexture().Holds())
-#define MGB_TEXTURE_TARGET(obj)                                                                                        \
-    (MGB_STAGED_TEXTURE_LIVE ? BufferImpl::StagedTextureTargetForPipeTarget(pushedStorage->Desc.Target)                \
-                             : (obj)->GetTarget())
-#define MGB_UPLOAD_TARGETS(obj)                                                                                        \
-    (MGB_STAGED_TEXTURE_LIVE ? BufferImpl::StagedUploadTargetsForPipeTarget(pushedStorage->Desc.Target)                \
-                             : (obj)->GetUploadTargets())
-#define MGB_LEVEL_TEXEL_SIZE(obj, tgt, lvl)                                                                            \
-    (MGB_STAGED_TEXTURE_LIVE ? MG_Record::ServerStagedTexture().LevelExtentOrUndefined(                                \
-                                   MG_Record::StagedTextureStore::KeyForHandle(pushedRes), static_cast<Uint16>(tgt),   \
-                                   static_cast<Uint16>(lvl))                                                           \
-                             : (obj)->GetMipmapTexelSize(tgt, lvl))
-#define MGB_LEVEL_BYTE_SIZE(obj, tgt, lvl)                                                                             \
-    (MGB_STAGED_TEXTURE_LIVE                                                                                           \
-         ? MG_Record::ServerStagedTexture().LevelByteSize(MG_Record::StagedTextureStore::KeyForHandle(pushedRes),      \
-                                                          static_cast<Uint16>(tgt), static_cast<Uint16>(lvl))          \
-         : (obj)->GetMipmapByteSize(tgt, lvl))
-#define MGB_LEVEL_TEXELS(obj, tgt, lvl, site)                                                                          \
-    (MGB_STAGED_TEXTURE_LIVE ? MG_Record::ServerStagedTexture().RequireLevelBytes(                                     \
-                                   MG_Record::StagedTextureStore::KeyForHandle(pushedRes), static_cast<Uint16>(tgt),   \
-                                   static_cast<Uint16>(lvl), site)                                                     \
-                             : (obj)->MapMipmapData(tgt, lvl))
-
-// P5c (tx): the disaggregated pair adds ONE term and ONE clear to the P4a shapes - the
-// staged-texture store's GPU-dirty mark (T5: a level the GPU generated dirties the SERVER's
-// shadow, and the pending set cannot see it). The mark is never set on Espryt today - its
-// GenerateMipmap fills the levels on the driver - so the term is inert here and is the
-// contract-shaped answer (§2.2's last row) rather than a hot-path cost: one m_any acquire
-// load when the store is empty.
-#define MGB_LEVEL_NEEDS_UPLOAD(obj, tgt, lvl)                                                                          \
-    (pushedStorage != nullptr                                                                                          \
-         ? (FindPipeTextureUpload(*pushedStorage, static_cast<Uint16>(tgt), static_cast<Uint16>(lvl)) != nullptr ||    \
-            MG_Record::ServerStagedTexture().IsLevelGpuDirty(MG_Record::StagedTextureStore::KeyForHandle(pushedRes),   \
-                                                             static_cast<Uint16>(tgt), static_cast<Uint16>(lvl)))      \
-         : (obj)->IsStorageDirty(tgt, lvl))
-// Re-resolves the record itself, so it is safe after any amount of driver work - and it
-// invalidates any PendingUpload* taken earlier for THIS texture, which is why every such pointer
-// is used and dropped inside one level's iteration.
-#define MGB_LEVEL_UPLOAD_DONE(obj, tgt, lvl)                                                                           \
-    do {                                                                                                               \
-        if (pushedStorage != nullptr) {                                                                                \
-            ConsumePipeTextureUpload(pushedRes, static_cast<Uint16>(tgt), static_cast<Uint16>(lvl));                   \
-            if (MGB_STAGED_TEXTURE_LIVE) {                                                                             \
-                MG_Record::ServerStagedTexture().MarkLevelGpuDirty(                                                    \
-                    MG_Record::StagedTextureStore::KeyForHandle(pushedRes), static_cast<Uint16>(tgt),                  \
-                    static_cast<Uint16>(lvl), false);                                                                  \
-            }                                                                                                          \
-        } else {                                                                                                       \
-            (obj)->MarkStorageDirty(tgt, lvl, false);                                                                  \
-        }                                                                                                              \
-    } while (0)
-
-        // THE STORAGE SHAPE, and on the handle arm it is the DESCRIPTOR's (C.3's d2: "the
-        // m_prevTextureInfo probe re-keyed onto the resource record's Serial AND Desc"; review
-        // M-2). v1 moved the parameters and the uploads and left the allocation reading the
-        // frontend object, which put TWO AUTHORITIES on one value inside one twin -
-        // SyncTextureParamsToBackend already answers MGB_TEXPARAM_FORMAT from
-        // Desc.InternalFormat while this function allocated from GetFormat(). In monolith they
-        // agree, so no lane can expose the split; under split the descriptor is all there is.
-        //
-        // WHAT THE DESCRIPTOR ANSWERS: internal format, base extent, level count, sample count,
-        // fixed sample locations, immutability, storage kind and the buffer-texture window. What
-        // it does NOT answer, and what still comes from the frontend shadow, is the PER-LEVEL
-        // extent and the level BYTES - MGPResourceDesc carries one base extent, the per-level
-        // sizes are derived from it, and the texels themselves ride on sub-data. A level the
-        // descriptor's Levels claims and the shadow has not defined reads back {0,0,0} and the
-        // per-level loops skip it, which is the same arm they take for a sparse chain today.
-        //
-        // AND Desc.HasDefinedContent IS DELIBERATELY NOT READ HERE (review N-8, and the
-        // enumeration above exists to be exhaustive, so the omission is stated rather than
-        // left to be noticed). c0e made it storage-defining and the BUFFER family reads it
-        // three times, because a buffer's content is ONE fact about the whole resource. A
-        // texture's is not: content is per (uploadTarget, level) and its authority is the
-        // pending set (D-D5), which is per level and survives a bail. A whole-resource
-        // "content is undefined" would say nothing the per-level loops do not already answer
-        // by finding no level to upload, and acting on it would mean throwing away levels the
-        // set still owes. The field stays a respecify CLASSIFIER (it moves the descriptor, so
-        // wire refuses to call such a respecify metadata-only) and nothing more on this arm.
-        //
-        // MACROS, NOT LOCALS, FOR THE SAME REASON AS THE PAIR ABOVE (DV-9, and it was measured):
-        // routing these through locals resized SyncTextureParamsToBackend by +9 bytes in the
-        // PULL build and P4a's admitted-resize set is EMPTY. Each takes the object it would
-        // otherwise have been spelled on, so the pull expansion is the pre-P4a expression with
-        // one pair of parentheses around the receiver. All are #undef'd with the pair above.
-#define MGB_STORAGE_FORMAT(obj)                                                                                        \
-    (pushedStorage != nullptr ? static_cast<TextureInternalFormat>(pushedStorage->Desc.InternalFormat)                 \
-                              : (obj)->GetFormat())
-#define MGB_STORAGE_BASE_SIZE(obj)                                                                                     \
-    (pushedStorage != nullptr                                                                                          \
-         ? IntVec3{static_cast<Int>(pushedStorage->Desc.Width), static_cast<Int>(pushedStorage->Desc.Height),          \
-                   static_cast<Int>(pushedStorage->Desc.Depth)}                                                        \
-         : (obj)->GetBaseSize())
-#define MGB_STORAGE_LEVELS(obj)                                                                                        \
-    (pushedStorage != nullptr ? static_cast<Uint>(pushedStorage->Desc.Levels) : (obj)->GetMipmapLevelCount())
-#define MGB_STORAGE_SAMPLES(obj)                                                                                       \
-    (pushedStorage != nullptr ? static_cast<Int>(pushedStorage->Desc.Samples) : (obj)->GetSamples())
-#define MGB_STORAGE_FIXED_SAMPLE_LOCATIONS(obj)                                                                        \
-    (pushedStorage != nullptr ? pushedStorage->Desc.FixedSampleLocations != 0 : (obj)->HasFixedSampleLocations())
-#define MGB_STORAGE_IMMUTABLE(obj)                                                                                     \
-    (pushedStorage != nullptr ? pushedStorage->Desc.Immutable != 0 : (obj)->IsImmutable())
-#define MGB_STORAGE_KIND(obj)                                                                                          \
-    (pushedStorage != nullptr ? static_cast<TextureStorageType>(pushedStorage->Desc.StorageKind)                       \
-                              : (obj)->GetStorageType())
+#define MGB_TEXTURE_DIAG_NAME(rec, obj) ((obj)->GetExternalIndex())
+#define MGB_TEXTURE_STORAGE_KIND(rec, obj) ((obj)->GetStorageType())
+#define MGB_TEXTURE_TARGET(obj) ((obj)->GetTarget())
+#define MGB_UPLOAD_TARGETS(obj) ((obj)->GetUploadTargets())
+#define MGB_LEVEL_TEXEL_SIZE(obj, tgt, lvl) ((obj)->GetMipmapTexelSize(tgt, lvl))
+#define MGB_LEVEL_BYTE_SIZE(obj, tgt, lvl) ((obj)->GetMipmapByteSize(tgt, lvl))
+#define MGB_LEVEL_TEXELS(obj, tgt, lvl, site) ((obj)->MapMipmapData(tgt, lvl))
+#define MGB_LEVEL_NEEDS_UPLOAD(obj, tgt, lvl) ((obj)->IsStorageDirty(tgt, lvl))
+#define MGB_LEVEL_UPLOAD_DONE(obj, tgt, lvl) ((obj)->MarkStorageDirty(tgt, lvl, false))
+#define MGB_STORAGE_FORMAT(obj) ((obj)->GetFormat())
+#define MGB_STORAGE_BASE_SIZE(obj) ((obj)->GetBaseSize())
+#define MGB_STORAGE_LEVELS(obj) ((obj)->GetMipmapLevelCount())
+#define MGB_STORAGE_SAMPLES(obj) ((obj)->GetSamples())
+#define MGB_STORAGE_FIXED_SAMPLE_LOCATIONS(obj) ((obj)->HasFixedSampleLocations())
+#define MGB_STORAGE_IMMUTABLE(obj) ((obj)->IsImmutable())
+#define MGB_STORAGE_KIND(obj) ((obj)->GetStorageType())
 
         template <typename AddRegion>
-        static Bool CollectPackedMipUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
-                                            const MG_Pipe::MGPipeResourceRecord* pushedStorage,
-                                            MG_Pipe::MGPipeHandle pushedRes, TextureUploadTarget uploadTarget,
-                                            SizeT mipmapCount, GLuint destination, SizeT texelBytes,
+        static Bool CollectPackedMipUploads(MG_State::GLState::TextureObjectMipmap& texture,
+                                            TextureUploadTarget uploadTarget, GLuint destination, SizeT texelBytes,
                                             AddRegion addRegion, Vector<Uint16>& levels) {
-            using namespace MG_Util::PackedTextureUpload;
-            const auto targetCode = static_cast<Uint16>(uploadTarget);
-            for (const auto& upload : pushedStorage->PendingUploads) {
-                if (upload.Level >= mipmapCount ||
-                    MG_Pipe::MGPipeSubDataUploadTargetOf(upload.UploadTarget) != targetCode)
-                    continue;
-                const auto level = upload.Level;
-                const auto levelCode = upload.Level;
-                const auto* pending = &upload;
-                NotePipeSubDataTargetLowByte(*pushedStorage, pending->UploadTarget, levelCode);
-                const auto size = MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level);
+            Vector<MG_State::GLState::MipmapDirtyRegion> footprint;
+            for (Uint level = 0; level < texture.GetMipmapLevelCount(); ++level) {
+                if (!texture.IsStorageDirty(uploadTarget, level)) continue;
+                const auto size = texture.GetMipmapTexelSize(uploadTarget, level);
                 if (size.x() <= 0 || size.y() <= 0 || size.z() != 1 ||
-                    MGB_LEVEL_BYTE_SIZE(textureMipmapObject, uploadTarget, level) !=
-                        static_cast<Uint64>(size.x()) * size.y() * texelBytes) {
+                    texture.GetMipmapByteSize(uploadTarget, level) !=
+                        static_cast<SizeT>(size.x()) * size.y() * texelBytes)
                     return false;
-                }
-                const auto bounds = MipUploadBounds(*pending, size);
-                if (!bounds) return false;
-                if (MGB_STAGED_TEXTURE_LIVE &&
-                    !MG_Record::ServerStagedTexture().IsCovered(MG_Record::StagedTextureStore::KeyForHandle(pushedRes),
-                                                                targetCode, levelCode)) {
-                    return false;
-                }
-                const auto* pixels = static_cast<const Uint8*>(
-                    MGB_LEVEL_TEXELS(textureMipmapObject, uploadTarget, level, "packed-dirty-level"));
-                if (pixels == nullptr) return false;
+                const auto* pixels = static_cast<const Uint8*>(texture.MapMipmapData(uploadTarget, level));
+                if (!pixels) return false;
                 const SizeT pitch = static_cast<SizeT>(size.x()) * texelBytes;
-                const SizeT slicePitch = static_cast<SizeT>(size.y()) * pitch;
-                const auto& box = pending->UnionBox;
-                if (pending->Regions.empty()) {
-                    addRegion(Packed::Region{pixels + box.Y * pitch + box.X * texelBytes, pitch,
-                                             static_cast<int>(level), box.X, box.Y, static_cast<int>(box.W),
-                                             static_cast<int>(box.H), destination});
+                texture.GetStorageDirtyFootprint(uploadTarget, level, footprint);
+                if (footprint.empty()) return false;
+                for (const auto& box : footprint) {
+                    addRegion(Packed::Region{pixels + box.lo.y() * pitch + box.lo.x() * texelBytes, pitch,
+                                             static_cast<Int>(level), box.lo.x(), box.lo.y(), box.hi.x() - box.lo.x(),
+                                             box.hi.y() - box.lo.y(), destination});
                 }
-                for (const auto& region : pending->Regions) {
-                    if (region.Z != 0 || region.D != 1 || region.W == 0 || region.H == 0 || region.X < bounds->left ||
-                        region.Y < bounds->top || region.X >= bounds->right || region.Y >= bounds->bottom ||
-                        region.W > static_cast<Uint>(bounds->right - region.X) ||
-                        region.H > static_cast<Uint>(bounds->bottom - region.Y) ||
-                        (region.SrcRowStride != 0 && region.SrcRowStride != pitch) ||
-                        (region.SrcSliceStride != 0 && region.SrcSliceStride != slicePitch)) {
-                        return false;
-                    }
-                    // Read the final shadow using level coordinates. Carried offsets can address smaller slabs.
-                    addRegion(Packed::Region{pixels + region.Y * pitch + region.X * texelBytes, pitch,
-                                             static_cast<int>(level), region.X, region.Y, static_cast<int>(region.W),
-                                             static_cast<int>(region.H), destination});
-                }
-                levels.push_back(levelCode);
+                levels.push_back(static_cast<Uint16>(level));
             }
             return !levels.empty();
         }
 
-        static void CompletePackedMipUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
-                                             const MG_Pipe::MGPipeResourceRecord* pushedStorage,
-                                             MG_Pipe::MGPipeHandle pushedRes, TextureUploadTarget uploadTarget,
-                                             const Vector<Uint16>& levels) {
+        static void CompletePackedMipUploads(MG_State::GLState::TextureObjectMipmap& texture,
+                                             TextureUploadTarget uploadTarget, const Vector<Uint16>& levels) {
             for (const auto level : levels)
-                MGB_LEVEL_UPLOAD_DONE(textureMipmapObject, uploadTarget, level);
+                texture.MarkStorageDirty(uploadTarget, level, false);
         }
 
         static Bool PackedUploadsEnabled(Bool useBlit) {
@@ -886,60 +687,43 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         // Only combine the uploads visible to this sampler sync. Nothing (including a pointer into
         // the staged shadow) survives to a later draw or other consumer.
-        void BackendTextureObject::BatchSampledTextureUploads() {
+        void BackendTextureObject::BatchSampledTextureUploads(std::span<const SampledTextureBinding> textures) {
             const Bool useBlit = g_GLESCapabilities.IsMaliGRenderer;
-            if (!PackedUploadsEnabled(useBlit) || !MG_Record::ServerStagedTexture().Holds()) return;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const auto end = std::min<SizeT>(static_cast<SizeT>(st.SamplerViewStart) + st.SamplerViewCount,
-                                             st.BoundSamplerViews.size());
-            const auto& pending = st.Objects.PendingTextureUploads;
-            if (pending.size() < 2 || end <= st.SamplerViewStart) return;
-
-            // The pending list supplies the work. The sampler window only defines which
-            // of those uploads can be consumed at this draw.
-            Array<MG_Pipe::MGPipeHandle, MG_Pipe::kMGPipeMaxTextureUnits> sampled;
-            auto* sampledEnd = sampled.data();
-            for (SizeT i = st.SamplerViewStart; i < end; ++i) {
-                const auto handle = st.BoundSamplerViews[i].Texture;
-                if (!MG_Pipe::MGPipeHandleIsNull(handle)) *sampledEnd++ = handle;
-            }
-            const auto less = [](const auto& a, const auto& b) {
-                return std::tie(a.Slot, a.Gen) < std::tie(b.Slot, b.Gen);
-            };
-            std::sort(sampled.data(), sampledEnd, less);
+            if (!PackedUploadsEnabled(useBlit)) return;
             struct Candidate {
-                MG_Pipe::MGPipeHandle handle;
-                const MG_Pipe::MGPipeResourceRecord* record;
+                MG_State::GLState::TextureObjectMipmap* texture;
                 BackendTextureObject* twin;
                 const PackedTextureFormat* format;
                 Vector<Uint16> levels;
             };
             Vector<Candidate> candidates;
-            for (const auto handle : pending) {
-                if (!std::binary_search(sampled.data(), sampledEnd, handle, less)) continue;
-                const auto* record = PipeTextureRecordForHandle(handle);
-                if (!record || record->PendingUploads.empty()) continue;
-                const auto& desc = record->Desc;
-                if (desc.Target != static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D) ||
-                    desc.StorageKind != static_cast<Uint8>(TextureStorageType::Mipmap) ||
-                    !MG_Pipe::MGPipeHandleIsNull(desc.ViewOf) || record->SharedImageId || desc.ImageBindableHint ||
-                    (desc.BindMask & MG_Pipe::kMGPipeBindShaderImage) || WasTextureReadInDrawBatch(handle))
+            for (const auto& binding : textures) {
+                if (binding.texture->HasShaderImageBinding()) continue;
+                auto* texture = MG_State::GLState::AsMipmapTexture(binding.texture);
+                if (!texture || texture->GetTarget() != TextureTarget::Texture2D || texture->IsTextureView() ||
+                    WasTextureReadInDrawBatch(texture->GetLifetimeId()))
                     continue;
-                const auto* slot = g_backendTextureObjects.FindByHandle(handle);
-                if (!slot || !*slot) continue;
-                auto* twin = slot->get();
+                auto* twin = FindTextureTwin(texture);
+                if (!twin || twin->m_syncedContentVersion == texture->GetContentVersion()) continue;
+                if (std::ranges::any_of(candidates, [&](const Candidate& c) { return c.texture == texture; })) continue;
                 if (!twin->m_isInitialized || !twin->m_backendTextureId || twin->m_driverMayHoldGpuWrites ||
                     twin->m_packedUploadRejected || twin->m_imageBindableStorageRequired)
                     continue;
-                const auto storage = static_cast<TextureInternalFormat>(desc.InternalFormat);
-                const StateTextureBasicInfo shape{
-                    storage,     desc.Width, desc.Height,  desc.Depth,
-                    desc.Levels, 0,          desc.Samples, desc.FixedSampleLocations != 0};
+                const auto storage = texture->GetFormat();
+                const auto size = texture->GetBaseSize();
+                const StateTextureBasicInfo shape{storage,
+                                                  static_cast<SizeT>(size.x()),
+                                                  static_cast<SizeT>(size.y()),
+                                                  static_cast<SizeT>(size.z()),
+                                                  texture->GetMipmapLevelCount(),
+                                                  0,
+                                                  texture->GetSamples(),
+                                                  texture->HasFixedSampleLocations()};
                 if (shape != twin->m_prevTextureInfo) continue;
                 GLenum glInternal, glFormat, glType;
                 GenerateTextureFormatInfo(storage, &glInternal, &glFormat, &glType, TextureTarget::Texture2D);
                 const auto* format = FindPackedTextureFormat(storage, glInternal, glFormat, glType);
-                if (format) candidates.push_back({handle, record, twin, format, {}});
+                if (format) candidates.push_back({texture, twin, format, {}});
             }
             if (candidates.size() < 2) return;
             constexpr auto target = TextureUploadTarget::Texture2D;
@@ -950,9 +734,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (auto& c : candidates) {
                 regions.clear();
                 const auto append = [&](const Packed::Region& region) { regions.push_back(region); };
-                if (!CollectPackedMipUploads(nullptr, c.record, c.handle, target, c.record->Desc.Levels,
-                                             static_cast<Uint>(destinations.size()), c.format->texelBytes, append,
-                                             c.levels)) {
+                if (!CollectPackedMipUploads(*c.texture, target, static_cast<Uint>(destinations.size()),
+                                             c.format->texelBytes, append, c.levels)) {
                     c.levels.clear();
                     continue;
                 }
@@ -975,7 +758,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (result == PackedUploadResult::Committed) {
                 NoteInPlaceTextureUpload();
                 for (const auto& c : candidates)
-                    CompletePackedMipUploads(nullptr, c.record, c.handle, target, c.levels);
+                    CompletePackedMipUploads(*c.texture, target, c.levels);
             } else if (result == PackedUploadResult::Rejected) {
                 DrainDriverErrors("packed texture upload fallback");
                 for (auto& c : candidates)
@@ -987,30 +770,27 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // in untouched atlas texels. A packed page holds raw texels of one format, so only stage
         // levels whose shadow is already in the exact driver format.
         void BackendTextureObject::TryPackedLevelUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
-                                                         const MG_Pipe::MGPipeResourceRecord* pushedStorage,
-                                                         MG_Pipe::MGPipeHandle pushedRes, TextureTarget target,
+                                                         TextureTarget target,
                                                          const Vector<TextureUploadTarget>& uploadTargets,
-                                                         SizeT mipmapCount, TextureInternalFormat storageFormat,
-                                                         GLenum glInternalFormat, GLenum glFormat, GLenum glType) {
+                                                         TextureInternalFormat storageFormat, GLenum glInternalFormat,
+                                                         GLenum glFormat, GLenum glType) {
             const auto* format = FindPackedTextureFormat(storageFormat, glInternalFormat, glFormat, glType);
             const Bool useBlit = g_GLESCapabilities.IsMaliGRenderer;
             if (!PackedUploadsEnabled(useBlit) || !format || m_driverMayHoldGpuWrites || m_packedUploadRejected ||
-                m_imageBindableStorageRequired || target != TextureTarget::Texture2D || pushedStorage == nullptr ||
-                pushedStorage->PendingUploads.empty() || uploadTargets.size() != 1)
+                m_imageBindableStorageRequired || target != TextureTarget::Texture2D || uploadTargets.size() != 1)
                 return;
             PackedFormatPlan plan{*format, {}};
             const Bool usePbo = PackedUnpackBuffersEnabled();
             auto add = [&](const Packed::Region& region) { plan.plan.Add(region, usePbo); };
             Vector<Uint16> levels;
             const auto uploadTarget = uploadTargets.front();
-            if (!CollectPackedMipUploads(textureMipmapObject, pushedStorage, pushedRes, uploadTarget, mipmapCount, 0,
-                                         format->texelBytes, add, levels))
+            if (!CollectPackedMipUploads(*textureMipmapObject, uploadTarget, 0, format->texelBytes, add, levels))
                 return;
             const PackedTextureDestination destination{m_backendTextureId, useBlit ? PackedUploadIdentity() : nullptr};
             const auto result = SubmitPackedUploads({&plan, 1}, {&destination, 1}, m_backendTextureId, usePbo, useBlit);
             if (result == PackedUploadResult::Committed) {
                 NoteInPlaceTextureUpload();
-                CompletePackedMipUploads(textureMipmapObject, pushedStorage, pushedRes, uploadTarget, levels);
+                CompletePackedMipUploads(*textureMipmapObject, uploadTarget, levels);
             }
             if (result != PackedUploadResult::Rejected) return;
             // Replay all regions from the shadow after a rejected copy.
@@ -1019,51 +799,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_D("Packed texture upload rejected for texture %u", m_backendTextureId);
         }
 
-        void BackendTextureObject::SyncMipmapsToBackend(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
-            // P5e (tx2): null IS the by-handle arm once a handle has been noted on this twin;
-            // see the twin note in SyncBuiltinSamplerToBackend. P5e (fix1): "a handle was noted"
-            // is not on its own the statement that the record arm will be SELECTED - the view
-            // test below and RequireImageBindableStorage's transition are transport-gated - so
-            // the check is the one shared refusal and a noted handle on an arm that cannot serve
-            // it aborts by name rather than falling into the frontend reads.
-            if (!stateTextureObject && MGB_TEXTURE_NULL_FRONTEND_REFUSED(*this, "SyncMipmapsToBackend")) {
-                MGLOG_E_ONCE("State texture object is null, cannot sync to backend.");
-                return;
-            }
-
-            // P4a (D-B3/D-D5): on the handle arm the record IS the state this function reads.
-            // P5e (tx2) hoists the resolution to the TOP of the function, because the view test
-            // below needs it before anything else does; nothing else about it moves.
-            //
-            // The record pointer stays valid for the whole function: only a create/respecify for
-            // a NEW slot grows MGPipeApplierState::TextureResources, and nothing this function
-            // calls emits one. Pointers INTO record->PendingUploads do not - the consume is a
-            // swap-and-pop - so every one of them is taken, used and dropped inside one level's
-            // iteration, and never held across a consume.
-            const MG_Pipe::MGPipeResourceRecord* pushedStorage = nullptr;
-            MG_Pipe::MGPipeHandle pushedRes = MG_Pipe::kMGPipeNullHandle;
-            pushedStorage = ResolveOwnRecord(stateTextureObject);
-            pushedRes = !MG_Pipe::MGPipeHandleIsNull(m_pushedSyncHandle)
-                            ? m_pushedSyncHandle
-                            : (pushedStorage != nullptr ? pushedStorage->Desc.Resource : MG_Pipe::kMGPipeNullHandle);
-            if (pushedStorage == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture %u has no applier record on the handle arm, so its "
-                             "storage and uploads cannot be driven from the pushed descriptor "
-                             "(handle {%u, %u})",
-                             TextureDiagName(stateTextureObject, pushedStorage), pushedRes.Slot, pushedRes.Gen);
-                return;
-            }
-            // P5e (tx2), CONTRACT-P5E §5.2 (scout G-S2-2): THE VIEW TEST MOVES BEHIND THE
-            // RECORD. `IsTextureView()` was the one frontend read this function made BEFORE it
-            // had resolved anything at all, and Desc.ViewOf is the carrier - it names the storage
-            // owner BY HANDLE, so both the question and its answer are server-owned.
-            //
-            // Ruling 1's arm: the push-monolith build keeps the frontend test below token for
-            // token, because there the two answers are the same answer and the verify comparator
-            // needs the frontend arm.
-            if (pushedStorage != nullptr && !MG_Pipe::MGPipeHandleIsNull(pushedStorage->Desc.ViewOf)) {
-                SyncTextureViewToBackendByRecord(pushedRes, *pushedStorage, stateTextureObject);
+        void BackendTextureObject::SyncMipmapsToBackend(MG_State::GLState::ITextureObject& texture) {
+            auto* stateTextureObject = &texture;
+            if (texture.IsTextureView()) {
+                SyncTextureViewToBackend(texture);
                 return;
             }
 
@@ -1071,84 +810,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
 
-            // P4a (D-B3/D-D5): on the handle arm the record IS the state this function reads.
-            // Resolved once, here, because three things below want it - the cheap gate, the
-            // per-level dirty questions and the union box / rect list / strides the staging
-            // planner takes its shape from.
-            //
-            // The record pointer stays valid for the whole function: only a create/respecify
-            // for a NEW slot grows MGPipeApplierState::TextureResources, and nothing this
-            // function calls emits one. Pointers INTO record->PendingUploads do not - the
-            // consume is a swap-and-pop - so every one of them is taken, used and dropped
-            // inside one level's iteration, and never held across a consume.
-            if (pushedStorage != nullptr) {
-                // THE METADATA RESPECIFY, HONORED (ID-18 M4, review M-2). BindMask and
-                // ImageBindableHint are STICKY facts the client discovers AFTER allocation - a
-                // texture first bound as a shader image - and an IMMUTABLE texture never has a
-                // later redefinition to carry them, so they arrive on a respecify that restates
-                // the storage the resource already has. The applier classifies such a record as a
-                // metadata update: no reallocation ack, no pending-upload clear, Serial moved.
-                // THE TWIN'S HALF IS TO RE-DERIVE ITS STORAGE FLAGS FROM THE NEW MASK AND
-                // RECREATE ONLY WHERE THE BACKEND NEEDS THE FLAG AT CREATION - and image
-                // bindability is exactly such a flag on this backend: the carrier may be channel-
-                // widened, which is a different allocation, not a different binding.
-                //
-                // RequireImageBindableStorage IS that path and it is idempotent, so this is the
-                // whole of the re-derivation: it sets the sticky flag, clears m_isInitialized so
-                // the storage below is regenerated, re-arms every defined level in BOTH dirty
-                // models (see its own comment) so the widened carrier is replayed rather than
-                // allocated empty, and forces the parameter resync the widening's swizzle needs.
-                // Arriving on the CREATE instead - the common case once B publishes the hint -
-                // costs nothing: m_isInitialized is already false and there are no levels to
-                // replay.
-                const Bool pushedWantsImageBindableStorage =
-                    pushedStorage->Desc.ImageBindableHint != 0 ||
-                    (pushedStorage->Desc.BindMask & MG_Pipe::kMGPipeBindShaderImage) != 0;
-                if (pushedWantsImageBindableStorage && !m_imageBindableStorageRequired) {
-                    // P5e (tx2), ruling 1's arm: under a transport the re-dirty half is a NAMED
-                    // refusal at its entry (§5.2) instead of a walk of the client's level shadows;
-                    // the push-monolith build keeps the frontend transition exactly as it is.
-                    RequireImageBindableStorageByHandle(pushedRes, *pushedStorage);
-                }
-
-                // ONE compare replaces the whole cheap-gate trio AND the content version. The
-                // applier bumps Serial on every respecify and every sub-data it applies to this
-                // resource, which is exactly the union those four keys covered - without the
-                // coarse behavior the sampling-resolution generation had, where any texture's
-                // shape churn re-opened every other texture's gate.
-                //
-                // The pending set is the second half and it is not redundant: a previous sync
-                // may have BAILED (an incomplete texture returns early, a multisample target
-                // refreshes and skips) with the serial already stamped, and the set is what
-                // survives that. Empty means every level this record ever declared has been
-                // consumed by a sync that actually uploaded it.
-                if (m_isInitialized && m_syncedResourceSerial != 0 && m_syncedResourceSerial == pushedStorage->Serial &&
-                    pushedStorage->PendingUploads.empty() &&
-                    static_cast<TextureStorageType>(pushedStorage->Desc.StorageKind) != TextureStorageType::Buffer) {
-                    return;
-                }
-            }
-
-            // First-level clean gate (see the member comment): three version compares and no
-            // virtual shape walk. Every mutation the slower probe below would catch bumps one of
-            // the keys - shape via the context's sampling-resolution generation (coarse: any
-            // texture's shape churn re-opens every gate, which only costs a fall-through to the
-            // probe), CPU pixels via the content version, samples/fixed-locations via the params
-            // version - and backend-side storage resets clear m_isInitialized. Restricted to
-            // Mipmap storage like the probe fast path: a buffer texture's backing store can move
-            // without any of these keys noticing.
-            //
-            // LEGACY ARM ONLY from P4a on: the memos it reads are the pre-handle ones and the
-            // record above answers the same question in one compare.
-            if (pushedStorage == nullptr)
-                if (m_isInitialized && m_syncedShapeContextId != 0 && MG_Pipe::gPipeInputs->IsLive() &&
-                    m_syncedShapeContextId == MG_Pipe::gPipeInputs->GetTextureContextId() &&
-                    m_syncedShapeGeneration == MG_Pipe::gPipeInputs->GetSamplingResolutionGeneration() &&
-                    m_syncedContentVersion == stateTextureObject->GetContentVersion() &&
-                    m_syncedShapeParamsVersion == stateTextureObject->GetTextureParamsVersion() &&
-                    stateTextureObject->GetStorageType() == TextureStorageType::Mipmap) {
-                    return;
-                }
+            if (IsStorageSyncClean(*stateTextureObject)) return;
 
             MGLOG_D("Syncing texture mipmaps with backend ID %u to backend for state ID %u", m_backendTextureId,
                     MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject));
@@ -1175,95 +837,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // left the backend name with no levels whatsoever, so the level that WAS defined could
             // never be sampled or read back. Sync whenever some level holds an image; the per-level
             // loops below skip the degenerate ones individually.
-            // P5c (gt, CONTRACT-P5C §6 layer 1): on the staged arm the same question is answered
-            // out of the SERVER's staged-texture store, never out of the frontend object - the
-            // store's Defined-ness (fed by the respecify hook and the sub-data adoption) IS "some
-            // level holds an image", and IsComplete()'s sampling half is redundant with it: a
-            // complete mipmap chain has a defined level 0, and the gate's whole job is to let an
-            // incomplete-but-partly-defined chain through. The one divergence is deliberate and
-            // stated: a chain whose EVERY level is 0x0 is complete-by-quirk on the frontend (the
-            // "0x0 in last level" relaxation, TextureObject.cpp) and undefined here - and syncing
-            // it would upload nothing either way, because every per-level loop below skips a
-            // {0,0,0} level individually. A BUFFER texture never has staged levels, so its gate
-            // is the descriptor's format - exactly what TextureObjectBase::IsComplete() reduces
-            // to for that storage kind.
-            if (MGB_STAGED_TEXTURE_LIVE) {
-                const auto& stagedDesc = pushedStorage->Desc;
-                Bool anyDefined = false;
-                if (static_cast<TextureStorageType>(stagedDesc.StorageKind) == TextureStorageType::Buffer) {
-                    // A buffer texture has no staged levels; its gate is the descriptor's
-                    // format, which is what TextureObjectBase::IsComplete() reduces to here.
-                    anyDefined =
-                        static_cast<TextureInternalFormat>(stagedDesc.InternalFormat) != TextureInternalFormat::Unknown;
-                } else {
-                    auto& stagedStore = MG_Record::ServerStagedTexture();
-                    const Uint64 stagedKey = MG_Record::StagedTextureStore::KeyForHandle(pushedRes);
-                    for (const auto& uploadTarget : BufferImpl::StagedUploadTargetsForPipeTarget(stagedDesc.Target)) {
-                        for (Uint32 level = 0; level < stagedDesc.Levels; ++level) {
-                            if (stagedStore.IsLevelDefined(stagedKey, static_cast<Uint16>(uploadTarget),
-                                                           static_cast<Uint16>(level))) {
-                                anyDefined = true;
-                                break;
-                            }
-                        }
-                        if (anyDefined) break;
-                    }
-                }
-                if (!anyDefined) {
-                    MGLOG_D("Texture object with ID: %u has no defined image level, skipping sync.",
-                            MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject));
-                    return;
-                }
-            } else if (!stateTextureObject->IsComplete() && !HasAnyDefinedMipmapLevel(stateTextureObject.get())) {
-                MGLOG_D("Texture object with ID: %u has no defined image level, skipping sync.",
-                        stateTextureObject->GetExternalIndex());
+            if (!stateTextureObject->IsComplete() && !HasAnyDefinedMipmapLevel(stateTextureObject)) {
                 return;
             }
-
-            // Fast path: a fully-synced mipmap texture is the common per-draw case.
-            // SyncNeccessaryTextures re-syncs every bound texture each draw, and the
-            // scratch Bind below targets the temp unit - which sequential distinct
-            // textures thrash, forcing a real glBindTexture per texture per draw. When
-            // nothing needs uploading, skip the bind + upload machinery entirely;
-            // BindCurrentTextures() re-establishes the real sampling bindings regardless.
-            // The content-version stamp short-circuits before any shape probing: it
-            // bumps on every CPU-side pixel mutation, so an unchanged stamp plus an
-            // unchanged shape means no level can be dirty. Shape stays a separate
-            // compare because a NULL-data glTexImage changes it without touching the
-            // content version.
-            //
-            // LEGACY ARM ONLY from P4a on: on the handle arm the record's Serial plus an empty
-            // pending set is the same statement in one compare, made above and BEFORE the
-            // IsComplete()/shape walk rather than after it - so this probe would only re-derive
-            // an answer already given, out of the very frontend state the arm exists to stop
-            // reading.
-            if (pushedStorage == nullptr)
-                if (m_isInitialized && stateTextureObject->GetStorageType() == TextureStorageType::Mipmap &&
-                    m_syncedContentVersion != 0 && m_syncedContentVersion == stateTextureObject->GetContentVersion()) {
-                    auto* mipmapObject = static_cast<MG_State::GLState::TextureObjectMipmap*>(stateTextureObject.get());
-                    const auto probeBaseSize = stateTextureObject->GetBaseSize();
-                    StateTextureBasicInfo probe = {stateTextureObject->GetFormat(),
-                                                   static_cast<SizeT>(probeBaseSize.x()),
-                                                   static_cast<SizeT>(probeBaseSize.y()),
-                                                   static_cast<SizeT>(probeBaseSize.z()),
-                                                   static_cast<SizeT>(mipmapObject->GetMipmapLevelCount()),
-                                                   0,
-                                                   stateTextureObject->GetSamples(),
-                                                   stateTextureObject->HasFixedSampleLocations()};
-                    if (probe == m_prevTextureInfo) {
-                        MGLOG_D("Texture ID %u already fully synced, skipping scratch bind + upload.",
-                                m_backendTextureId);
-                        // The probe just proved "fully synced" from the real state, so the cheap
-                        // gate may be (re)stamped here: the coarse generation only ever goes stale
-                        // from OTHER textures' churn, and this draw re-validated this one.
-                        if (MG_Pipe::gPipeInputs->IsLive()) {
-                            m_syncedShapeContextId = MG_Pipe::gPipeInputs->GetTextureContextId();
-                            m_syncedShapeGeneration = MG_Pipe::gPipeInputs->GetSamplingResolutionGeneration();
-                            m_syncedShapeParamsVersion = stateTextureObject->GetTextureParamsVersion();
-                        }
-                        return;
-                    }
-                }
 
             Bind(target);
             DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__, func = __func__](GLenum err) {
@@ -1280,8 +856,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                         MGB_STORAGE_FIXED_SAMPLE_LOCATIONS(stateTextureObject)};
             switch (MGB_STORAGE_KIND(stateTextureObject)) {
             case TextureStorageType::Mipmap: {
-                auto* textureMipmapObject =
-                    static_cast<MG_State::GLState::TextureObjectMipmap*>(stateTextureObject.get());
+                auto* textureMipmapObject = static_cast<MG_State::GLState::TextureObjectMipmap*>(stateTextureObject);
                 const auto mipmapCount = MGB_STORAGE_LEVELS(textureMipmapObject);
                 currentTextureInfo.mipmapLevels = mipmapCount;
 
@@ -1691,12 +1266,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     const auto& uploadTargets = MGB_UPLOAD_TARGETS(textureMipmapObject);
                     ScopedDefaultUnpackState unpackState;
                     // Update sampled storage directly to avoid stalling the current offscreen batch on a PBO.
-                    const Bool useClientUnpack = stableStorage && WasTextureReadInDrawBatch(pushedRes);
+                    const Bool useClientUnpack = stableStorage && WasTextureReadInDrawBatch(texture.GetLifetimeId());
                     // The packed copies write the destination on the GPU too, so sampled storage skips them.
                     if (stableStorage && !useClientUnpack) {
-                        TryPackedLevelUploads(textureMipmapObject, pushedStorage, pushedRes, targetInternal,
-                                              uploadTargets, mipmapCount, storageFormat, glInternalFormat, glFormat,
-                                              glType);
+                        TryPackedLevelUploads(textureMipmapObject, targetInternal, uploadTargets, storageFormat,
+                                              glInternalFormat, glFormat, glType);
                     }
                     // Per-level scratch of the exact-footprint path, hoisted to reuse capacity.
                     Vector<MG_State::GLState::MipmapDirtyRegion> dirtyFootprint;
@@ -1720,7 +1294,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                         MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level).x(),
                                         MGB_LEVEL_TEXEL_SIZE(textureMipmapObject, uploadTarget, level).y(), byteSize);
 
-                            auto glUploadTarget = ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
                             BufferImpl::BindPixelUnpackBufferId(0); // no-op once the resting 0 state is pinned
                             DebugImpl::ErrorLopper::Loop(
                                 [file = __FILE__, line = __LINE__, func = __func__](GLenum err) {
@@ -1782,47 +1355,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             // name the client's texture object.)
                             const Bool layersAsRows =
                                 MGB_TEXTURE_TARGET(stateTextureObject) == TextureTarget::Texture1DArray;
-                            // P4a (D-D6, and ARCHITECTURE.md §9.1's ONE item moved out of the
-                            // Espryt do-not-touch list): the DECISION below is unchanged and
-                            // stays on the server - it is the side that pays the GPU cost, and
-                            // the union-box-versus-N-rects choice is worth 16x the bytes on one
-                            // axis and +6 ms/frame of Mali job cost on the other. What moves is
-                            // the SOURCE of the shape and of the strides.
-                            //
-                            // On the handle arm the box and the rect list come from the record
-                            // the client emitted; on the legacy arm they come from the frontend's
-                            // own rect model, exactly as before. Both spellings feed the same
-                            // three staging shapes and the same StageBlocksIntoUnpackRing, which
-                            // is byte-identical (G5).
-                            const MG_Pipe::MGPipeResourceRecord::PendingUpload* pendingUpload =
-                                pushedStorage != nullptr
-                                    ? FindPipeTextureUpload(*pushedStorage, static_cast<Uint16>(uploadTarget),
-                                                            static_cast<Uint16>(level))
-                                    : nullptr;
-                            const auto dirtyRegion = [&]() -> MG_State::GLState::MipmapDirtyRegion {
-                                if (pendingUpload == nullptr) {
-                                    // P5c (tx): a level this arm owes with NO pending upload behind it
-                                    // was dirtied by the GPU (T5), and the dirty answer is the
-                                    // server's own mark on the staged shadow - the whole level,
-                                    // because a generation touches all of it. The client is never
-                                    // asked (§2.2's last row).
-                                    if (MGB_STAGED_TEXTURE_LIVE) {
-                                        const IntVec3 gpuExtent =
-                                            MG_Record::ServerStagedTexture().LevelExtentOrUndefined(
-                                                MG_Record::StagedTextureStore::KeyForHandle(pushedRes),
-                                                static_cast<Uint16>(uploadTarget), static_cast<Uint16>(level));
-                                        return MG_State::GLState::MipmapDirtyRegion{IntVec3{0, 0, 0}, gpuExtent};
-                                    }
-                                    return textureMipmapObject->GetStorageDirtyRegion(uploadTarget, level);
-                                }
-                                // MGPBox is {origin, extent}; MipmapDirtyRegion is {lo, hi}. The
-                                // conversion is the whole difference between the two spellings.
-                                const auto& box = pendingUpload->UnionBox;
-                                return MG_State::GLState::MipmapDirtyRegion{IntVec3{box.X, box.Y, box.Z},
-                                                                            IntVec3{box.X + static_cast<Int32>(box.W),
-                                                                                    box.Y + static_cast<Int32>(box.H),
-                                                                                    box.Z + static_cast<Int32>(box.D)}};
-                            }();
+                            const auto dirtyRegion = textureMipmapObject->GetStorageDirtyRegion(uploadTarget, level);
                             const SizeT texelCount = static_cast<SizeT>(texelSize.x()) *
                                                      static_cast<SizeT>(texelSize.y()) *
                                                      static_cast<SizeT>(std::max(texelSize.z(), 1));
@@ -1839,117 +1372,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             const IntVec3 regionSize = {dirtyRegion.hi.x() - dirtyRegion.lo.x(),
                                                         dirtyRegion.hi.y() - dirtyRegion.lo.y(),
                                                         dirtyRegion.hi.z() - dirtyRegion.lo.z()};
-                            // STRIDES ARE CARRIED, NEVER INFERRED (D-D3), once there is a record
-                            // to carry them: a sub-rect's rows are not contiguous in the level
-                            // shadow, so each MGPSubRegion states the level's row and slice pitch
-                            // and 0 means "tightly packed", which is what a whole-level region
-                            // sends. The legacy arm keeps computing them from the level extent
-                            // and the bytes-per-texel it just derived - the same two numbers,
-                            // from the other side of the wire.
-                            // m-2: THE PITCH IS THE LEVEL'S (D-D3), so every region of one level
-                            // states the same one - and v1 read Regions.front() and would have
-                            // strided the rest at the first one's pitch, silently, if a record
-                            // ever disagreed. This is the assert the review asked for rather than
-                            // a per-region loop feeding per-region strides: a record whose regions
-                            // disagree is corrupt, not a shape the upload planner should learn.
-                            // On disagreement the carried pair is DROPPED and the level's own
-                            // extent times bpp is used, which is what the legacy arm computes.
-                            Bool pendingStridesAgree = true;
-                            if (pendingUpload != nullptr && !pendingUpload->Regions.empty()) {
-                                const auto& firstRegion = pendingUpload->Regions.front();
-                                for (const auto& region : pendingUpload->Regions) {
-                                    if (region.SrcRowStride == firstRegion.SrcRowStride &&
-                                        region.SrcSliceStride == firstRegion.SrcSliceStride) {
-                                        continue;
-                                    }
-                                    pendingStridesAgree = false;
-                                    MGLOG_E_ONCE("MGPipe: texture %u level %u carries regions with two "
-                                                 "different level pitches (%u/%u and %u/%u) - a pitch is "
-                                                 "the LEVEL's, so the carried pair is dropped and the "
-                                                 "extent is used instead",
-                                                 MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject),
-                                                 static_cast<Uint>(level), firstRegion.SrcRowStride,
-                                                 firstRegion.SrcSliceStride, region.SrcRowStride,
-                                                 region.SrcSliceStride);
-                                    break;
-                                }
-                            }
-                            // P11 M: THE CARRIED PITCH AND OFFSET INDEX THE CLIENT'S LAYOUT - the
-                            // level shadow, or the server's staged copy of it, which is `mipData`.
-                            // A converted level's region is cut from the conversion's own tight
-                            // buffer (above), whose texels are wider, so there the record's numbers
-                            // name the wrong bytes and the pitch is derived from the upload
-                            // buffer's bpp instead - which is what the shadow arm does.
-                            const Bool carriedLayoutApplies = uploadData == mipData;
-                            const SizeT carriedRowBytes =
-                                (pendingUpload != nullptr && pendingStridesAgree && carriedLayoutApplies &&
-                                 !pendingUpload->Regions.empty() && pendingUpload->Regions.front().SrcRowStride != 0)
-                                    ? static_cast<SizeT>(pendingUpload->Regions.front().SrcRowStride)
-                                    : 0;
-                            const SizeT carriedSliceBytes =
-                                (pendingUpload != nullptr && pendingStridesAgree && carriedLayoutApplies &&
-                                 !pendingUpload->Regions.empty() && pendingUpload->Regions.front().SrcSliceStride != 0)
-                                    ? static_cast<SizeT>(pendingUpload->Regions.front().SrcSliceStride)
-                                    : 0;
-                            const SizeT levelRowBytes =
-                                carriedRowBytes != 0 ? carriedRowBytes : static_cast<SizeT>(texelSize.x()) * bpp;
-                            const SizeT levelSliceBytes = carriedSliceBytes != 0
-                                                              ? carriedSliceBytes
-                                                              : static_cast<SizeT>(texelSize.y()) * levelRowBytes;
-                            // N-5: THE SAME DISCIPLINE FOR SrcOffset AS FOR THE STRIDES, and the
-                            // asymmetry it removes was the review's point: the strides got a loud
-                            // refusal in the commit that started reading them while the offset -
-                            // which decides the ADDRESS glTexSubImage reads (w*bpp x h x d) bytes
-                            // from - was consumed raw. The cross-check is free, because
-                            // rectUploadPtr four lines down computes exactly the same number from
-                            // the region origin and the two pitches. A record whose regions
-                            // disagree with their own origins is corrupt, so on disagreement the
-                            // carried offsets are DROPPED - every use site falls back to the
-                            // derived pointer, which is what the legacy arm sends - and one named
-                            // line says so. Gated on subRectEligible because bpp is 0 otherwise
-                            // and the regions are not read at all, and on carriedLayoutApplies
-                            // because a converted level never reads them (MGB_RECT_SRC_PTR).
-                            //
-                            // FIX A2 IS THE SECOND LEGITIMATE DISAGREEMENT, and the fallback is
-                            // exactly right for it: a level too large to stage whole crosses as
-                            // several slab records (TextureEmit.h's MGPipeForEachTextureSlab) whose
-                            // regions carry offsets into THEIR OWN run rather than into the level
-                            // shadow. Every piece of the level is merged into this one entry, the
-                            // entry's rects are then read out of the SERVER'S WHOLE LEVEL IMAGE -
-                            // which is what the derived pointer names - and those piece-relative
-                            // offsets are precisely the ones that must not be used here.
-                            //
-                            // GATED ON regionsAddressable, NOT subRectEligible: the per-region arm
-                            // for a level the GPU may have written (m_driverMayHoldGpuWrites below)
-                            // reads MGB_RECT_SRC_PTR too, and it runs exactly when the union box is
-                            // the whole level - which is what two or more slab pieces always add up
-                            // to. Checked only under subRectEligible, a damage rect split across
-                            // pieces kept the later pieces' run-relative offsets and read their
-                            // rows from the top of the level image (KWin's wl_shm window textures:
-                            // the panel repeated down the desktop). bpp is valid whenever the
-                            // regions are addressable.
-                            Bool pendingOffsetsAgree = true;
-                            if (pendingUpload != nullptr && regionsAddressable && carriedLayoutApplies) {
-                                for (const auto& region : pendingUpload->Regions) {
-                                    const SizeT derivedOffset = static_cast<SizeT>(region.Z) * levelSliceBytes +
-                                                                static_cast<SizeT>(region.Y) * levelRowBytes +
-                                                                static_cast<SizeT>(region.X) * bpp;
-                                    if (static_cast<SizeT>(region.SrcOffset) == derivedOffset) continue;
-                                    pendingOffsetsAgree = false;
-                                    MGLOG_E_ONCE("MGPipe: texture %u level %u carries a region whose SrcOffset "
-                                                 "%llu is not its own origin (%d,%d,%d) at the level's pitch "
-                                                 "(%llu expected) - the carried offsets are dropped and every "
-                                                 "rect is read from the shadow instead. Expected once for a "
-                                                 "level cut into stage-chunk pieces, whose regions index their "
-                                                 "own run; otherwise this names a record whose regions and "
-                                                 "origins disagree",
-                                                 MGB_TEXTURE_DIAG_NAME(pushedStorage, stateTextureObject),
-                                                 static_cast<Uint>(level),
-                                                 static_cast<unsigned long long>(region.SrcOffset), region.X, region.Y,
-                                                 region.Z, static_cast<unsigned long long>(derivedOffset));
-                                    break;
-                                }
-                            }
+                            const SizeT levelRowBytes = static_cast<SizeT>(texelSize.x()) * bpp;
+                            const SizeT levelSliceBytes = static_cast<SizeT>(texelSize.y()) * levelRowBytes;
+
                             const Uint8* regionPtr = static_cast<const Uint8*>(uploadData) +
                                                      static_cast<SizeT>(dirtyRegion.lo.z()) * levelSliceBytes +
                                                      static_cast<SizeT>(dirtyRegion.lo.y()) * levelRowBytes +
@@ -1965,104 +1390,32 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             // otherwise), so the extra calls always move fewer bytes.
                             MG_State::GLState::MipmapDirtyRegion
                                 dirtyRects[MG_State::GLState::MipmapStorage::kMaxDirtyRects];
-                            SizeT dirtyRectCount = 0;
                             const Bool ringUsable = BufferImpl::UnpackRingAvailable();
-                            // A client-memory upload keeps the scatter refinement, ring or not.
-                            if (subRectEligible && (!ringUsable || useClientUnpack)) {
-                                if (pendingUpload != nullptr) {
-                                    // RegionCount == 0 is LEGAL and means "the union box is the
-                                    // whole story" (D-D3), which is the same statement the
-                                    // frontend's GetStorageDirtyRects makes by returning 0 - so
-                                    // both arms reach the box branch below by the same route.
-                                    //
-                                    // P11 M2: the record's list is the level's EXACT footprint now
-                                    // (TextureEmit.h), which the storage's own rect list only
-                                    // covered, and the storage withheld that list - "0 rects" - when
-                                    // it held more rects than it keeps or when they added up to 3/4
-                                    // of the union box (one driver call on nearly the same bytes).
-                                    // Both cut-offs are this side's to apply now, so the box-or-rects
-                                    // choice on a texture the GPU has not written is what it was.
-                                    // (Once the GPU may have written it, the footprint below uploads
-                                    // every region exactly, whatever this chose.) Never a partial
-                                    // list: a truncated list is dropped writes.
-                                    SizeT summedTexels = 0;
-                                    for (const auto& region : pendingUpload->Regions) {
-                                        summedTexels += static_cast<SizeT>(region.W) * static_cast<SizeT>(region.H) *
-                                                        static_cast<SizeT>(std::max<Uint32>(region.D, 1));
-                                    }
-                                    const Bool listWithheld = pendingUpload->Regions.size() < 2 ||
-                                                              pendingUpload->Regions.size() >
-                                                                  MG_State::GLState::MipmapStorage::kMaxDirtyRects ||
-                                                              summedTexels * 4 >= dirtyRegion.TexelCount() * 3;
-                                    dirtyRectCount = listWithheld ? 0 : pendingUpload->Regions.size();
-                                    for (SizeT r = 0; r < dirtyRectCount; ++r) {
-                                        const auto& region = pendingUpload->Regions[r];
-                                        dirtyRects[r] = MG_State::GLState::MipmapDirtyRegion{
-                                            IntVec3{region.X, region.Y, region.Z},
-                                            IntVec3{region.X + static_cast<Int32>(region.W),
-                                                    region.Y + static_cast<Int32>(region.H),
-                                                    region.Z + static_cast<Int32>(region.D)}};
-                                    }
-                                } else
-                                    // tx: with an active transport the rect list is the record's (the
-                                    // pendingUpload arm above) or nothing - the server's GPU-dirty mark
-                                    // is whole-level and has no scatter refinement to hand out, and the
-                                    // frontend's rect model is not this side's to read.
-                                    if (!MGB_STAGED_TEXTURE_LIVE)
-                                        dirtyRectCount = textureMipmapObject->GetStorageDirtyRects(
-                                            uploadTarget, level, dirtyRects,
-                                            MG_State::GLState::MipmapStorage::kMaxDirtyRects);
-                            }
-                            // Bound the unpack-ring fallback to two jobs per level. The
-                            // boxes may include gaps, so require an authoritative CPU shadow.
-                            const Bool splitBoxUpload =
-                                ringUsable && !useClientUnpack && regionsAddressable && stableStorage &&
-                                !m_driverMayHoldGpuWrites && !m_imageBindableStorageRequired &&
-                                target == GL_TEXTURE_2D &&
-                                (glInternalFormat == GL_RGBA8 || glInternalFormat == GL_RGBA) && glFormat == GL_RGBA &&
-                                glType == GL_UNSIGNED_BYTE && bpp == 4 && texelSize.z() == 1 && mipData != nullptr &&
-                                uploadData == mipData && levelRowBytes == static_cast<SizeT>(texelSize.x()) * bpp &&
-                                levelSliceBytes == static_cast<SizeT>(texelSize.y()) * levelRowBytes &&
-                                pendingUpload != nullptr &&
-                                (!MGB_STAGED_TEXTURE_LIVE ||
-                                 MG_Record::ServerStagedTexture().IsCovered(
-                                     MG_Record::StagedTextureStore::KeyForHandle(pushedRes),
-                                     static_cast<Uint16>(uploadTarget), static_cast<Uint16>(level))) &&
-                                SplitMipUpload(*pendingUpload, texelSize, dirtyRects);
-                            if (splitBoxUpload) dirtyRectCount = 2;
-                            // A union or split can include untouched texels while the shadow is authoritative.
-                            // Once the GPU may have written the texture, upload only the exact client footprint.
-                            const MG_State::GLState::MipmapDirtyRegion* uploadRects = dirtyRects;
-                            SizeT uploadRectCount = dirtyRectCount;
-                            if (m_driverMayHoldGpuWrites && regionsAddressable) {
-                                if (pendingUpload != nullptr) {
-                                    // The handle arm's footprint is the record's region list, all
-                                    // of it and in order (MGB_RECT_SRC_PTR indexes the regions by
-                                    // position); a box-only entry is its union box.
-                                    dirtyFootprint.clear();
-                                    for (const auto& region : pendingUpload->Regions) {
-                                        dirtyFootprint.push_back(MG_State::GLState::MipmapDirtyRegion{
-                                            IntVec3{region.X, region.Y, region.Z},
-                                            IntVec3{region.X + static_cast<Int32>(region.W),
-                                                    region.Y + static_cast<Int32>(region.H),
-                                                    region.Z + static_cast<Int32>(region.D)}});
-                                    }
-                                } else
-                                    // With an active transport and no record behind the level, the
-                                    // server's own whole-level GPU-dirty mark is the whole story (the
-                                    // same reason the rect list above is not read here).
-                                    if (MGB_STAGED_TEXTURE_LIVE) {
-                                        dirtyFootprint.clear();
-                                    } else
-                                        textureMipmapObject->GetStorageDirtyFootprint(uploadTarget, level,
-                                                                                      dirtyFootprint);
-                                // One box is the union box itself, which the branches below already
-                                // upload exactly (as the whole level when it is the whole level).
-                                if (dirtyFootprint.size() >= 2) {
-                                    uploadRects = dirtyFootprint.data();
+                            const auto* uploadRects = dirtyRects;
+                            SizeT uploadRectCount = 0;
+                            if (regionsAddressable) {
+                                textureMipmapObject->GetStorageDirtyFootprint(uploadTarget, level, dirtyFootprint);
+                                const Bool splitBoxUpload =
+                                    ringUsable && !useClientUnpack && stableStorage && !m_driverMayHoldGpuWrites &&
+                                    !m_imageBindableStorageRequired && target == GL_TEXTURE_2D &&
+                                    (glInternalFormat == GL_RGBA8 || glInternalFormat == GL_RGBA) &&
+                                    glFormat == GL_RGBA && glType == GL_UNSIGNED_BYTE && bpp == 4 &&
+                                    texelSize.z() == 1 && uploadData == mipData &&
+                                    SplitMipUpload(dirtyRegion, dirtyFootprint, dirtyRects);
+                                if (splitBoxUpload) {
+                                    uploadRectCount = 2;
+                                } else if (m_driverMayHoldGpuWrites) {
                                     uploadRectCount = dirtyFootprint.size();
-                                } else {
-                                    uploadRectCount = 0;
+                                    uploadRects = dirtyFootprint.data();
+                                } else if ((!ringUsable || useClientUnpack) &&
+                                           dirtyFootprint.size() <= MG_State::GLState::MipmapStorage::kMaxDirtyRects) {
+                                    const auto texels = std::accumulate(
+                                        dirtyFootprint.begin(), dirtyFootprint.end(), SizeT{0},
+                                        [](SizeT total, const auto& box) { return total + box.TexelCount(); });
+                                    if (texels * 4 < dirtyRegion.TexelCount() * 3) {
+                                        uploadRectCount = dirtyFootprint.size();
+                                        uploadRects = dirtyFootprint.data();
+                                    }
                                 }
                             }
                             const Bool perRectUpload = regionsAddressable && uploadRectCount >= 2;
@@ -2072,27 +1425,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                        static_cast<SizeT>(rect.lo.y()) * levelRowBytes +
                                        static_cast<SizeT>(rect.lo.x()) * bpp;
                             };
-// m-1 / D-D3, "carried, never inferred": MGPSubRegion::SrcOffset is the byte offset of that
-// region's origin into the level shadow - the same number the lambda above derives from the
-// origin and the two strides - and on the handle arm it is READ rather than re-derived, after
-// the cross-check above has agreed that the two spellings say the same thing (N-5). It is read
-// only while carriedLayoutApplies (uploadData == mipData), so the base the offset is relative to
-// is the level shadow itself and never a conversion buffer: since dev's 8966d5c2 a converted
-// level is sub-rect eligible too, and its rects are cut at the conversion's bpp (rectUploadPtr).
-//
-// A pair of bounding boxes need not start at the corresponding recorded region's origin.
-// Read those boxes by coordinate, including when ring staging falls back to a client pointer.
-//
-// A MACRO AND NOT A SECOND LAMBDA, for DV-9's measured reason: this function's nine ErrorLopper
-// lambdas are mangled ...::$_N BY POSITION, so one more renumbers every one of them and moves
-// the PULL build's symbol set, whose admitted-change set is EMPTY. The pull expansion is the
-// pre-P4a call with one pair of parentheses. #undef'd with the rest.
-#define MGB_RECT_SRC_PTR(idx, rect)                                                                                    \
-    ((!splitBoxUpload && pendingUpload != nullptr && pendingOffsetsAgree && carriedLayoutApplies &&                    \
-      static_cast<SizeT>(idx) < pendingUpload->Regions.size())                                                         \
-         ? static_cast<const Uint8*>(uploadData) +                                                                     \
-               static_cast<SizeT>(pendingUpload->Regions[static_cast<SizeT>(idx)].SrcOffset)                           \
-         : rectUploadPtr(rect))
                             // A shadow-grid box as the ES image addresses it, and the image height
                             // that strides the source to match; they differ only for a 1D array
                             // (layersAsRows), whose rows are ES layers of a one-texel-high image.
@@ -2135,7 +1467,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                 }
                                 for (SizeT r = 0; r < uploadRectCount; ++r) {
                                     const auto& rect = uploadRects[r];
-                                    stagingBlocks[r] = {MGB_RECT_SRC_PTR(r, rect),
+                                    stagingBlocks[r] = {rectUploadPtr(rect),
                                                         static_cast<SizeT>(rect.hi.x() - rect.lo.x()) * bpp,
                                                         static_cast<SizeT>(rect.hi.y() - rect.lo.y()),
                                                         static_cast<SizeT>(std::max(rect.hi.z() - rect.lo.z(), 1)),
@@ -2210,6 +1542,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                 MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureUploadJobs,
                                                              rectShape ? static_cast<Uint64>(uploadRectCount) : 1u);
                             }
+                            const GLenum glUploadTarget = ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
                             switch (MapToBackendTextureTarget(MGB_TEXTURE_TARGET(stateTextureObject))) {
                             case TextureTarget::Texture2D:
                             case TextureTarget::TextureCubeMap:
@@ -2222,7 +1555,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                             static_cast<GLsizei>(rect.hi.x() - rect.lo.x()),
                                             static_cast<GLsizei>(rect.hi.y() - rect.lo.y()), glFormat, glType,
                                             ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
-                                                       : static_cast<const void*>(MGB_RECT_SRC_PTR(r, rect)));
+                                                       : static_cast<const void*>(rectUploadPtr(rect)));
                                     }
                                     // The surrounding ScopedDefaultUnpackState shadow says 0.
                                     if (!ringStaged) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -2260,7 +1593,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                             glUploadTarget, static_cast<GLint>(level), box.x, box.y, box.z, box.w,
                                             box.h, box.d, glFormat, glType,
                                             ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
-                                                       : static_cast<const void*>(MGB_RECT_SRC_PTR(r, uploadRects[r])));
+                                                       : static_cast<const void*>(rectUploadPtr(uploadRects[r])));
                                     }
                                     if (!ringStaged) {
                                         g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -2308,8 +1641,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 break;
             }
             case TextureStorageType::Buffer: {
-                auto* textureBufferObject = static_cast<MG_State::GLState::TextureObjectBuffer*>(
-                    MG_Pipe::MGPipeTextureEmitterInstance().ResolveTexture(pushedRes));
+                auto* textureBufferObject = static_cast<MG_State::GLState::TextureObjectBuffer*>(stateTextureObject);
                 if (!textureBufferObject) return;
                 auto* buffer = textureBufferObject->GetBufferBindingSlot().GetBoundObject().get();
                 auto* resource = BufferImpl::FindBufferResource(buffer);
@@ -2408,6 +1740,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                     MG_Util::ConvertGLEnumToString(err).c_str());
                         });
 
+                    m_isInitialized = true;
                     // The image half of the SPLIT, on its own name over the same buffer. Minted
                     // lazily - only a texture that is both image-bound AND holds a format with no
                     // ESSL image spelling ever gets one - and re-pointed here, in the same
@@ -2457,33 +1790,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             });
 
             m_prevTextureInfo = currentTextureInfo;
-            if (pushedStorage != nullptr) {
-                // The handle arm's one stamp. Deliberately AFTER the switch, at the same
-                // instant the legacy arm stamps its four keys, so a bail arm that returned
-                // early leaves it untouched and the next sync re-runs - which is the property
-                // the pending set exists to make safe (D-D5).
-                //
-                // The record pointer was resolved before any driver work and TextureResources
-                // has not been grown since (nothing this function calls emits a create), so
-                // re-reading Serial through it is sound; the PendingUploads entries it named
-                // have been consumed one at a time by MGB_LEVEL_UPLOAD_DONE.
-                m_syncedResourceSerial = pushedStorage->Serial;
-                return;
-            }
-            // Everything dirty at entry is uploaded (or provably has no bytes to
-            // upload); stamp the version so per-draw re-syncs short-circuit until
-            // the next CPU-side mutation.
+            m_syncedShapeVersion = stateTextureObject->GetShapeVersion();
             m_syncedContentVersion = stateTextureObject->GetContentVersion();
-            // Same instant, so the cheap gate's keys describe exactly this synced state.
-            // Only Mipmap storage may arm it - the gate refuses other storage types anyway,
-            // but a stale trio must not linger on an object that later switches type.
-            if (MG_Pipe::gPipeInputs->IsLive() && stateTextureObject->GetStorageType() == TextureStorageType::Mipmap) {
-                m_syncedShapeContextId = MG_Pipe::gPipeInputs->GetTextureContextId();
-                m_syncedShapeGeneration = MG_Pipe::gPipeInputs->GetSamplingResolutionGeneration();
-                m_syncedShapeParamsVersion = stateTextureObject->GetTextureParamsVersion();
-            } else {
-                m_syncedShapeContextId = 0;
-            }
         }
 #undef MGB_LEVEL_NEEDS_UPLOAD
 #undef MGB_LEVEL_UPLOAD_DONE
@@ -2499,16 +1807,5 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #undef MGB_LEVEL_TEXEL_SIZE
 #undef MGB_LEVEL_BYTE_SIZE
 #undef MGB_LEVEL_TEXELS
-#undef MGB_STAGED_TEXTURE_LIVE
-
-        // P5e (tx2), CONTRACT-P5E §5.2: THIS TWIN'S OWN RECORD, by the handle the caller noted on
-        // the twin before it resolved it; the client allocator is never probed.
-        const MG_Pipe::MGPipeResourceRecord* BackendTextureObject::ResolveOwnRecord(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) const {
-            (void)stateTextureObject;
-            // P13: a twin is only ever reached by handle, and the handle is noted on it first.
-            if (MG_Pipe::MGPipeHandleIsNull(m_pushedSyncHandle)) return nullptr;
-            return PipeTextureRecordForHandle(m_pushedSyncHandle);
-        }
     } // namespace TextureImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

@@ -394,46 +394,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // has the right attachment. A recreated native name requires reattachment.
         static Bool SyncAttachmentSurface(GLenum glFBOTarget, const MG_Pipe::MGPSurface& surface,
                                           GLenum glBackendAttachment, Bool attach) {
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindNone || MG_Pipe::MGPipeHandleIsNull(surface.Res)) {
+            if (!surface.HasAttachment()) {
                 // An empty point: the caller detached it on exactly this test, so attaching
                 // nothing here is the whole of the agreement. (The legacy arm does the same.)
                 return true;
             }
             if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindTexture) {
-                // The record's handle is validated BEFORE the frontend is consulted (N-3): it is
-                // the untrusted half, the frontend cross-check below is the corroboration, and
-                // asking in this order is what gives the two adoption refusals a reachable
-                // caller at all.
-                if (!PipeTwinHandleIsAdoptable(TextureImpl::g_backendTextureObjects, surface.Res, "texture")) {
-                    return false;
-                }
-                auto* twinSlot = AdoptTwinByHandle(TextureImpl::g_backendTextureObjects, surface.Res, "texture");
-                if (twinSlot == nullptr) {
-                    return false; // AdoptTwinByHandle named the refusal
-                }
-                if (!*twinSlot) {
-                    *twinSlot = MakeShared<TextureImpl::BackendTextureObject>();
-                }
-                // COPIED OUT of the table: SyncMipmapsToBackend can grow it (a re-mint adopts
-                // another handle), and Managers.h:381-385's pointer-invalidation warning applies
-                // to exactly this sequence.
-                SharedPtr<TextureImpl::BackendTextureObject> backendTextureObject = *twinSlot;
-                if (!backendTextureObject) {
-                    MGLOG_E_ONCE("%s: No backend texture found for FBO attachment, cannot bind texture.", __func__);
-                    return false;
-                }
-                // P5e (fb): the storage sync BY HANDLE (tx2's seam). The level shadow it reads
-                // is the applier's staged texture store, not a frontend object, which is what
-                // let the object parameter go - UNDER A TRANSPORT. P5e (fix1, ID-81): the
-                // push-monolith arm keeps the frontend sync it had at f6cfcbd3, token for token,
-                // because tx2's record arm inside SyncMipmapsToBackend is itself selected by
-                // `Transport != Monolith` and cannot answer here.
+                auto* attachment = surface.Texture;
+                if (!attachment) return false;
+                const auto& backendTextureObject = TextureImpl::EnsureTextureTwin(*attachment);
                 const Uint64 generation = g_attachmentBackendIdGeneration;
                 const GLuint oldName = backendTextureObject->GetBackendTextureId();
-                backendTextureObject->SyncMipmapsToBackendByHandle(surface.Res);
+                backendTextureObject->SyncMipmapsToBackend(*attachment);
                 // From here on every draw, clear and blit into this framebuffer can write the
                 // texture behind the staged shadow's back (the frontend arm's note, by handle).
-                TextureImpl::NoteDriverSideTextureWriteByHandle(surface.Res);
+                TextureImpl::NoteDriverSideTextureWrite(*attachment);
                 if (!attach && generation == g_attachmentBackendIdGeneration &&
                     oldName == backendTextureObject->GetBackendTextureId())
                     return true;
@@ -559,7 +534,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // rather than consulted: the two are one statement the emitter has to make
             // twice, and a record where they disagree is a seam defect, not an empty point.
             // Picking a winner silently is what this refuses to do.
-            const Bool readSurfaceEmpty = MG_Pipe::MGPipeHandleIsNull(record.ReadSurface.Res);
+            const Bool readSurfaceEmpty = !record.ReadSurface.HasAttachment();
             if (readSurfaceEmpty != (record.ReadSurface.Kind == MG_Pipe::kMGPipeSurfaceKindNone)) {
                 MGLOG_E_ONCE("MGPipe: framebuffer %u's resolved read surface says Res={%u, %u} and "
                              "Kind=%u, which disagree about whether it names anything - refusing "
@@ -580,9 +555,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Bool matched = false;
                 for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
                     const auto& color = record.Color[i];
-                    if (color.Res == record.ReadSurface.Res && color.Kind == record.ReadSurface.Kind &&
-                        color.Layered == record.ReadSurface.Layered && color.Level == record.ReadSurface.Level &&
-                        color.NumViews == record.ReadSurface.NumViews && color.Layer == record.ReadSurface.Layer &&
+                    if (color.SameObject(record.ReadSurface) && color.Layered == record.ReadSurface.Layered &&
+                        color.Level == record.ReadSurface.Level && color.NumViews == record.ReadSurface.NumViews &&
+                        color.Layer == record.ReadSurface.Layer &&
                         color.UploadTarget == record.ReadSurface.UploadTarget) {
                         pushedReadBuf = static_cast<FramebufferAttachmentType>(
                             static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(i));
@@ -725,58 +700,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // it. The records already carry the answer: every applied set_framebuffer_state names
         // its eleven surfaces, so the relation is maintained where the record is consumed.
         //
-        // KEYED ON THE TEXTURE SLOT rather than on {slot, gen}. The question a detach asks is
-        // "does the driver have this texture id hanging off some framebuffer", the points are
-        // re-derived from the record on every hit, and a stale entry left by a recycled slot
-        // therefore costs one record walk that matches nothing. The FRAMEBUFFER handles are
-        // stored whole, so a recycled framebuffer slot never answers for its predecessor
-        // (FindByHandle refuses a moved Gen).
-        //
-        // MAINTAINED AT THE SYNC, NOT AT THE APPLY, and that is the same set rather than a
-        // smaller one: a framebuffer whose record was never synced has no driver attachment to
-        // detach, and every path that can have one runs this sync first.
-
-        namespace {
-            UnorderedMap<Uint32, Vector<MG_Pipe::MGPipeHandle>> g_framebuffersByAttachedTextureSlot;
-            UnorderedMap<Uint32, Vector<Uint32>> g_attachedTextureSlotsByFramebufferSlot;
-
-            void ForgetFramebufferTextureAttachmentsLocked(Uint32 fboSlot) {
-                auto it = g_attachedTextureSlotsByFramebufferSlot.find(fboSlot);
-                if (it == g_attachedTextureSlotsByFramebufferSlot.end()) return;
-                for (const Uint32 textureSlot : it->second) {
-                    auto listIt = g_framebuffersByAttachedTextureSlot.find(textureSlot);
-                    if (listIt == g_framebuffersByAttachedTextureSlot.end()) continue;
-                    auto& list = listIt->second;
-                    list.erase(std::remove_if(list.begin(), list.end(),
-                                              [&](MG_Pipe::MGPipeHandle h) { return h.Slot == fboSlot; }),
-                               list.end());
-                    if (list.empty()) g_framebuffersByAttachedTextureSlot.erase(listIt);
-                }
-                g_attachedTextureSlotsByFramebufferSlot.erase(it);
-            }
-        } // namespace
-
-        void NoteFramebufferTextureAttachments(MG_Pipe::MGPipeHandle fbo, const MG_Pipe::MGPFramebufferState& record) {
-            if (MG_Pipe::MGPipeHandleIsNull(fbo)) return;
-            ForgetFramebufferTextureAttachmentsLocked(fbo.Slot);
-            Vector<Uint32> textureSlots;
-            const auto note = [&](const MG_Pipe::MGPSurface& surface) {
-                if (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture) return;
-                if (MG_Pipe::MGPipeHandleIsNull(surface.Res)) return;
-                if (std::find(textureSlots.begin(), textureSlots.end(), surface.Res.Slot) != textureSlots.end()) {
-                    return; // one texture at two points is one entry
-                }
-                textureSlots.push_back(surface.Res.Slot);
-                g_framebuffersByAttachedTextureSlot[surface.Res.Slot].push_back(fbo);
-            };
-            for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i)
-                note(record.Color[i]);
-            note(record.Depth);
-            note(record.Stencil);
-            if (textureSlots.empty()) return; // the common Minecraft frame: renderbuffers only
-            g_attachedTextureSlotsByFramebufferSlot[fbo.Slot] = std::move(textureSlots);
-        }
-
         // ---- P5e (fb, §5.4): BackendFramebufferObject::SyncToBackend BY HANDLE ---------------
         //
         // The record's ELEVEN SURFACES ARE THE POINT SET. The object form walks the frontend's
@@ -910,8 +833,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                               : MAX_COLOR_ATTACHMENT_SLOTS + (point == FramebufferAttachmentType::Stencil ? 1 : 0);
                     if (color && slot >= static_cast<SizeT>(g_GLESCapabilities.MaxColorAttachments)) return;
                     auto& held = m_physicalAttachments[slot];
-                    const Bool empty =
-                        surface.Kind == MG_Pipe::kMGPipeSurfaceKindNone || MG_Pipe::MGPipeHandleIsNull(surface.Res);
+                    const Bool empty = !surface.HasAttachment();
                     if (empty) {
                         if (!held || held->Kind != MG_Pipe::kMGPipeSurfaceKindNone) {
                             g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, attachment, GL_RENDERBUFFER, 0);
@@ -922,10 +844,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // The physical point can keep its attachment while its storage is synchronized.
                     const Bool same =
                         !idGenerationMoved && m_syncedBackendIdGeneration == g_attachmentBackendIdGeneration && held &&
-                        held->Res == surface.Res && held->Kind == surface.Kind && held->Level == surface.Level &&
-                        held->Layer == surface.Layer && held->Layered == surface.Layered &&
-                        held->NumViews == surface.NumViews && held->UploadTarget == surface.UploadTarget &&
-                        held->TextureTarget == surface.TextureTarget;
+                        held->SameObject(surface) && held->Level == surface.Level && held->Layer == surface.Layer &&
+                        held->Layered == surface.Layered && held->NumViews == surface.NumViews &&
+                        held->UploadTarget == surface.UploadTarget && held->TextureTarget == surface.TextureTarget;
                     if (SyncAttachmentSurface(glFBOTarget, surface, attachment, !same)) {
                         held = surface;
                     } else {
@@ -941,7 +862,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 applyPoint(FramebufferAttachmentType::Depth, record.Depth);
                 applyPoint(FramebufferAttachmentType::Stencil, record.Stencil);
                 m_syncedAttachmentRecordHash = allSynced ? record.ContentHash : 0;
-                NoteFramebufferTextureAttachments(fbo, record);
             }
 
             // 4. ARB_framebuffer_no_attachments. With no attachment at all the record's geometry

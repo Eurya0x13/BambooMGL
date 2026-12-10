@@ -27,7 +27,6 @@ namespace MobileGL::MG_Backend {
     struct CopyImageEndpoint {
         SharedPtr<MG_State::GLState::ITextureObject> Texture;
         SharedPtr<MG_State::GLState::RenderbufferObject> Renderbuffer;
-        MG_Pipe::MGPipeHandle TextureHandle = MG_Pipe::kMGPipeNullHandle;
         MG_Pipe::MGPipeHandle RenderbufferHandle = MG_Pipe::kMGPipeNullHandle;
 
         Bool IsRenderbuffer() const {
@@ -35,7 +34,6 @@ namespace MobileGL::MG_Backend {
             return Renderbuffer != nullptr;
         }
         Bool Exists() const {
-            if (!MG_Pipe::MGPipeHandleIsNull(TextureHandle)) return true;
             if (!MG_Pipe::MGPipeHandleIsNull(RenderbufferHandle)) return true;
             return Texture != nullptr || Renderbuffer != nullptr;
         }

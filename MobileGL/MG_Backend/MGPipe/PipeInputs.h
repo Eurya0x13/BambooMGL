@@ -50,7 +50,6 @@ namespace MobileGL::MG_Pipe {
     // two sixty-way switches.
     // clang-format off
 #define MGP_INPUT_STORAGE_LIST(X)                                                    \
-    X(GetActiveTextureUnit,                        m_activeTextureUnit)              \
     X(GetBlendColor,                               m_blendColor)                     \
     X(GetBlendEquationIndexed,                     m_blendEquation)                  \
     X(GetBlendFuncIndexed,                         m_blendFunc)                      \
@@ -66,10 +65,8 @@ namespace MobileGL::MG_Pipe {
     X(GetDepthMask,                                m_depthMask)                      \
     X(GetDepthRangeIndexed,                        m_depthRange)                     \
     X(GetFramebufferBindingSlot,                   m_framebufferBindingSlot)         \
-    X(GetImageTextureBinding,                      m_imageTextureBindingBase)        \
     X(GetLineWidth,                                m_lineWidth)                      \
     X(GetLogicOp,                                  m_logicOp)                        \
-    X(GetMaxTouchedTextureUnit,                    m_maxTouchedTextureUnit)          \
     X(GetMinSampleShadingValue,                    m_minSampleShadingValue)          \
     X(GetPatchDefaultInnerLevel,                   m_patchDefaultInnerLevel)         \
     X(GetPatchDefaultOuterLevel,                   m_patchDefaultOuterLevel)         \
@@ -83,12 +80,8 @@ namespace MobileGL::MG_Pipe {
     X(GetProvokingVertexMode,                      m_provokingVertexMode)            \
     X(GetRenderStateParameters,                    m_renderState)                    \
     X(GetRenderStateParametersVersion,             m_renderStateParametersVersion)   \
-    X(GetSamplingResolutionGeneration,             m_samplingResolutionGeneration)   \
     X(GetScissorBox,                               m_scissorBox)                     \
     X(GetStencilState,                             m_stencil)                        \
-    X(GetTextureBindGeneration,                    m_textureBindGeneration)          \
-    X(GetTextureContextId,                         m_textureContextId)               \
-    X(GetTextureUnitObject,                        m_textureUnitBase)                \
     X(GetTransformFeedbackCapturedVertices,        m_transformFeedbackCapturedVertices) \
     X(GetTransformFeedbackGeneration,              m_transformFeedbackGeneration)    \
     X(GetTransformFeedbackPausedPrimitiveCounter,  m_transformFeedbackPausedPrimitiveCounter) \
@@ -104,7 +97,7 @@ namespace MobileGL::MG_Pipe {
     // The five F-class fields, for the arithmetic below and for the sticky table's proof.
     // The forwarded set IS the sticky set (PipeFields.def marks the same five rows F and
     // sticky), so a sixth sticky row without a forwarder is refused here, not by a test.
-    inline constexpr SizeT kMGPipeForwardedFieldCount = 5;
+    inline constexpr SizeT kMGPipeForwardedFieldCount = 4;
     static_assert(kMGPipeForwardedFieldCount == kMGPipeInputStickyFieldCount,
                   "the forwarded (F-class) fields and the sticky fields of PipeFields.def are the same five rows");
 
@@ -155,10 +148,6 @@ namespace MobileGL::MG_Pipe {
         const MGPipeFilledState& FilledState() const { return m_filled; }
 #endif
         // ---- V: values ----
-        Int GetActiveTextureUnit() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetActiveTextureUnit);
-            return m_activeTextureUnit;
-        }
         const FloatVec4& GetBlendColor() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetBlendColor);
             return m_blendColor;
@@ -247,10 +236,6 @@ namespace MobileGL::MG_Pipe {
             MGP_INPUT_CHECK(MGPipeInputField::GetLogicOp);
             return m_logicOp;
         }
-        Int GetMaxTouchedTextureUnit() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetMaxTouchedTextureUnit);
-            return m_maxTouchedTextureUnit;
-        }
         Float GetMinSampleShadingValue() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetMinSampleShadingValue);
             return m_minSampleShadingValue;
@@ -313,10 +298,6 @@ namespace MobileGL::MG_Pipe {
             MGP_INPUT_CHECK(MGPipeInputField::GetRenderStateParameters);
             return m_renderState;
         }
-        Uint64 GetSamplingResolutionGeneration() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetSamplingResolutionGeneration);
-            return m_samplingResolutionGeneration;
-        }
         const IntVec4& GetScissorBox() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetScissorBox);
             return m_scissorBox;
@@ -324,14 +305,6 @@ namespace MobileGL::MG_Pipe {
         const StencilFaceState& GetStencilState(StencilFace face) const {
             MGP_INPUT_CHECK(MGPipeInputField::GetStencilState);
             return m_stencil[face == StencilFace::Back ? 1 : 0];
-        }
-        Uint64 GetTextureBindGeneration() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetTextureBindGeneration);
-            return m_textureBindGeneration;
-        }
-        Uint64 GetTextureContextId() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetTextureContextId);
-            return m_textureContextId;
         }
         Uint64 GetTransformFeedbackCapturedVertices() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetTransformFeedbackCapturedVertices);
@@ -404,28 +377,6 @@ namespace MobileGL::MG_Pipe {
             }
             return *m_framebufferBindingSlot[index];
         }
-        ImageTextureBinding& GetImageTextureBinding(Int unit) {
-            MGP_INPUT_CHECK(MGPipeInputField::GetImageTextureBinding);
-            if (m_imageTextureBindingBase == nullptr) {
-                MGPipeInputPoisonFatalForVerb(MGPipeInputField::GetImageTextureBinding, m_currentVerb);
-            }
-            return m_imageTextureBindingBase[unit];
-        }
-        const ImageTextureBinding& GetImageTextureBinding(Int unit) const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetImageTextureBinding);
-            if (m_imageTextureBindingBase == nullptr) {
-                MGPipeInputPoisonFatalForVerb(MGPipeInputField::GetImageTextureBinding, m_currentVerb);
-            }
-            return m_imageTextureBindingBase[unit];
-        }
-        TextureUnit& GetTextureUnitObject(Int unit) {
-            MGP_INPUT_CHECK(MGPipeInputField::GetTextureUnitObject);
-            if (m_textureUnitBase == nullptr) {
-                MGPipeInputPoisonFatalForVerb(MGPipeInputField::GetTextureUnitObject, m_currentVerb);
-            }
-            return m_textureUnitBase[unit];
-        }
-
         // ---- F: forwarded to the live context (MG_Impl/Pipe/PipeFill.cpp); sticky ----
         // Each takes an argument that is not verb state - a GL name, a lifetime id, a target -
         // i.e. it is a lookup or a reverse-channel write, not a state read; there is no value
@@ -438,7 +389,6 @@ namespace MobileGL::MG_Pipe {
         // is therefore consulted by no accessor; the tests pin it through
         // MGPipeInputFieldIsFresh directly.
         SizeT GetBufferBindingPointCount(BufferTarget target) const;
-        const SharedPtr<ITextureObject>& GetTextureObject(Uint index);
         Bool HasOpenTransformFeedbackSpan(Uint64 lifetimeId) const;
         void InvalidateCompileEnv();
         // Dropped with an MGLOG_E_ONCE when no context is live; today's guarded sites never
@@ -500,7 +450,6 @@ namespace MobileGL::MG_Pipe {
 #endif
 
         // ---- V ----
-        Int m_activeTextureUnit = 0;
         FloatVec4 m_blendColor{};
         BlendEquation m_blendEquation[kMGMaxDrawBuffers][2]{};
         BlendFactor m_blendFunc[kMGMaxDrawBuffers][4]{};
@@ -517,7 +466,6 @@ namespace MobileGL::MG_Pipe {
         FloatVec2 m_depthRange[kMaxViewports]{};
         Float m_lineWidth = 0.f;
         LogicOperation m_logicOp{};
-        Int m_maxTouchedTextureUnit = -1;
         Float m_minSampleShadingValue = 0.f;
         FloatVec2 m_patchDefaultInnerLevel{};
         FloatVec4 m_patchDefaultOuterLevel{};
@@ -531,9 +479,6 @@ namespace MobileGL::MG_Pipe {
         Uint32 m_primitiveRestartIndex = 0;
         ProvokingVertexMode m_provokingVertexMode{};
         RenderStateParameters m_renderState{};
-        Uint64 m_samplingResolutionGeneration = 0;
-        Uint64 m_textureBindGeneration = 0;
-        Uint64 m_textureContextId = 0;
         IntVec4 m_scissorBox{};
         StencilFaceState m_stencil[kStencilFaceCount]{};
         Uint64 m_transformFeedbackCapturedVertices = 0;
@@ -549,8 +494,6 @@ namespace MobileGL::MG_Pipe {
 
         // ---- O ----
         BindingSlot<FramebufferObject>* m_framebufferBindingSlot[kFramebufferTargetCount]{};
-        ImageTextureBinding* m_imageTextureBindingBase = nullptr;
-        TextureUnit* m_textureUnitBase = nullptr;
     };
 
     // The process-wide block, used by every thread outside a served session (see gPipeInputs

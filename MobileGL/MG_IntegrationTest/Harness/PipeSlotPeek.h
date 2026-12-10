@@ -44,15 +44,12 @@ namespace MGITest {
         // object's own destructor, whatever backend is running), so every one of them can leak
         // the P3a C-1 way - and the leak is invisible in pixels, in GL names and in
         // glGetError, exactly as the VertexElementsCso one was.
-        Texture,
         Renderbuffer,
         // Framebuffer has a HANDLE but no wire lifetime (D-I2): no create_*, no destroy row in
         // the catalog, and its death helper does the notice and the free and emits nothing.
         // That makes the allocator the ONLY observable of its lifetime, so this row matters
         // more here than the others rather than less.
         Framebuffer,
-        SamplerCso,
-        SamplerViewCso,
     };
 
     // Live slots of this kind right now, and one past the highest slot ever handed out.

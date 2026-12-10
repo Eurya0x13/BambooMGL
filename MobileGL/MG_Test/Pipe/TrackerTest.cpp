@@ -167,11 +167,11 @@ namespace {
         ExpectOnly(MGPipeAggregate::TextureContent, before, Snap());
     }
 
-    TEST_F(TrackerAggregates, ATextureParameterMovesOnlyTheParamsAggregate) {
+    TEST_F(TrackerAggregates, ATextureSwizzleMovesOnlyTheParamsAggregate) {
         const auto& tex = Ctx().CreateTextureObject(2, TextureTarget::Texture2D);
         ASSERT_TRUE(tex != nullptr);
         const Snapshot before = Snap();
-        tex->SetMaxLevel(4);
+        tex->SetSwizzleParam(MobileGL::TextureSwizzleParam::Red, MobileGL::TextureSwizzleParam::Blue);
         ExpectOnly(MGPipeAggregate::TextureParams, before, Snap());
     }
 
@@ -372,16 +372,13 @@ namespace {
         // program bits are one family because an operator switching programs off has to get
         // the whole legacy arm, and so are the three unit-set bits.
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewFramebuffer), kMGPipeSubsystemFramebuffer);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSamplerViews), kMGPipeSubsystemSamplers);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSamplers), kMGPipeSubsystemSamplers);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderImages), kMGPipeSubsystemSamplers);
         // AND NO BIT NAMES THE TEXTURE-RESOURCE SUBSYSTEM. Its calls are dispatched from the
         // GL entry points that cause them - a constructor, a storage definition, a
         // glTexParameter - not from a dirty walk, exactly as P3a's buffer family is, so a bit
         // that started naming it would gate the emission twice and the two gates would
         // disagree the first time one of them was edited.
         for (SizeT i = 0; i < kMGPipeDirtyCount; ++i) {
-            EXPECT_NE(MGPipeSubsystemForDirty(static_cast<MGPipeDirty>(i)), kMGPipeSubsystemTextureResources)
+            EXPECT_NE(MGPipeSubsystemForDirty(static_cast<MGPipeDirty>(i)), kMGPipeSubsystemRenderbuffers)
                 << kMGPipeDirtyNames[i];
         }
     }
@@ -472,19 +469,6 @@ namespace {
     // by IDENTITY only, so a bound texture whose CONTENT moved looks unchanged to it.
     // ARCHITECTURE.md 13.2 names under-firing as the dangerous direction, and this is the
     // first test of it.
-    TEST_F(TrackerWalk, AggregateGenerationCatchesABoundTextureMoving) {
-        const auto& tex = Ctx().CreateTextureObject(1, TextureTarget::Texture2D);
-        ASSERT_TRUE(tex != nullptr);
-        Walk(); // prime
-        EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-
-        static_cast<TextureObjectBase*>(tex.get())->BumpContentVersion();
-        EXPECT_NE(Walk() & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u)
-            << "a bound texture's content moved and NEW_SAMPLER_VIEWS did not fire";
-        // and it settles again, so the bit is a shutter and not a stuck flag
-        EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        m_cache.Reset();
-    }
 
     // A NaN outer level is a legal glPatchParameterfv value and has to compare equal to
     // itself, which float equality does not do and a byte compare does.
@@ -577,165 +561,25 @@ namespace {
     // TextureUnit::SetSamplerObject, and BOTH of those bump the TEXTURE BIND generation, which
     // is bit 12's. The only writers of the sampling-resolution generation are parameter
     // changes. This case makes those two calls, in that order, with nothing else moving.
-    TEST_F(TrackerWalk, ASamplerBindAloneFiresTheSamplerStateBit) {
-        ASSERT_TRUE(Ctx().CreateSamplerObject(1) != nullptr);
-        ASSERT_TRUE(Ctx().CreateSamplerObject(2) != nullptr);
-
-        Ctx().NoteTextureUnitTouched(3);
-        Ctx().GetTextureUnitObject(3).SetSamplerObject(Ctx().GetSamplerObject(1));
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        // The one and only change: unit 3 now carries a DIFFERENT sampler object, whose
-        // parameters happen to differ from the first one's. No glSamplerParameter*, no
-        // glTexParameter*, so the sampling-resolution generation cannot have moved.
-        Ctx().NoteTextureUnitTouched(3);
-        Ctx().GetTextureUnitObject(3).SetSamplerObject(Ctx().GetSamplerObject(2));
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplers), 0u)
-            << "bind_sampler_states is emitted off NEW_SAMPLERS and never saw the sampler bind";
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u)
-            << "the view set is re-resolved on a sampler bind too - completeness depends on the "
-               "effective sampler - and that half was already right";
-        EXPECT_EQ(Walk(), 0u) << "the widened shutter fires forever";
-    }
-
-    TEST_F(TrackerWalk, ARedundantDefaultBindStillPublishesAGrowingSamplerWindow) {
-        Walk();
-        ASSERT_EQ(Walk(), 0u);
-        const Uint64 generation = Ctx().GetTextureBindGeneration();
-        Ctx().NoteTextureUnitTouched(7, false);
-        ASSERT_EQ(Ctx().GetTextureBindGeneration(), generation);
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplers), 0u);
-        EXPECT_EQ(Walk(), 0u);
-    }
-
-    TEST_F(TrackerWalk, ARestagedProgramPipelineRefreshesOpaqueUnits) {
-        Vector<Uint> names;
-        Ctx().GenProgramPipelineNames(1, names);
-        ASSERT_EQ(names.size(), 1u);
-        Ctx().CreateProgramPipelineObject(names[0]);
-        Ctx().BindProgramPipelineObject(names[0]);
-        const auto& pipeline = Ctx().GetBoundProgramPipeline();
-        ASSERT_TRUE(pipeline != nullptr);
-        ASSERT_TRUE(Ctx().GetCurrentProgram() == nullptr)
-            << "the premise of this case is that the program family has no current program";
-
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        // What glUseProgramStages does at the end of its validation: one stage changes.
-        const Uint vertex = Ctx().CreateProgram();
-        pipeline->SetStageProgram(MobileGL::ShaderStage::Vertex, Ctx().GetProgramObject(vertex));
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
-
-        EXPECT_EQ(Walk(), 0u) << "the pipeline arm fires forever";
-    }
 
     // The same three bits, moved by the OTHER event that changes what a pipeline draws: a
     // stage program's relink. The stage set does not move at all here - only the link version
     // the composite cache is keyed on, which is what makes GetProgramForDraw build a new one.
-    TEST_F(TrackerWalk, ARelinkOfAStageProgramRefreshesOpaqueUnits) {
-        Vector<Uint> names;
-        Ctx().GenProgramPipelineNames(1, names);
-        ASSERT_EQ(names.size(), 1u);
-        Ctx().CreateProgramPipelineObject(names[0]);
-        Ctx().BindProgramPipelineObject(names[0]);
-        const auto& pipeline = Ctx().GetBoundProgramPipeline();
-        ASSERT_TRUE(pipeline != nullptr);
-
-        const Uint vertex = Ctx().CreateProgram();
-        const SharedPtr<MG_State::GLState::ProgramObject> stage = Ctx().GetProgramObject(vertex);
-        ASSERT_TRUE(stage != nullptr);
-        pipeline->SetStageProgram(MobileGL::ShaderStage::Vertex, stage);
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        // A real relink, through the entry point glLinkProgram drives. It fails - the
-        // program has no shaders attached - and that is deliberate: Link()'s PROLOGUE is where
-        // the link-observable versions are bumped, before any early-out, precisely so that
-        // every memo keyed on them reads stale from the instant the relink is enqueued.
-        stage->Link();
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
-
-        EXPECT_EQ(Walk(), 0u);
-    }
 
     // AND THE HANDOVER, which is the shape an application actually writes: a program is in
     // use, a pipeline is bound underneath it, and glUseProgram(0) hands the draw to the
     // pipeline (GL 4.6 core 7.4). The program in use wins while there is one - so the bits
     // must move when the SOURCE changes - and the pipeline must drive them afterwards.
-    TEST_F(TrackerWalk, UseProgramZeroLeavesTheBoundPipelineDrivingOpaqueUnits) {
-        Vector<Uint> names;
-        Ctx().GenProgramPipelineNames(1, names);
-        ASSERT_EQ(names.size(), 1u);
-        Ctx().CreateProgramPipelineObject(names[0]);
-        Ctx().BindProgramPipelineObject(names[0]);
-        const auto& pipeline = Ctx().GetBoundProgramPipeline();
-        ASSERT_TRUE(pipeline != nullptr);
-
-        const Uint installed = Ctx().CreateProgram();
-        Ctx().UseProgram(installed);
-        ASSERT_TRUE(Ctx().GetCurrentProgram() != nullptr);
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        Ctx().UseProgram(0);
-        const Uint32 handover = Walk();
-        EXPECT_NE(handover & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        ASSERT_EQ(Walk(), 0u);
-
-        // The pipeline is the source now, so a stage change has to reach the same bits.
-        const Uint vertex = Ctx().CreateProgram();
-        pipeline->SetStageProgram(MobileGL::ShaderStage::Vertex, Ctx().GetProgramObject(vertex));
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
-    }
 
     // P4a FABLE SEAM F-1. set_sampler_views is resolved for the PROGRAM IN USE (the sampler
     // uniform's type picks which of a unit's targets is the view), and bit 12's shutter read
     // only the texture-content aggregate and the bind generation - so `glUseProgram(P1); draw;
     // glUseProgram(P2); draw` never re-emitted the set and the record went on describing P1's
     // units. A program switch alone, with no bind and no texture change, has to fire it.
-    TEST_F(TrackerWalk, AProgramSwitchAloneFiresTheSamplerViewBit) {
-        const Uint first = Ctx().CreateProgram();
-        const Uint second = Ctx().CreateProgram();
-        Ctx().UseProgram(first);
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
 
-        Ctx().UseProgram(second);
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u)
-            << "the view set is resolved for the program in use and a glUseProgram alone did not "
-               "re-emit it (F-1)";
-        EXPECT_EQ(Walk(), 0u) << "the widened shutter fires forever";
-    }
-
-    // The other input F-1 added: the params aggregate. SamplerEmit.h drops a unit's view to
     // null when SamplesAsIncompleteTexture says so, and that predicate reads the effective
     // sampler's filters and the level range - a glTexParameteri that completes a texture fired
     // bit 13 and left the view entry null.
-    TEST_F(TrackerWalk, ATextureParameterAloneFiresTheSamplerViewBit) {
-        const auto& tex = Ctx().CreateTextureObject(1, TextureTarget::Texture2D);
-        ASSERT_TRUE(tex != nullptr);
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        tex->SetMaxLevel(4);
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u)
-            << "completeness is a view-set input and a parameter change did not re-resolve it";
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplers), 0u);
-        EXPECT_EQ(Walk(), 0u);
-    }
 
     // P4a FABLE SEAM F-2 (and E's SD-4, which is this bit through a buffer image). Bit 14's
     // plain-program arm mixed GetImageUnitVersion() ALONE - a per-program counter that two
@@ -743,23 +587,6 @@ namespace {
     // glUniform1i - so a glUseProgram between them fired nothing and set_shader_images' window
     // stayed the previous program's. The pipeline arm already mixed stageLinks; the plain arm
     // now mixes the same identity bit 6 reads.
-    TEST_F(TrackerWalk, AProgramSwitchBetweenEqualImageUnitCountersFiresTheShaderImageBit) {
-        const Uint first = Ctx().CreateProgram();
-        const Uint second = Ctx().CreateProgram();
-        ASSERT_EQ(Ctx().GetProgramObject(first)->GetImageUnitVersion(),
-                  Ctx().GetProgramObject(second)->GetImageUnitVersion())
-            << "the premise of this case is two programs whose image-unit counters are equal";
-        Ctx().UseProgram(first);
-        Walk();
-        ASSERT_EQ(Walk(), 0u) << "the fixture did not reach a steady state";
-
-        Ctx().UseProgram(second);
-        const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u)
-            << "set_shader_images' window is the program's and a glUseProgram alone did not "
-               "re-emit it (F-2)";
-        EXPECT_EQ(Walk(), 0u) << "the widened shutter fires forever";
-    }
 
     // ===================================================================================
     // set_vertex_attrib_defaults' payload (P2 brief D10)
@@ -1088,32 +915,15 @@ namespace {
 
     // glTexParameteri through B on a texture A samples: completeness (bit 12's null view),
     // the effective sampler (bit 13) and the image window (bit 14) all moved.
-    TEST_F(TrackerShareGroup, ATextureParameterThroughASiblingFiresTheUnitSetBits) {
-        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
-        ASSERT_TRUE(tex != nullptr);
-        ASSERT_EQ(m_b->GetTextureObject(1), tex) << "the premise is ONE texture seen by both contexts";
-        PrimeA();
-
+    TEST_F(TrackerShareGroup, ASharedTextureParameterChangeInvalidatesSamplingResolution) {
+        const auto& object = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
+        ASSERT_NE(object, nullptr);
+        const auto& group = *m_a->GetShareGroup();
+        constexpr auto clock = MobileGL::MG_State::GLState::ShareGroupState::SharedClock::SamplingResolution;
+        const Uint64 before = group.ReadSharedClock(clock);
         MakeLive(m_b);
-        tex->SetMaxLevel(4);
-        const Uint32 dirty = WalkA();
-        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "a sibling's glTexParameteri moved completeness");
-        ExpectFired(dirty, MGPipeDirty::NewSamplers, "a sibling's glTexParameteri moved the sampler state");
-        ExpectFired(dirty, MGPipeDirty::NewShaderImages, "a sibling's glTexParameteri moved the image window");
-        EXPECT_EQ(WalkA(), 0u) << "the share clocks fire forever";
-    }
-
-    TEST_F(TrackerShareGroup, ATextureUploadThroughASiblingFiresTheViewAndImageBits) {
-        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
-        ASSERT_TRUE(tex != nullptr);
-        PrimeA();
-
-        MakeLive(m_b);
-        static_cast<TextureObjectBase*>(tex.get())->BumpContentVersion();
-        const Uint32 dirty = WalkA();
-        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "a sibling's upload can define the level a view needs");
-        ExpectFired(dirty, MGPipeDirty::NewShaderImages, "a sibling's upload moved the image window's input");
-        EXPECT_EQ(WalkA(), 0u);
+        object->SetMaxLevel(4);
+        EXPECT_GT(group.ReadSharedClock(clock), before);
     }
 
     // F-3 across contexts: set_framebuffer_state inlines an attachment's format and extent, so
@@ -1131,7 +941,6 @@ namespace {
         tex->SetInternalFormat(MobileGL::TextureInternalFormat::RGBA8);
         const Uint32 dirty = WalkA();
         ExpectFired(dirty, MGPipeDirty::NewFramebuffer, "A's attachment was redefined through B (F-3)");
-        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "the definition moved the params aggregate too");
         EXPECT_EQ(WalkA(), 0u);
     }
 
@@ -1152,37 +961,19 @@ namespace {
         EXPECT_EQ(WalkA(), 0u);
     }
 
-    TEST_F(TrackerShareGroup, ASamplerParameterThroughASiblingFiresTheSamplerBit) {
-        const auto& sampler = m_a->CreateSamplerObject(1);
-        ASSERT_TRUE(sampler != nullptr);
-        PrimeA();
-
+    TEST_F(TrackerShareGroup, ASharedSamplerParameterChangeInvalidatesSamplingResolution) {
+        const auto& object = m_a->CreateSamplerObject(1);
+        ASSERT_NE(object, nullptr);
+        const auto& group = *m_a->GetShareGroup();
+        constexpr auto clock = MobileGL::MG_State::GLState::ShareGroupState::SharedClock::SamplingResolution;
+        const Uint64 before = group.ReadSharedClock(clock);
         MakeLive(m_b);
-        sampler->SetWrapS(MobileGL::SamplerWrapMode::ClampToEdge);
-        const Uint32 dirty = WalkA();
-        ExpectFired(dirty, MGPipeDirty::NewSamplers, "a sibling's glSamplerParameteri moved the CSO");
-        EXPECT_EQ(WalkA(), 0u);
+        object->SetWrapS(MobileGL::SamplerWrapMode::ClampToEdge);
+        EXPECT_GT(group.ReadSharedClock(clock), before);
     }
 
     // The split shape: one tracker per context, and B walks as well. B's own walk sees its own
     // aggregate; A's sees the clock.
-    TEST_F(TrackerShareGroup, EachContextsOwnTrackerSeesTheSiblingsChange) {
-        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
-        ASSERT_TRUE(tex != nullptr);
-        MGPipeTracker trackerB;
-        PrimeA();
-        MakeLive(m_b);
-        trackerB.Update(*m_b, MGPipeVerbClass::kDraw);
-        ASSERT_EQ(trackerB.Update(*m_b, MGPipeVerbClass::kDraw), 0u);
-
-        tex->SetMaxLevel(4);
-        EXPECT_NE(trackerB.Update(*m_b, MGPipeVerbClass::kDraw) & MGPipeDirtyBit(MGPipeDirty::NewSamplers), 0u);
-        ExpectFired(WalkA(), MGPipeDirty::NewSamplers, "B's tracker saw the change and A's did not");
-        EXPECT_EQ(WalkA(), 0u);
-        MakeLive(m_b);
-        EXPECT_EQ(trackerB.Update(*m_b, MGPipeVerbClass::kDraw), 0u)
-            << "B fired again with nothing moved: its own change reached it twice";
-    }
 
     TEST_F(TrackerShareGroup, GlobalUniformChangeDoesNotPublishPipeState) {
         const Uint program = m_a->CreateProgram();

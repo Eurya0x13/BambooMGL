@@ -1349,7 +1349,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         // re-Acquires from the cache and releases the previous handle here. An over-call is
         // free: the emitter's version-first skip reads GetTextureParamsVersion() AND
         // SamplerObject::GetVersion() and returns without hashing anything when neither moved.
-        MobileGL::MG_Pipe::MGPipeEmitTextureParams(*textureObject);
     }
 
     // The float twin of TextureParameterObject_State.
@@ -1463,7 +1462,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         // re-Acquires from the cache and releases the previous handle here. An over-call is
         // free: the emitter's version-first skip reads GetTextureParamsVersion() AND
         // SamplerObject::GetVersion() and returns without hashing anything when neither moved.
-        MobileGL::MG_Pipe::MGPipeEmitTextureParams(*textureObject);
     }
 
     const SharedPtr<MG_State::GLState::ITextureObject>& GetTextureObjectByTarget(
@@ -5108,7 +5106,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         viewObject->SetInternalFormat(viewInternalFormat);
         viewObject->SetSamples(storageOwner->GetSamples());
         viewObject->SetFixedSampleLocations(storageOwner->HasFixedSampleLocations());
-        MG_Pipe::MGPipeEmitSamplerViewCreate(*viewObject);
     }
 
     void TexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width) {

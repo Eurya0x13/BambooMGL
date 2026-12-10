@@ -3400,7 +3400,7 @@ void main() { fragColor = texture(Albedo, vUv) + vec4(texelFetch(Ids, ivec2(0), 
 // EXT_texture_buffer requirement from the image type itself. There is nothing in the module
 // to strip - which is why the OES driver is served by retargeting the emitted directive
 // (RetargetTextureBufferExtension) rather than by rewriting the SPIR-V.
-TEST_F(ProgramUtilTest, BufferTextureSamplerEmitsTheExtDirectiveInEssl) {
+TEST_F(ProgramUtilTest, BufferTextureUsesTheExtDirectiveInEssl) {
     using namespace MG_Util::ShaderTranspiler;
 
     String fs = R"(#version 330 core

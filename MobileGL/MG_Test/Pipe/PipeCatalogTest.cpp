@@ -140,10 +140,10 @@ TEST(PipeCatalog, GeneratedTablesHoldTheWholeCatalog) {
     // whole-session edge, not a context-family verb.
     EXPECT_EQ(ClassCount<kScreen>(), 12u); // + shared_image (opcode 85), a kScreen table row
     EXPECT_EQ(ClassCount<kCtxQuery>(), 8u);
-    EXPECT_EQ(ClassCount<kCtxCso>(), 7u);
-    EXPECT_EQ(ClassCount<kCtxState>(), 10u);
+    EXPECT_EQ(ClassCount<kCtxCso>(), 3u);
+    EXPECT_EQ(ClassCount<kCtxState>(), 7u);
     // + P9's get_texture_image_to_buffer (§1), beside get_texture_image.
-    EXPECT_EQ(ClassCount<kCtxObject>(), 4u);
+    EXPECT_EQ(ClassCount<kCtxObject>(), 1u);
     EXPECT_EQ(ClassCount<kCtxVerb>(), 3u);
 }
 
@@ -220,8 +220,8 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     }
     EXPECT_EQ(installed + nulls, static_cast<SizeT>(kMGPipeCallCount));
 
-    EXPECT_EQ(installed, 21u) << "the routed rows and the applier's entry points disagree";
-    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 21u);
+    EXPECT_EQ(installed, 12u) << "the routed rows and the applier's entry points disagree";
+    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 12u);
     const void* const* escapes = reinterpret_cast<const void* const*>(&gMGPipeRouteEscapes);
     SizeT escapesInstalled = 0;
     for (SizeT i = 0; i < sizeof(MGPipeRouteEscapes) / sizeof(void*); ++i) {
@@ -229,7 +229,7 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     }
     EXPECT_EQ(escapesInstalled, 1u) << "an escape row is null; its call site would take a null "
                                        "pointer rather than fall back to anything";
-    EXPECT_EQ(installed + escapesInstalled, 22u)
+    EXPECT_EQ(installed + escapesInstalled, 13u)
         << "the two tables plus the escapes must be exactly PipeApply.h's bodied entry points";
 
     // And the rows that MUST still be null, named rather than counted: these are calls with no
@@ -256,7 +256,7 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
 // RETIRED ROW: op 46 keeps its number, because opcodes only ever grow, and its record keeps its
 // layout so a decoder can bounds-check what it then declines.
 TEST(PipeCatalog, ResidualBlockSizeIsPinned) {
-    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 30u);
+    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 23u);
     EXPECT_EQ(sizeof(MGPResidualValueState), 32u);
 }
 
@@ -302,27 +302,13 @@ TEST(PipeCatalog, ResidualBlockIsExactlyItsTwoValueStructsPlusPatchTail) {
 // compiler catches only where somebody asked it to. MGP_ASSERT_POD already pins both sizes in
 // MGPipeTypes.h; what is pinned HERE is the SHAPE the two edits were made for, because that is
 // what a later phase would silently undo.
-TEST(PipeCatalog, TextureParamsNameTheirBuiltinSamplerAndFramebufferStateNamesItsTarget) {
-    // 32 -> 40: the CSO handle carrying the SamplerParameters of the SamplerObject every
-    // ITextureObject owns, plus the second resync bit. Naming the CSO rather than widening
-    // this payload with a filter/wrap/border block is what keeps ONE authority for one value -
-    // duplicating SamplerParameters on the wire would give two.
-    EXPECT_EQ(sizeof(MGPTextureParams), 40u);
-    EXPECT_EQ(offsetof(MGPTextureParams, Res), 0u);
-    EXPECT_EQ(offsetof(MGPTextureParams, BuiltinSampler), 8u);
-    EXPECT_EQ(offsetof(MGPTextureParams, SamplerResync), 26u);
-    // The two resync bits are SEPARATE bytes and must stay so: ForceResync guards a swizzle
-    // override the frontend params version does not move for, SamplerResync guards an
-    // incomplete texture sampling (0,0,0,1) after a driver re-mint. Different failures,
-    // different owners, one byte each.
-    EXPECT_NE(offsetof(MGPTextureParams, ForceResync), offsetof(MGPTextureParams, SamplerResync));
-
+TEST(PipeCatalog, FramebufferStateNamesItsTarget) {
     // Pad0 -> Uint8 Target, and the SIZE DID NOT MOVE, which is the whole point: the record
     // describes one framebuffer OBJECT and Target says which binding(s), if any, it also
     // sets, and that costs a byte the struct already had. Named (ID-19) cost nothing at all -
     // it is a fourth value of a byte that was already there, which is why the applier could
     // be given a per-object table without a wire change.
-    EXPECT_EQ(sizeof(MGPFramebufferState), 304u);
+    EXPECT_EQ(sizeof(MGPFramebufferState), 480u);
     EXPECT_EQ(static_cast<Uint8>(MGPipeFramebufferTarget::Draw), 0u);
     EXPECT_EQ(static_cast<Uint8>(MGPipeFramebufferTarget::Read), 1u);
     EXPECT_EQ(static_cast<Uint8>(MGPipeFramebufferTarget::Both), 2u);
@@ -348,91 +334,8 @@ TEST(PipeCatalog, TextureParamsNameTheirBuiltinSamplerAndFramebufferStateNamesIt
 
     // And the two unit bounds, which bound all three var-tail sets. One merged unit space, no
     // stage dimension.
-    EXPECT_EQ(kMGPipeMaxTextureUnits, 192u);
-    EXPECT_EQ(kMGPipeMaxImageUnits, 192u);
 }
 
-// D-A3: the resource-target enum minted beside the field, and the property that makes it worth
-// minting - EVERY TextureTarget has a row, checked at compile time by a table with no
-// `default:` arm, so adding a target is a build break rather than a descriptor that silently
-// describes the wrong kind of storage.
-TEST(PipeCatalog, EveryTextureTargetMapsToItsOwnResourceTarget) {
-    // The compile-time half is MGPipeEveryTextureTargetIsMapped's static_assert; this is the
-    // same walk at runtime, so the case names the offender instead of the build naming a line.
-    for (SizeT i = 0; i < static_cast<SizeT>(TextureTarget::TextureTargetCount); ++i) {
-        const auto target = static_cast<TextureTarget>(i);
-        EXPECT_NE(MGPipeResourceTargetForTextureTarget(target), kMGPipeResourceTargetUnmapped)
-            << "TextureTarget " << i << " has no MGPResourceDesc::Target row";
-        EXPECT_LT(MGPipeResourceTargetForTextureTarget(target), static_cast<Uint32>(MGPipeResourceTarget::Count));
-    }
-    // A rectangle texture is NOT a 2D texture on the wire. Espryt lowers both to GL_TEXTURE_2D
-    // at bind time and lowers Texture1D the same way, and Tex1D still has an enumerator of its
-    // own; folding rectangle onto Tex2D here would erase a distinction both backends switch on.
-    EXPECT_NE(MGPipeResourceTargetForTextureTarget(TextureTarget::Texture2D),
-              MGPipeResourceTargetForTextureTarget(TextureTarget::TextureRectangle));
-}
-
-// P4a, D-D3 / ID-12: MGPSubData::Target is TWO facts in one Uint16 - the low byte says which
-// KIND of storage the destination is, the high byte which cube face / upload target the level
-// belongs to - and the packing is the contract's, not each emitter's.
-//
-// The property this case exists for is the COLLISION the packing prevents.
-// TextureUploadTarget::Texture1D is 0 and the applier's buffer branch tests the WHOLE field
-// == 0, so a texture record carrying the bare upload enumerator would be indistinguishable
-// from a buffer record exactly when its owner is a 1D texture, and that texture's upload
-// would be dispatched into the buffer path. Nothing else in the tree would have said so.
-TEST(PipeCatalog, SubDataTargetPacksAResourceTargetAndAnUploadTarget) {
-    // Both halves must fit their byte, or the encoding is not an encoding.
-    static_assert(static_cast<Uint32>(MGPipeResourceTarget::Count) <= 0x100u);
-    static_assert(static_cast<Uint32>(TextureUploadTarget::TextureUploadTargetCount) <= 0x100u);
-
-    // 0 first, and deliberately: it is the enumerator that makes the collision possible. Then
-    // the plain 2D upload, the first and last cube face, and the largest enumerator the enum
-    // has, which is what proves the byte is wide enough in practice and not just in principle.
-    const Uint32 uploadTargets[] = {
-        0u,
-        static_cast<Uint32>(TextureUploadTarget::Texture2D),
-        static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX),
-        static_cast<Uint32>(TextureUploadTarget::CubeMapNegativeZ),
-        static_cast<Uint32>(TextureUploadTarget::TextureUploadTargetCount) - 1u,
-    };
-    for (Uint32 resource = 0; resource < static_cast<Uint32>(MGPipeResourceTarget::Count); ++resource) {
-        for (const Uint32 upload : uploadTargets) {
-            const Uint16 packed = MGPipePackSubDataTarget(resource, upload);
-            EXPECT_EQ(MGPipeSubDataResourceTargetOf(packed), static_cast<Uint8>(resource))
-                << "resource target " << resource << " upload target " << upload;
-            EXPECT_EQ(MGPipeSubDataUploadTargetOf(packed), static_cast<Uint8>(upload))
-                << "resource target " << resource << " upload target " << upload;
-        }
-    }
-
-    // What a real cube-face record reads back as, through the field rather than a local.
-    MGPSubData record{};
-    record.Target = MGPipePackSubDataTarget(MGPipeResourceTargetForTextureTarget(TextureTarget::TextureCubeMap),
-                                            static_cast<Uint32>(TextureUploadTarget::CubeMapNegativeY));
-    EXPECT_EQ(MGPipeSubDataResourceTargetOf(record.Target), static_cast<Uint8>(MGPipeResourceTarget::TexCube));
-    EXPECT_EQ(MGPipeSubDataUploadTargetOf(record.Target), static_cast<Uint8>(TextureUploadTarget::CubeMapNegativeY));
-    // Six faces share one resource target: the high byte is the only thing that tells them
-    // apart, which is why it cannot be dropped.
-    EXPECT_EQ(MGPipeSubDataResourceTargetOf(
-                  MGPipePackSubDataTarget(static_cast<Uint32>(MGPipeResourceTarget::TexCube),
-                                          static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX))),
-              MGPipeSubDataResourceTargetOf(record.Target));
-    EXPECT_NE(MGPipeSubDataUploadTargetOf(
-                  MGPipePackSubDataTarget(static_cast<Uint32>(MGPipeResourceTarget::TexCube),
-                                          static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX))),
-              MGPipeSubDataUploadTargetOf(record.Target));
-}
-
-// P4a, ID-12: the three constants MGPSurface::Kind is spelled with, the texture target the
-// record grew where its Pad0 was, and MGPTextureParams::DepthStencilMode's two numbers.
-//
-// All three were UNSTATED in the contract and were being re-invented on both sides of the
-// boundary - which is the way a wire field acquires two meanings. The values themselves are
-// unremarkable; what this case pins is that there is exactly one spelling of each.
-
-
-// G3's opcode numbering is the wire protocol. Position in PipeCalls.def, 1-based, no holes.
 TEST(PipeCatalog, CoverageAccountsForEveryInventoryRow) {
     EXPECT_EQ(kMGPipeInventoryReadPoints, 477u);
     EXPECT_EQ(kMGPipeInventoryUnmapped, 0u);
@@ -445,7 +348,7 @@ TEST(PipeCatalog, CoverageAccountsForEveryInventoryRow) {
 // G5's field ids come from the same accessor list as the coverage table, and every field
 // starts un-filled: reading one before its verb fills it is the poison's whole job.
 TEST(PipeCatalog, PipeInputFieldsStartUnfilled) {
-    EXPECT_EQ(kMGPipeInputFieldCount, 58u);
+    EXPECT_EQ(kMGPipeInputFieldCount, 50u);
     MGPipeFilledState state{};
     // Before the first fill the serial is 0 as well: 0 == 0 must not read as fresh, on the
     // sticky branch either (the window D6 names "<Field>@<none>").
@@ -495,7 +398,7 @@ TEST(PipeCatalog, VerbTableIsTheFunctionTable) {
 // The sticky set is exactly the seven forwarded, argument-keyed accessors (P1 brief D6); no
 // version or generation accessor is among them.
 TEST(PipeCatalog, StickyFieldsMatchTheLocalForwards) {
-    const char* const expected[] = {"GetBufferBindingPointCount", "GetTextureObject", "HasOpenTransformFeedbackSpan",
+    const char* const expected[] = {"GetBufferBindingPointCount", "HasOpenTransformFeedbackSpan",
                                     "InvalidateCompileEnv", "RecordError"};
     SizeT count = 0;
     for (SizeT f = 0; f < kMGPipeInputFieldCount; ++f) {
@@ -506,10 +409,8 @@ TEST(PipeCatalog, StickyFieldsMatchTheLocalForwards) {
         EXPECT_EQ(kMGPipeInputFieldSticky[f], listed) << kMGPipeInputFieldNames[f];
         if (kMGPipeInputFieldSticky[f]) ++count;
     }
-    EXPECT_EQ(count, 5u);
-    EXPECT_EQ(kMGPipeInputStickyFieldCount, 5u);
-    EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetTextureContextId)]);
-    EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetSamplingResolutionGeneration)]);
+    EXPECT_EQ(count, 4u);
+    EXPECT_EQ(kMGPipeInputStickyFieldCount, 4u);
     EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetPipelineStateVersion)]);
 }
 

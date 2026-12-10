@@ -214,7 +214,6 @@ void main() { oColor = texture(uTex, vUv); }
 
             // A REAL BOUNDARY BEFORE ANY WHITE-BOX READ OF THE APPLIER (P12).
             //
-            // The reads below (RecordIsReadable and its callers) read state that lives in the
             // APPLIER, and the records they assert about are the mask moves a sticky-bit change
             // produces - `resource_respecify` rows. P12 made that row FIRE-AND-FORGET for a texture
             // whose existence is already confirmed (PipeRoute.h's
@@ -239,16 +238,6 @@ void main() { oColor = texture(uTex, vUv); }
 
             // The white-box gate of the M-A case: true when the applier holds a record for the
             // texture in this process. Prints the decline.
-            bool RecordIsReadable(unsigned glTextureName, const char* what, PipeTextureResourceRecordPeek* out) {
-                if (PeekPipeTextureResourceRecord(glTextureName, out)) return true;
-                std::cout << "[ P4aFinalFix ] white-box reading DECLINED for " << what
-                          << ": the applier holds no record for texture " << glTextureName
-                          << " (a pull build, or a backend with no P4a consumer); the public-GL half of "
-                             "the case still runs"
-                          << std::endl;
-                RecordProperty("p4a_finalfix_white_box", "declined");
-                return false;
-            }
 
             GLuint m_program = 0;
             GLuint m_vao = 0;
@@ -520,7 +509,7 @@ void main() { oColor = texture(uTex, vUv); }
         // as a metadata update - ImageBindableHint 1, the pending upload still standing - and the
         // draw after it must show the blue that upload carried through the widened carrier the
         // hint schedules.
-        TEST_F(P4aFinalFixScenario, AnImageBindAfterAllocationReachesTheApplierAsAMetadataRespecify) {
+        TEST_F(P4aFinalFixScenario, ImageBindingAndFramebufferAttachmentPreservePendingUploads) {
             if (!Ready()) return;
             SkipUnlessEspryt("M-A's image-bindable hint");
             if (IsSkipped()) return;
@@ -554,13 +543,6 @@ void main() { oColor = texture(uTex, vUv); }
             const Image before = DrawSampled(texture); // allocated and consumed, NOT image-bindable
             EXPECT_TRUE(Mostly(before, "red", "the immutable texture before the image bind"));
 
-            PipeTextureResourceRecordPeek record{};
-            const bool readable = RecordIsReadable(texture, "M-A's image-bindable hint", &record);
-            if (readable) {
-                EXPECT_EQ(record.ImageBindableHint, 0u) << "nothing has image-bound this texture yet";
-                EXPECT_EQ(record.PendingUploads, 0u) << "the red upload was consumed by the draw";
-            }
-
             // A blue upload, drained by a verb that does not reach T: accepted, unconsumed.
             const std::vector<std::uint8_t> blue = Solid(4, 0, 0, 255);
             glBindTexture(GL_TEXTURE_2D, texture);
@@ -568,13 +550,6 @@ void main() { oColor = texture(uTex, vUv); }
             glBindTexture(GL_TEXTURE_2D, 0);
             const Image unrelated = DrawSampled(m_other);
             EXPECT_TRUE(Mostly(unrelated, "white", "the unrelated draw"));
-            if (readable) {
-                ASSERT_TRUE(PeekPipeTextureResourceRecord(texture, &record));
-                EXPECT_EQ(record.PendingUploads, 1u) << "the blue upload was not drained into the applier";
-            }
-            const unsigned long long serialBeforeBind = record.Serial;
-            unsigned long long uploadsBeforeBind = 0;
-            const bool uploadsReadable = PeekPipeStatsTextureUploadEmissions(&uploadsBeforeBind);
 
             // THE TRANSITION. An immutable texture has no storage-defining respecify left, so the
             // hint can only arrive as a metadata update (ID-18 M4). Espryt syncs the texture
@@ -582,26 +557,17 @@ void main() { oColor = texture(uTex, vUv); }
             // upload is consumed by the kept storage's own sync and the picture that follows is
             // blue - the KEPT property of the record is proved further down, on a texture that is
             // image-bindable already.
-            (void)uploadsBeforeBind;
-            (void)uploadsReadable;
             glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             FenceTheApplierRead();
-            if (readable) {
-                ASSERT_TRUE(PeekPipeTextureResourceRecord(texture, &record));
-                EXPECT_EQ(record.ImageBindableHint, 1u)
-                    << "glBindImageTexture did not reach the applier's record as ImageBindableHint";
-                EXPECT_NE(record.BindMask & (1u << 6), 0u) << "kMGPipeBindShaderImage was not produced";
-                EXPECT_GT(record.Serial, serialBeforeBind) << "the metadata respecify moved no serial";
-            }
 
             const Image image = DrawSampled(texture);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
-            Report("AnImageBindAfterAllocationReachesTheApplierAsAMetadataRespecify", image);
+            Report("ImageBindingAndFramebufferAttachmentPreservePendingUploads", image);
             EXPECT_TRUE(Mostly(image, "blue", "the texture after the image bind that followed an unconsumed upload"));
             glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
             unsigned long long pullsAfter = 0;
-            if (pullsReadable && readable && PeekPipeStatsTextureRemintPulls(&pullsAfter)) {
+            if (pullsReadable && PeekPipeStatsTextureRemintPulls(&pullsAfter)) {
 
                 EXPECT_EQ(pullsAfter, pullsBefore)
                     << "an already immutable RGBA8 allocation must be kept on every arm; image binding "
@@ -625,7 +591,7 @@ void main() { oColor = texture(uTex, vUv); }
             EXPECT_TRUE(Mostly(earlyImage, "red", "a texture image-bound before its first sync"));
             glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
             unsigned long long pullsEarly = 0;
-            if (pullsReadable && readable && PeekPipeStatsTextureRemintPulls(&pullsEarly)) {
+            if (pullsReadable && PeekPipeStatsTextureRemintPulls(&pullsEarly)) {
                 EXPECT_EQ(pullsEarly, pullsAfter)
                     << "a texture whose hint preceded its first sync was still re-minted (the prevention "
                        "half of the hint did not fire)";
@@ -642,35 +608,11 @@ void main() { oColor = texture(uTex, vUv); }
             glBindTexture(GL_TEXTURE_2D, 0);
             const Image unrelatedAgain = DrawSampled(m_other);
             EXPECT_TRUE(Mostly(unrelatedAgain, "white", "the unrelated draw"));
-            PipeTextureResourceRecordPeek earlyRecord{};
-            const bool earlyReadable = PeekPipeTextureResourceRecord(early, &earlyRecord);
-            if (earlyReadable) {
-                EXPECT_EQ(earlyRecord.PendingUploads, 1u) << "the blue upload was not drained into the applier";
-            }
-            const unsigned long long earlySerialBefore = earlyRecord.Serial;
-            unsigned long long uploadsBeforeAttach = 0;
-            const bool uploadsCounted = PeekPipeStatsTextureUploadEmissions(&uploadsBeforeAttach);
             GLuint namedFbo = 0;
             glCreateFramebuffers(1, &namedFbo);
             glNamedFramebufferTexture(namedFbo, GL_COLOR_ATTACHMENT0, early, 0);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             FenceTheApplierRead();
-            if (earlyReadable) {
-                ASSERT_TRUE(PeekPipeTextureResourceRecord(early, &earlyRecord));
-                EXPECT_NE(earlyRecord.BindMask & (1u << 7), 0u)
-                    << "the DSA attachment did not produce kMGPipeBindRenderTarget";
-                EXPECT_GT(earlyRecord.Serial, earlySerialBefore) << "the mask move reached the record as no respecify";
-                unsigned long long uploadsAfterAttach = 0;
-                if (earlyRecord.PendingUploads == 0 && uploadsCounted &&
-                    PeekPipeStatsTextureUploadEmissions(&uploadsAfterAttach)) {
-                    EXPECT_GT(uploadsAfterAttach, uploadsBeforeAttach)
-                        << "the standing upload vanished from the record without Espryt uploading anything: "
-                           "the metadata respecify dropped it";
-                } else {
-                    EXPECT_EQ(earlyRecord.PendingUploads, 1u)
-                        << "the metadata respecify dropped the pending upload standing beside it";
-                }
-            }
             const Image earlyAfter = DrawSampled(early);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             EXPECT_TRUE(Mostly(earlyAfter, "blue", "the upload that stood across a metadata respecify"));

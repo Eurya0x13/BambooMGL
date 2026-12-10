@@ -14,7 +14,6 @@
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Backend/DirectGLES/Utils.h>
 #include <MG_Backend/DirectGLES/SubgroupPolicy.h>
-#include <MG_Backend/Record/StagedTextureStore.h>
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/Classifiers/TextureEnumClassifier.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
@@ -1199,6 +1198,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BufferImpl::OnShareGroupDestroyed(0, shareGroup);
             VertexArrayImpl::OnShareGroupDestroyed({0, shareGroup});
             PrgramImpl::OnShareGroupDestroyed({0, shareGroup});
+            SamplerImpl::OnShareGroupDestroyed({0, shareGroup});
+            TextureImpl::OnShareGroupDestroyed({0, shareGroup});
         }
     }
 
@@ -1906,10 +1907,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // missing capability at MGLOG_I, and the driver POST carries a "Buffer textures" row that
         // FAILs on this tier.
         m_dynamicParameters.MaxTextureBufferSize = m_GLESCapabilities.MaxTextureBufferSize;
-        MG_Record::ServerStagedTexture().SetDeviceLimits(
-            m_dynamicParameters.MaxTextureSize, m_dynamicParameters.Max3DTextureSize,
-            m_dynamicParameters.MaxCubeMapTextureSize, m_dynamicParameters.MaxArrayTextureLayers,
-            m_dynamicParameters.MaxTextureBufferSize);
         m_dynamicParameters.TextureBufferOffsetAlignment = m_GLESCapabilities.TextureBufferOffsetAlignment;
         m_dynamicParameters.MaxUniformBufferBindings = m_GLESCapabilities.MaxUniformBufferBindings;
         m_dynamicParameters.MaxUniformBlockSize = m_GLESCapabilities.MaxUniformBlockSize;

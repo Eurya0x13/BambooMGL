@@ -53,7 +53,8 @@ namespace MobileGL {
                 const UintVec4& GetBorderColorUI() const;
                 BorderColorForm GetBorderColorForm() const;
                 Uint GetExternalIndex() const;
-                Uint16 GetVersion() const;
+                Uint64 GetVersion() const;
+                SharedPtr<void>& BackendSampler() const { return m_backendSampler; }
                 // Globally-unique, never-reused id for this sampler object's lifetime. Lets a
                 // cache distinguish a freed-and-reallocated sampler (same heap address, GL name,
                 // or version count) from the original - the sampler analogue of the texture
@@ -72,7 +73,8 @@ namespace MobileGL {
 
                 const Uint m_externalIndex;
                 const Uint64 m_lifetimeId;
-                Uint16 m_version = 0;
+                Uint64 m_version = 0;
+                mutable SharedPtr<void> m_backendSampler;
                 SamplerParameters m_samplerParameters;
             };
         } // namespace GLState

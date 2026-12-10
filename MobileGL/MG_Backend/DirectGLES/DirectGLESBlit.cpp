@@ -1097,13 +1097,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // answer feeds ("either end is multisample -> leave it to the driver") is conservative in
     // the direction that hands the call back.
     static FramebufferAttachmentType PushedReadBufferPoint(const MG_Pipe::MGPFramebufferState& record) {
-        if (MG_Pipe::MGPipeHandleIsNull(record.ReadSurface.Res)) return FramebufferAttachmentType::None;
+        if (!record.ReadSurface.HasAttachment()) return FramebufferAttachmentType::None;
         for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
             const auto& color = record.Color[i];
-            if (color.Res == record.ReadSurface.Res && color.Kind == record.ReadSurface.Kind &&
-                color.Layered == record.ReadSurface.Layered && color.Level == record.ReadSurface.Level &&
-                color.NumViews == record.ReadSurface.NumViews && color.Layer == record.ReadSurface.Layer &&
-                color.UploadTarget == record.ReadSurface.UploadTarget) {
+            if (color.SameObject(record.ReadSurface) && color.Layered == record.ReadSurface.Layered &&
+                color.Level == record.ReadSurface.Level && color.NumViews == record.ReadSurface.NumViews &&
+                color.Layer == record.ReadSurface.Layer && color.UploadTarget == record.ReadSurface.UploadTarget) {
                 return static_cast<FramebufferAttachmentType>(static_cast<Int>(FramebufferAttachmentType::Color0) +
                                                               static_cast<Int>(i));
             }
@@ -1173,8 +1172,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 destinationSurface->Kind != MG_Pipe::kMGPipeSurfaceKindTexture) {
                 continue;
             }
-            if (MG_Pipe::MGPipeHandleIsNull(sourceSurface->Res) ||
-                MG_Pipe::MGPipeHandleIsNull(destinationSurface->Res)) {
+            if (!sourceSurface->Texture || !destinationSurface->Texture) {
                 continue;
             }
             // Layer 0 is the case the driver gets right, and a LAYERED attachment
@@ -1191,7 +1189,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Copying an image region onto itself is undefined for glCopyImageSubData, and a blit
             // whose source and destination overlap is undefined for GL too - so this is not a
             // shape to substitute FOR, it is one to leave exactly as the application wrote it.
-            if (sourceSurface->Res == destinationSurface->Res && sourceSurface->Level == destinationSurface->Level &&
+            if (sourceSurface->SameObject(*destinationSurface) && sourceSurface->Level == destinationSurface->Level &&
                 sourceSurface->Layer == destinationSurface->Layer) {
                 continue;
             }
@@ -1222,15 +1220,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 continue;
             }
 
-            auto& backendSource = TextureImpl::SyncTextureToBackendByHandle(sourceSurface->Res,
-                                                                            /*imageBindableStorageRequired=*/false);
+            auto& backendSource = TextureImpl::SyncTexture(*sourceSurface->Texture);
             if (!backendSource) continue;
             const GLuint sourceName = backendSource->GetBackendTextureId();
             // BY VALUE past this point, for the reason the copy-image endpoint builder gives:
             // the second sync can grow the registry and relocate the first result.
-            auto& backendDestinationSlot =
-                TextureImpl::SyncTextureToBackendByHandle(destinationSurface->Res,
-                                                          /*imageBindableStorageRequired=*/false);
+            auto& backendDestinationSlot = TextureImpl::SyncTexture(*destinationSurface->Texture);
             if (!backendDestinationSlot) continue;
             const GLuint destinationName = backendDestinationSlot->GetBackendTextureId();
             if (sourceName == 0 || destinationName == 0) continue;

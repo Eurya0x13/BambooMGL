@@ -8,6 +8,7 @@
 // End of Source File Header
 
 #pragma once
+#include <span>
 #include "DirectGLES.h"
 #include "MG_Util/X11/DisplayGuard.h"
 #include "EGL/egl.h"
@@ -26,7 +27,6 @@
 // P5c ev: the surface-changed event's producer callback, installed by the server session.
 #include <MG_Pipe/MGPipeCallbacks.h>
 // P5c (tx): §1's server-side per-level extent derivation, for GenerateMipmap's shape reads.
-#include <MG_Backend/Record/StagedTextureStore.h>
 // The record arm's deaths and latches (MGPipeRecordFail / MGPipeRecordLatch), in every build.
 #include <MG_Pipe/PipeSessionFail.h>
 #if defined(__ANDROID__)
@@ -245,25 +245,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // them, and none run inside a backend preparation (the FBO/program syncs in
         // between only read frontend state). The no-arg wrappers keep capturing at
         // the call for every non-draw call site (Clear, readbacks).
+        struct SampledTextureBinding {
+            Uint unit;
+            MG_State::GLState::ITextureObject* texture;
+        };
+
         struct DrawTextureSyncKeys {
             Uint64 contextId = 0;
             Uint64 samplingGeneration = 0;
             Uint64 unitBindingsEpoch = 0;
+            std::span<const SampledTextureBinding> sampledTextures;
+            std::span<const Uint> imageUnits;
+            Uint64 sampledSerial = 0;
             Int maxTouchedUnit = -1;
         };
 
-        DrawTextureSyncKeys CaptureDrawTextureSyncKeys();
+        DrawTextureSyncKeys CaptureDrawTextureSyncKeys(const MG_State::GLState::ProgramObject* program);
 
         void SyncNeccessaryTextures(const DrawTextureSyncKeys& keys);
 
         void SyncNeccessaryTextures();
 
-        extern Uint g_imageUnitHighWaterMark;
-
-        void SyncImageTextureBinding(const MG_Pipe::MGPImageView& view);
-
-
-        void SyncImageTextureBindings();
+        void SyncImageTextureBindings(const DrawTextureSyncKeys& keys);
     } // namespace TextureImpl
 
     namespace FramebufferImpl {

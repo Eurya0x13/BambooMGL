@@ -10,14 +10,6 @@
 #include "ManagersInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
-    namespace SamplerViewImpl {
-        BackendSamplerViewTable g_backendSamplerViews;
-
-        BackendSamplerViewObject* FindSamplerViewForHandle(MG_Pipe::MGPipeHandle view) {
-            auto* twin = g_backendSamplerViews.FindByHandle(view);
-            return twin ? twin->get() : nullptr;
-        }
-    } // namespace SamplerViewImpl
 
     namespace VertexArrayImpl {
         namespace {

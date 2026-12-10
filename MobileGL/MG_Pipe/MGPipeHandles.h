@@ -23,13 +23,10 @@
 namespace MobileGL::MG_Pipe {
     enum class MGPipeKind : Uint8 {
         None = 0,
-        Texture,
         Renderbuffer,
         Framebuffer,
         Xfb,
         RenderStateCso,
-        SamplerCso,
-        SamplerViewCso,
         Fence,
         Query,
         Context,

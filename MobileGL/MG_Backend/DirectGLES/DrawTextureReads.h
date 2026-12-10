@@ -8,14 +8,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
-    // One instance per native context. Slot generations distinguish reused texture names,
-    // and batch stamps let us discard a batch without walking its texture slots.
-    // This upload heuristic follows sampler reads from offscreen draws and the framebuffer
-    // changes observed by BindCurrentFBO. Compute dispatches do not record reads here.
+    // Tracks sampled storage that cannot be updated asynchronously within the current FBO batch.
     class DrawTextureReads {
     public:
         void BindFramebuffer(std::uint32_t framebuffer) {
@@ -30,10 +28,7 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
 
         void EndBatch() {
             m_recordedSamplers = false;
-            if (++m_batch == 0) {
-                m_reads.clear();
-                m_batch = 1;
-            }
+            m_reads.clear();
         }
 
         bool NeedsSamplerWalk(std::uint64_t context, std::uint64_t views) const {
@@ -46,20 +41,16 @@ namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
             m_views = views;
         }
 
-        void NoteRead(std::uint32_t slot, std::uint32_t generation) {
-            if (slot >= m_reads.size()) m_reads.resize(static_cast<std::size_t>(slot) + 1);
-            m_reads[slot] = Stamp(generation);
+        void NoteRead(std::uint64_t lifetime) {
+            if (!WasRead(lifetime)) m_reads.push_back(lifetime);
         }
 
-        bool WasRead(std::uint32_t slot, std::uint32_t generation) const {
-            return m_drawFramebuffer != 0 && slot < m_reads.size() && m_reads[slot] == Stamp(generation);
+        bool WasRead(std::uint64_t lifetime) const {
+            return m_drawFramebuffer != 0 && std::ranges::find(m_reads, lifetime) != m_reads.end();
         }
 
     private:
-        std::uint64_t Stamp(std::uint32_t generation) const { return (std::uint64_t{m_batch} << 32) | generation; }
-
         std::uint32_t m_drawFramebuffer = 0;
-        std::uint32_t m_batch = 1;
         bool m_recordedSamplers = false;
         std::uint64_t m_context = 0;
         std::uint64_t m_views = 0;

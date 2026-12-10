@@ -111,9 +111,7 @@ namespace MGITest {
         constexpr const char* kLaneMarker = "MGITEST_OBJECT_SUBSYSTEM_LANE";
         constexpr const char* kLaneOn = "on";
         constexpr const char* kLaneOff = "off";
-        constexpr const char* kLaneRefused = "refused";
         // D-K2's FOURTH row (ID-15): bit 10 without bit 11. 0x5ff is 0x1ff plus bit 10.
-        constexpr const char* kLaneRefusedTexture = "refused-texture";
         // c0f's two halves (ID-39/ID-40), run at the phase default on BOTH backends: the client
         // GATE (a P4a family emits only where a backend registered MGPipeResourceOps) and the
         // applier's BELT (every P4a entry point refuses and counts RefusedNoConsumer when none
@@ -122,10 +120,6 @@ namespace MGITest {
         // vacuously true of a tree where nothing emits at all.
         constexpr const char* kLaneConsumer = "consumer";
         constexpr const char* kLaneNoConsumer = "no-consumer";
-
-        bool LaneIsARefusalLane(const std::string& lane) {
-            return lane == kLaneRefused || lane == kLaneRefusedTexture;
-        }
 
         bool LaneIsAConsumerLane(const std::string& lane) {
             return lane == kLaneConsumer || lane == kLaneNoConsumer;
@@ -246,48 +240,6 @@ void main() { oColor = texture(uTex, vUv); }
 
         // The matching line, or an empty string. Returned rather than a bool so the case can print
         // what it found: a reader of a green refusal lane must be able to see the sentence.
-        std::string FindTheRefusalLine(const std::string& log, const std::vector<std::string>& bitThatWasSet,
-                                       const std::string& neededMaskHex) {
-            const std::string missingField = SaysWhichIsMissing(neededMaskHex);
-            std::size_t pos = 0;
-            while (pos <= log.size()) {
-                const std::size_t newline = log.find('\n', pos);
-                const std::string line =
-                    log.substr(pos, newline == std::string::npos ? std::string::npos : newline - pos);
-                const bool atErrorSeverity = line.find("/ERROR]") != std::string::npos;
-                const std::size_t refusedAt = line.find(kSaysItRefused);
-                const std::size_t setAt = EarliestSpellingOffset(line, bitThatWasSet);
-                const std::size_t setClauseAt = line.find(kSaysWhichIsSet);
-                const std::size_t missingAt = line.find(missingField);
-                const bool everyPartIsThere = refusedAt != std::string::npos && setAt != std::string::npos &&
-                                              setClauseAt != std::string::npos && missingAt != std::string::npos;
-                // "<set bit> ... is set but ... missing <needed bit>)", strictly in that order.
-                // Swapping the caller's two arguments breaks the chain, which is the whole of
-                // F-v2-m1.
-                const bool inTheRightDirection = everyPartIsThere && setAt < setClauseAt && setClauseAt < missingAt;
-                if (atErrorSeverity && inTheRightDirection) {
-                    return line;
-                }
-                if (newline == std::string::npos) break;
-                pos = newline + 1;
-            }
-            return std::string();
-        }
-
-        // The three accepted spellings of each of the two P4a bits this file's two refusal lanes
-        // are about, when the bit is the one that was SET; the mask alone when it is the one that
-        // was NEEDED (the helper prints `required & ~mask` with %llx). MGPipe.h: bit 10 =
-        // kMGPipeSubsystemTextureResources = 0x400, bit 11 = kMGPipeSubsystemSamplers = 0x800.
-        constexpr const char* kSamplerBitMask = "0x800";
-        constexpr const char* kTextureResourceBitMask = "0x400";
-
-        std::vector<std::string> SamplerBitSpellings() {
-            return {"kMGPipeSubsystemSamplers", "(bit 11)", kSamplerBitMask};
-        }
-
-        std::vector<std::string> TextureResourceBitSpellings() {
-            return {"kMGPipeSubsystemTextureResources", "(bit 10)", kTextureResourceBitMask};
-        }
 
         class ObjectSubsystemControlScenario : public ScenarioTest {
         protected:
@@ -455,7 +407,7 @@ void main() { oColor = texture(uTex, vUv); }
         // every process in a lane truncates it), and a second case in the same lane would race this
         // one under `ctest -j` with a failure indistinguishable from "the counter was never
         // emitted". The CMake registration gives each lane a TEST_FILTER naming one case.
-        TEST_F(ObjectSubsystemControlScenario, ClearingTheP4aBitsStopsTheEmissionsAndNotThePixels) {
+        TEST_F(ObjectSubsystemControlScenario, FramebufferRecordsPreserveTheSampledPixels) {
             if (!Ready()) return;
             SkipUnlessTheLaneIsAssertableHere(/*needsTheEmitters=*/true);
             if (IsSkipped()) return;
@@ -468,15 +420,6 @@ void main() { oColor = texture(uTex, vUv); }
                                 "mask, which is neither the on-lane's expectation nor the "
                                 "off-lane's.";
             }
-            if (LaneIsARefusalLane(m_lane)) {
-                GTEST_SKIP() << "the refusal lanes run their own case instead (0x9ff -> "
-                                "ASamplerBitWithoutTheTextureBitIsRefusedAndNamed, 0x5ff -> "
-                                "ATextureBitWithoutTheSamplerBitIsRefusedAndNamed): a refused "
-                                "subsystem's emission counts are neither the on-lane's nor the "
-                                "off-lane's, and asserting either would be reading a third arm as "
-                                "if it were one of the two.";
-            }
-
             BindDefaultFramebuffer();
             Gl().EndFrame(); // close the setup window: everything below is one window
 
@@ -495,55 +438,8 @@ void main() { oColor = texture(uTex, vUv); }
                    "PipeStats::OnPresent.";
             RecordProperty("stats_line", window.line.c_str());
 
-            // The five counters of the emit[] bracket, read individually so that a lane which
-            // steered one family and not another says WHICH.
             const long long framebuffer = PipeStatsWindow::CounterOrAbsent(window, "fbe");
-            const long long samplerViews = PipeStatsWindow::CounterOrAbsent(window, "sve");
-            const long long samplerStates = PipeStatsWindow::CounterOrAbsent(window, "sse");
-            const long long shaderImages = PipeStatsWindow::CounterOrAbsent(window, "sie");
-            const long long clientUploads = PipeStatsWindow::CounterOrAbsent(window, "ctu");
-            ASSERT_GE(framebuffer, 0) << "the summary line carries no fbe= field, so this build's PipeStats has no P4a "
-                                         "emission counters to read: "
-                                      << window.line;
-            ASSERT_GE(samplerViews, 0) << "no sve= field: " << window.line;
-            ASSERT_GE(samplerStates, 0) << "no sse= field: " << window.line;
-            ASSERT_GE(shaderImages, 0) << "no sie= field: " << window.line;
-            ASSERT_GE(clientUploads, 0) << "no ctu= field: " << window.line;
-            const long long total = framebuffer + samplerViews + samplerStates + shaderImages + clientUploads;
-
-            if (m_lane == kLaneOn) {
-                EXPECT_GT(total, 0) << "with bits 9|10|11|12 SET the four P4a families are the path this workload "
-                                       "takes - a user framebuffer bound and unbound "
-                                    << kDrawsInTheWindow
-                                    << " times, a texture with parameters and a sub-region upload per iteration, an "
-                                       "explicit sampler object on the unit and a program with a default-uniform "
-                                       "write - so the window's emit[] bracket must carry something. All five "
-                                       "reading zero means the emitters never ran on the arm that is supposed to run "
-                                       "them. It reported: "
-                                    << window.line;
-                // The framebuffer family on its own, because it is the one that would be hidden by
-                // a large upload count: a suppressor that stopped suppressing shows up as fbe
-                // tracking the DRAW count, and a family that never emitted shows up as zero.
-                EXPECT_GT(framebuffer, 0) << "fbe= is zero on the ON lane: set_framebuffer_state never went out even "
-                                             "though the workload bound a user framebuffer and the default framebuffer "
-                                          << kDrawsInTheWindow << " times each. " << window.line;
-            } else if (m_lane == kLaneOff) {
-                EXPECT_EQ(total, 0)
-                    << "with bits 9|10|11|12 CLEARED (MOBILEGL_PIPE_PUSH=0x1ff, P3a's default) the "
-                       "frontend dispatch must fall through to the legacy (&MG_Pipe::gPipeInputs)-reading arms and "
-                       "emit nothing through any of the four P4a families, so every counter in the "
-                       "emit[] bracket must be zero. A non-zero count here is the dead-switch "
-                       "reading: the bits are being ignored, both arms run the same code, and every "
-                       "push-vs-pull number taken against this A/B is measuring one arm twice. It "
-                       "reported: "
-                    << window.line;
-            } else {
-                FAIL() << "unknown " << kLaneMarker << " value '" << m_lane
-                       << "': the arms are on / off / refused / refused-texture / consumer / "
-                          "no-consumer. Reading an unrecognized name as any of them would make "
-                          "this lane assert another arm's expectation while claiming to test "
-                          "this one.";
-            }
+            EXPECT_GT(framebuffer, 0) << "the workload published no framebuffer records: " << window.line;
 
             // ... and the picture is the same whichever arm ran.
             EXPECT_TRUE(RegionIsMostly(image, kInset, image.Width() - kInset, kInset, image.Height() - kInset, "green",
@@ -569,248 +465,6 @@ void main() { oColor = texture(uTex, vUv); }
         // the refusal is NAMED in the library's own log, and the run then draws the same picture as
         // every other lane. A refusal that aborted the process, and a refusal that silently let the
         // half-configured arm run, are both failures - and they look completely different here.
-        // ------------------------------------------------------------------------------------
-        TEST_F(ObjectSubsystemControlScenario, ASamplerBitWithoutTheTextureBitIsRefusedAndNamed) {
-            if (!Ready()) return;
-            // needsTheEmitters=false: the refusal is a BRING-UP decision made from the bitmask
-            // alone, so it is assertable before any emitter exists - which is exactly what makes it
-            // the one P4a control that is not vacuous on the contract tree.
-            SkipUnlessTheLaneIsAssertableHere(/*needsTheEmitters=*/false);
-            if (IsSkipped()) return;
-            if (m_lane != kLaneRefused) {
-                GTEST_SKIP() << "runs only in the refusal lane (MOBILEGL_PIPE_PUSH=0x9ff): the "
-                                "on/off lanes configure a mask whose dependencies are all satisfied, "
-                                "so there is no refusal there to find and a search for one would "
-                                "report a healthy lane as red.";
-            }
-            // The refusal is decided from the bitmask, but it is a BACKEND's decision: D-K2 puts it
-            // in ResolveSamplersSubsystemArm(), beside the bit-8-requires-bit-7 refusal that
-            // already ships, and that function is package D's (Managers.cpp). A backend that does
-            // not yet honor P4a's mask at all cannot refuse a dependency inside it, so on such a
-            // tree there is nothing here to find and this case SKIPS rather than reporting the
-            // absence of an unimplemented subsystem as a failure. The marker is the same one
-            // HandleRecycle's P4a cases read - "does any source under this backend name one of the
-            // four P4a subsystem constants" - because naming the constant is exactly what honoring
-            // the mask means.
-            {
-                const std::string& backend = Gl().BackendName();
-                const std::string marker =
-                    "MGITEST_HANDLE_REKEY_OBJECTS_" +
-                    (backend == "DirectVulkan" ? std::string("DirectVulkan") : std::string("DirectGLES"));
-                if (!BuildMarkerIsSet(marker.c_str())) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: no source under "
-                                    "MobileGL/MG_Backend/"
-                                 << backend
-                                 << " names any of kMGPipeSubsystem{Framebuffer, TextureResources, "
-                                    "Samplers}, so this backend does not honor P4a's mask "
-                                    "and cannot refuse a dependency inside it. D-K2's refusal lives "
-                                    "in ResolveSamplersSubsystemArm() beside the bit-8-requires-bit-7 "
-                                    "one ResolveVertexInputSubsystemArm made (since removed), in "
-                                    "Managers.cpp; this control arms itself when that lands. The "
-                                    "lane itself is not wasted: the library came up under 0x9ff, "
-                                    "which on a tree with no P4a arm is P3a's mask plus one inert "
-                                    "bit, and a mask that aborted a bring-up would have failed this "
-                                    "entry before the skip.";
-                }
-            }
-
-            BindDefaultFramebuffer();
-            ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
-            RunTheWorkload();
-            ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR))
-                << "the workload left a GL error behind on the refused lane, which would mean the "
-                   "refusal did not fall back cleanly to the legacy arm";
-            const Image image = ReadPixels(Gl().Width(), Gl().Height());
-            Gl().EndFrame();
-
-            const std::string log = PipeStatsWindow::ReadWholeFile(PipeStatsWindow::LibraryLogPath());
-            ASSERT_FALSE(log.empty())
-                << "the library wrote nothing to " << PipeStatsWindow::LibraryLogPath()
-                << ", so the refusal cannot be read back. MOBILEGL_LOG_FILE_PATH is the only channel "
-                   "this module has for the library's own report.";
-            // ONE LINE, at ERROR severity, saying it refused and naming BOTH bits. See
-            // FindTheRefusalLine: a substring search over the whole file cannot go red for the
-            // reason this case claims (F-M6).
-            const std::string refusal = FindTheRefusalLine(log, SamplerBitSpellings(), kTextureResourceBitMask);
-            EXPECT_FALSE(refusal.empty())
-                << "MOBILEGL_PIPE_PUSH=0x9ff sets the sampler subsystem (bit 11) without the texture "
-                   "resource subsystem (bit 10) it depends on, and no single ERROR line of the "
-                   "library's log both says it REFUSED and names the two bits. D-K2 requires ONE "
-                   "MGLOG_E naming both and a fall back to the legacy sampler arm; a mask that is "
-                   "silently half-honored is the failure this case exists to catch, and it is "
-                   "invisible in the pixels by construction. The set bit may be spelled by the "
-                   "constant's name, '(bit 11)' or '0x800', before ' is set but '; the needed bit "
-                   "must be the helper's 'missing 0x400)' field after it. The log was "
-                << log.size() << " bytes and is at " << PipeStatsWindow::LibraryLogPath() << ".";
-            if (!refusal.empty()) {
-                // Printed on the pass as well: a reader of a green refusal lane must be able to
-                // see the sentence the lane went green on.
-                std::cout << "[ ObjectSubsystemControl ] refusal line: " << refusal << std::endl;
-                RecordProperty("refusal_line", refusal.c_str());
-            }
-
-            EXPECT_TRUE(RegionIsMostly(image, kInset, image.Width() - kInset, kInset, image.Height() - kInset, "green",
-                                       0.0, "the sampled draw [refused]"))
-                << "the refused configuration did not draw what every other lane draws. A refusal is "
-                   "supposed to run the LEGACY arm, which is the arm that ships in a pull build - so "
-                   "the pixels are the one thing it may not change.";
-
-            ReleaseTheWorkload();
-        }
-
-        // ------------------------------------------------------------------------------------
-        // D-K2's FOURTH dependency row, in the OTHER direction: bit 10 without bit 11 (ID-15).
-        //
-        // 0x5ff is bits 0..8 plus bit 10 (texture resources) and WITHOUT bit 11 (samplers).
-        //
-        // WHY THIS IS A REFUSAL AND NOT THE "FINE" MIRROR PAIR THE BRIEF ORIGINALLY CALLED IT.
-        // BRIEF-P4A.md's D-K2 says "bit 10 without bit 11 is fine", and that sentence is wrong for
-        // P4a AS BUILT: MGPTextureParams carries a BuiltinSampler, which is a SamplerCso HANDLE,
-        // and only bit 11 mints sampler CSOs - c0b's four unconditional mints deliberately exclude
-        // that kind (contract-v2.md), and package C content-addresses them through its own cache
-        // (ID-14). With bit 10 set and bit 11 clear every set_texture_params would therefore carry
-        // a NULL BuiltinSampler, which the applier treats as Fatal{ProtocolCorruption} (wire H1),
-        // and minting it client-side in the arm that exists to exclude samplers was rejected. So
-        // the dependency is real and it has to be refused at bring-up, exactly like bit 11 without
-        // bit 10 above and bit 8 without bit 7 one phase earlier. ID-15 puts the refusal in the
-        // texture family's Resolve*SubsystemArm - package D's Managers.cpp - and this case is the
-        // pin that says it is there.
-        //
-        // ON A TREE WHOSE BACKEND DOES NOT HONOR P4a's MASK THIS SKIPS, NAMED, exactly as the
-        // 0x9ff case does and for the same reason: a backend that never reads the four constants
-        // cannot refuse a dependency between two of them, and reporting the absence of an
-        // unimplemented subsystem as a failure is what ID-2 forbids. Once the backend DOES name
-        // them the case is a hard pin, which is the point - if D's texture-family resolver honors
-        // the mask and does not carry this row, this entry is where that shows.
-        //
-        // WHAT THIS ARM DOES ON THE INTEGRATED TREE, corrected (review F-v2-m2). An earlier
-        // round's report told the integrator to expect this lane to go RED between esprytobj's
-        // integration and package D's rework, and to read that red as expected. That window does
-        // not exist: esprytobj v2 already carries D-K2's fourth row - Managers.cpp's
-        // ResolveTextureResourceSubsystemArm refuses bit 10 without bit 11 with the sentence this
-        // case matches - so the arm ARMS AND PASSES. A red here is therefore a real finding about
-        // that resolver (it stopped refusing, refused for the wrong reason, or printed the mirror
-        // sentence, which the direction check above is what catches) and must not be waved
-        // through as a sequencing artifact.
-        // ------------------------------------------------------------------------------------
-        TEST_F(ObjectSubsystemControlScenario, ATextureBitWithoutTheSamplerBitIsRefusedAndNamed) {
-            if (!Ready()) return;
-            // needsTheEmitters=false, for the 0x9ff case's reason: a bring-up decision made from
-            // the bitmask alone is assertable before any emitter exists.
-            SkipUnlessTheLaneIsAssertableHere(/*needsTheEmitters=*/false);
-            if (IsSkipped()) return;
-            if (m_lane != kLaneRefusedTexture) {
-                GTEST_SKIP() << "runs only in the texture-side refusal lane "
-                                "(MOBILEGL_PIPE_PUSH=0x5ff): every other lane configures a mask "
-                                "whose dependencies are satisfied or a different refusal, so there "
-                                "is nothing here to find and a search for one would report a "
-                                "healthy lane as red.";
-            }
-            {
-                const std::string& backend = Gl().BackendName();
-                const std::string marker =
-                    "MGITEST_HANDLE_REKEY_OBJECTS_" +
-                    (backend == "DirectVulkan" ? std::string("DirectVulkan") : std::string("DirectGLES"));
-                if (!BuildMarkerIsSet(marker.c_str())) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: no source under "
-                                    "MobileGL/MG_Backend/"
-                                 << backend
-                                 << " names any of kMGPipeSubsystem{Framebuffer, TextureResources, "
-                                    "Samplers}, so this backend does not honor P4a's mask "
-                                    "and cannot refuse a dependency inside it. D-K2's fourth row "
-                                    "(bit 10 requires bit 11, ID-15) lives in the texture family's "
-                                    "Resolve*SubsystemArm beside the bit-11-requires-bit-10 and "
-                                    "bit-8-requires-bit-7 refusals, which is P4a package D's file; "
-                                    "this control arms itself when that lands. The lane itself is "
-                                    "not wasted: the library came up under 0x5ff, which on a tree "
-                                    "with no P4a arm is P3a's mask plus one inert bit, and a mask "
-                                    "that aborted a bring-up would have failed this entry before "
-                                    "the skip.";
-                }
-            }
-
-            BindDefaultFramebuffer();
-            ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
-            RunTheWorkload();
-            ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR))
-                << "the workload left a GL error behind on the refused lane, which would mean the "
-                   "refusal did not fall back cleanly to the legacy arm";
-            const Image image = ReadPixels(Gl().Width(), Gl().Height());
-            Gl().EndFrame();
-
-            const std::string log = PipeStatsWindow::ReadWholeFile(PipeStatsWindow::LibraryLogPath());
-            ASSERT_FALSE(log.empty())
-                << "the library wrote nothing to " << PipeStatsWindow::LibraryLogPath()
-                << ", so the refusal cannot be read back. MOBILEGL_LOG_FILE_PATH is the only channel "
-                   "this module has for the library's own report.";
-            // The same line shape as the 0x9ff arm, with the two bits' roles swapped: the bit that
-            // was SET is the texture-resource one and the bit it NEEDED is the sampler one. The
-            // swap is now a REAL difference between the two cases: FindTheRefusalLine requires the
-            // set bit to be named before " is set but " and the needed bit in the "missing 0x<M>)"
-            // field after it (F-v2-m1), so this call and the 0x9ff one above accept disjoint
-            // sentences. Espryt's is "kMGPipeSubsystemTextureResources (bit 10) is set but
-            // MOBILEGL_PIPE_PUSH=0x5ff does not carry every bit MG_Pipe/SubsystemDeps.def says it
-            // requires (requires 0x880, missing 0x800): <the row's why> - REFUSING the dependent
-            // bit and running the legacy arm. Set every bit of the row, or clear the family's own"
-            // (Managers.cpp, PipeSubsystemDependencyMissing via
-            // ResolveTextureResourceSubsystemArm). The row requires bit 7 as well; 0x5ff carries
-            // it, so the missing field is bit 11 alone.
-            const std::string refusal = FindTheRefusalLine(log, TextureResourceBitSpellings(), kSamplerBitMask);
-            EXPECT_FALSE(refusal.empty())
-                << "MOBILEGL_PIPE_PUSH=0x5ff sets the texture resource subsystem (bit 10) without "
-                   "the sampler subsystem (bit 11) that MGPTextureParams::BuiltinSampler depends on, "
-                   "and no single ERROR line of the library's log both says it REFUSED and names the "
-                   "two bits. Only bit 11 mints sampler CSOs, so every set_texture_params emitted "
-                   "under this mask would carry a null BuiltinSampler and the applier's Fatal is the "
-                   "next thing that happens - which is why this pair is a refusal at bring-up and "
-                   "not the harmless mirror of the 0x9ff one. The set bit may be spelled by the "
-                   "constant's name, '(bit 10)' or '0x400', before ' is set but '; the needed bit "
-                   "must be the helper's 'missing 0x800)' field after it. The log was "
-                << log.size() << " bytes and is at " << PipeStatsWindow::LibraryLogPath() << ".";
-            if (!refusal.empty()) {
-                std::cout << "[ ObjectSubsystemControl ] refusal line: " << refusal << std::endl;
-                RecordProperty("refusal_line", refusal.c_str());
-            }
-
-            EXPECT_TRUE(RegionIsMostly(image, kInset, image.Width() - kInset, kInset, image.Height() - kInset, "green",
-                                       0.0, "the sampled draw [refused-texture]"))
-                << "the refused configuration did not draw what every other lane draws. A refusal is "
-                   "supposed to run the LEGACY arm, which is the arm that ships in a pull build - so "
-                   "the pixels are the one thing it may not change.";
-
-            ReleaseTheWorkload();
-        }
-
-        // ------------------------------------------------------------------------------------
-        // c0f's GATE AND BELT, MEASURED TOGETHER (ID-39, ID-40).
-        //
-        // WHAT WENT WRONG AND WHY IT NEEDS A LANE. P4a's four families were wired without the
-        // gate P3a's buffers have had since PipeFill.cpp ~656: emission required the family's bit
-        // and nothing else. On Magma, which registers no MGPipeResourceOps, the client therefore
-        // emitted, THE APPLIER ACCEPTED, the client cleared its dirty flags on that acceptance -
-        // and Magma's legacy path then found nothing to upload. Sixty-six DirectVulkan cases went
-        // red at once, all texture-upload-shaped, and every one of them was green at 0x1ff. The
-        // fix has two halves that are deliberately independent: the client's gate (bit N AND
-        // wired AND a backend registered the ops) and the applier's belt (every P4a entry point
-        // returns accepted = false and counts RefusedNoConsumer when none did).
-        //
-        // THE ASSERTION IS THAT THE BELT NEVER FIRES, and it is the same assertion on both
-        // backends, which is what makes it worth having twice:
-        //
-        //   no-consumer (DirectVulkan, 0x1fff): the belt is the SAFETY NET. A non-zero count here
-        //     means a record reached the applier on a backend with no consumer - i.e. the client
-        //     gate leaked and only the belt stopped the dirty flag from being cleared. That is
-        //     ID-39's bug caught one layer later, and it is invisible in these pixels because the
-        //     belt does its job; the 66 red cases were in another suite entirely.
-        //   consumer (DirectGLES, 0x1fff): the CONTROL. Espryt registers the ops, so no entry
-        //     point may take the no-consumer arm at all. Without this lane a green above could
-        //     also mean "nothing is ever emitted anywhere", which is exactly what a gate that was
-        //     accidentally always-false would look like.
-        //
-        // A DELTA, not an absolute: the counter is process-global and other cases in this binary
-        // run before this one. MGPipeApplierReset also zeroes it, so a count that went DOWN is
-        // read as "the applier was reset and everything since is `after`" rather than as an
-        // underflow.
         // ------------------------------------------------------------------------------------
         TEST_F(ObjectSubsystemControlScenario, TheAppliersNoConsumerBeltNeverFiresBehindTheClientsGate) {
             if (!Ready()) return;

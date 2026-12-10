@@ -16,6 +16,7 @@
 
 #include <MG_Backend/DirectGLES/BackendObject_DirectGLES.h>
 #include <MG_Backend/DirectGLES/Managers.h>
+#include <MG_Backend/DirectGLES/DirectGLESInternal.h>
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/GLImpl/Getter/GL_Getter.h>
@@ -214,12 +215,10 @@ namespace {
             : previousContext(MobileGL::MG_State::pGLContext.Take()),
               previousFunctions(MobileGL::MG_Backend::DirectGLES::g_GLESFuncs),
               previousActiveUnit(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_activeTextureUnit),
-              previousCache(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache),
-              previousRegistry(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_backendTextureObjects) {
+              previousCache(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache) {
             MobileGL::MG_State::pGLContext = MobileGL::MakeUnique<MobileGL::MG_State::GLState::GLContext>();
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_activeTextureUnit = 0;
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = {};
-            MobileGL::MG_Backend::DirectGLES::TextureImpl::g_backendTextureObjects = {};
 
             MobileGL::MG_External::GLESFunctionsTable functions{};
             functions.glBindTexture = RecordTextureBind;
@@ -233,7 +232,6 @@ namespace {
         ~ScopedDirectGLESTextureBindings() {
             g_textureBindCalls = nullptr;
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = {};
-            MobileGL::MG_Backend::DirectGLES::TextureImpl::g_backendTextureObjects = previousRegistry;
             MobileGL::MG_Backend::DirectGLES::SetGLESFuncsTable(previousFunctions);
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_activeTextureUnit = previousActiveUnit;
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = previousCache;
@@ -250,7 +248,6 @@ namespace {
         MobileGL::MG_External::GLESFunctionsTable previousFunctions;
         MobileGL::Uint previousActiveUnit;
         decltype(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache) previousCache;
-        decltype(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_backendTextureObjects) previousRegistry;
     };
 } // namespace
 
@@ -1985,6 +1982,33 @@ TEST(DirectGLESStateGuards, ScratchFBOReadDrawBufferStateCached) {
 }
 
 namespace {
+    class ScopedCurrentNativeContext {
+    public:
+        ScopedCurrentNativeContext()
+            : m_tuple(MobileGL::MG_Backend::DirectGLES::ActiveNativeContext()), m_previousContext(m_tuple.Context) {
+            using namespace MobileGL::MG_Backend::DirectGLES;
+            m_tuple.Context = reinterpret_cast<EGLContext>(1);
+            m_previousOwner = g_backendContextOwnerThread.exchange(std::this_thread::get_id());
+            m_previousFrameStamp = g_eglVerifiedFrameSerial.exchange(g_currentFrameSerial.load());
+            m_previousContextStamp = g_eglVerifiedContextGeneration.exchange(g_syncContextGeneration);
+        }
+
+        ~ScopedCurrentNativeContext() {
+            using namespace MobileGL::MG_Backend::DirectGLES;
+            m_tuple.Context = m_previousContext;
+            g_backendContextOwnerThread.store(m_previousOwner);
+            g_eglVerifiedFrameSerial.store(m_previousFrameStamp);
+            g_eglVerifiedContextGeneration.store(m_previousContextStamp);
+        }
+
+    private:
+        MobileGL::MG_Backend::DirectGLES::NativeContextTuple& m_tuple;
+        EGLContext m_previousContext;
+        std::thread::id m_previousOwner;
+        MobileGL::Uint64 m_previousFrameStamp;
+        MobileGL::Uint m_previousContextStamp;
+    };
+
     MobileGL::Vector<GLuint>* g_deletedTextureIds = nullptr;
 
     void SG_DeleteTextures(GLsizei count, const GLuint* textures) {
@@ -2005,6 +2029,7 @@ namespace {
 
 TEST(DirectGLESBackendTexture, DestructorDeletesIdAndScrubsBindingCache) {
     using namespace MobileGL::MG_Backend::DirectGLES;
+    ScopedCurrentNativeContext current;
     ScopedDirectGLESTextureBindings scoped; // installs glGenTextures/glBindTexture mocks + resets caches
     MobileGL::Vector<GLuint> deleted;
     ScopedDeletedTextureRecording recording(deleted);
@@ -2178,6 +2203,7 @@ TEST(DirectGLESBackendRenderbuffer, DestructorDeletesId) {
 
 TEST(DirectGLESBackendSampler, DestructorDeletesIdAndScrubsUnitCache) {
     using namespace MobileGL::MG_Backend::DirectGLES;
+    ScopedCurrentNativeContext current;
     ScopedBackendTwinMocks mocks;
 
     GLuint id = 0;
@@ -2384,70 +2410,22 @@ namespace {
 // generation) and `reMinted` below is the SAME twin as `first` - the successor inherits its
 // predecessor's driver texture and its predecessor's synced serials, so the first draw that
 // samples it reads the dead object's pixels and the clean gate says there is nothing to do.
-TEST(DirectGLESTextureSync, ARecycledTextureSlotReMintsTheTwinOnTheHandleArm) {
+TEST(DirectGLESBackendTexture, ReusingANameDoesNotReuseTheNativeTwin) {
     using namespace MobileGL;
     using namespace MobileGL::MG_Backend::DirectGLES;
-    ScopedDirectGLESTextureBindings scoped; // fresh GLContext + registry + binding caches
-    // The {slot, gen} table is what this case is about; the FAMILY bit is not.
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the {slot, gen} twin table arm is not selected in this configuration";
-    }
+    using MG_State::GLState::TextureObject2D;
+    ScopedDirectGLESTextureBindings scoped;
+    auto first = MakeShared<TextureObject2D>(1u);
+    const Uint64 lifetime = first->GetLifetimeId();
+    const GLuint firstId = TextureImpl::EnsureTextureTwin(*first)->GetBackendTextureId();
+    ASSERT_NE(firstId, 0u);
+    first.reset();
 
-    // ON THE REAL TEXTURE REGISTRY, not a fake one: id's DirectGLESSlotTable cases pin the
-    // TABLE's rule in isolation, and this pins that the table tx2's work list indexes is the one
-    // that keeps it. Two lifetime ids stand in for two frontend textures, so the client
-    // allocator hands the SAME SLOT back at a higher generation for the second - the hazard.
-    //
-    // No applier record and no SyncTextureToBackendByHandle here: MGPipeApplyResourceCreate
-    // declines for a texture on a process with no P4a consumer (NoP4aConsumer), which is every
-    // unit-lane process, and the ABA answer is the twin TABLE's rather than the record's.
-    auto firstOwner = MakeShared<MG_State::GLState::SamplerObject>(0u);
-    const MG_Pipe::MGPipeHandle first =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Texture, firstOwner->GetLifetimeId());
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(first));
-
-    auto& registry = TextureImpl::g_backendTextureObjects;
-    auto* firstSlot = registry.GetOrCreateByHandle(first);
-    ASSERT_NE(firstSlot, nullptr);
-    if (!*firstSlot) *firstSlot = MakeShared<TextureImpl::BackendTextureObject>();
-    (*firstSlot)->NotePushedSyncHandle(first);
-    ASSERT_EQ((*firstSlot)->PushedSyncHandle().Slot, first.Slot);
-
-    // The recycle: the client frees the slot and hands it straight back out at {s, g+1}.
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Texture, first);
-    auto secondOwner = MakeShared<MG_State::GLState::SamplerObject>(0u);
-    const MG_Pipe::MGPipeHandle second =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Texture, secondOwner->GetLifetimeId());
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(second));
-    ASSERT_EQ(second.Slot, first.Slot) << "the allocator did not recycle the slot, so this case "
-                                          "is not exercising ABA at all";
-    ASSERT_GT(second.Gen, first.Gen);
-
-    auto* secondSlot = registry.GetOrCreateByHandle(second);
-    ASSERT_NE(secondSlot, nullptr);
-    EXPECT_EQ(*secondSlot, nullptr)
-        << "the successor at a recycled texture slot inherited its predecessor's twin: it would "
-           "sample the dead object's driver texture, and the twin's synced serials and noted "
-           "handle would tell the clean gate there is nothing to do";
-    // DELIBERATELY NOT A POINTER COMPARE against the predecessor's twin: the reset released it,
-    // so the allocator is free to hand the successor's twin the very same heap address - which
-    // it does, and which is exactly why a raw address is never an identity in this tree
-    // (section 4.2.1). "The slot came back empty" is the assertion; "it came back at a different
-    // address" is a coincidence that would make this case pass for the wrong reason.
-    if (!*secondSlot) *secondSlot = MakeShared<TextureImpl::BackendTextureObject>();
-    EXPECT_TRUE(MG_Pipe::MGPipeHandleIsNull((*secondSlot)->PushedSyncHandle()))
-        << "the re-minted twin kept the dead handle, so its sync prologues would resolve the "
-           "predecessor's record";
-
-    // ...and the predecessor's handle stops resolving, which is what makes a stale entry left in
-    // a by-handle work list harmless: the lookup answers null and the entry is skipped, where a
-    // borrowed slot would have been replayed against the wrong object.
-    EXPECT_EQ(registry.FindByHandle(first), nullptr) << "the predecessor's handle still resolves at a recycled slot";
-
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Texture, second);
+    auto second = MakeShared<TextureObject2D>(1u);
+    EXPECT_NE(second->GetLifetimeId(), lifetime);
+    EXPECT_EQ(TextureImpl::FindTextureTwin(second.get()), nullptr);
+    EXPECT_NE(TextureImpl::EnsureTextureTwin(*second)->GetBackendTextureId(), firstId);
 }
-
-
 
 TEST(GetterSanity, CombinedUniformComponentsSaturateInsteadOfOverflowing) {
     using namespace MobileGL;
@@ -2913,19 +2891,13 @@ TEST(DirectGLESSlotTable, EveryReKeyedObjectClassAnnouncesItsOwnDeath) {
         auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
 
         expected.emplace_back(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId());
-        expected.emplace_back(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
-        expected.emplace_back(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId());
 
         EXPECT_TRUE(notices.empty()) << "a live object announced its own death";
     }
 
     MG_State::GLState::SetStateObjectDeathOps(previous);
 
-    // Membership rather than a count or an order: every TextureObjectBase owns a private
-    // SamplerObject (TextureObject.cpp), so tearing a texture down legitimately raises a
-    // SamplerCso notice as well. What must hold is that each of the six classes announced its
-    // OWN id under its OWN kind.
     for (const auto& want : expected) {
         EXPECT_NE(std::find(notices.begin(), notices.end(), want), notices.end())
             << "kind " << static_cast<Uint32>(want.first) << " lifetime id " << want.second
@@ -3049,101 +3021,12 @@ TEST(DirectGLESSlotTable, EverySwitchedOverKindResolvesItsTwinThroughTheHandleAr
                         "null handle, so there is no {slot, gen} walk to drive";
     }
 
-    ExpectTheHandleArmDrivesThisKind("Texture", MG_Pipe::MGPipeKind::Texture, TextureImpl::g_backendTextureObjects,
-                                     [] { return SharedPtr<ITextureObject>(MakeShared<TextureObject2D>(0u)); });
     ExpectTheHandleArmDrivesThisKind("Framebuffer", MG_Pipe::MGPipeKind::Framebuffer,
                                      FramebufferImpl::g_backendFramebufferObjects,
                                      [] { return MakeShared<FramebufferObject>(1u); });
     ExpectTheHandleArmDrivesThisKind("Renderbuffer", MG_Pipe::MGPipeKind::Renderbuffer,
                                      RenderbufferImpl::g_backendRenderbufferObjects,
                                      [] { return MakeShared<RenderbufferObject>(0u); });
-    ExpectTheHandleArmDrivesThisKind("SamplerCso", MG_Pipe::MGPipeKind::SamplerCso,
-                                     SamplerImpl::g_backendSamplerObjects,
-                                     [] { return MakeShared<SamplerObject>(0u); });
-    // P4a: the EIGHTH table and the SIXTH kind - the sampler view, which is the only kind in
-    // the phase with no frontend object at all. MobileGL has no sampler-view class: GL binds a
-    // texture to a unit and the sampler uniform's type plus the two completeness predicates
-    // decide what the shader sees, a one-view-per-slot model IS that resolved form, and the
-    // resolution moves to the CLIENT (D-F3). So this table is handle-keyed only, like the
-    // buffer resource table above, and its twin owns no driver id whatsoever - what it holds is
-    // the server's memo of one resolved view plus the raw-depth-fetch substitution decision,
-    // which is one of the two backend post-processings ARCHITECTURE.md §5.5 keeps on the server.
-    //
-    // The handle is minted off the TEXTURE's lifetime id (D-F2: one view per ITextureObject),
-    // which is what makes HandleOf resolve at all - and it is legal precisely because the two
-    // kinds have separate slot spaces, so the same lifetime id names a Texture slot and a
-    // SamplerViewCso slot without either shadowing the other.
-    {
-        using MobileGL::MG_Backend::DirectGLES::SamplerViewImpl::BackendSamplerViewObject;
-        using MobileGL::MG_Backend::DirectGLES::SamplerViewImpl::g_backendSamplerViews;
-        auto& table = g_backendSamplerViews;
-
-        SharedPtr<ITextureObject> owner = MakeShared<TextureObject2D>(0u);
-        const MG_Pipe::MGPipeHandle first =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::SamplerViewCso, owner->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(first))
-            << "SamplerViewCso: the client allocator minted no handle for a live texture's view";
-
-        // The same lifetime id, two kinds, two independent slot spaces.
-        const MG_Pipe::MGPipeHandle textureHandle =
-            MG_Pipe::MGPipeSlots().FindByLifetimeId(MG_Pipe::MGPipeKind::Texture, owner->GetLifetimeId());
-        EXPECT_FALSE(first == textureHandle)
-            << "SamplerViewCso: the view handle and the texture handle are the same {slot, gen}, so "
-               "one kind's slot space is aliasing the other's";
-
-        auto& firstTwin = table.GetOrCreate(first);
-        firstTwin = MakeShared<BackendSamplerViewObject>();
-        firstTwin->SyncedSerial = 0xABCDEFull;
-        const BackendSamplerViewObject* const firstRaw = firstTwin.get();
-        EXPECT_EQ(table.FindByHandle(first), &firstTwin)
-            << "SamplerViewCso: the handle does not address the twin GetOrCreate handed back";
-
-        const SharedPtr<BackendSamplerViewObject> released = table.ReleaseByHandle(first);
-        EXPECT_NE(released, nullptr) << "SamplerViewCso: delete_sampler_view found no twin to retire";
-        EXPECT_EQ(table.FindByHandle(first), nullptr) << "SamplerViewCso: the twin outlived its delete_sampler_view";
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::SamplerViewCso, first);
-
-        auto successorOwner = MakeShared<TextureObject2D>(0u);
-        const MG_Pipe::MGPipeHandle second =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::SamplerViewCso, successorOwner->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(second)) << "SamplerViewCso";
-        EXPECT_EQ(second.Slot, first.Slot)
-            << "SamplerViewCso: the freed slot was not handed back, so this walk did not exercise "
-               "the recycle it exists to test";
-        EXPECT_NE(second.Gen, first.Gen)
-            << "SamplerViewCso: Gen did not move on slot reuse - the predecessor's handle would "
-               "resolve to the successor's view, which is the ABA the {slot, gen} key exists to stop";
-        EXPECT_EQ(table.FindByHandle(first), nullptr) << "SamplerViewCso: the STALE handle resolved";
-
-        auto& secondTwin = table.GetOrCreate(second);
-        EXPECT_EQ(secondTwin, nullptr)
-            << "SamplerViewCso: a view at a recycled slot inherited its predecessor's memo, so the "
-               "raw-depth-fetch decision of a dead texture would be replayed for a live one";
-        secondTwin = MakeShared<BackendSamplerViewObject>();
-        EXPECT_NE(table.FindByHandle(second)->get(), firstRaw) << "SamplerViewCso";
-
-        // BACKWARD generations are REFUSED rather than adopted, exactly as they are on every
-        // other handle-keyed table (SlotTables.h:301-321). Forward is a recycle; adopting a
-        // backward one would retire the incumbent LIVE twin and then stamp the slot back to the
-        // dead view's generation.
-        //
-        // m-8: THE FIRST ASSERTION BELOW CANNOT DISTINGUISH THE TWO OUTCOMES and its message
-        // must not claim it does. GetOrCreate(handle) calls entry.backend.reset() before it
-        // stamps, so an ADOPTED backward generation yields a null BackendPtr& just as a refused
-        // one does. What separates refusal from adoption is the SECOND assertion: after an
-        // adoption the live twin at `second` is gone. The first is kept because a non-null there
-        // would mean the table handed back the incumbent's own twin under the dead handle, which
-        // is a third outcome and a worse one.
-        auto& stale = table.GetOrCreate(first);
-        EXPECT_EQ(stale, nullptr) << "SamplerViewCso: a stale handle was answered with the LIVE twin at its slot (this "
-                                     "assertion cannot tell a refusal from an adoption - the next one does)";
-        EXPECT_NE(table.FindByHandle(second), nullptr)
-            << "SamplerViewCso: the live twin was destroyed by a handle from its slot's past - "
-               "the backward generation was ADOPTED rather than refused";
-
-        table.ReleaseByHandle(second);
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::SamplerViewCso, second);
-    }
 }
 
 // P4a (ID-8): the backend death notice is the REDUNDANT SECOND PATH for every kind the client
@@ -3170,48 +3053,6 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
 
     // The sampler view first, because it is the arm P4a adds and the only kind whose notice
     // names a lifetime id belonging to ANOTHER object (the texture the view was minted off).
-    {
-        using SamplerViewImpl::BackendSamplerViewObject;
-        using SamplerViewImpl::g_backendSamplerViews;
-
-        auto owner = MakeShared<TextureObject2D>(0u);
-        const Uint64 lifetimeId = owner->GetLifetimeId();
-        const MG_Pipe::MGPipeHandle view =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::SamplerViewCso, lifetimeId);
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(view));
-        g_backendSamplerViews.GetOrCreate(view) = MakeShared<BackendSamplerViewObject>();
-        ASSERT_NE(g_backendSamplerViews.FindByHandle(view), nullptr);
-
-        ops->OnDestroyed(MG_Pipe::MGPipeKind::SamplerViewCso, lifetimeId, view);
-        EXPECT_EQ(g_backendSamplerViews.FindByHandle(view), nullptr)
-            << "the sampler-view notice left the twin behind, so the slot's next owner would "
-               "inherit a dead texture's resolved view";
-
-        // The second path, in the order the client's helper runs it: the notice, then the Free
-        // (since P13 the notice releases by handle and never frees - the slot is the client's).
-        // A redundant notice before and after the Free finds nothing to release.
-        ops->OnDestroyed(MG_Pipe::MGPipeKind::SamplerViewCso, lifetimeId, view);
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::SamplerViewCso, view);
-        ops->OnDestroyed(MG_Pipe::MGPipeKind::SamplerViewCso, lifetimeId, view);
-        EXPECT_EQ(g_backendSamplerViews.FindByHandle(view), nullptr);
-        EXPECT_TRUE(MG_Pipe::MGPipeHandleIsNull(
-            MG_Pipe::MGPipeSlots().FindByLifetimeId(MG_Pipe::MGPipeKind::SamplerViewCso, lifetimeId)))
-            << "the Free did not return the slot";
-
-        // And the slot really is back: a successor gets it with a moved generation, which is
-        // the property a double free would break by skipping one.
-        auto successor = MakeShared<TextureObject2D>(0u);
-        const MG_Pipe::MGPipeHandle reused =
-            MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::SamplerViewCso, successor->GetLifetimeId());
-        EXPECT_EQ(reused.Slot, view.Slot);
-        EXPECT_NE(reused.Gen, view.Gen);
-        MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::SamplerViewCso, reused);
-    }
-
-    // The five kinds that DO have a frontend object: their notice is raised by the object's own
-    // destructor today and by the client's helper after P4a's client packages land, so it is
-    // delivered twice for one death. A second delivery must be a no-op rather than a second
-    // free - which is what would drop a successor's twin under it.
     struct KindCase {
         const char* name;
         MG_Pipe::MGPipeKind kind;
@@ -3233,22 +3074,14 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
         const auto handleFor = [](MG_Pipe::MGPipeKind kind, Uint64 lifetimeId) {
             return MG_Pipe::MGPipeSlots().Acquire(kind, lifetimeId);
         };
-        (void)TextureImpl::g_backendTextureObjects.GetOrCreateByHandle(
-            handleFor(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId()));
         (void)RenderbufferImpl::g_backendRenderbufferObjects.GetOrCreateByHandle(
             handleFor(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId()));
         (void)FramebufferImpl::g_backendFramebufferObjects.GetOrCreateByHandle(
             handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId()));
-        (void)SamplerImpl::g_backendSamplerObjects.GetOrCreateByHandle(
-            handleFor(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId()));
-        cases.push_back({"Texture", MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId(),
-                         handleFor(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId())});
         cases.push_back({"Renderbuffer", MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId(),
                          handleFor(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId())});
         cases.push_back({"Framebuffer", MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId(),
                          handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId())});
-        cases.push_back({"SamplerCso", MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId(),
-                         handleFor(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId())});
 
         for (const auto& one : cases) {
             EXPECT_FALSE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(one.kind, one.lifetimeId)))
@@ -3283,9 +3116,9 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
     }
 }
 
-// The two-holder fix, end to end through the REAL Texture registry and the REAL destructor:
-// a by-value copy of TextureImpl::g_backendTextureObjects - which is precisely what
-// ScopedDirectGLESTextureBindings keeps in `previousRegistry` for the length of a test - must
+// The two-holder fix, end to end through the REAL framebuffer registry and the REAL destructor:
+// a by-value copy of FramebufferImpl::g_backendFramebufferObjects - which is precisely what
+// can make while one framebuffer is live. Both holders must
 // drop the twin on the same notice the registry global does, with no sweep and no second call.
 TEST(DirectGLESSlotTable, ASavedCopyOfARealRegistryDropsTheTwinOnTheSameNotice) {
     using namespace MobileGL;
@@ -3297,10 +3130,10 @@ TEST(DirectGLESSlotTable, ASavedCopyOfARealRegistryDropsTheTwinOnTheSameNotice) 
                         "answer a death notice";
     }
 
-    auto& registry = TextureImpl::g_backendTextureObjects;
-    SharedPtr<ITextureObject> texture = MakeShared<TextureObject2D>(0u);
+    auto& registry = FramebufferImpl::g_backendFramebufferObjects;
+    auto framebuffer = MakeShared<FramebufferObject>(1u);
     const MG_Pipe::MGPipeHandle handle =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId());
+        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
     ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(handle));
     ASSERT_NE(registry.GetOrCreateByHandle(handle), nullptr);
 
@@ -3309,10 +3142,10 @@ TEST(DirectGLESSlotTable, ASavedCopyOfARealRegistryDropsTheTwinOnTheSameNotice) 
     ASSERT_NE(saved.FindByHandle(handle), nullptr) << "the copy did not carry the live entry";
 
     // The real destructor raises the real notice; nothing else runs.
-    texture.reset();
+    framebuffer.reset();
     EXPECT_EQ(registry.FindByHandle(handle), nullptr) << "the registry global kept the twin";
     EXPECT_EQ(saved.FindByHandle(handle), nullptr)
-        << "the saved copy kept the dead texture's twin - the dispatcher told one holder only";
+        << "the saved copy kept the dead framebuffer's twin - the dispatcher told one holder only";
 }
 
 TEST(DirectGLESBufferDrawProbe, CpuReadsRejectStaleMappedBacking) {

@@ -310,141 +310,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     } // namespace VertexArrayImpl
 
-    namespace TextureImpl {
-        static Uint g_imageSweepBackendContextGeneration = 0;
-        static Bool g_imageSweepValid = false;
-        // P5e (fb, ruling 7 / ID-86): the record arm's three applier serials. Held in their own
-        // fields beside the frontend pair rather than reusing them, for the reason the two
-        // framebuffer list keys are held apart - one field carrying two key shapes is how a
-        // stale half gets compared against a live one.
-        static Uint64 g_imageSweepShaderImagesSerial = 0;
-        static Uint64 g_imageSweepTextureShutterSerial = 0;
-        static Uint64 g_imageSweepContextSerial = 0;
-
-        // The sweep is a glBindImageTexture per unit, so it must not run per draw: the gate is the
-        // frontend's sampling-resolution generation, which TextureObjectBase::BumpShapeVersion
-        // moves on exactly the shape and format changes that can force the re-mint. Deliberately
-        // NOT the backend-side re-mint counter (g_attachmentBackendIdGeneration's sibling would be
-        // the obvious choice): a texture that is bound ONLY to an image unit is re-minted inside
-        // this very sweep, so a backend-side trigger would be bumped after the gate had already
-        // declined to run it.
-        //
-        // P4a e3 (D-G4) leaves BOTH properties of this gate exactly as they are, and says so
-        // because they are the kind of thing a later optimization deletes:
-        //
-        //   1. the g_imageUnitHighWaterMark == 0 early-out is what makes every Minecraft draw
-        //      pay one integer test, and it is asked BEFORE anything reads a record;
-        //   2. the gate key stays the FRONTEND sampling-resolution generation and is
-        //      deliberately not re-keyed onto a server-owned serial, for the reason above: a
-        //      texture bound only to an image unit is re-minted INSIDE this sweep, so an epoch
-        //      the server bumps would move after the gate had already declined to run it. The
-        //      client's own NewShaderImages shutter mixes the same three frontend counters
-        //      (texture content, texture params, the program's image-unit version), so the
-        //      property is preserved on both sides by construction rather than by agreement.
-        //
-        // P5e (fb, ruling 7 / ID-86): PROPERTY 1 IS UNTOUCHED. PROPERTY 2 IS RE-KEYED, and the
-        // argument behind it is kept rather than dropped - it is what decides WHICH four values
-        // the new key may be made of.
-        //
-        // The frontend sampling-resolution generation cannot be read on an apply thread, so the
-        // key becomes (ShaderImagesSerial, TextureShutterSerial, ContextSerial,
-        // g_backendContextGeneration). Three of those are APPLIER-DERIVED - they move when the
-        // client's own shutters send a new set of images, new texture content or new texture
-        // parameters, i.e. at exactly the moments the frontend counter moved - and the fourth
-        // is the backend's ES-context generation, which the old key already carried.
-        //
-        // NONE OF THEM IS A BACKEND RE-MINT COUNTER, and that is the whole of the ruling: the
-        // hazard the old comment names is a texture bound ONLY to an image unit being re-minted
-        // INSIDE this sweep, which would bump a backend-side epoch after the gate had already
-        // declined to run. An applier serial moves when the CLIENT said something, strictly
-        // before the sweep the saying provoked, so the property survives the re-key intact.
-        // g_backendContextGeneration is not a counter of that kind either - it moves when the
-        // ES context is rebuilt, which no sweep does.
-        //
-        // THE FOUR SERIALS SAY NOTHING ABOUT CONTENT, so the key carries each image texture's
-        // content serial as well. A glTexSubImage* into a texture that is bound ONLY to an image
-        // unit moves that texture's record Serial and none of the four: the upload stays in the
-        // record's pending set, and nothing else flushes it before the draw - the sampled-unit
-        // walk and the attachment lists never visit an image-only texture. The draw then
-        // imageStore()s into the driver texture, and the stale upload lands on top of those
-        // stores at the next sync that does visit the texture (a readback), which is the
-        // ordering the application asked for in reverse (KHR-GL42.shader_image_load_store.
-        // early-fragment-tests, which zeroes its image before every draw).
-        //
-        // Per unit, keyed on the bound HANDLE and its record's Serial: the handle carries the
-        // slot's generation, so a recycled slot cannot answer with its predecessor's serial, and
-        // the record Serial is the server's own monotone content version. The walk is bounded by
-        // the high-water mark, so it costs nothing on the draws the first early-out already
-        // returns from.
-        struct ImageSweepUnitContent {
-            MG_Pipe::MGPipeHandle Res = MG_Pipe::kMGPipeNullHandle;
-            Uint64 Serial = 0;
-        };
-        static Array<ImageSweepUnitContent, MG_Pipe::kMGPipeMaxImageUnits> g_imageSweepUnitContent{};
-        static Uint32 g_imageSweepUnitContentCount = 0;
-
-        static Uint32 ImageSweepUnitContentCount(const MG_Pipe::MGPipeApplierState& st) {
-            return std::min<Uint32>(static_cast<Uint32>(g_imageUnitHighWaterMark),
-                                    static_cast<Uint32>(st.BoundShaderImages.size()));
-        }
-
-        static Uint64 ImageUnitContentSerial(MG_Pipe::MGPipeHandle res) {
-            if (MG_Pipe::MGPipeHandleIsNull(res)) return 0;
-            const auto* record = PipeTextureRecordForHandle(res);
-            return record != nullptr ? record->Serial : 0;
-        }
-
-        static Bool ImageSweepContentUnchanged(const MG_Pipe::MGPipeApplierState& st) {
-            const Uint32 count = ImageSweepUnitContentCount(st);
-            if (count != g_imageSweepUnitContentCount) return false;
-            for (Uint32 unit = 0; unit < count; ++unit) {
-                const MG_Pipe::MGPipeHandle res = st.BoundShaderImages[unit].Res;
-                const auto& memo = g_imageSweepUnitContent[unit];
-                const auto* record = PipeTextureRecordForHandle(res);
-                if (record && record->Desc.Target == static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer))
-                    return false;
-                if (!(memo.Res == res) || memo.Serial != (record ? record->Serial : 0)) return false;
-            }
-            return true;
-        }
-
-        static void StampImageSweepContent(const MG_Pipe::MGPipeApplierState& st) {
-            const Uint32 count = ImageSweepUnitContentCount(st);
-            for (Uint32 unit = 0; unit < count; ++unit) {
-                const MG_Pipe::MGPipeHandle res = st.BoundShaderImages[unit].Res;
-                g_imageSweepUnitContent[unit] = {res, ImageUnitContentSerial(res)};
-            }
-            g_imageSweepUnitContentCount = count;
-        }
-
-        void SyncImageTextureBindingsForDraw(const DrawTextureSyncKeys& keys) {
-            if (g_imageUnitHighWaterMark == 0) return;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            if (g_imageSweepValid && g_imageSweepShaderImagesSerial == st.ShaderImagesSerial &&
-                g_imageSweepTextureShutterSerial == st.TextureShutterSerial &&
-                g_imageSweepContextSerial == st.ContextSerial &&
-                g_imageSweepBackendContextGeneration == g_backendContextGeneration && ImageSweepContentUnchanged(st)) {
-                return;
-            }
-            SyncImageTextureBindings();
-            // The sweep may just have landed a re-upload into a texture the draw reaches through
-            // an image unit (the content clause above is one of the ways it gets here).
-            if (const GLbitfield barriers = TakeInPlaceTextureUploadBarrierBits();
-                barriers != 0 && g_GLESFuncs.glMemoryBarrier) {
-                g_GLESFuncs.glMemoryBarrier(barriers);
-            }
-            g_imageSweepShaderImagesSerial = st.ShaderImagesSerial;
-            g_imageSweepTextureShutterSerial = st.TextureShutterSerial;
-            g_imageSweepContextSerial = st.ContextSerial;
-            g_imageSweepBackendContextGeneration = g_backendContextGeneration;
-            // After the sweep: it is the sync that consumed the pending set, and it may raise the
-            // high-water mark the walk is bounded by.
-            StampImageSweepContent(st);
-            g_imageSweepValid = true;
-            return;
-        }
-    } // namespace TextureImpl
-
     void BindCurrentFBO(FramebufferTarget target) {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
@@ -507,7 +372,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     static void RememberIndexedDrawPreparation(VertexArrayImpl::BackendVertexArrayObject* vao,
-                                               MG_State::GLState::ProgramObject* frontendProgram);
+                                               MG_State::GLState::ProgramObject* frontendProgram,
+                                               const TextureImpl::DrawTextureSyncKeys& keys);
 
     void PrepareForDraw(DrawSyncFlags syncBit) {
 #ifdef TRACY_ENABLE
@@ -521,11 +387,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (MG_Util::PipeStats::Enabled()) {
             MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::Draws, 1);
         }
-        const TextureImpl::DrawTextureSyncKeys textureKeys = TextureImpl::CaptureDrawTextureSyncKeys();
+        auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
+        const auto textureKeys = TextureImpl::CaptureDrawTextureSyncKeys(frontendProgram);
 
         BufferImpl::SyncDrawBuffers(vaoTwin, vao, indexed, Bool(syncBit & DrawSyncBit::IndirectBuffer));
-        // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
-        auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
+        // The draw's integer arrays and the program's narrow-integer seeds.
         IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(frontendProgram);
         if (vaoTwin) vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
         TextureImpl::SyncNeccessaryTextures(textureKeys);
@@ -533,7 +399,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // as current as the sampled ones. Gated (see the sweep): a program with no image binding
         // pays one integer test, and one with images re-issues them only when a texture shape
         // moved under them.
-        TextureImpl::SyncImageTextureBindingsForDraw(textureKeys);
+        TextureImpl::SyncImageTextureBindings(textureKeys);
+        if (!textureKeys.imageUnits.empty()) {
+            if (const GLbitfield barriers = TextureImpl::TakeInPlaceTextureUploadBarrierBits();
+                barriers && g_GLESFuncs.glMemoryBarrier)
+                g_GLESFuncs.glMemoryBarrier(barriers);
+        }
         FramebufferImpl::SyncCurrentFBO();
         auto* program = PrgramImpl::SyncCurrentProgram(frontendProgram, true, &integerPlan);
         if (DropRefusedNarrowIntegerSeeds(integerPlan, frontendProgram, program) && vaoTwin)
@@ -564,7 +435,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Last: opening the capture span needs the program current and the capture
         // buffers bound, and ES rejects most binding changes once it is open.
         XfbImpl::StartPendingTransformFeedback();
-        if (syncBit & DrawSyncBit::IndexBuffer) RememberIndexedDrawPreparation(vaoTwin, frontendProgram);
+        if (syncBit & DrawSyncBit::IndexBuffer) RememberIndexedDrawPreparation(vaoTwin, frontendProgram, textureKeys);
     }
 
     // Resolves every frontend texture unit's textures onto the backend context. Returns
@@ -572,62 +443,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // texture that has no backend object yet is skipped, and a later draw would bind it
     // without any of the memo keys below moving - so the caller must not memoise it.
     //
-    Bool ResolveAndBindUnitTextures(Int maxTouchedUnit) {
-#ifdef TRACY_ENABLE
-        ZoneScopedNC("ResolveAndBindUnitTextures", TRACY_ZONECOLOR_BACKEND);
-#endif
+    Bool ResolveAndBindUnitTextures(const TextureImpl::DrawTextureSyncKeys& keys) {
         Bool fullyResolved = true;
-        // P5e (tx2), CONTRACT-P5E §5.2. ONE PASS OVER THE SAMPLER-VIEW WINDOW, AND THEN AN
-        // UNBIND OF EVERY TARGET THE WINDOW DID NOT CLAIM.
-        //
-        // The three-pass slot walk below exists to arbitrate: desktop 1D/1D-array targets alias
-        // ES 2D/2D-array, a unit can hold a real texture on one of an aliased pair and a default
-        // object on the other, and two REAL textures can want one native target - which the
-        // program's sampler types decide. THE CLIENT HAS ALREADY DECIDED ALL OF IT
-        // (SamplerEmit.h's per-unit resolution is keyed on exactly those sampler types), so the
-        // arbiter dies here rather than being re-implemented over records: one texture per unit,
-        // named by the record, with its frontend target in the view CSO.
-        //
-        // The unbind half keeps its shape and changes its driver: instead of walking the frontend
-        // unit's binding slots it walks the fixed TextureTarget enum against g_boundTexturesCache,
-        // which is SERVER memory and is the shadow every redundant-bind filter in this backend
-        // already trusts. That is what makes "the window did not claim it" mean "unbind it" - the
-        // same statement the pre-handle pass makes with `!boundBackendTargets[...]`.
-        const auto& st = MG_Pipe::MGPipeApplier();
-        const Uint32 windowEnd = st.SamplerViewStart + st.SamplerViewCount;
-        for (Int unit = 0; unit <= maxTouchedUnit; ++unit) {
-            const Uint32 index = static_cast<Uint32>(unit);
-            Array<Bool, (SizeT)TextureTarget::TextureTargetCount> boundBackendTargets{};
-            if (index >= st.SamplerViewStart && index < windowEnd && index < st.BoundSamplerViews.size()) {
-                const auto& view = st.BoundSamplerViews[index];
-                if (!MG_Pipe::MGPipeHandleIsNull(view.Texture)) {
-                    // The TARGET is the view CSO's, which is the frontend target the client
-                    // resolved this unit against - not a second derivation from the texture's
-                    // descriptor, which would be a second authority for one value.
-                    const auto* viewRecord = PipeSamplerViewRecordForHandle(view.View);
-                    const auto target = viewRecord != nullptr ? static_cast<TextureTarget>(viewRecord->View.Target)
-                                                              : TextureTarget::Unknown;
-                    if (viewRecord == nullptr) {
-                        MGLOG_E_ONCE("MGPipe: unit %d's sampler view {%u, %u} has no applier record, "
-                                     "so the target to bind texture {%u, %u} at is unknown; the unit "
-                                     "keeps what it holds",
-                                     static_cast<int>(unit), view.View.Slot, view.View.Gen, view.Texture.Slot,
-                                     view.Texture.Gen);
-                        fullyResolved = false;
-                    } else if (!TextureImpl::IsSupportedTextureTarget(target)) {
-                        MGLOG_D("    Texture target %s is not supported, skipping.",
-                                MG_Util::ConvertTextureTargetToString(target).c_str());
-                    } else if (auto* twin = TextureImpl::ResolveTextureTwin(view.Texture)) {
-                        const GLenum targetGL = TextureImpl::ConvertTextureTargetToBackendGLEnum(target);
-                        twin->Bind(targetGL, unit);
+        auto next = keys.sampledTextures.begin();
+        for (Int unit = 0; unit <= keys.maxTouchedUnit; ++unit) {
+            Array<Bool, static_cast<SizeT>(TextureTarget::TextureTargetCount)> boundBackendTargets{};
+            if (next != keys.sampledTextures.end() && next->unit == static_cast<Uint>(unit)) {
+                const auto target = next->texture->GetTarget();
+                if (TextureImpl::IsSupportedTextureTarget(target)) {
+                    if (auto* twin = TextureImpl::FindTextureTwin(next->texture)) {
+                        twin->Bind(TextureImpl::ConvertTextureTargetToBackendGLEnum(target), unit);
                         boundBackendTargets[static_cast<SizeT>(TextureImpl::MapToBackendTextureTarget(target))] = true;
                     } else {
-                        // No twin yet: the sync pass that would have built it declined and
-                        // named why. Not memoisable - a later draw would bind it without any
-                        // key moving.
                         fullyResolved = false;
                     }
                 }
+                ++next;
             }
             // The backend half of glBindTexture(..., 0) for every native target this unit no
             // longer claims, driven by the server's own binding shadow.
@@ -648,166 +479,37 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return fullyResolved;
     }
 
-    // Per-unit memo of the sampler-registry lookup, NOT of the resulting unit binding
-    // (BackendSamplerObject::Bind already dedups against g_boundSamplersCache). The registry
-    // pairs a live frontend sampler with one backend object for the frontend's whole
-    // lifetime: GetOrCreate replaces a pairing only when the frontend expired, entries are
-    // erased only when the frontend expired, and a unit's sampler cannot expire while the
-    // unit holds it - so owner-equality of the unit's current sampler against the snapshot
-    // proves the cached pointer is exactly what Find would return. A miss result is never
-    // cached: the backend object may not exist yet when the unit pass runs (the program
-    // pass creates it later in the same draw), and a cached miss would keep skipping the
-    // bind after it appears.
-    struct UnitSamplerLookupMemo {
-        // The {slot, gen} of the frontend sampler this row was resolved for. It replaces the
-        // weak_ptr and its owner compare: a stale row cannot match, because the successor of a
-        // freed sampler is handed the same slot only with a higher Gen.
-        MG_Pipe::MGPipeHandle frontendHandle = MG_Pipe::kMGPipeNullHandle;
-        SamplerImpl::BackendSamplerObject* backend = nullptr;
-    };
-    static Array<UnitSamplerLookupMemo, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
-        g_unitSamplerLookupMemos;
-
-    // Puts each touched unit's frontend sampler object on the backend unit. Not part
-    // of the texture memo below (BindCurrentProgramWithResources may rewrite sampled
-    // units' samplers right after this runs - raw-depth-fetch substitution,
-    // per-program sampler objects); instead the walk carries its own memo:
-    //
-    // The walk is a pure function of WHICH sampler object each touched unit holds -
-    // covered by (context id, unit-bindings epoch, high-water mark; the epoch
-    // snapshot includes each unit's sampler object and bumps when the mark moves) -
-    // and replaying it as "do nothing" additionally requires the sampler bindings it
-    // left to still be on the driver, which the row compare against
-    // g_boundSamplersCache (the shadow every sampler bind routes through) proves.
-    // Any later writer - the program pass substituting a raw-depth sampler, a
-    // frontend sampler bind/unbind (epoch), the ES-context generation moving - lands
-    // in one of those inputs. A unit whose sampler had no backend object yet leaves
-    // its row untouched; the object is only created by the program pass, whose Bind
-    // moves the row and thereby re-opens this memo, so the miss cannot be latched.
     Uint64 g_unitSamplerWalkContextId = 0;
     Uint64 g_unitSamplerWalkEpoch = 0;
     Int g_unitSamplerWalkMaxUnit = -1;
     Uint g_unitSamplerWalkContextGeneration = 0;
     Bool g_unitSamplerWalkValid = false;
     static decltype(SamplerImpl::g_boundSamplersCache) g_unitSamplerWalkRows{};
+    static Uint64 g_unitSamplerWalkSamplingGeneration = 0;
 
     void BindCurrentUnitSamplers(const TextureImpl::DrawTextureSyncKeys& keys) {
         const Int maxTouchedUnit = keys.maxTouchedUnit;
         const SizeT rowBytes = static_cast<SizeT>(maxTouchedUnit + 1) * sizeof(SamplerImpl::g_boundSamplersCache[0]);
         if (g_unitSamplerWalkValid && g_unitSamplerWalkContextId == keys.contextId &&
-            g_unitSamplerWalkEpoch == keys.unitBindingsEpoch && g_unitSamplerWalkMaxUnit == maxTouchedUnit &&
+            g_unitSamplerWalkEpoch == keys.unitBindingsEpoch &&
+            g_unitSamplerWalkSamplingGeneration == keys.samplingGeneration &&
+            g_unitSamplerWalkMaxUnit == maxTouchedUnit &&
             g_unitSamplerWalkContextGeneration == g_backendContextGeneration &&
             std::memcmp(g_unitSamplerWalkRows.data(), SamplerImpl::g_boundSamplersCache.data(), rowBytes) == 0) {
             return;
         }
         g_unitSamplerWalkValid = false;
-        Bool walkedFromRecords = false;
-        // P4a e4 (D-G2). THE WALK ITSELF READS THE APPLIER'S PER-UNIT HANDLE ARRAY.
-        //
-        // bind_sampler_states is the resolved answer to exactly the question this loop asks -
-        // which sampler CSO does each touched unit carry - so the handle IS the lookup: no
-        // GetTextureUnitObject per unit, no lifetime-id probe, and no UnitSamplerLookupMemo
-        // row to keep, because FindByHandle is already one array index. The memo below stays
-        // for the arm that still resolves through a frontend object.
-        //
-        // A NULL HANDLE MEANS "this unit has no sampler object", which is the record's way of
-        // saying what the frontend's null SharedPtr says, and it unbinds - the texture's own
-        // built-in sampler then applies, exactly as today. A live handle resolves to THE CSO's
-        // OWN TWIN (P4a fable seam F-4, SamplerImpl::ResolveSamplerCsoTwin): the sentence that
-        // stood here - "a handle whose twin does not exist yet is left alone ... the program
-        // pass creates the twin later in the same draw" - described a lookup that could never
-        // hit, because the handle is content-addressed and the registry's twins were minted off
-        // lifetime ids, so this arm bound nothing on every draw and only the pre-handle program
-        // pass ever put a glBindSampler'd object on the driver. The program pass now binds the
-        // same CSO twin for the units it samples, which is what stops the two arms ping-ponging
-        // a unit between two driver samplers.
-        //
-        // Declines - falls through to the frontend walk - until the set has arrived, and the
-        // COUNT says so rather than the serial (MGPipeApplierReset advances serials whether or
-        // not anything was emitted).
-        // P4a decline-site S1: M - the mask says this family is not switched on, and it IS
-        //   D's SamplerSubsystemEnabled() now. Silent, confirmed at the verification round.
-        const auto& st = MG_Pipe::MGPipeApplier();
-        // P4a decline-site S2: S - FLIPPED AT THE VERIFICATION ROUND to loud-once, then
-        //   the frontend walk. Bit 11 is on (the enclosing SamplerSubsystemEnabled()) and
-        //   package C has landed, so a draw that touches texture units with no
-        //   bind_sampler_states ever applied is a seam defect. The frontend walk still
-        //   runs: it answers the same question correctly, and what this line exists to stop
-        //   is the SILENT permanent fallback, not the fallback.
-        //   NARROWED BY THE FIRST REAL-PATH RUN, exactly as T2 was and for the same
-        //   reason: maxTouchedUnit < 0 is a draw that touches no texture unit, for which an
-        //   empty window is the correct emission. All 161 hits of the unnarrowed line were
-        //   that shape - the log said `units 0..-1` on every one of them.
-        if (st.SamplerStateCount == 0 && maxTouchedUnit >= 0) {
-            // P5e (tx2), CONTRACT-P5E §5.3: the same refusal CurrentUnitBindingsEpoch makes -
-            // the frontend walk below reads GetTextureUnitObject per unit, which an active
-            // transport may not do for a record whose client has moved on.
-            MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"BindSamplerStates.Count\"} - a draw "
-                    "touches units 0..%d and no bind_sampler_states has ever been applied "
-                    "while the sampler subsystem bit is set; the pre-handle sampler walk "
-                    "reads client memory and is refused under an active transport "
-                    "(CONTRACT-P5E.md §5.3)",
-                    static_cast<int>(maxTouchedUnit));
-            std::abort();
-            MGLOG_E_ONCE("A sampler record does not describe the binding it names: a draw touches "
-                         "units 0..%d and no bind_sampler_states has ever been applied while the "
-                         "sampler subsystem bit is set; running the pre-handle sampler walk.",
-                         static_cast<int>(maxTouchedUnit));
-        }
-        if (st.SamplerStateCount != 0) {
-            for (Int unit = 0; unit <= maxTouchedUnit; ++unit) {
-                const Uint32 index = static_cast<Uint32>(unit);
-                // P4a decline-site S3: the OUT-OF-WINDOW UNBIND (MAJOR-2, fixed here); no
-                //   flip remains at the verification round, only the A8 measurement below.
-                //
-                // A UNIT THE RECORD DOES NOT DESCRIBE IS UNBOUND, NOT SKIPPED. The var-tail
-                // window IS the bound for RECORD RETENTION - entries outside it are not
-                // cleared in the applier - but this loop is not reading records, it is
-                // writing DRIVER state, and for a driver binding "no record" means "no
-                // sampler object", which is exactly what the pre-handle arm's
-                // `else { UnbindSampler(unit); }` below says and why it was written: a
-                // sampler object left on the unit by an earlier draw keeps being applied,
-                // and on a multisample texture - which takes no sampler object at all - the
-                // draw is rejected outright. `continue` here reintroduced that defect on
-                // the new arm for every unit below SamplerStateStart or above the window,
-                // which is the same smaller-window direction DEV-3 refused.
-                //
-                // A8 again: nothing in the contract pins the window to cover
-                // [0, maxTouchedUnit]. If package C documents that it does, this branch
-                // becomes unreachable and can be asserted rather than executed; until then
-                // it is load-bearing, and the verification round measures
-                // (SamplerStateStart, SamplerStateCount) against maxTouchedUnit to say so.
-                if (index < st.SamplerStateStart || index - st.SamplerStateStart >= st.SamplerStateCount) {
-                    SamplerImpl::UnbindSampler(unit);
-                    continue;
-                }
-                const MG_Pipe::MGPipeHandle sampler = st.BoundSamplerStates[index];
-                if (MG_Pipe::MGPipeHandleIsNull(sampler)) {
-                    SamplerImpl::UnbindSampler(unit);
-                    continue;
-                }
-                // P4a decline-site S4, RETIRED at the fable seam round (F-4): what stood here
-                //   was `g_backendSamplerObjects.FindByHandle(sampler)` - an identity-keyed
-                //   table asked for a content-addressed handle, a miss by construction on
-                //   every draw - with a comment that read the miss as a within-draw ordering
-                //   fact. The twin is the CSO's own now; a null answer has already named its
-                //   reason (no record, or a slot that cannot be adopted) and leaves the unit
-                //   as it is, which is the one decline this arm still has.
-                if (auto* twin = SamplerImpl::ResolveSamplerCsoTwin(sampler)) {
-                    twin->Bind(unit);
-                }
-            }
-            walkedFromRecords = true;
-        }
-        if (!walkedFromRecords) {
-            // P13: no bind_sampler_states window applied, i.e. no unit holds a sampler object -
-            // the record arm emits one for every unit that does. Unbind, so a sampler object
-            // left on a unit by an earlier draw is not applied to this one.
-            for (Int unit = 0; unit <= maxTouchedUnit; ++unit)
+        for (Int unit = 0; unit <= maxTouchedUnit; ++unit) {
+            const auto& sampler = MG_State::pGLContext->GetTextureUnitObject(unit).GetSamplerObject();
+            if (sampler) {
+                SamplerImpl::SyncSampler(*sampler).Bind(unit);
+            } else {
                 SamplerImpl::UnbindSampler(unit);
+            }
         }
         g_unitSamplerWalkContextId = keys.contextId;
         g_unitSamplerWalkEpoch = keys.unitBindingsEpoch;
+        g_unitSamplerWalkSamplingGeneration = keys.samplingGeneration;
         g_unitSamplerWalkMaxUnit = maxTouchedUnit;
         g_unitSamplerWalkContextGeneration = g_backendContextGeneration;
         std::memcpy(g_unitSamplerWalkRows.data(), SamplerImpl::g_boundSamplersCache.data(), rowBytes);
@@ -844,7 +546,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Uint32 programLinkVersion = program ? program->GetLinkVersion() : 0;
         const Uint32 programBindingVersion = program ? program->GetBackendStateVersion() : 0;
         const auto& state = MG_Pipe::MGPipeApplier();
-        const Uint64 samplerViewsSerial = state.SamplerViewsSerial;
+        const Uint64 samplerViewsSerial = keys.sampledSerial;
         const Uint64 contextSerial = state.ContextSerial;
         ResolvedTextureBindingMemo* memoSlot = nullptr;
         for (auto& candidate : g_resolvedTextureBindingMemos) {
@@ -871,7 +573,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!keysMatch ||
             std::memcmp(memo.boundTextures.data(), TextureImpl::g_boundTexturesCache.data(), shadowBytes) != 0) {
             memo.valid = false;
-            if (ResolveAndBindUnitTextures(maxTouchedUnit)) {
+            if (ResolveAndBindUnitTextures(keys)) {
                 memo.maxTouchedUnit = maxTouchedUnit;
                 memo.contextGeneration = g_backendContextGeneration;
                 memo.programLifetime = programLifetime;
@@ -888,7 +590,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void BindCurrentTextures() {
-        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys(), MG_State::pGLContext->GetProgramForDraw().get());
+        const auto* program = MG_State::pGLContext->GetProgramForDraw().get();
+        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys(program), program);
     }
 
     template <Bool usePreparedRing = false>
@@ -1081,12 +784,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-
-        Bool DrawTextureReady(MG_Pipe::MGPipeHandle handle) {
-            if (MG_Pipe::MGPipeHandleIsNull(handle)) return true;
-            const auto* record = PipeTextureRecordForHandle(handle);
-            const auto* texture = TextureImpl::ResolveTextureTwin(handle);
-            return record && texture && texture->IsDrawSyncCleanByRecord(handle, *record);
+        Bool DrawTextureReady(const MG_State::GLState::ITextureObject* texture) {
+            if (!texture) return true;
+            const auto* twin = TextureImpl::FindTextureTwin(texture);
+            return twin && twin->IsDrawSyncClean(*texture);
         }
 
         Bool DrawFramebufferReady(FramebufferTarget target) {
@@ -1095,7 +796,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (record->IsDefault) return true;
             const auto ready = [](const MG_Pipe::MGPSurface& surface) {
                 return !surface.Layered && !surface.NumViews &&
-                       (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture || DrawTextureReady(surface.Res));
+                       (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture || DrawTextureReady(surface.Texture));
             };
             return ready(record->Depth) && ready(record->Stencil) &&
                    std::all_of(std::begin(record->Color), std::end(record->Color), ready);
@@ -1103,7 +804,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace
 
     static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao,
-                                               MG_State::GLState::ProgramObject* frontendProgram) {
+                                               MG_State::GLState::ProgramObject* frontendProgram,
+                                               const TextureImpl::DrawTextureSyncKeys& keys) {
         indexedDraw.nativeBindingsReady = false;
         indexedDraw.tryNativeDraw = nullptr;
         if (!std::exchange(indexedDraw.canRememberBindings, false)) return;
@@ -1113,13 +815,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
         if (!program || !frontendProgram || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
             (frontendProgram->GetLinkedStageMask() & ~stages) || state.IsTransformFeedbackActive ||
-            state.ShaderImageCount != 0 || !VertexArrayImpl::BoundIndexBuffer() ||
+            !keys.imageUnits.empty() || !VertexArrayImpl::BoundIndexBuffer() ||
             !DrawFramebufferReady(FramebufferTarget::Draw) || !DrawFramebufferReady(FramebufferTarget::Read))
             return;
         if (program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16) return;
-        const Uint32 end = state.SamplerViewStart + state.SamplerViewCount;
-        for (Uint32 unit = state.SamplerViewStart; unit < end; ++unit) {
-            if (!DrawTextureReady(state.BoundSamplerViews[unit].Texture)) return;
+        for (const auto& binding : keys.sampledTextures) {
+            if (!DrawTextureReady(binding.texture)) return;
         }
         auto* context = MG_State::pGLContext.get();
         const auto* frontendVao = context ? context->GetBoundVertexArrayRaw() : nullptr;
@@ -1350,48 +1051,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         samplerBinding.lastAssignedUnit = unit;
                     }
 
-                    // P5e (tx2), CONTRACT-P5E §5.3. THE SAMPLER PASS, FROM RECORDS.
-                    //
-                    // Four frontend reads used to live in this loop body and every one of
-                    // them has a carrier: the unit's sampler object is
-                    // st.BoundSamplerStates[u] (null = the texture's built-in sampler, which
-                    // is TextureResources[view.Texture].Params.BuiltinSampler); its fifteen
-                    // values - lodBias among them - are the CSO record's
-                    // (MGPipeValueTypes.h); and the sampled texture's FORMAT, which decides
-                    // the raw-depth-fetch substitution, is
-                    // SamplerViewCsos[View].View.InternalFormat.
-                    //
-                    // THE SUBSTITUTION ITSELF STAYS ON THE SERVER (ARCHITECTURE.md §5.5
-                    // assigns it there by name); what moves is where its two inputs come
-                    // from.
-                    const auto& st = MG_Pipe::MGPipeApplier();
                     const auto index = static_cast<Uint32>(unit);
-                    const Bool inViewWindow = index >= st.SamplerViewStart &&
-                                              index - st.SamplerViewStart < st.SamplerViewCount &&
-                                              index < st.BoundSamplerViews.size();
-                    const MG_Pipe::MGPBoundView view =
-                        inViewWindow ? st.BoundSamplerViews[index] : MG_Pipe::MGPBoundView{};
-                    const Bool inStateWindow = index >= st.SamplerStateStart &&
-                                               index - st.SamplerStateStart < st.SamplerStateCount &&
-                                               index < st.BoundSamplerStates.size();
-                    const MG_Pipe::MGPipeHandle unitSampler =
-                        inStateWindow ? st.BoundSamplerStates[index] : MG_Pipe::kMGPipeNullHandle;
-
-                    // The EFFECTIVE sampler of the unit: the bound CSO if there is one,
-                    // else the sampled texture's built-in sampler CSO - exactly the
-                    // override order GL states and the pre-handle body spells with
-                    // `samplerObject ? ... : texture->GetSamplerObject()`.
-                    MG_Pipe::MGPipeHandle effectiveCso = unitSampler;
-                    if (MG_Pipe::MGPipeHandleIsNull(effectiveCso) && !MG_Pipe::MGPipeHandleIsNull(view.Texture)) {
-                        if (const auto* texRecord = PipeTextureRecordForHandle(view.Texture)) {
-                            effectiveCso = texRecord->Params.BuiltinSampler;
-                        }
-                    }
-                    const MG_Pipe::MGPipeSamplerCsoRecord* effectiveCsoRecord =
-                        PipeSamplerCsoRecordForHandle(effectiveCso);
+                    if (index >= SamplerImpl::g_boundSamplersCache.size()) continue;
+                    const auto found =
+                        std::ranges::find(keys.sampledTextures, index, &TextureImpl::SampledTextureBinding::unit);
+                    const auto* texture = found == keys.sampledTextures.end() ? nullptr : found->texture;
+                    const auto& sampler = MG_State::pGLContext->GetTextureUnitObject(unit).GetSamplerObject();
+                    const auto* effective = sampler   ? sampler.get()
+                                            : texture ? texture->GetSamplerObject().get()
+                                                      : nullptr;
 
                     if (samplerBinding.lodBiasLocation >= 0) {
-                        const Float lodBias = effectiveCsoRecord != nullptr ? effectiveCsoRecord->Params.lodBias : 0.0f;
+                        const Float lodBias = effective ? effective->GetLodBias() : 0.0f;
                         if (lodBias != samplerBinding.lastAssignedLodBias) {
                             g_GLESFuncs.glUniform1f(samplerBinding.lodBiasLocation, lodBias);
                             samplerBinding.lastAssignedLodBias = lodBias;
@@ -1403,32 +1074,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // color texture's. Keyed like the bias above - a texture's storage or
                     // a unit's binding moving is what invalidates this pass's memo.
                     if (samplerBinding.msSampleMaxLocation >= 0) {
-                        const Int sampleMax = std::max(PipeTextureBackendSampleCountForHandle(view.Texture), 1) - 1;
+                        const Int sampleMax = std::max(TextureBackendSampleCount(texture), 1) - 1;
                         if (sampleMax != samplerBinding.lastAssignedMsSampleMax) {
                             g_GLESFuncs.glUniform1i(samplerBinding.msSampleMaxLocation, sampleMax);
                             samplerBinding.lastAssignedMsSampleMax = sampleMax;
                         }
                     }
 
-                    const auto* viewRecord = PipeSamplerViewRecordForHandle(view.View);
-                    const Bool sampledIsTexture2D =
-                        viewRecord != nullptr &&
-                        static_cast<TextureTarget>(viewRecord->View.Target) == TextureTarget::Texture2D;
-                    if (samplerBinding.uniformType == GL_SAMPLER_2D && sampledIsTexture2D &&
-                        effectiveCsoRecord != nullptr &&
-                        NeedsRawDepthFetchSampler(effectiveCsoRecord->Params, static_cast<TextureInternalFormat>(
-                                                                                  viewRecord->View.InternalFormat))) {
+                    if (samplerBinding.uniformType == GL_SAMPLER_2D && texture &&
+                        texture->GetTarget() == TextureTarget::Texture2D && effective &&
+                        NeedsRawDepthFetchSampler(effective->GetAllSamplerParameters(), texture->GetFormat())) {
                         GetRawDepthFetchSampler()->Bind(unit);
-                        MGLOG_D("Using raw depth fetch sampler on unit %d.", unit);
-                    } else if (!MG_Pipe::MGPipeHandleIsNull(unitSampler)) {
-                        // THE MINT IS GONE (§4.2): the unit's sampler is the CSO's own
-                        // twin, the same one BindCurrentUnitSamplers binds, so the two
-                        // arms cannot hand a unit back and forth between two driver
-                        // samplers - and there is no arm left that creates a twin from a
-                        // frontend SamplerObject.
-                        if (auto* csoTwin = SamplerImpl::ResolveSamplerCsoTwin(unitSampler)) {
-                            csoTwin->Bind(unit);
-                        }
+                    } else if (sampler) {
+                        SamplerImpl::SyncSampler(*sampler).Bind(unit);
                     } else {
                         SamplerImpl::UnbindSampler(unit);
                     }

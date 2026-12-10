@@ -64,8 +64,6 @@ namespace MGITest {
         int DepthStencilMode;
     };
 
-    bool PeekPipeTextureParamsRecord(unsigned glTextureName, PipeTextureParamsRecordPeek* out);
-
     // ---- Espryt's APPLIED value for the same texture --------------------------------------
     //
     // Read from the DRIVER, through the twin's own ES name, because "applied" means the driver
@@ -93,7 +91,6 @@ namespace MGITest {
     // Whether Espryt holds a SAMPLER VIEW twin for this texture. This is the assertion the
     // public-GL cases cannot make, because making it there would create the view. `*outExists`
     // is written only on true.
-    bool PeekEsprytHasSamplerViewForTexture(unsigned glTextureName, bool* outExists);
 
     // ---- c0f's belt, for the ObjectSubsystemControl arms -----------------------------------
     //

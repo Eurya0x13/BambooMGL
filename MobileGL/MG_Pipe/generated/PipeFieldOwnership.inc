@@ -34,7 +34,6 @@ inline constexpr const char* kMGPipeFieldOwnershipNames[] = {
 };
 
 inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCount] = {
-    MGPipeFieldOwnership::kRecordSupplied, // GetActiveTextureUnit
     MGPipeFieldOwnership::kRecordSupplied, // GetBlendColor
     MGPipeFieldOwnership::kRecordSupplied, // GetBlendEquationIndexed
     MGPipeFieldOwnership::kRecordSupplied, // GetBlendFuncIndexed
@@ -55,10 +54,8 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kRecordSupplied, // GetDepthMask
     MGPipeFieldOwnership::kRecordSupplied, // GetDepthRangeIndexed
     MGPipeFieldOwnership::kFatal, // GetFramebufferBindingSlot
-    MGPipeFieldOwnership::kFatal, // GetImageTextureBinding
     MGPipeFieldOwnership::kRecordSupplied, // GetLineWidth
     MGPipeFieldOwnership::kRecordSupplied, // GetLogicOp
-    MGPipeFieldOwnership::kRecordSupplied, // GetMaxTouchedTextureUnit
     MGPipeFieldOwnership::kRecordSupplied, // GetMinSampleShadingValue
     MGPipeFieldOwnership::kRecordSupplied, // GetPatchDefaultInnerLevel
     MGPipeFieldOwnership::kRecordSupplied, // GetPatchDefaultOuterLevel
@@ -72,13 +69,8 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kRecordSupplied, // GetProvokingVertexMode
     MGPipeFieldOwnership::kRecordSupplied, // GetRenderStateParameters
     MGPipeFieldOwnership::kRecordSupplied, // GetRenderStateParametersVersion
-    MGPipeFieldOwnership::kApplierDerived, // GetSamplingResolutionGeneration
     MGPipeFieldOwnership::kRecordSupplied, // GetScissorBox
     MGPipeFieldOwnership::kRecordSupplied, // GetStencilState
-    MGPipeFieldOwnership::kApplierDerived, // GetTextureBindGeneration
-    MGPipeFieldOwnership::kApplierDerived, // GetTextureContextId
-    MGPipeFieldOwnership::kFatal, // GetTextureObject
-    MGPipeFieldOwnership::kFatal, // GetTextureUnitObject
     MGPipeFieldOwnership::kRecordSupplied, // GetTransformFeedbackCapturedVertices
     MGPipeFieldOwnership::kRecordSupplied, // GetTransformFeedbackGeneration
     MGPipeFieldOwnership::kFatal, // GetTransformFeedbackPausedPrimitiveCounter
@@ -96,7 +88,6 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
 
 // The ROADMAP phase whose row retires the pull. "-" for every class but BARRIER-PULLED.
 inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] = {
-    "-", // GetActiveTextureUnit
     "-", // GetBlendColor
     "-", // GetBlendEquationIndexed
     "-", // GetBlendFuncIndexed
@@ -117,10 +108,8 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
     "-", // GetDepthMask
     "-", // GetDepthRangeIndexed
     "-", // GetFramebufferBindingSlot
-    "-", // GetImageTextureBinding
     "-", // GetLineWidth
     "-", // GetLogicOp
-    "-", // GetMaxTouchedTextureUnit
     "-", // GetMinSampleShadingValue
     "-", // GetPatchDefaultInnerLevel
     "-", // GetPatchDefaultOuterLevel
@@ -134,13 +123,8 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
     "-", // GetProvokingVertexMode
     "-", // GetRenderStateParameters
     "-", // GetRenderStateParametersVersion
-    "-", // GetSamplingResolutionGeneration
     "-", // GetScissorBox
     "-", // GetStencilState
-    "-", // GetTextureBindGeneration
-    "-", // GetTextureContextId
-    "-", // GetTextureObject
-    "-", // GetTextureUnitObject
     "-", // GetTransformFeedbackCapturedVertices
     "-", // GetTransformFeedbackGeneration
     "-", // GetTransformFeedbackPausedPrimitiveCounter
@@ -159,26 +143,23 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
 // The five sticky forwards, which are among the 58 above and need a row of their own:
 // they are the ones that hand the server a raw frontend object or write into the
 // frontend, so the exit gate is structurally blind on them without one.
-inline constexpr SizeT kMGPipeFieldOwnershipForwardCount = 5;
+inline constexpr SizeT kMGPipeFieldOwnershipForwardCount = 4;
 static_assert(kMGPipeFieldOwnershipForwardCount == kMGPipeInputStickyFieldCount,
               "the forward rows and Coverage.def's sticky set are the same seven");
 inline constexpr MGPipeInputField kMGPipeFieldOwnershipForwardField[kMGPipeFieldOwnershipForwardCount] = {
     MGPipeInputField::GetBufferBindingPointCount,
-    MGPipeInputField::GetTextureObject,
     MGPipeInputField::HasOpenTransformFeedbackSpan,
     MGPipeInputField::InvalidateCompileEnv,
     MGPipeInputField::RecordError,
 };
 inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnershipForward[kMGPipeFieldOwnershipForwardCount] = {
     MGPipeFieldOwnership::kApplierDerived, // GetBufferBindingPointCount
-    MGPipeFieldOwnership::kFatal, // GetTextureObject
     MGPipeFieldOwnership::kApplierDerived, // HasOpenTransformFeedbackSpan
     MGPipeFieldOwnership::kFatal, // InvalidateCompileEnv
     MGPipeFieldOwnership::kFatal, // RecordError
 };
 inline constexpr const char* kMGPipeFieldOwnershipForwardMechanism[kMGPipeFieldOwnershipForwardCount] = {
     "fixed indexed binding-point capacity; no client lookup", // GetBufferBindingPointCount, retires in -
-    "texture identity crosses as a handle; no server GL-name lookup into the client", // GetTextureObject, retires in -
     "server Begin/End snapshot table keyed by XFB lifetime id", // HasOpenTransformFeedbackSpan, retires in -
     "transport caps republication replaces direct frontend invalidation", // InvalidateCompileEnv, retires in -
     "transport OnGlError posts an event before the legacy frontend-error-queue arm", // RecordError, retires in -
@@ -187,7 +168,7 @@ inline constexpr const char* kMGPipeFieldOwnershipForwardMechanism[kMGPipeFieldO
 // One ownership row per field and one per sticky forward.
 inline constexpr SizeT kMGPipeFieldOwnershipRowCount =
     kMGPipeInputFieldCount + kMGPipeFieldOwnershipForwardCount;
-static_assert(kMGPipeFieldOwnershipRowCount == 63, "table 2's row count moved");
+static_assert(kMGPipeFieldOwnershipRowCount == 54, "table 2's row count moved");
 
 // An ARGUMENT-KEYED narrowing of one field. The field keeps its single row above; this
 // says that one argument value of it belongs to a different class. Coverage.def's comment on the
@@ -402,8 +383,8 @@ static_assert(MGPipeEveryAdmittedPullIsADebtOfItsVerbsClass(),
               "(CONTRACT-P5E section 7, ID-84 / ID-116)");
 
 // The class sizes, as constants a test can pin without recounting the table.
-inline constexpr SizeT kMGPipeRecordSuppliedFieldCount = 40;
-inline constexpr SizeT kMGPipeApplierDerivedFieldCount = 6;
+inline constexpr SizeT kMGPipeRecordSuppliedFieldCount = 38;
+inline constexpr SizeT kMGPipeApplierDerivedFieldCount = 3;
 inline constexpr SizeT kMGPipeBarrierPulledFieldCount = 0;
-inline constexpr SizeT kMGPipeFatalFieldCount = 12;
+inline constexpr SizeT kMGPipeFatalFieldCount = 9;
 static_assert(kMGPipeRecordSuppliedFieldCount + kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount == kMGPipeInputFieldCount, "the four class sizes do not partition the field set");

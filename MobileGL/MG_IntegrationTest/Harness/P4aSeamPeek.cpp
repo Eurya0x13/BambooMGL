@@ -34,13 +34,6 @@ namespace MGITest {
         }
     } // namespace
 
-    bool PeekEsprytSamplerHandleArmIsLive(bool* outLive) {
-        if (outLive == nullptr) return false;
-        if (!EsprytIsRunning()) return false;
-        *outLive = MGB::SamplerSubsystemEnabled();
-        return true;
-    }
-
     bool PeekEsprytFramebufferHandleArmIsLive(bool* outLive) {
         if (outLive == nullptr) return false;
         if (!EsprytIsRunning()) return false;
@@ -48,68 +41,25 @@ namespace MGITest {
         return true;
     }
 
-    bool PeekPipeShaderImageWindow(PipeShaderImageWindowPeek* out) {
-        if (out == nullptr) return false;
-        const MGP::MGPipeApplierState& applier = MGP::MGPipeApplier();
-        out->Start = static_cast<unsigned>(applier.ShaderImageStart);
-        out->Count = static_cast<unsigned>(applier.ShaderImageCount);
-        out->Serial = static_cast<unsigned long long>(applier.ShaderImagesSerial);
-        return true;
-    }
-
     bool PeekEsprytUnitSampler(unsigned unit, unsigned glSamplerName, EsprytUnitSamplerPeek* out) {
         if (out == nullptr) return false;
         if (!EsprytIsRunning()) return false;
         if (!MobileGL::MG_State::pGLContext) return false;
-        const MGP::MGPipeApplierState& applier = MGP::MGPipeApplier();
-        if (unit >= applier.BoundSamplerStates.size() || unit >= MGB::SamplerImpl::g_boundSamplersCache.size()) {
-            return false;
+        if (unit >= MGB::SamplerImpl::g_boundSamplersCache.size()) return false;
+        *out = {};
+        if (const auto* bound = MGB::SamplerImpl::g_boundSamplersCache[unit]) {
+            out->BoundSamplerId = bound->GetBackendSamplerId();
         }
-        *out = EsprytUnitSamplerPeek{};
-
-        // Espryt's own binding shadow: every glBindSampler this backend issues routes through it
-        // (BackendSamplerObject::Bind / UnbindSampler), so it IS what the driver holds.
-        if (MGB::SamplerImpl::BackendSamplerObject* const bound = MGB::SamplerImpl::g_boundSamplersCache[unit]) {
-            out->BoundSamplerId = static_cast<unsigned>(bound->GetBackendSamplerId());
-        }
-
-        const MGP::MGPipeHandle cso = applier.BoundSamplerStates[unit];
-        out->CsoHandleSlot = static_cast<unsigned>(cso.Slot);
-        out->CsoHandleGen = static_cast<unsigned>(cso.Gen);
-        out->UnitInsideWindow =
-            unit >= applier.SamplerStateStart && unit - applier.SamplerStateStart < applier.SamplerStateCount;
-        // The twin AT THE CSO HANDLE, asked of the same table Espryt asks (FindByHandle): a null
-        // here with a live handle is the F-4 shape - a content-addressed handle looked up in a
-        // table that only ever held identity-minted slots.
-        if (!MGP::MGPipeHandleIsNull(cso)) {
-            if (auto* const slot = MGB::SamplerImpl::g_backendSamplerObjects.FindByHandle(cso); slot && *slot) {
-                out->CsoTwinSamplerId = static_cast<unsigned>((*slot)->GetBackendSamplerId());
-            }
-        }
-
-        // And the twin keyed on the frontend OBJECT, which is what the pre-handle program pass
-        // used to mint and bind, so a scenario can say which of the two the driver holds.
-        const auto& object =
-            MobileGL::MG_State::pGLContext->GetSamplerObject(static_cast<MobileGL::Uint>(glSamplerName));
-        if (object) {
-            // Resolved the client's way (the harness is the client): the object's identity handle,
-            // if one was ever minted, then the twin at it.
-            const MGP::MGPipeHandle identity =
-                MGP::MGPipeSlots().FindByLifetimeId(MGP::MGPipeKind::SamplerCso, object->GetLifetimeId());
-            if (auto* const slot = MGB::SamplerImpl::g_backendSamplerObjects.FindByHandle(identity); slot && *slot) {
-                out->IdentityTwinSamplerId = static_cast<unsigned>((*slot)->GetBackendSamplerId());
-            }
+        const auto& object = MobileGL::MG_State::pGLContext->GetSamplerObject(glSamplerName);
+        if (object && object->BackendSampler()) {
+            out->TwinSamplerId =
+                static_cast<const MGB::SamplerImpl::BackendSamplerObject*>(object->BackendSampler().get())
+                    ->GetBackendSamplerId();
         }
         return true;
     }
 #else
-    bool PeekEsprytSamplerHandleArmIsLive(bool*) {
-        return false;
-    }
     bool PeekEsprytFramebufferHandleArmIsLive(bool*) {
-        return false;
-    }
-    bool PeekPipeShaderImageWindow(PipeShaderImageWindowPeek*) {
         return false;
     }
     bool PeekEsprytUnitSampler(unsigned, unsigned, EsprytUnitSamplerPeek*) {

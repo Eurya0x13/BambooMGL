@@ -30,8 +30,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool ReadTextureLevelTight(GLuint texture, TextureTarget target, TextureUploadTarget uploadTarget,
                                TextureInternalFormat logicalFormat, GLint level, const IntVec3& logicalExtent,
                                Bool sourceUsesImageCarrier, GLenum format, GLenum type, Vector<Uint8>& bytes);
-    Bool ReadTextureImageTight(MG_Pipe::MGPipeHandle handle, GLenum target, GLint level, const IntVec3& extent,
-                               GLenum format, GLenum type, Vector<Uint8>& bytes);
+    Bool ReadTextureImageTight(MG_State::GLState::ITextureObject& texture, GLenum target, GLint level,
+                               const IntVec3& extent, GLenum format, GLenum type, Vector<Uint8>& bytes);
     void BlitNamedFramebuffer(MG_Pipe::MGPipeHandle readFbo, MG_Pipe::MGPipeHandle drawFbo, GLint srcX0, GLint srcY0,
                               GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                               GLbitfield mask, GLenum filter);
@@ -75,14 +75,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void DrawArraysIndirect(GLenum mode, const void* indirect);
     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
                          GLint dstY1, GLbitfield mask, GLenum filter);
-    void CopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
-                        GLsizei height, GLint border);
-    void CopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
-                           GLsizei height);
+    void CopyTexImage2D(MG_State::GLState::ITextureObject& texture, GLenum target, GLint level, GLenum internalformat,
+                        GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
+    void CopyTexSubImage2D(MG_State::GLState::ITextureObject& texture, GLenum target, GLint level, GLint xoffset,
+                           GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height);
     void CopyImageSubData(const CopyImageEndpoint& src, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY,
                           GLint srcZ, const CopyImageEndpoint& dst, GLenum dstTarget, GLint dstLevel, GLint dstX,
                           GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth);
-    void GenerateMipmap(GLenum target);
+    void GenerateMipmap(MG_State::GLState::TextureObjectMipmap& texture);
     const GLubyte* GetString(GLenum name);
     void ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels);
     void DispatchCompute(GLuint numGroupsX, GLuint numGroupsY, GLuint numGroupsZ);

@@ -29,7 +29,6 @@ namespace MobileGL {
                 void SetBufferRange(SizeT offset, SizeT size) {
                     m_bufferRangeOffset = offset;
                     m_bufferRangeSize = size;
-                    PipePublishDescriptor();
                 }
                 Bool IsWholeBufferRange() const { return m_bufferRangeSize == kWholeBuffer; }
                 SizeT GetBufferRangeOffset() const { return m_bufferRangeOffset; }

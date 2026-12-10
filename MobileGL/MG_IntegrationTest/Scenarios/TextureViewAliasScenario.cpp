@@ -6,57 +6,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 //
-// Scenario - THE OWNER-KEYED EMISSION CURSOR (P3b/P4b, wave 2-D; ROADMAP's "dirty ownership inversion -
-// an emission cursor keyed on the storage owner"). THE VERIFICATION HALF.
-//
-// THE CODE HALF ALREADY LANDED and this file is the gate it never had:
-//
-//   * the drain cursor is keyed on the STORAGE OWNER - MG_Impl/Pipe/TextureEmit.h's
-//     NoteLevelDirty acquires a handle for whatever ITextureObject& reaches it, and what
-//     reaches it is the owner because TextureObjectView forwards MarkStorageDirty /
-//     MarkStorageDirtyRegion to the owner's methods (TextureObjectView.cpp:314-329);
-//   * the index remap is TextureObjectView::ToOwnerLevel / ToOwnerUploadTarget /
-//     ToOwnerRegionOffset (TextureObjectView.h:105-132), so a write through a level- or
-//     layer-restricted view names the OWNER's level and the OWNER's layer;
-//   * the wire half is MGPSamplerView + MGPResourceDesc::ViewOf (P5e tx2).
-//
-// WHAT GOES WRONG WITHOUT IT, which is why a scenario is owed rather than a unit case. A view
-// and its owner share ONE set of dirty flags (the view owns no MipmapStorage at all) but would
-// carry TWO emission cursors if the drain were keyed on the texture the application named.
-// Whichever cursor drained first would clear the flag the other still needed, or both would
-// ship the same texels twice. Neither failure is visible in the next frame's picture on most
-// trees: the level that lost its record is uploaded again by the NEXT whole-level respecify,
-// by a glGenerateMipmap, or by the monolith sync path, so the image is right one frame late.
-// That is exactly the shape SSIM and every ordinary pixel case go green over.
-//
-// SO THE CLAIM IS ASSERTED ON BOTH CHANNELS AT ONCE, and neither alone is the gate
-// (7.3, "gate: a new scenario that uploads through a view, samples through the owner
-// (and the reverse), once each across a draw boundary"):
-//
-//   PIXELS     an upload through one name must be visible through the other name, in the SAME
-//              frame it was issued - and the layers the view does not address must not move.
-//   COUNTERS   MGPipeTextureEmitter::SubDataCount() must have moved across the drain, and
-//              DrainListSize() must be back to zero after it. A SILENTLY EMPTY DRAIN - the
-//              two-cursor regression's actual signature - reads as a perfectly healthy run
-//              from the pixel side alone, because the repair paths above hide it.
-//
-// THE FOUR CASES are the two directions, each in a one-drain and a two-drain shape:
-//   (a) upload through a layer-restricted VIEW, sample through the OWNER;
-//   (b) upload through the OWNER, sample through the VIEW;
-//   (c) (a) across a draw boundary - draw, upload, draw, upload, draw - so the drain runs
-//       three times and the counters are read at each one;
-//   (d) (b) across the same boundary.
-//
-// THE RED-ONCE (R-16) this file was written against: make TextureObjectView::
-// MarkStorageDirtyRegion call PipeNoteLevelDirty on ITSELF instead of forwarding to the owner -
-// i.e. build the two-cursor shape the design rejects. Case (a) then goes red on stale OWNER
-// texels AND on a SubDataCount that did not move, which is the pair this file exists to make
-// simultaneous. Recorded in the phase notes.
-//
-// VIEWS ARE OPT-IN ON ESPRYT. DirectGLES withholds GL_ARB_texture_view unless
-// MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1 (ConfigLoader.cpp:213, Config.h:72), so every lane that
-// runs this file sets it; a lane that does not green-skips through TextureViewUsable() rather
-// than failing, the same shape TextureViewScenario uses.
+
+// Verify shared storage through both names, including successive uploads across draws.
 
 #include <cstdint>
 #include <cstdlib>
@@ -65,7 +16,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/TextureEmitPeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -327,83 +277,6 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                                         << Describe(firstOffender) << ", expected " << Describe(expected) << " +/- 2";
             }
 
-            // ---- the emitter half -------------------------------------------------------------
-            //
-            // WHY "THE EMITTER NEVER SAW ANY TEXTURE" IS A SKIP AND "IT SAW TEXTURES BUT EMITTED
-            // NO SUB-DATA" IS RED, and the distinction is the whole value of the reading. In a
-            // PULL build the emitter does not exist, and in a lane whose MOBILEGL_PIPE_PUSH mask
-            // has the texture-resource bit clear (D-K2's rows; the 0x5ff / 0x7ff refusal lanes)
-            // it exists but is deliberately not wired - in both the counters are flat and nothing
-            // is being claimed. The moment ANY create or respecify has been counted, the emitter
-            // is live for this process, and a drain that then put nothing on the wire is the
-            // two-cursor regression itself.
-            struct EmitWindow {
-                bool live = false;
-                TextureEmitCountersPeek before{};
-                TextureEmitCountersPeek after{};
-                unsigned long long SubDataDelta() const { return after.SubDataCount - before.SubDataCount; }
-                unsigned long long RefusedDelta() const {
-                    return after.RefusedSubDataCount - before.RefusedSubDataCount;
-                }
-                unsigned long long DescribedDelta() const {
-                    return (after.CreateCount - before.CreateCount) + (after.RespecifyCount - before.RespecifyCount);
-                }
-            };
-
-            bool OpenEmitWindow(EmitWindow& window) {
-                window.live = PeekTextureEmitCounters(&window.before);
-                return window.live;
-            }
-
-            void CloseEmitWindow(EmitWindow& window) {
-                if (!window.live) return;
-                window.live = PeekTextureEmitCounters(&window.after);
-            }
-
-            // The emitter is armed in THIS process if it has ever described a texture to the
-            // applier. Checked on the window's `after` reading, because the seeding uploads that
-            // arm it happen inside the window.
-            bool EmitterIsArmed(const EmitWindow& window) const {
-                return window.live && (window.after.CreateCount != 0 || window.after.RespecifyCount != 0);
-            }
-
-            void ExpectTheDrainEmitted(const EmitWindow& window, const char* what) {
-                if (!window.live) {
-                    RecordProperty("emit_counters", TextureEmitPeekSkipReason());
-                    return;
-                }
-                if (!EmitterIsArmed(window)) {
-                    // Not "not asserted": a lane where the emitter never described a single
-                    // texture cannot have an emission cursor at all, so there is no cursor claim
-                    // to make. Recorded so a run where the whole file quietly stopped asserting
-                    // is visible in the ctest XML rather than invisible.
-                    RecordProperty("emit_cursor", "the client texture emitter described no texture in "
-                                                  "this process - the texture-resource subsystem bit "
-                                                  "is clear in this lane");
-                    return;
-                }
-                EXPECT_GT(window.SubDataDelta(), 0u)
-                    << what << ": the client texture emitter described " << window.DescribedDelta()
-                    << " texture(s) across this draw and put NO resource_subdata on the wire. A "
-                       "drain that runs and emits nothing is exactly what a per-NAME emission "
-                       "cursor produces when a view and its owner each hold one: whichever cursor "
-                       "drained first cleared the dirty flag the other still needed. The picture "
-                       "can still be right - the next whole-level respecify, a glGenerateMipmap or "
-                       "the monolith sync path re-uploads the level one frame later - which is why "
-                       "this counter and not the pixels is the load-bearing half here.";
-                EXPECT_EQ(window.RefusedDelta(), 0u)
-                    << what << ": the applier REFUSED " << window.RefusedDelta()
-                    << " of this drain's resource_subdata records. A refusal leaves the level dirty "
-                       "and on the drain list (D-D5 step 1), which is the safe direction but not "
-                       "the expected one for a glTexSubImage of a texture that has storage.";
-                EXPECT_EQ(window.after.DrainListSize, 0u)
-                    << what << ": " << window.after.DrainListSize
-                    << " (storage owner, upload target, level) key(s) are STILL owed after the "
-                       "validate point. A level that bailed - no storage, no shadow, an empty box - "
-                       "stays on the list; for this workload every level has immutable storage and "
-                       "a non-empty dirty box, so nothing should have bailed.";
-            }
-
             GLuint m_program2D = 0;
             GLuint m_programArray = 0;
             GLuint m_vao = 0;
@@ -422,8 +295,6 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             if (!Ready() || IsSkipped()) return;
 
             constexpr Rgba8 kPainted{255, 0, 255, 255};
-            EmitWindow window;
-            OpenEmitWindow(window);
 
             const GLuint owner = MakeSeededArray();
             const GLuint view = MakeLayerView(owner);
@@ -431,13 +302,11 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "writing through the view raised a GL error";
 
             const Image throughOwner = SampleThroughTheOwner(owner, kViewLayer);
-            CloseEmitWindow(window);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the sampling draw raised a GL error";
 
             ExpectWholeSurface(throughOwner, kPainted,
                                "the owner's layer kViewLayer must carry the texels written through "
                                "the view's own layer 0");
-            ExpectTheDrainEmitted(window, "upload through a layer-restricted view");
 
             // THE NEGATIVE HALF, and it is what separates "the remap was dropped" from "the
             // upload never arrived": a lost layer origin writes the owner's layer 0, which this
@@ -459,8 +328,6 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             if (!Ready() || IsSkipped()) return;
 
             constexpr Rgba8 kPainted{0, 0, 255, 255};
-            EmitWindow window;
-            OpenEmitWindow(window);
 
             const GLuint owner = MakeSeededArray();
             const GLuint view = MakeLayerView(owner);
@@ -468,13 +335,11 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "writing through the owner raised a GL error";
 
             const Image throughView = SampleThroughTheView(view);
-            CloseEmitWindow(window);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the sampling draw raised a GL error";
 
             ExpectWholeSurface(throughView, kPainted,
                                "the view must read the texels written through the owner's own name "
                                "into the layer the view addresses");
-            ExpectTheDrainEmitted(window, "upload through the storage owner");
         }
 
         // ------------------------------------------------------------------------------------
@@ -500,22 +365,14 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             ExpectWholeSurface(seeded, LayerSeed(kViewLayer), "the seeded layer before any view write");
             Gl().EndFrame();
 
-            EmitWindow second;
-            OpenEmitWindow(second);
             UploadThroughView(view, kFirst);
             const Image afterFirst = SampleThroughTheOwner(owner, kViewLayer);
-            CloseEmitWindow(second);
             ExpectWholeSurface(afterFirst, kFirst, "the first view write, through the owner");
-            ExpectTheDrainEmitted(second, "the SECOND drain (first view write after a draw boundary)");
             Gl().EndFrame();
 
-            EmitWindow third;
-            OpenEmitWindow(third);
             UploadThroughView(view, kSecond);
             const Image afterSecond = SampleThroughTheOwner(owner, kViewLayer);
-            CloseEmitWindow(third);
             ExpectWholeSurface(afterSecond, kSecond, "the second view write, through the owner");
-            ExpectTheDrainEmitted(third, "the THIRD drain (second view write after a draw boundary)");
 
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the workload left a GL error behind";
             const Image layerZero = SampleThroughTheOwner(owner, 0);
@@ -540,22 +397,14 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                                "the view must read its layer's seed before any owner write");
             Gl().EndFrame();
 
-            EmitWindow second;
-            OpenEmitWindow(second);
             UploadLayerThroughOwner(owner, kViewLayer, kFirst);
             const Image afterFirst = SampleThroughTheView(view);
-            CloseEmitWindow(second);
             ExpectWholeSurface(afterFirst, kFirst, "the first owner write, through the view");
-            ExpectTheDrainEmitted(second, "the SECOND drain (first owner write after a draw boundary)");
             Gl().EndFrame();
 
-            EmitWindow third;
-            OpenEmitWindow(third);
             UploadLayerThroughOwner(owner, kViewLayer, kSecond);
             const Image afterSecond = SampleThroughTheView(view);
-            CloseEmitWindow(third);
             ExpectWholeSurface(afterSecond, kSecond, "the second owner write, through the view");
-            ExpectTheDrainEmitted(third, "the THIRD drain (second owner write after a draw boundary)");
 
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the workload left a GL error behind";
         }

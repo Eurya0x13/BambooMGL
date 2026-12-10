@@ -476,6 +476,14 @@ ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs|pGLContext)\s*->\s*(\w+)")
 # FindFramebufferObjectByLifetimeId) went with the frontend-keyed registry itself; no backend
 # reads them any more.
 SCAN_EXEMPT_ACCESSORS = {
+    "GetActiveTextureUnit",
+    "GetImageTextureBinding",
+    "GetMaxTouchedTextureUnit",
+    "GetSamplingResolutionGeneration",
+    "GetTextureBindGeneration",
+    "GetTextureContextId",
+    "GetTextureObject",
+    "GetTextureUnitObject",
     "CurrentVerb",  # Diagnostic metadata for the local fill.
     "IsLive",       # Whether the caller has a live context.
     "GetProgramForDraw",       # Direct frontend program and pipeline resolution.
@@ -1008,7 +1016,8 @@ def gen_coverage(accessors, deltas, rows, calls):
     # The historical inventory includes reads that now go directly to frontend state.
     accessor_map.update(dict.fromkeys(("GetProgramForDraw", "GetProgramForDispatch",
                                        "GetTransformFeedbackProgram", "GetProgramObject",
-                                       "ValidateProgramName"), "kClientResolved"))
+                                       "ValidateProgramName",
+                                       "GetActiveTextureUnit", "GetImageTextureBinding", "GetMaxTouchedTextureUnit", "GetSamplingResolutionGeneration", "GetTextureBindGeneration", "GetTextureContextId", "GetTextureObject", "GetTextureUnitObject"), "kClientResolved"))
     delta_map = dict(deltas)
     for _, call in accessors + deltas:
         if call not in call_names and call not in pseudo:

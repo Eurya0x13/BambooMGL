@@ -62,8 +62,7 @@ namespace MobileGL::MG_Pipe {
     // ResourceRespecify's `initialBytes` and ResourceFlushRange's `bytes` (sent as resource_subdata
     // records instead).
     struct MGPipeRouteEscapes {
-        Bool (*ResourceRespecify)(const MGPResourceDesc* desc, const void* initialBytes,
-                                  const MGPRespecifiedLevel* level);
+        Bool (*ResourceRespecify)(const MGPResourceDesc* desc);
     };
     inline MGPipeRouteEscapes gMGPipeRouteEscapes{};
 
@@ -120,23 +119,14 @@ namespace MobileGL::MG_Pipe {
         MGP_ResourceCreate(&desc, &reply);
         return MGPipeTakeReplyBool(reply, "resource_create");
     }
-    inline Bool MGPipeRouteResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
-                                             const MGPRespecifiedLevel* level = nullptr) {
-        return gMGPipeRouteEscapes.ResourceRespecify(&desc, initialBytes, level);
+    inline Bool MGPipeRouteResourceRespecify(const MGPResourceDesc& desc) {
+        return gMGPipeRouteEscapes.ResourceRespecify(&desc);
     }
     inline void MGPipeRouteResourceDestroy(const MGPHandleOnly& handle) {
         MGP_ResourceDestroy(&handle);
     }
     // ---- resources ---------------------------------------------------------------------
 
-    inline Bool MGPipeRouteResourceSubData(const MGPSubData& record, const void* bytes, Uint64 byteCount,
-                                           const MGPSubRegion* regions = nullptr) {
-        // The local adapter posts a result for each reply slot.
-        MGPReplySlot reply = MGPipeMintReplySlot();
-        MGP_ResourceSubData(&record, bytes, byteCount, regions, record.RegionCount, &reply);
-        const Bool accepted = MGPipeTakeReplyBool(reply, "resource_subdata");
-        return accepted;
-    }
     // ---- render state ------------------------------------------------------------------
     inline void MGPipeRouteCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
         MGP_CreateRenderState(&desc, chunkBytes, desc.Blob.Size);
@@ -175,33 +165,6 @@ namespace MobileGL::MG_Pipe {
     }
     // The parameters row declares Size 0 today and table 1 row 17 puts it under rule A, so
     // the length is stated here once, from the type the applier stores by value.
-    inline void MGPipeRouteCreateSamplerState(const MGPSamplerDesc& desc, const SamplerParameters* parameters) {
-        MGP_CreateSamplerState(&desc, parameters, sizeof(SamplerParameters));
-    }
-    inline void MGPipeRouteDeleteSamplerState(const MGPHandleOnly& handle) {
-        MGP_DeleteSamplerState(&handle);
-    }
-    inline void MGPipeRouteCreateSamplerView(const MGPSamplerView& view) {
-        MGP_CreateSamplerView(&view);
-    }
-    inline void MGPipeRouteDeleteSamplerView(const MGPHandleOnly& handle) {
-        MGP_DeleteSamplerView(&handle);
-    }
-    inline Bool MGPipeRouteSetTextureParams(const MGPTextureParams& params) {
-        MGPReplySlot reply = MGPipeMintReplySlot();
-        MGP_SetTextureParams(&params, &reply);
-        return MGPipeTakeReplyBool(reply, "set_texture_params");
-    }
-    inline void MGPipeRouteSetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail) {
-        MGP_SetSamplerViews(&hdr, tail, hdr.Count);
-    }
-    inline void MGPipeRouteBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail) {
-        MGP_BindSamplerStates(&hdr, tail, hdr.Count);
-    }
-    inline void MGPipeRouteSetShaderImages(const MGPShaderImages& hdr, const MGPImageView* tail) {
-        MGP_SetShaderImages(&hdr, tail, hdr.Count);
-    }
-
     // ---- indexed buffer binding points (P5e, sb) ----------------------------------------
     //
     // ONE ROUTE FOR THREE RECORDS: the class is a FIELD, not an opcode, so Uniform,

@@ -8,6 +8,8 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "ManagersInternal.h"
+#include <MG_Impl/GLImpl/Texture/MipmapGenerationPlan.h>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
@@ -36,32 +38,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     } // namespace BufferImpl
 
-    namespace TextureImpl {
-        // P5e (fb): the eager glBindImageTexture funnel's HANDLE ARM, and it binds nothing.
-        //
-        // `bind_shader_image` is an unbarriered row (§2.2) whose backend entry point takes GL
-        // arguments and a GL NAME - the record's own MGPipeHandle (MGPImageBind::Res) stops at
-        // the sink - so there is no way to resolve the texture's twin from what arrives here,
-        // and the frontend binding this used to read is a BARRIER_PULLED row.
-        //
-        // Nothing is lost by deferring: SyncImageTextureBindings at the next validate point
-        // re-binds every unit up to the mark from the applier's own MGPImageView array, and the
-        // sink bumps the texture shutter serial immediately after this call
-        // (MGPipeApplierNoteTextureStateMoved), which is one of the four values the sweep's gate
-        // is keyed on - so the sweep that follows this bind cannot be suppressed. An image unit
-        // has no reader but a shader, and no shader runs between here and that validate point.
-        //
-        // WHAT MUST STILL HAPPEN HERE is the high-water mark: it is the "no draw in this context
-        // can be reading an image" early-out, so a unit that is given a texture without raising
-        // it would be skipped by every sweep afterwards.
-        static void NoteImageUnitBoundWithoutReadingTheFrontend(Uint unit, Bool holdsTexture) {
-            if (!holdsTexture) return;
-            if (unit + 1 > g_imageUnitHighWaterMark) {
-                g_imageUnitHighWaterMark = unit + 1;
-            }
-        }
-    } // namespace TextureImpl
-
     void PrepareForCompute(Bool includeDispatchIndirectBuffer) {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
@@ -71,14 +47,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // pipeline bound this is its compute stage program, which is a whole program on its
         // own - the graphics composite a draw builds carries no compute stage.
         //
-        const TextureImpl::DrawTextureSyncKeys textureKeys = TextureImpl::CaptureDrawTextureSyncKeys();
+        auto* frontendProgram = MG_State::pGLContext->GetProgramForDispatch().get();
+        const auto textureKeys = TextureImpl::CaptureDrawTextureSyncKeys(frontendProgram);
 
         // Read BEFORE this dispatch's own binding walk sets it again (see the flag's comment).
         const Bool storageWritesUnordered = BufferImpl::g_shaderStorageWritesUnordered;
         BufferImpl::g_shaderStorageWritesUnordered = false;
         BufferImpl::SyncComputeBuffers(includeDispatchIndirectBuffer);
         TextureImpl::SyncNeccessaryTextures(textureKeys);
-        TextureImpl::SyncImageTextureBindings();
+        TextureImpl::SyncImageTextureBindings(textureKeys);
         // Both syncs above may have re-uploaded a texture this dispatch reads or stores
         // (Managers.h, NoteInPlaceTextureUpload), and the previous shader work may have left
         // storage writes unordered; one barrier covers whichever of the two applies.
@@ -87,7 +64,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (storageWritesUnordered) barriers |= GL_SHADER_STORAGE_BARRIER_BIT;
             if (barriers != 0 && g_GLESFuncs.glMemoryBarrier) g_GLESFuncs.glMemoryBarrier(barriers);
         }
-        auto* frontendProgram = MG_State::pGLContext->GetProgramForDispatch().get();
         auto* program = PrgramImpl::SyncCurrentProgram(frontendProgram, false);
         if (!program) return;
 
@@ -99,39 +75,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // uniform-block bindings and sampler units only exist through the API
         // because layout(binding) is stripped from the transpiled ESSL.
         BindCurrentProgramWithResources(textureKeys, *frontendProgram, *program);
-    }
-
-    Bool UpdateTextureBindingAtTarget(GLenum target) {
-#ifdef TRACY_ENABLE
-        ZoneScopedNC(__func__, TRACY_ZONECOLOR_BACKEND);
-#endif
-        auto unit = MG_Pipe::gPipeInputs->GetActiveTextureUnit();
-
-        auto textureTarget = MG_Util::ConvertGLEnumToTextureTarget(target);
-        if (!TextureImpl::IsSupportedTextureTarget(textureTarget)) {
-            MGLOG_E_ONCE("    Texture target %s is not supported, skipping.",
-                         MG_Util::ConvertTextureTargetToString(textureTarget).c_str());
-            return false;
-        }
-
-        // P5c (hd, CONTRACT-P5C §3.4): under an active transport the destination is the handle
-        // the copy_framebuffer_to_texture record carried; the unit binding slot and the client
-        // allocator are never read (T2/T4).
-        const MG_Pipe::MGPipeHandle dstHandle = MG_Pipe::MGPipeApplier().VerbCopyTexDst;
-        auto* backendTextureSlot = TextureImpl::g_backendTextureObjects.GetOrCreateByHandle(dstHandle);
-        if (backendTextureSlot == nullptr) {
-            MGLOG_E_ONCE("%s: the verb's destination texture handle {%u, %u} is refused by "
-                         "the twin slot table (live generation %u)",
-                         __func__, dstHandle.Slot, dstHandle.Gen,
-                         TextureImpl::g_backendTextureObjects.LiveGenAt(dstHandle.Slot));
-            return false;
-        }
-        auto& backendObj = *backendTextureSlot;
-        if (!backendObj) {
-            backendObj = MakeShared<TextureImpl::BackendTextureObject>();
-        }
-        backendObj->Bind(TextureImpl::ConvertTextureTargetToBackendGLEnum(textureTarget), unit);
-        return true;
     }
 
     static Bool IsDepthOnlyFormat(TextureInternalFormat format) {
@@ -178,72 +121,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // P5e (tx2): the inverse of MG_Pipe::MGPipeResourceTargetForTextureTarget, for the two
     // descriptor reads this file makes (Managers.cpp has the same inverse beside the storage
     // sync; it is file-local there, and a header for eleven cases would be the wrong trade).
-    static TextureTarget TextureTargetForPipeResourceTarget(Uint8 pipeResourceTarget) {
-        switch (static_cast<MG_Pipe::MGPipeResourceTarget>(pipeResourceTarget)) {
-        case MG_Pipe::MGPipeResourceTarget::Tex1D:
-            return TextureTarget::Texture1D;
-        case MG_Pipe::MGPipeResourceTarget::Tex2D:
-            return TextureTarget::Texture2D;
-        case MG_Pipe::MGPipeResourceTarget::Tex3D:
-            return TextureTarget::Texture3D;
-        case MG_Pipe::MGPipeResourceTarget::Tex1DArray:
-            return TextureTarget::Texture1DArray;
-        case MG_Pipe::MGPipeResourceTarget::Tex2DArray:
-            return TextureTarget::Texture2DArray;
-        case MG_Pipe::MGPipeResourceTarget::TexCube:
-            return TextureTarget::TextureCubeMap;
-        case MG_Pipe::MGPipeResourceTarget::TexCubeArray:
-            return TextureTarget::TextureCubeMapArray;
-        case MG_Pipe::MGPipeResourceTarget::Tex2DMS:
-            return TextureTarget::Texture2DMultisample;
-        case MG_Pipe::MGPipeResourceTarget::Tex2DMSArray:
-            return TextureTarget::Texture2DMultisampleArray;
-        case MG_Pipe::MGPipeResourceTarget::TexRect:
-            return TextureTarget::TextureRectangle;
-        case MG_Pipe::MGPipeResourceTarget::TexBuffer:
-            return TextureTarget::TextureBuffer;
-        default:
-            return TextureTarget::Unknown;
-        }
-    }
-
-    // P8-B1: THE LEVELS A generate_mipmap RECORD GENERATES, end-exclusive. GL generates levels
-    // BASE_LEVEL+1 .. q, q = min(p, MAX_LEVEL) with p the last level the base image's own chain
-    // reaches, and an immutable texture's storage bounds the chain too (GL 4.6 core 8.14.4). The
-    // client already computed that window (ComputeMipmapGenerationRange) and defined its levels
-    // before emitting the verb, so the record's plan is the window and the descriptor is what
-    // holds it: Base = VerbMipBaseLevel, End = min(VerbMipLevelCount, Desc.Levels, MaxLevel + 1,
-    // Base + the base extent's chain) - the same clip Magma's GenerateWireMipmap makes.
-    //
-    // What stood here instead demanded the full chain from LEVEL 0 and died with
-    // Fatal{UnmigratedEmulation, "generate-mipmap-storage"} whenever the descriptor held less: a
-    // MAX_LEVEL below the chain, or glTexStorage2D with fewer levels, both legal GL.
-    struct RecordMipWindow {
-        Uint32 Base = 0;
-        Uint32 End = 0; // end-exclusive; End <= Base + 1 generates nothing
-    };
-
-    static RecordMipWindow GenerateMipmapWindowByRecord(const MG_Pipe::MGPipeResourceRecord& record) {
-        const auto& applier = MG_Pipe::MGPipeApplier();
-        const auto& desc = record.Desc;
-        RecordMipWindow window{applier.VerbMipBaseLevel, applier.VerbMipBaseLevel};
-        if (desc.Width == 0 || desc.Levels == 0 || window.Base >= desc.Levels) return window;
-        Uint32 end = std::min<Uint32>(applier.VerbMipLevelCount, desc.Levels);
-        if (record.ParamsSerial) end = std::min<Uint32>(end, static_cast<Uint32>(record.Params.MaxLevel) + 1u);
-        const IntVec3 baseExtent =
-            MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, window.Base);
-        const Int shrinking = MG_Record::StagedTextureShrinkingAxisCount(desc.Target);
-        Int largest = 1;
-        for (Int axis = 0; axis < shrinking && axis < 3; ++axis)
-            largest = std::max<Int>(largest, baseExtent[axis]);
-        Uint32 chain = 1;
-        while (largest > 1) {
-            largest /= 2;
-            ++chain;
-        }
-        window.End = std::max(window.Base, std::min(end, window.Base + chain));
-        return window;
-    }
+    using MG_Impl::GLImpl::ComputeMipmapGenerationRange;
+    using MG_Impl::GLImpl::MipmapGenerationRange;
+    using MG_State::GLState::ITextureObject;
+    using MG_State::GLState::TextureObjectMipmap;
 
     static void AssertNoGLError(const char* operation) {
         const GLenum err = g_GLESFuncs.glGetError();
@@ -296,24 +177,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     class ScopedDetachedTextureFramebufferAttachments {
     public:
-        // P5e (tx2). THE SAME SWEEP, KEYED BY THE TEXTURE'S HANDLE.
-        //
-        // The frontend constructor below answers "which framebuffers attach this texture" by
-        // walking every live FBO twin's frontend FramebufferObject and comparing attachment
-        // SharedPtrs - kimi audit row 63, an unmemoised walk of client objects. The applier
-        // already holds the answer: every framebuffer's record carries its eleven MGPSurfaces
-        // and each one names its texture BY HANDLE (`MGPSurface::Res`), so the comparison is
-        // {slot, gen} against {slot, gen} and the level / layered / upload-target details the
-        // detach needs come off the same surface.
-        //
-        // This is the same reverse question fb's texture -> FBO-slot index answers for its
-        // attachment sync; here it is asked over the records directly, because the walk is on a
-        // rare path (per glGenerateMipmap) and does not need an index to be cheap.
-        explicit ScopedDetachedTextureFramebufferAttachments(MG_Pipe::MGPipeHandle textureHandle) {
-            if (MG_Pipe::MGPipeHandleIsNull(textureHandle)) return;
-            auto* twin = TextureImpl::ResolveTextureTwin(textureHandle);
-            if (twin == nullptr) return;
-            m_textureHandle = textureHandle;
+        explicit ScopedDetachedTextureFramebufferAttachments(ITextureObject& texture) : m_texture(&texture) {
             const auto& st = MG_Pipe::MGPipeApplier();
 
             FramebufferImpl::g_backendFramebufferObjects.ForEachLive(
@@ -326,7 +190,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     const auto detachPoint = [&](const MG_Pipe::MGPSurface& surface,
                                                  FramebufferAttachmentType frontendType) {
                         if (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture) return;
-                        if (surface.Res.Slot != textureHandle.Slot || surface.Res.Gen != textureHandle.Gen) {
+                        if (surface.Texture != m_texture) {
                             return;
                         }
                         GLenum backendAttachment = GL_NONE;
@@ -358,7 +222,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         ~ScopedDetachedTextureFramebufferAttachments() {
             if (m_detachedAttachments.empty()) return;
-            if (auto* texture = TextureImpl::ResolveTextureTwin(m_textureHandle)) {
+            if (auto* texture = TextureImpl::FindTextureTwin(m_texture)) {
                 for (const auto& attachment : m_detachedAttachments) {
                     FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, attachment.framebuffer);
                     FramebufferImpl::AttachTextureSurface(GL_DRAW_FRAMEBUFFER, attachment.attachment,
@@ -377,7 +241,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         // Declared first so its restore runs after the reattach loop in the dtor.
         ScopedFramebufferBinding m_binding{/*saveRead=*/true, /*saveDraw=*/true};
-        MG_Pipe::MGPipeHandle m_textureHandle = MG_Pipe::kMGPipeNullHandle;
+        MG_State::GLState::ITextureObject* m_texture = nullptr;
         Vector<DetachedAttachment> m_detachedAttachments;
     };
 
@@ -630,123 +494,50 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glBindTexture(dstTarget, cachedBound ? cachedBound->GetBackendTextureId() : 0);
     }
 
-    // WHICH LAYERS A VIEW'S MIP CHAIN MAY WRITE. A generation through a view has two coordinate
-    // systems in it - the view's own level/layer window (the sampler view CSO) and its storage
-    // owner's - and the native arm below carries only part of the first one: BASE_LEVEL and
-    // MAX_LEVEL are the view's own parameters, so glGenerateMipmap clips the LEVEL axis the way
-    // the view describes, but the layer set it writes is every layer of the storage the view
-    // aliases. A windowed view's generation therefore rewrites owner layers outside its window,
-    // which the view window itself says it must not.
-    //
-    // True means this record's generation was handled here (or refuted) and the native arm must
-    // NOT run; false means "not this shape": no view, a view whose window covers the whole
-    // storage - where the native call already agrees with GL - a multisample view, which has no
-    // mip chain to generate, or an aspect the layer blits do not carry.
-    static Bool GenerateMipmapThroughViewWindowByRecord(MG_Pipe::MGPipeHandle mipRes,
-                                                        const MG_Pipe::MGPipeResourceRecord& record,
-                                                        TextureInternalFormat format) {
-        if (MG_Pipe::MGPipeHandleIsNull(record.Desc.ViewOf)) return false;
-        if (record.Desc.Samples != 0) return false;
+    static Bool GenerateMipmapThroughViewWindow(TextureObjectMipmap& texture, const MipmapGenerationRange& range) {
+        const auto& owner = texture.GetViewStorageOwner();
+        if (!owner || texture.GetSamples() != 0) return false;
+        const auto format = texture.GetFormat();
         const Bool depth = IsDepthOnlyFormat(format);
         if (!depth && !IsColorOnlyFormat(format)) return false;
+        if (texture.GetViewMinLayer() == 0 && texture.GetViewNumLayers() >= owner->GetViewNumLayers()) return false;
 
-        // The view record, validated as SyncTextureViewToBackendByRecord validates it: this
-        // window is the only place the four numbers come from, and a stale or foreign one would
-        // generate into another texture's levels.
-        const auto* viewRecord = PipeSamplerViewRecordForHandle(record.ViewCso);
-        if (viewRecord == nullptr || !viewRecord->Live || viewRecord->Gen != record.ViewCso.Gen) {
-            MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"mipmap-view-record\"} {%u,%u}", mipRes.Slot, mipRes.Gen);
-            std::abort();
-        }
-        const auto& view = viewRecord->View;
-        if (view.Texture != mipRes || view.NumLevels == 0 || view.NumLayers == 0) {
-            MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"mipmap-view-window\"} {%u,%u}", mipRes.Slot, mipRes.Gen);
-            std::abort();
-        }
-        const auto* storageRecord = PipeTextureRecordForHandle(record.Desc.ViewOf);
-        if (storageRecord == nullptr) {
-            MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"mipmap-view-storage\"} {%u,%u}", mipRes.Slot, mipRes.Gen);
-            std::abort();
-        }
-        if (view.MinLayer == 0 && view.NumLayers >= std::max<Uint32>(storageRecord->Desc.ArrayLayers, 1u)) return false;
-
-        const auto& applier = MG_Pipe::MGPipeApplier();
         MipmapViewWindow window;
-        window.MinLevel = view.MinLevel;
-        window.MinLayer = view.MinLayer;
-        window.NumLayers = view.NumLayers;
-        window.LogicalBase = applier.VerbMipBaseLevel;
-        // LevelCount is the logical END-EXCLUSIVE level, not a count after BaseLevel, and the
-        // frontend already clipped it to the object's own range; the view's window is the bound
-        // only this side can apply.
-        window.LogicalEnd = std::min({static_cast<Uint32>(applier.VerbMipLevelCount),
-                                      static_cast<Uint32>(record.Desc.Levels), static_cast<Uint32>(view.NumLevels)});
+        window.MinLevel = texture.GetViewMinLevel();
+        window.MinLayer = texture.GetViewMinLayer();
+        window.NumLayers = texture.GetViewNumLayers();
+        window.LogicalBase = range.Base;
+        window.LogicalEnd = range.End;
         window.Depth = depth;
         window.Filter = IsIntegerColorFormat(format) ? GL_NEAREST : GL_LINEAR;
         if (window.LogicalEnd <= window.LogicalBase + 1) return true;
 
-        // The STORAGE's ES name is what the blits write: the view's own name aliases the same
-        // texels, but only the owner's name carries every level and layer this window reaches.
-        auto& storage = TextureImpl::SyncTextureToBackendByHandle(record.Desc.ViewOf);
-        if (!storage || storage->GetBackendTextureId() == 0) {
-            MGLOG_E_ONCE("MGPipe: generate_mipmap through view {%u, %u} has no storage texture to write; "
-                         "the call is dropped",
-                         mipRes.Slot, mipRes.Gen);
-            return true;
-        }
+        const auto& storage = TextureImpl::SyncTexture(*owner);
+        if (!storage->GetBackendTextureId()) return true;
         window.StorageTextureId = storage->GetBackendTextureId();
-        GenerateMipmapThroughViewWindow(window, [&record](Uint32 level) {
-            return MG_Record::StagedTextureMipExtent(record.Desc.Target, record.Desc.Width, record.Desc.Height,
-                                                     record.Desc.Depth, level);
+        GenerateMipmapThroughViewWindow(window, [&](Uint32 level) {
+            return texture.GetMipmapTexelSize(texture.GetUploadTargets().front(), level);
         });
         return true;
     }
 
-    // P5e (tx2): the two CPU-blit mip chains, driven by the RECORD the verb named. What changes
-    // against the P5c arms below is only the resolution: those took the frontend texture and
-    // re-derived its handle with a scoped `HandleOf` probe (the two sites §4.4 listed as
-    // barriered), and the handle is now simply passed in - the extent derivation, the per-level
-    // blits and the format question are §1's descriptor reads exactly as P5c wrote them.
-    //
-    // P8-B1: both chains run over the record's WINDOW (GenerateMipmapWindowByRecord), not from
-    // level 1 to the end of the descriptor: a BASE_LEVEL above 0 is the source and a level past
-    // MAX_LEVEL is left as it is, which is what the monolith twins below still get wrong.
-    static void GenerateDepthTexture2DMipmapByRecord(const MG_Pipe::MGPipeResourceRecord& record,
-                                                     const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
-                                                     const RecordMipWindow& window) {
-        const auto& desc = record.Desc;
-        const GLuint textureId = backendTexture->GetBackendTextureId();
-        for (Uint32 level = window.Base + 1; level < window.End; ++level) {
-            const IntVec3 srcSize =
-                MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, level - 1);
-            const IntVec3 dstSize =
-                MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, level);
-            BlitDepthTexture2D(textureId, static_cast<GLint>(level - 1), 0, 0, static_cast<GLsizei>(srcSize.x()),
-                               static_cast<GLsizei>(srcSize.y()), textureId, static_cast<GLint>(level), 0, 0,
-                               static_cast<GLsizei>(dstSize.x()), static_cast<GLsizei>(dstSize.y()));
+    static void GenerateFramebufferMipmap(TextureObjectMipmap& texture, GLuint id, const MipmapGenerationRange& window,
+                                          Bool depth) {
+        const GLenum filter = IsIntegerColorFormat(texture.GetFormat()) ? GL_NEAREST : GL_LINEAR;
+        const auto target = texture.GetUploadTargets().front();
+        for (Uint level = window.Base + 1; level < window.End; ++level) {
+            const auto src = texture.GetMipmapTexelSize(target, level - 1);
+            const auto dst = texture.GetMipmapTexelSize(target, level);
+            if (depth) {
+                BlitDepthTexture2D(id, level - 1, 0, 0, src.x(), src.y(), id, level, 0, 0, dst.x(), dst.y());
+            } else {
+                BlitColorTexture2D(id, level - 1, 0, 0, src.x(), src.y(), id, level, 0, 0, dst.x(), dst.y(), filter);
+            }
         }
     }
 
-    static void GenerateColorTexture2DMipmapByRecord(const MG_Pipe::MGPipeResourceRecord& record,
-                                                     const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
-                                                     const RecordMipWindow& window) {
-        const auto& desc = record.Desc;
-        const GLenum filter =
-            IsIntegerColorFormat(static_cast<TextureInternalFormat>(desc.InternalFormat)) ? GL_NEAREST : GL_LINEAR;
-        const GLuint textureId = backendTexture->GetBackendTextureId();
-        for (Uint32 level = window.Base + 1; level < window.End; ++level) {
-            const IntVec3 srcSize =
-                MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, level - 1);
-            const IntVec3 dstSize =
-                MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, level);
-            BlitColorTexture2D(textureId, static_cast<GLint>(level - 1), 0, 0, static_cast<GLsizei>(srcSize.x()),
-                               static_cast<GLsizei>(srcSize.y()), textureId, static_cast<GLint>(level), 0, 0,
-                               static_cast<GLsizei>(dstSize.x()), static_cast<GLsizei>(dstSize.y()), filter);
-        }
-    }
-
-    void CopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
-                        GLsizei height, GLint border) {
+    void CopyTexImage2D(ITextureObject& texture, GLenum target, GLint level, GLenum internalformat, GLint x, GLint y,
+                        GLsizei width, GLsizei height, GLint border) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
@@ -764,36 +555,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {
             MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
         });
-        if (!UpdateTextureBindingAtTarget(target)) return;
 
         // Bind necessary FBO and texture
         BindCurrentFBO(FramebufferTarget::Read);
-        Uint activeTextureUnit = MG_Pipe::gPipeInputs->GetActiveTextureUnit();
-        TextureImpl::BackendTextureObject* dstBackendTexture = nullptr;
-        TextureInternalFormat mgInternalFormat{};
-        // P5c (hd, CONTRACT-P5C §3.4): with an active transport the destination resolves from
-        // the handle the copy_framebuffer_to_texture record carried (MGPCopyFromFramebuffer::
-        // Dst, the verb stash) and its format is the applier descriptor's - the client's
-        // texture-unit binding slot and the client slot allocator are never read (T2/T4).
-        const MG_Pipe::MGPipeHandle dstHandle = MG_Pipe::MGPipeApplier().VerbCopyTexDst;
-        const auto* dstRecord = PipeTextureRecordForHandle(dstHandle);
-        // P5e (tx2): SYNCED, not merely looked up. The destination of a copy is not sampled
-        // by the draw program, so the per-draw unit list - which is the sampler-view window
-        // now - never brings it across; before P5e the frontend walk over every slot of every
-        // touched unit happened to sync it as a side effect. The named narrowing (P5e-5) says
-        // the union that still covers every texture includes "the waited texture ops", and
-        // this is one of them: it syncs its own endpoint by handle.
-        TextureImpl::NoteDriverSideTextureWriteByHandle(dstHandle);
-        auto& backendTexture = TextureImpl::SyncTextureToBackendByHandle(dstHandle);
-        if (!backendTexture || dstRecord == nullptr) {
-            MGLOG_E_ONCE("CopyTexImage2D: the verb's destination texture {%u, %u} has no twin "
-                         "or no applier record on this side",
-                         dstHandle.Slot, dstHandle.Gen);
-            return;
-        }
-        dstBackendTexture = backendTexture.get();
-        mgInternalFormat = static_cast<TextureInternalFormat>(dstRecord->Desc.InternalFormat);
+        Uint activeTextureUnit = MG_State::pGLContext->GetActiveTextureUnit();
+        const auto& dstBackendTexture = TextureImpl::SyncTexture(texture);
+        const auto mgInternalFormat = texture.GetFormat();
         dstBackendTexture->Bind(target, activeTextureUnit);
+        TextureImpl::NoteDriverSideTextureWrite(texture);
 
         GLenum format = GL_DEPTH_COMPONENT;
         GLenum type = GL_UNSIGNED_INT;
@@ -852,8 +621,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     }
 
-    void CopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
-                           GLsizei height) {
+    void CopyTexSubImage2D(ITextureObject& texture, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x,
+                           GLint y, GLsizei width, GLsizei height) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
@@ -873,27 +642,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
         });
 
-        if (!UpdateTextureBindingAtTarget(target)) return;
-
         // Bind necessary FBO and texture
         BindCurrentFBO(FramebufferTarget::Read);
-        auto activeTextureUnit = MG_Pipe::gPipeInputs->GetActiveTextureUnit();
-        TextureImpl::BackendTextureObject* dstBackendTexture = nullptr;
-        // P5c (hd, CONTRACT-P5C §3.4): see CopyTexImage2D - the record's Dst handle, never the
-        // client's unit binding slot or the client allocator (T2/T4).
-        const MG_Pipe::MGPipeHandle dstHandle = MG_Pipe::MGPipeApplier().VerbCopyTexDst;
-        // P5e (tx2): synced by handle - see CopyTexImage2D's note. A copy destination is not
-        // in the sampler-view window, so nothing else on this path would build its twin.
-        TextureImpl::NoteDriverSideTextureWriteByHandle(dstHandle);
-        auto& backendTexture = TextureImpl::SyncTextureToBackendByHandle(dstHandle);
-        if (!backendTexture) {
-            MGLOG_E_ONCE("CopyTexSubImage2D: the verb's destination texture {%u, %u} has no "
-                         "twin on this side",
-                         dstHandle.Slot, dstHandle.Gen);
-            return;
-        }
-        dstBackendTexture = backendTexture.get();
+        auto activeTextureUnit = MG_State::pGLContext->GetActiveTextureUnit();
+        const auto& dstBackendTexture = TextureImpl::SyncTexture(texture);
         dstBackendTexture->Bind(target, activeTextureUnit);
+        TextureImpl::NoteDriverSideTextureWrite(texture);
 
         DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__](auto err) {
             MGLOG_D("ES error (%s:%d): %s", file, line, MG_Util::ConvertGLEnumToString(err).c_str());
@@ -970,13 +724,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // mark as it stood BEFORE this generation noted its own write (GenerateMipmap's split arm),
     // because that note is unconditional and would otherwise decline every store read. Anything
     // the store cannot stand for is a named decline, `declined` says why.
-    static Bool ReadThreeChannelFloatLevelOnServer(MG_Pipe::MGPipeHandle mipRes,
-                                                   const MG_Pipe::MGPipeResourceRecord& record,
-                                                   const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
-                                                   TextureTarget textureTarget, TextureUploadTarget face, Uint32 level,
-                                                   const IntVec3& extent, Bool driverWrittenBefore, Vector<Float>& rgb,
-                                                   const char*& declined) {
-        const auto format = static_cast<TextureInternalFormat>(record.Desc.InternalFormat);
+    static Bool ReadThreeChannelFloatLevel(TextureObjectMipmap& texture,
+                                           const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
+                                           TextureTarget textureTarget, TextureUploadTarget face, Uint32 level,
+                                           const IntVec3& extent, Bool driverWrittenBefore, Vector<Float>& rgb,
+                                           const char*& declined) {
+        const auto format = texture.GetFormat();
         const SizeT texels = static_cast<SizeT>(extent.x()) * static_cast<SizeT>(extent.y());
         Vector<Uint8> bytes;
         if (!WireTextureReadbackRefusedForTesting(extent) &&
@@ -988,27 +741,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Memcpy(rgb.data(), bytes.data(), bytes.size());
             return true;
         }
-        auto& store = MG_Record::ServerStagedTexture();
-        const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(mipRes);
-        const auto faceCode = static_cast<Uint16>(face);
-        const auto levelCode = static_cast<Uint16>(level);
         const Bool half = format == TextureInternalFormat::RGB16F;
         const SizeT componentBytes = half ? sizeof(Uint16) : sizeof(Float);
-        // A view's staged bytes live under its storage owner's key, in the owner's levels; a view
-        // whose level the driver cannot read has no answer here.
-        if (!MG_Pipe::MGPipeHandleIsNull(record.Desc.ViewOf)) {
-            declined = "a view has no staged level of its own";
-        } else if (!store.Holds()) {
-            declined = "this arm keeps no staged store";
-        } else if (driverWrittenBefore) {
-            declined = "the driver has written the texture since its bytes crossed";
-        } else if (!store.IsCovered(key, faceCode, levelCode)) {
-            declined = "not every byte of the level crossed";
-        } else if (store.LevelByteSize(key, faceCode, levelCode) != texels * 3 * componentBytes) {
-            declined = "the staged level is not the size of the level";
+        if (texture.IsTextureView() || driverWrittenBefore || texture.GetMipmapTexelSize(face, level) != extent ||
+            texture.GetMipmapByteSize(face, level) != texels * 3 * componentBytes) {
+            declined = "the frontend shadow cannot supply this mip level";
+            return false;
         }
-        if (declined != nullptr) return false;
-        const Uint8* staged = store.RequireLevelBytes(key, faceCode, levelCode, "generate-mipmap-server-cpu");
+        const auto* staged = static_cast<const Uint8*>(texture.MapMipmapData(face, level));
         rgb.resize(texels * 3);
         for (SizeT i = 0; i < texels * 3; ++i) {
             if (half) {
@@ -1019,19 +759,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Memcpy(&rgb[i], staged + i * componentBytes, sizeof(Float));
             }
         }
-        MGLOG_W_ONCE("MGPipe: generate-mipmap-server-cpu: texture {%u, %u} level %u could not be read back from "
-                     "the driver; filtering the staged store's copy of it instead",
-                     mipRes.Slot, mipRes.Gen, level);
+        MGLOG_W_ONCE("MGPipe: generate-mipmap-server-cpu: texture %u level %u could not be read back from "
+                     "the driver; filtering its frontend shadow instead",
+                     texture.GetExternalIndex(), level);
         return true;
     }
 
-    static void GenerateThreeChannelFloatMipmapOnServer(
-        MG_Pipe::MGPipeHandle mipRes, const MG_Pipe::MGPipeResourceRecord& record,
-        const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture, Bool driverWrittenBefore, const char* why) {
-        const auto& desc = record.Desc;
-        const auto format = static_cast<TextureInternalFormat>(desc.InternalFormat);
-        const auto textureTarget = TextureTargetForPipeResourceTarget(desc.Target);
-        const RecordMipWindow window = GenerateMipmapWindowByRecord(record);
+    static void GenerateThreeChannelFloatMipmap(TextureObjectMipmap& texture,
+                                                const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
+                                                const MipmapGenerationRange& window, Bool driverWrittenBefore,
+                                                const char* why) {
+        const auto format = texture.GetFormat();
+        const auto textureTarget = texture.GetTarget();
         if (window.End <= window.Base + 1) return;
         Vector<TextureUploadTarget> faces;
         if (textureTarget == TextureTarget::Texture2D) {
@@ -1047,9 +786,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         TextureImpl::GenerateTextureFormatInfo(format, &esInternal, &esFormat, &esType, textureTarget);
         const Bool fourChannel = esInternal == GL_RGBA16F || esInternal == GL_RGBA32F;
         if (faces.empty() || (!fourChannel && esInternal != GL_RGB16F && esInternal != GL_RGB32F)) {
-            MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture {%u, %u}: target %s stored as %s has "
+            MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture %u: target %s stored as %s has "
                          "no server CPU arm (%s); levels %u..%u are left as they are",
-                         mipRes.Slot, mipRes.Gen, MG_Util::ConvertTextureTargetToString(textureTarget).c_str(),
+                         texture.GetExternalIndex(), MG_Util::ConvertTextureTargetToString(textureTarget).c_str(),
                          MG_Util::ConvertGLEnumToString(esInternal).c_str(), why, window.Base + 1, window.End - 1);
             return;
         }
@@ -1060,22 +799,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const GLuint textureId = backendTexture->GetBackendTextureId();
         const GLenum bindTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(textureTarget);
         for (const TextureUploadTarget face : faces) {
-            IntVec3 extent =
-                MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, window.Base);
+            IntVec3 extent = texture.GetMipmapTexelSize(face, window.Base);
             Vector<Float> level;
             const char* declined = nullptr;
-            if (!ReadThreeChannelFloatLevelOnServer(mipRes, record, backendTexture, textureTarget, face, window.Base,
-                                                    extent, driverWrittenBefore, level, declined)) {
-                MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture {%u, %u}: base level %u could not "
+            if (!ReadThreeChannelFloatLevel(texture, backendTexture, textureTarget, face, window.Base, extent,
+                                            driverWrittenBefore, level, declined)) {
+                MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture %u: base level %u could not "
                              "be read back from the driver and the staged store cannot stand for it (%s); levels "
                              "%u..%u are left as they are - DECLINED (generate-mipmap-store-declined)",
-                             mipRes.Slot, mipRes.Gen, window.Base, declined != nullptr ? declined : "?",
+                             texture.GetExternalIndex(), window.Base, declined != nullptr ? declined : "?",
                              window.Base + 1, window.End - 1);
                 return;
             }
             for (Uint32 dst = window.Base + 1; dst < window.End; ++dst) {
-                const IntVec3 dstExtent =
-                    MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, dst);
+                const IntVec3 dstExtent = texture.GetMipmapTexelSize(face, dst);
                 // The monolith's box filter: the 2x2 source footprint, clamped where a dimension
                 // is already 1 (GL 4.6 core 8.14.4 leaves the filter to the implementation).
                 Vector<Float> next(static_cast<SizeT>(dstExtent.x()) * static_cast<SizeT>(dstExtent.y()) * 3);
@@ -1121,9 +858,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     TextureImpl::g_boundTexturesCache[TextureImpl::TempTextureUnit][static_cast<SizeT>(textureTarget)];
                 g_GLESFuncs.glBindTexture(bindTarget, cachedBound ? cachedBound->GetBackendTextureId() : 0);
                 if (err != GL_NO_ERROR) {
-                    MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu: uploading level %u of texture {%u, %u} "
+                    MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu: uploading level %u of texture %u "
                                  "failed: %s",
-                                 dst, mipRes.Slot, mipRes.Gen, MG_Util::ConvertGLEnumToString(err).c_str());
+                                 dst, texture.GetExternalIndex(), MG_Util::ConvertGLEnumToString(err).c_str());
                     return;
                 }
                 level = Move(next);
@@ -1132,42 +869,31 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     }
 
-    // P5e (tx2), CONTRACT-P5E §5.2: glGenerateMipmap's body once the texture came from
-    // VerbMipRes. Same four arms as the frontend body, with every shape question answered from
-    // the descriptor.
-    //
-    // RULING 14's TRAILING FLIP. tx2 kept this verb's PipeCalls.def row at kWaitApplied because
-    // one frontend contact was left on the path: the RGB16F/RGB32F CPU filter reached into the
-    // client's level shadows. P8-B2 retired it (GenerateThreeChannelFloatMipmapOnServer reads the
-    // server's own level), so no arm here reads client memory any more; the WaitClass flip itself
-    // is a protocol change and is left to the integrator.
-    //
-    // `driverWrittenBefore`: P8-E's driver-written mark on the texture's staged store as it stood
-    // before this call noted its own write - the CPU arm's store route reads it (P8-SE).
-    static void GenerateMipmapByRecord(GLenum target, MG_Pipe::MGPipeHandle mipRes,
-                                       const MG_Pipe::MGPipeResourceRecord& record,
-                                       const SharedPtr<TextureImpl::BackendTextureObject>& backendTexture,
-                                       Bool driverWrittenBefore) {
-        const auto format = static_cast<TextureInternalFormat>(record.Desc.InternalFormat);
-        const auto textureTarget = TextureTargetForPipeResourceTarget(record.Desc.Target);
+    void GenerateMipmap(TextureObjectMipmap& texture) {
+        if (texture.GetUploadTargets().empty()) return;
+        const auto window = ComputeMipmapGenerationRange(texture, texture.GetUploadTargets().front());
+        if (window.End <= window.Base + 1) return;
+
+        const auto& backendTexture = TextureImpl::SyncTexture(texture);
+        const auto& owner = texture.GetViewStorageOwner();
+        const auto* storage = owner ? TextureImpl::FindTextureTwin(owner.get()) : backendTexture.get();
+        const Bool driverWrittenBefore = storage && storage->CpuShadowStale();
+        TextureImpl::NoteDriverSideTextureWrite(texture);
+        const auto format = texture.GetFormat();
+        const auto textureTarget = texture.GetTarget();
         const Bool threeChannelFloat =
             format == TextureInternalFormat::RGB16F || format == TextureInternalFormat::RGB32F;
 
-        // A view's layer window is the one bound the native arm cannot express, so it is asked
-        // for before the format arms - those two are 2D-only emulations of the same generation
-        // and a view reaches them too.
-        if (GenerateMipmapThroughViewWindowByRecord(mipRes, record, format)) return;
-        if (IsDepthOnlyFormat(format)) {
-            GenerateDepthTexture2DMipmapByRecord(record, backendTexture, GenerateMipmapWindowByRecord(record));
-            return;
-        }
-        if (format == TextureInternalFormat::R11FG11FB10F && textureTarget == TextureTarget::Texture2D) {
-            GenerateColorTexture2DMipmapByRecord(record, backendTexture, GenerateMipmapWindowByRecord(record));
+        if (GenerateMipmapThroughViewWindow(texture, window)) return;
+        if (IsDepthOnlyFormat(format) ||
+            (format == TextureInternalFormat::R11FG11FB10F && textureTarget == TextureTarget::Texture2D)) {
+            GenerateFramebufferMipmap(texture, backendTexture->GetBackendTextureId(), window,
+                                      IsDepthOnlyFormat(format));
             return;
         }
         if (threeChannelFloat && ForcedServerCpuMipmap()) {
-            GenerateThreeChannelFloatMipmapOnServer(mipRes, record, backendTexture, driverWrittenBefore,
-                                                    "forced by MGITEST_ESPRYT_FORCE_CPU_MIPMAP");
+            GenerateThreeChannelFloatMipmap(texture, backendTexture, window, driverWrittenBefore,
+                                            "forced by MGITEST_ESPRYT_FORCE_CPU_MIPMAP");
             return;
         }
         if (threeChannelFloat && g_GLESCapabilities.IsMaliGRenderer &&
@@ -1177,14 +903,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // GenerateMipmap requires color-renderable storage. RGB32F is outside
             // EXT_color_buffer_float, and RGB16F needs the half-float extension.
             if (storage == GL_RGB32F || (storage == GL_RGB16F && !g_GLESCapabilities.SupportsColorBufferHalfFloat)) {
-                GenerateThreeChannelFloatMipmapOnServer(mipRes, record, backendTexture, driverWrittenBefore,
-                                                        "the native RGB float storage is not color-renderable");
+                GenerateThreeChannelFloatMipmap(texture, backendTexture, window, driverWrittenBefore,
+                                                "the native RGB float storage is not color-renderable");
                 return;
             }
         }
 
-        const GLenum backendTarget =
-            TextureImpl::ConvertTextureTargetToBackendGLEnum(MG_Util::ConvertGLEnumToTextureTarget(target));
+        const GLenum backendTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(textureTarget);
         GLenum refused = GL_NO_ERROR;
         {
             // TempTextureUnit, not the active unit: the scratch bind is the backend's own and
@@ -1195,7 +920,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // ANGLE and some other drivers may validate the currently bound FBO while generating mipmaps, so the
             // source texture is detached from every framebuffer that attaches it - by handle,
             // over the applier's own framebuffer records.
-            ScopedDetachedTextureFramebufferAttachments detachedAttachments(mipRes);
+            ScopedDetachedTextureFramebufferAttachments detachedAttachments(texture);
             ScopedCompleteFramebufferBinding completeFramebuffer;
             ClearGLErrors();
             g_GLESFuncs.glGenerateMipmap(backendTarget);
@@ -1208,49 +933,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             refused = g_GLESFuncs.glGetError();
         }
         if (refused == GL_NO_ERROR) return;
-        GenerateThreeChannelFloatMipmapOnServer(mipRes, record, backendTexture, driverWrittenBefore,
-                                                "the driver refused glGenerateMipmap");
+        GenerateThreeChannelFloatMipmap(texture, backendTexture, window, driverWrittenBefore,
+                                        "the driver refused glGenerateMipmap");
     }
 
     void PatchParameteri(GLenum pname, GLint value) {
         if (g_GLESFuncs.glPatchParameteri == nullptr) return;
         g_GLESFuncs.glPatchParameteri(pname, value);
-    }
-
-    void GenerateMipmap(GLenum target) {
-#if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
-        DebugImpl::OpenGLScopeMarker marker(__func__);
-#endif
-        // P5e (tx2), CONTRACT-P5E §5.2 / ruling 14 (ID-92's neighbor): GENERATE_MIPMAP RESOLVES
-        // ITS TEXTURE FROM VerbMipRes, NEVER FROM THE ACTIVE UNIT.
-        //
-        // The verb's own record names the texture (MGPMipPlan::Res, stashed as VerbMipRes) and
-        // EnsureGenerateMipmapStorageAllocated's disaggregated arm has read it since P5c. What
-        // stood here instead was GetActiveTextureUnit + GetTextureUnitObject + the target's
-        // binding slot - three BARRIER_PULLED reads to re-derive a handle the record carried -
-        // and they are the ONLY reason this row still waits: ClientSession.cpp parks the client
-        // so that the unit it reads is the unit the call was made on. With the unit read gone the
-        // wait has nothing left to protect, which is what lets PipeCalls.def's WaitClass column
-        // for GenerateMipmap move to kWaitNone.
-        const auto mipRes = MG_Pipe::MGPipeApplier().VerbMipRes;
-        // P8-SE: whether the staged store still stands for the texture is read BEFORE the note
-        // below sets the mark, or the CPU arm's store route could never answer at all.
-        const Bool driverWrittenBefore =
-            MG_Record::ServerStagedTexture().IsDriverWritten(MG_Record::StagedTextureStore::KeyForHandle(mipRes));
-        // Every arm GenerateMipmapByRecord takes writes the levels above the base on the
-        // driver only (P8-B2's CPU arm uploads its levels there too), so the note is
-        // unconditional.
-        TextureImpl::NoteDriverSideTextureWriteByHandle(mipRes);
-        auto& backendTexture = TextureImpl::SyncTextureToBackendByHandle(mipRes);
-        const auto* record = PipeTextureRecordForHandle(mipRes);
-        if (!backendTexture || record == nullptr) {
-            MGLOG_E_ONCE("MGPipe: generate_mipmap names texture {%u, %u}, which has no applier "
-                         "record or no driver texture; the call is dropped",
-                         mipRes.Slot, mipRes.Gen);
-            return;
-        }
-        GenerateMipmapByRecord(target, mipRes, *record, backendTexture, driverWrittenBefore);
-        return;
     }
 
     const GLubyte* GetString(GLenum name) {
@@ -1364,7 +1053,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // An endpoint that named nothing is the frontend validator's INVALID_VALUE and never
         // reaches here - but the assertion that says so is compiled out of a release build, and
         // SyncTextureObjectToBackend would register a null state object.
-        out.texture = TextureImpl::SyncTextureToBackendByHandle(endpoint.TextureHandle);
+        if (!endpoint.Texture) return false;
+        out.texture = TextureImpl::SyncTexture(*endpoint.Texture);
         if (!out.texture) return false;
         const TextureTarget stateTarget = MG_Util::ConvertGLEnumToTextureTarget(appTarget);
         out.target = TextureImpl::ConvertTextureTargetToBackendGLEnum(stateTarget);
@@ -1382,61 +1072,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     static TextureInternalFormat GetCopyImageEndpointFormat(const CopyImageEndpoint& endpoint) {
-        const auto* record = endpoint.IsRenderbuffer() ? PipeRenderbufferRecordForHandle(endpoint.RenderbufferHandle)
-                                                       : PipeTextureRecordForHandle(endpoint.TextureHandle);
-        return record ? static_cast<TextureInternalFormat>(record->Desc.InternalFormat)
-                      : TextureInternalFormat::Unknown;
         if (endpoint.IsRenderbuffer()) return endpoint.Renderbuffer->GetInternalFormat();
         return endpoint.Texture ? endpoint.Texture->GetFormat() : TextureInternalFormat::Unknown;
-    }
-
-    // Whether this endpoint's CPU shadow can be addressed texel-exactly by the mirror below: one
-    // upload target (so not a cube map, whose six chains the z axis selects between) and layers on
-    // the z axis (GL_TEXTURE_1D_ARRAY carries them on y).
-    static Bool CanMirrorCopyImageShadow(const SharedPtr<MG_State::GLState::ITextureObject>& texture) {
-        if (!texture) return false;
-        if (texture->GetTarget() == TextureTarget::Texture1DArray) return false;
-        return texture->GetUploadTargets().size() == 1;
-    }
-
-    // glCopyImageSubData is defined as a raw texel-block move, so for a destination whose CPU
-    // shadow has to stay authoritative - a packed format with redundant encodings, where a GPU
-    // readback can only answer with RE-ENCODED words (see the verbatim branch in GetTexImage) -
-    // the same move is replayed on the shadow. Nothing is marked dirty: the driver copy already
-    // put these texels on the GPU, and flagging the level would only schedule a redundant upload
-    // back over them.
-    //
-    // Declined, leaving the shadow exactly as it was, for every shape whose bytes this cannot
-    // address exactly - a renderbuffer (no shadow at all), a cube or 1D-array endpoint, a level
-    // whose shadow is missing or not a plain texel grid, a region outside either level, or a
-    // self-copy within one level, where the row copies could overlap.
-    static void MirrorCopyImageIntoDestinationShadow(const CopyImageEndpoint& srcEndpoint, GLint srcLevel, GLint srcX,
-                                                     GLint srcY, GLint srcZ, const CopyImageEndpoint& dstEndpoint,
-                                                     GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei width,
-                                                     GLsizei height, GLsizei depth) {
-        if (!CanMirrorCopyImageShadow(srcEndpoint.Texture) || !CanMirrorCopyImageShadow(dstEndpoint.Texture)) return;
-        if (srcEndpoint.Texture == dstEndpoint.Texture && srcLevel == dstLevel) return;
-        if (width <= 0 || height <= 0 || depth <= 0) return;
-        if (srcLevel < 0 || dstLevel < 0 || srcX < 0 || srcY < 0 || srcZ < 0 || dstX < 0 || dstY < 0 || dstZ < 0) {
-            return;
-        }
-        auto* srcMipmap = MG_State::GLState::AsMipmapTexture(srcEndpoint.Texture.get());
-        auto* dstMipmap = MG_State::GLState::AsMipmapTexture(dstEndpoint.Texture.get());
-        if (!srcMipmap || !dstMipmap) return;
-        // UNDER A REAL TRANSPORT THE SERVER HAS NO FRONTEND SHADOW TO MIRROR INTO (P5b i1, ruling
-        // §6.7), and P8-E settled where the move lives instead - not on the client (ROADMAP P8's
-        // original row) but in the server's staged store: CopyImageSubData's handle arm makes the
-        // same texel-block move there (TextureImpl::FollowCopyImageInStagedStore) for EVERY
-        // format, not only the redundant-encoding ones this mirror serves, and marks the store
-        // driver-written where it cannot. The store is what answers a split glGetTexImage the
-        // driver refuses to read back (DirectGLESReadback.cpp's store route); every other split
-        // read of the destination reads the GPU level itself.
-        //
-
-        // and the arm is the TRANSPORT and not the build - build-split runs its unit and
-        // integration-gpu lanes under MOBILEGL_TRANSPORT=monolith, where this mirror is on an
-        // ordinary correct path and must still run.
-        return;
     }
 
     void CopyImageSubData(const CopyImageEndpoint& srcEndpoint, GLenum srcTarget, GLint srcLevel, GLint srcX,
@@ -1445,42 +1082,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
                           GLsizei srcDepth) {
         GLESCopyImageEndpoint src{};
         GLESCopyImageEndpoint dst{};
-        // The DirectVulkan half of this entry point died exactly here, on a texture whose sync
-        // produced nothing - and it died in a release build, where the MOBILEGL_ASSERT that was
-        // supposed to catch it expands to nothing. The four Name() calls below are the same
-        // dereference. The frontend validator is what keeps this unreachable and what reports
-        // the error the application is owed; declining is only how a future gap up there stops
-        // being a crash. See the level guard in VulkanRenderer::CopyImageSubData.
-        // The handle arm's endpoint names its texture by handle, and the server has no frontend
-        // object to note. The staged store's half of the note waits for the copy (P8-E, below).
-        const Bool handleArmDestination =
-            !dstEndpoint.IsRenderbuffer() && !MG_Pipe::MGPipeHandleIsNull(dstEndpoint.TextureHandle);
-        if (handleArmDestination) {
-            TextureImpl::NoteDriverSideTextureWriteByHandle(dstEndpoint.TextureHandle, /*storeFollowsTheWrite=*/true);
-        }
         if (!MakeGLESCopyImageEndpoint(srcEndpoint, srcTarget, srcX, srcY, srcZ, src) ||
             !MakeGLESCopyImageEndpoint(dstEndpoint, dstTarget, dstX, dstY, dstZ, dst)) {
             MGLOG_E_ONCE("%s: source or destination image failed to sync; declining the copy", __func__);
             return;
         }
-        // P8-E: THE SERVER'S STAGED STORE FOLLOWS THE COPY. Both endpoints are synced,
-        // so every byte the store holds for them is on the driver, and the copy below is a raw
-        // texel-block move - the store makes the same move, which keeps the destination level
-        // answerable from here when the driver will not read it back (ReadTextureImageWire's store
-        // route) and keeps a whole-level replay of it (a re-mint's refused readback, a full-level
-        // re-upload) from putting the pre-copy texels back. Where the store cannot follow (a
-        // renderbuffer, a cube or 1D-array endpoint, a source the driver has written, a level whose
-        // bytes did not all cross) it is marked driver-written instead, so it declines rather than
-        // answering with stale bytes. Nothing moves to the client (ROADMAP P8's original row).
-        if (handleArmDestination) {
-            const Bool followed =
-                !srcEndpoint.IsRenderbuffer() && !MG_Pipe::MGPipeHandleIsNull(srcEndpoint.TextureHandle) &&
-                TextureImpl::FollowCopyImageInStagedStore(srcEndpoint.TextureHandle, static_cast<Uint32>(srcLevel),
-                                                          IntVec3{srcX, srcY, srcZ}, dstEndpoint.TextureHandle,
-                                                          static_cast<Uint32>(dstLevel), IntVec3{dstX, dstY, dstZ},
-                                                          IntVec3{srcWidth, srcHeight, srcDepth});
-            if (!followed) TextureImpl::NoteDriverSideTextureWriteByHandle(dstEndpoint.TextureHandle);
-        }
+        const auto noteCopy = [&](Bool exact) {
+            if (!dstEndpoint.Texture) return;
+            const Bool followed = exact && srcEndpoint.Texture &&
+                                  TextureImpl::FollowCopyImageInTextureShadow(
+                                      *srcEndpoint.Texture, static_cast<Uint32>(srcLevel), IntVec3{srcX, srcY, srcZ},
+                                      *dstEndpoint.Texture, static_cast<Uint32>(dstLevel), IntVec3{dstX, dstY, dstZ},
+                                      IntVec3{srcWidth, srcHeight, srcDepth});
+            TextureImpl::NoteDriverSideTextureWrite(*dstEndpoint.Texture, followed);
+        };
 
         // Verbatim: GL already spells a 1D array's extent the way the ES 2D array it maps onto
         // wants it (height 1, layers on depth) - see MakeGLESCopyImageEndpoint.
@@ -1508,6 +1123,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             "DirectGLES depth CopyImageSubData only supports single-layer copies.");
             BlitDepthTexture2D(src.Name(), srcLevel, src.x, src.y, srcWidth, copyHeight, dst.Name(), dstLevel, dst.x,
                                dst.y, srcWidth, copyHeight);
+            noteCopy(false);
             return;
         }
 
@@ -1522,6 +1138,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                            dst.target, dstLevel, dst.x, dst.y, dst.z, srcWidth, copyHeight, copyDepth);
             const GLenum copyImageError = g_GLESFuncs.glGetError();
             if (copyImageError == GL_NO_ERROR) {
+                noteCopy(true);
                 return;
             }
             MOBILEGL_ASSERT(IsColorOnlyFormat(srcFormat) && IsColorOnlyFormat(dstFormat),
@@ -1532,6 +1149,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             "DirectGLES color CopyImageSubData only supports single-layer copies.");
             CopyR32FTexture2D(src.Name(), srcLevel, src.x, src.y, srcWidth, copyHeight, dst.Name(), dst.target,
                               dstLevel, dst.x, dst.y);
+            noteCopy(false);
             return;
         }
 
@@ -1551,35 +1169,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 MG_Util::ConvertGLEnumToString(src.target).c_str(), MG_Util::ConvertGLEnumToString(srcTarget).c_str(),
                 MG_Util::ConvertGLEnumToString(dst.target).c_str(), MG_Util::ConvertGLEnumToString(dstTarget).c_str());
             MOBILEGL_ASSERT(false, "glCopyImageSubData failed after frontend validation accepted the request.");
-            // P8-E: the store already made the move the driver just refused.
-            if (handleArmDestination) {
-                TextureImpl::NoteDriverSideTextureWriteByHandle(dstEndpoint.TextureHandle);
-            }
             return;
         }
-        // The copy landed on the GPU. For a destination whose readback cannot be bit-exact the
-        // CPU shadow is what glGetTexImage answers from, so it has to follow the same move -
-        // otherwise it hands back whatever the level held before this copy.
-        if (MG_Util::PixelStoreProcessor::HasRedundantPackedEncoding(dstFormat)) {
-            MirrorCopyImageIntoDestinationShadow(srcEndpoint, srcLevel, srcX, srcY, srcZ, dstEndpoint, dstLevel, dstX,
-                                                 dstY, dstZ, srcWidth, srcHeight, srcDepth);
-        }
+        noteCopy(true);
     }
 
-    void BindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access,
-                          GLenum format) {
-        (void)level;
-        (void)layered;
-        (void)layer;
-        (void)access;
-        (void)format;
-        // P5e (fb): see NoteImageUnitBoundWithoutReadingTheFrontend. Under a transport this
-        // entry point records the high-water mark and lets the next validate point's sweep do
-        // the bind from the record; reading the frontend image binding here is the
-        // GetImageTextureBinding row that rule F forbids, and `bind_shader_image` is not a
-        // barriered row.
-        TextureImpl::NoteImageUnitBoundWithoutReadingTheFrontend(unit, texture != 0);
-        return;
+    void BindImageTexture(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum) {
+        // The frontend stores the binding. Draw and dispatch sync the units their program uses.
     }
 
     // Only the pnames MG_Impl/GLImpl/Getter/GL_Getter.cpp has no case for reach here. Every

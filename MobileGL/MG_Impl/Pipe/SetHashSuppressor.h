@@ -27,9 +27,6 @@ namespace MobileGL::MG_Pipe {
     // hash is the "did any covered value move" answer. The enum is
     // CLIENT-ONLY and is not a wire opcode, so appending before Count is safe.
     enum class MGPipeSuppressorSlot : Uint32 {
-        SetSamplerViews,   // P4a - wired (backend debounce deletion: P3b/P4b)
-        BindSamplerStates, // P4a - wired (backend debounce deletion: P3b/P4b)
-        SetShaderImages,   // P4a - wired (backend debounce deletion: P3b/P4b)
         SetProgramBindings,      // P5e (pg)
         SetVertexAttribDefaults, // P2 - the one consumer that is wired
         SetFramebufferState,     // P4a - wired

@@ -100,12 +100,6 @@
 // Derived from the verified reachability of every backend read (both backends, union), P1 brief D7.
 #define MGP_FILL_FIELD_LIST(X)                                         \
     /* kDraw: every draw entry of both backends */                     \
-    X(kDraw,        GetTextureUnitObject)                              \
-    X(kDraw,        GetTextureContextId)                               \
-    X(kDraw,        GetTextureBindGeneration)                          \
-    X(kDraw,        GetMaxTouchedTextureUnit)                          \
-    X(kDraw,        GetSamplingResolutionGeneration)                   \
-    X(kDraw,        GetImageTextureBinding)                            \
     X(kDraw,        GetCurrentVertexAttribute)                         \
     X(kDraw,        GetRenderStateParameters)                          \
     X(kDraw,        GetRenderStateParametersVersion)                   \
@@ -143,12 +137,6 @@
     X(kDraw,        GetTransformFeedbackCapturedVertices)              \
     /* kDispatch: the patch fields are Espryt's SyncCurrentProgram ->  */ \
     /* AttachPassthroughTessControlStage (Managers.cpp)                */ \
-    X(kDispatch,    GetTextureUnitObject)                              \
-    X(kDispatch,    GetTextureContextId)                               \
-    X(kDispatch,    GetTextureBindGeneration)                          \
-    X(kDispatch,    GetMaxTouchedTextureUnit)                          \
-    X(kDispatch,    GetSamplingResolutionGeneration)                   \
-    X(kDispatch,    GetImageTextureBinding)                            \
     X(kDispatch,    GetFramebufferBindingSlot)                         \
     /* Magma's PrepareStorageImageTextures materializes a queued clear for every  */ \
     /* storage image the dispatch writes, and the clear pre-compensates its color */ \
@@ -170,12 +158,6 @@
     X(kClear,       GetColorMaskIndexed)                               \
     X(kClear,       GetDepthMask)                                      \
     X(kClear,       GetStencilState)                                   \
-    X(kClear,       GetTextureUnitObject)                              \
-    X(kClear,       GetTextureContextId)                               \
-    X(kClear,       GetSamplingResolutionGeneration)                   \
-    X(kClear,       GetTextureBindGeneration)                          \
-    X(kClear,       GetMaxTouchedTextureUnit)                          \
-    X(kClear,       GetImageTextureBinding)                            \
     /* kBlitOrCopy */                                                  \
     X(kBlitOrCopy,  GetFramebufferBindingSlot)                         \
     X(kBlitOrCopy,  IsCapabilityEnabled)                               \
@@ -185,13 +167,6 @@
     X(kBlitOrCopy,  GetRenderStateParameters)                          \
     X(kBlitOrCopy,  GetRenderStateParametersVersion)                   \
     X(kBlitOrCopy,  GetViewport)                                       \
-    X(kBlitOrCopy,  GetActiveTextureUnit)                              \
-    X(kBlitOrCopy,  GetTextureUnitObject)                              \
-    X(kBlitOrCopy,  GetTextureContextId)                               \
-    X(kBlitOrCopy,  GetSamplingResolutionGeneration)                   \
-    X(kBlitOrCopy,  GetTextureBindGeneration)                          \
-    X(kBlitOrCopy,  GetMaxTouchedTextureUnit)                          \
-    X(kBlitOrCopy,  GetImageTextureBinding)                            \
     X(kBlitOrCopy,  GetColorMaskIndexed)                               \
     X(kBlitOrCopy,  GetDepthMask)                                      \
     X(kBlitOrCopy,  GetStencilState)                                   \
@@ -206,13 +181,6 @@
     X(kBlitOrCopy,  GetDepthRangeIndexed)                              \
     X(kBlitOrCopy,  GetProvokingVertexMode)                            \
     /* kTextureOp */                                                   \
-    X(kTextureOp,   GetActiveTextureUnit)                              \
-    X(kTextureOp,   GetTextureUnitObject)                              \
-    X(kTextureOp,   GetImageTextureBinding)                            \
-    X(kTextureOp,   GetTextureContextId)                               \
-    X(kTextureOp,   GetSamplingResolutionGeneration)                   \
-    X(kTextureOp,   GetTextureBindGeneration)                          \
-    X(kTextureOp,   GetMaxTouchedTextureUnit)                          \
     /* Magma's GenerateMipmap materializes the texture's queued clear before it    */ \
     /* blits (MaterializePendingClearForTexture -> PreCompensateSrgbClearColor,    */ \
     /* which reads GL_FRAMEBUFFER_SRGB), and a depth texture takes the shader path */ \
@@ -224,18 +192,11 @@
     /* kReadback */                                                    \
     X(kReadback,    GetPixelStoreParameters)                           \
     X(kReadback,    GetFramebufferBindingSlot)                         \
-    X(kReadback,    GetActiveTextureUnit)                              \
-    X(kReadback,    GetTextureUnitObject)                              \
     X(kReadback,    GetClampReadColor)                                 \
     X(kReadback,    IsCapabilityEnabled)                               \
     X(kReadback,    GetRenderStateParameters)                          \
     X(kReadback,    GetRenderStateParametersVersion)                   \
     X(kReadback,    GetViewport)                                       \
-    X(kReadback,    GetTextureContextId)                               \
-    X(kReadback,    GetSamplingResolutionGeneration)                   \
-    X(kReadback,    GetTextureBindGeneration)                          \
-    X(kReadback,    GetMaxTouchedTextureUnit)                          \
-    X(kReadback,    GetImageTextureBinding)                            \
     /* The depth/stencil read emulation draws (ScopedEmulationDrawState,          */ \
     /* DirectGLES.cpp) and pauses an active capture around its own draw, so a      */ \
     /* readback reads the transform-feedback state exactly as a draw does.         */ \
@@ -253,12 +214,6 @@
     X(kProgramOp,   GetViewport)                                       \
     X(kProgramOp,   IsCapabilityEnabled)                               \
     X(kProgramOp,   GetFramebufferBindingSlot)                         \
-    X(kProgramOp,   GetTextureUnitObject)                              \
-    X(kProgramOp,   GetTextureContextId)                               \
-    X(kProgramOp,   GetSamplingResolutionGeneration)                   \
-    X(kProgramOp,   GetTextureBindGeneration)                          \
-    X(kProgramOp,   GetMaxTouchedTextureUnit)                          \
-    X(kProgramOp,   GetImageTextureBinding)                            \
     /* kQuery: Magma's transform feedback query end reads the paused counter */ \
     /* (DirectVulkan.cpp); every other verb in the class reads nothing and */   \
     /* its fill is a serial bump                                          */   \

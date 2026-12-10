@@ -27,14 +27,12 @@
 // "the per-storage-owner emission cursor with view/owner index remapping - which is what actually
 // decides the shape for a texture uploaded through a VIEW - is the next phase's", and gating a
 // shape the phase had not finished deciding would have pinned a non-answer. THAT WORK LANDED:
-// the cursor is keyed on the storage owner (TextureEmit.h's drain list), the remap is
 // TextureObjectView::ToOwner*, and TextureViewAliasScenario is its behavioral gate. So the
 // numbers are no longer provisional and the RecordProperty block became EXPECT_EQ against the
 // table below.
 //
 // THE CLIENT EMITTER LANDED TOO, and three places in the tree said otherwise until this commit:
 // this header, the CMake probe's comment, and the phase notes' re-run table.
-// MG_Impl/Pipe/TextureEmit.h's EmitOneLevel increments CallClass::ClientTextureUploadEmissions on
 // every piece it emits, so `ctu=` is a live reading and `ctu == emit` is a live assertion. The
 // CMake probe's `else()` arm is kept - it is what makes the arming decision falsifiable - but it
 // is unreachable on this tree.
@@ -86,7 +84,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/TextureEmitPeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -422,7 +419,7 @@ void main() { oColor = texture(uTex, vUv); }
             GLuint m_view = 0;
         };
 
-        TEST_F(TextureUploadShapeScenario, TheEmittedUploadShapeIsRecordedAndTheTwoSidesAgree) {
+        TEST_F(TextureUploadShapeScenario, DirectUploadsPreserveTheExpectedShape) {
             if (!Ready()) return;
             SkipUnlessTheLaneIsAssertableHere();
             if (IsSkipped()) return;
@@ -438,7 +435,6 @@ void main() { oColor = texture(uTex, vUv); }
             DrawSampled(m_view);
             BindDefaultFramebuffer();
             Gl().EndFrame();
-
 
             // ---- the counted window ----
             //
@@ -458,14 +454,11 @@ void main() { oColor = texture(uTex, vUv); }
             //             well-posed comparison there at all.
             //
             // So the log's ctu= is kept as a RECORD (printed, and asserted where it is
-            // window-aligned) and the ASSERTION reads MGPipeTextureEmitter's own counter through
             // the in-process peek. That is the same counter's SOURCE - EmitOneLevel increments
             // both on the same line - and the test process is the CLIENT under every one of
             // monolith / inproc / spawn / tcp, so the delta below is the client's true count of
             // the records this workload produced, in every arm. D-L asks for the two sides to
             // agree; this is what makes that a real question outside monolith.
-            TextureEmitCountersPeek emitBefore{};
-            const bool emitPeekLive = PeekTextureEmitCounters(&emitBefore);
             // The log mark the two role readings are taken against, so that a teardown window
             // cannot be mistaken for the workload's (see PipeStatsWindow.h).
             const PipeStatsWindow::LogMark statsMark = PipeStatsWindow::MarkLaneLog();
@@ -498,8 +491,6 @@ void main() { oColor = texture(uTex, vUv); }
                 lastViewed = DrawSampled(m_view);
             }
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the upload workload left a GL error behind";
-            TextureEmitCountersPeek emitAfter{};
-            const bool emitPeekClosed = emitPeekLive && PeekTextureEmitCounters(&emitAfter);
             Gl().EndFrame(); // the swap that emits the window covering exactly the work above
 
             const PipeStatsWindow::Window shapeWindow = PipeStatsWindow::LastFromLaneLogSince(statsMark);
@@ -510,11 +501,6 @@ void main() { oColor = texture(uTex, vUv); }
             const long long box = PipeStatsWindow::CounterOrAbsent(shapeWindow, "box");
             const long long rect = PipeStatsWindow::CounterOrAbsent(shapeWindow, "rect");
             const long long jobs = PipeStatsWindow::CounterOrAbsent(shapeWindow, "jobs");
-            const long long shapeWindowCtu = PipeStatsWindow::CounterOrAbsent(shapeWindow, "ctu");
-            const bool ctuIsWindowAligned = shapeWindowCtu >= 0;
-            const long long clientEmissions =
-                emitPeekClosed ? static_cast<long long>(emitAfter.SubDataCount - emitBefore.SubDataCount)
-                               : shapeWindowCtu;
             ASSERT_GE(emissions, 0) << "the summary line carries no tex[emit=]: " << shapeWindow.line;
             ASSERT_GE(box, 0) << "no box=: " << shapeWindow.line;
             ASSERT_GE(rect, 0) << "no rect=: " << shapeWindow.line;
@@ -522,16 +508,12 @@ void main() { oColor = texture(uTex, vUv); }
 
             std::cout << "[ TextureUploadShape ] backend=" << Gl().BackendName() << " frames=" << kFrames
                       << " scattered_rects_per_frame=" << kScatteredRects << " textures=" << kTexturesInTheWindow
-                      << " server[emit=" << emissions << " box=" << box << " rect=" << rect << " jobs=" << jobs
-                      << "] client[emitter=" << clientEmissions << " ctu_shape_window=" << shapeWindowCtu << "]"
+                      << " server[emit=" << emissions << " box=" << box << " rect=" << rect << " jobs=" << jobs << "]"
                       << std::endl;
-            RecordProperty("ctu_shape_window", static_cast<int>(shapeWindowCtu));
-            RecordProperty("ctu_is_window_aligned", ctuIsWindowAligned ? 1 : 0);
             RecordProperty("server_emissions", static_cast<int>(emissions));
             RecordProperty("server_box_emissions", static_cast<int>(box));
             RecordProperty("server_rect_emissions", static_cast<int>(rect));
             RecordProperty("server_upload_jobs", static_cast<int>(jobs));
-            RecordProperty("client_emissions", static_cast<int>(clientEmissions));
 
             // 1. the workload really uploaded. Without this the assertions below are all 0 == 0 and
             //    a run whose emitter was switched off records the same "healthy" shape as one that
@@ -590,70 +572,8 @@ void main() { oColor = texture(uTex, vUv); }
             //    MGITEST_PIPE_CLIENT_TEXTURE_UPLOAD_EMITTER_PRESENT, the build's own content probe
             //    for a MG_Impl/Pipe source that emits CallClass::ClientTextureUploadEmissions.
             //
-            //    THAT PROBE HITS ON THIS TREE: MG_Impl/Pipe/TextureEmit.h's EmitOneLevel increments
             //    it on every piece. The else-arm below is retained because it is what makes the
             //    arming decision falsifiable in both directions, not because it is reachable here.
-            const bool clientEmitterExists = BuildMarkerIsSet("MGITEST_PIPE_CLIENT_TEXTURE_UPLOAD_EMITTER_PRESENT");
-            ASSERT_GE(clientEmissions, 0)
-                << "the client half of the comparison could not be read at all. The in-process "
-                   "emitter peek "
-                << (emitPeekLive ? "opened but did not close" : TextureEmitPeekSkipReason())
-                << ", and the summary line carried no ctu= field: " << shapeWindow.line;
-            RecordProperty("client_emitter_present", clientEmitterExists ? 1 : 0);
-            RecordProperty("client_half_source", emitPeekClosed ? "emitter peek" : "ctu= field");
-            if (ctuIsWindowAligned) {
-                // Where the two roles ARE one window, the published field must agree with the
-                // emitter it is published from. A divergence here is PipeStats mis-publishing,
-                // which is a different defect from an emission-shape divergence and has to stay
-                // distinguishable from it.
-                EXPECT_EQ(shapeWindowCtu, clientEmissions)
-                    << "the published ctu= field and MGPipeTextureEmitter's own SubDataCount "
-                       "disagree in a window that covers the same work. EmitOneLevel increments "
-                       "both on the same line, so this is the counter's publication and not the "
-                       "emission shape. "
-                    << shapeWindow.line;
-            } else {
-                RecordProperty("ctu_note", "the client's summary window is not aligned with the server's in "
-                                           "this arm (two processes, two Present cadences), so ctu= is "
-                                           "recorded and the assertion reads the in-process emitter instead");
-            }
-            if (clientEmitterExists) {
-                EXPECT_GT(clientEmissions, 0)
-                    << "a MG_Impl/Pipe source emits CallClass::ClientTextureUploadEmissions on this "
-                       "tree, and the SERVER counted "
-                    << emissions
-                    << " texture upload emissions for this workload, but the client counted NONE. An "
-                       "emitter that has stopped emitting reads exactly like no emitter at all in "
-                       "this field, which is why this case asks the build rather than the number. "
-                    << shapeWindow.line;
-                EXPECT_EQ(clientEmissions, emissions)
-                    << "the CLIENT counted " << clientEmissions << " texture upload records and the SERVER counted "
-                    << emissions
-                    << " for the same workload in the same window. The two counting the same records "
-                       "is the entire reason both are published (D-L): a divergence here is an "
-                       "emission-shape divergence that SSIM is blind to and that costs ~+6 ms/frame "
-                       "on Mali when it goes the wrong way. client="
-                    << shapeWindow.line << " server=" << shapeWindow.line;
-                EXPECT_EQ(clientEmissions, kGold.Emissions)
-                    << "the client's own count against the gold row, so that a run where BOTH sides "
-                       "moved together is still red. "
-                    << shapeWindow.line;
-            } else {
-                // Not merely "not asserted": on a tree with no client emitter the counter must be
-                // ZERO, and a non-zero one would mean the probe is looking for the wrong symbol -
-                // i.e. that the arming decision above is wrong and every future run of this case
-                // is mis-armed.
-                EXPECT_EQ(clientEmissions, 0)
-                    << "no MG_Impl/Pipe source emits CallClass::ClientTextureUploadEmissions on this "
-                       "tree, yet the client counted "
-                    << clientEmissions
-                    << " of them. Something is incrementing that counter which this build's probe "
-                       "cannot see, so the probe is looking for the wrong symbol and this case's "
-                       "arming decision is unreliable in both directions. "
-                    << shapeWindow.line;
-                RecordProperty("client_side", "absent");
-            }
-
             // The pixels, so that a recorded shape cannot be the shape of a workload that drew
             // nothing.
             EXPECT_TRUE(RegionIsMostly(lastScattered, kInset, lastScattered.Width() - kInset, kInset,

@@ -26,7 +26,6 @@
 // per-class fill masks are G5b, generated/PipeFillPoints.inc.
 
 enum class MGPipeInputField : Uint16 {
-    GetActiveTextureUnit,
     GetBlendColor,
     GetBlendEquationIndexed,
     GetBlendFuncIndexed,
@@ -47,10 +46,8 @@ enum class MGPipeInputField : Uint16 {
     GetDepthMask,
     GetDepthRangeIndexed,
     GetFramebufferBindingSlot,
-    GetImageTextureBinding,
     GetLineWidth,
     GetLogicOp,
-    GetMaxTouchedTextureUnit,
     GetMinSampleShadingValue,
     GetPatchDefaultInnerLevel,
     GetPatchDefaultOuterLevel,
@@ -64,13 +61,8 @@ enum class MGPipeInputField : Uint16 {
     GetProvokingVertexMode,
     GetRenderStateParameters,
     GetRenderStateParametersVersion,
-    GetSamplingResolutionGeneration,
     GetScissorBox,
     GetStencilState,
-    GetTextureBindGeneration,
-    GetTextureContextId,
-    GetTextureObject,
-    GetTextureUnitObject,
     GetTransformFeedbackCapturedVertices,
     GetTransformFeedbackGeneration,
     GetTransformFeedbackPausedPrimitiveCounter,
@@ -88,10 +80,9 @@ enum class MGPipeInputField : Uint16 {
 };
 
 inline constexpr SizeT kMGPipeInputFieldCount = static_cast<SizeT>(MGPipeInputField::kFieldCount);
-static_assert(kMGPipeInputFieldCount == 58, "the PipeInputs field set moved");
+static_assert(kMGPipeInputFieldCount == 50, "the PipeInputs field set moved");
 
 inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
-    "GetActiveTextureUnit",
     "GetBlendColor",
     "GetBlendEquationIndexed",
     "GetBlendFuncIndexed",
@@ -112,10 +103,8 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "GetDepthMask",
     "GetDepthRangeIndexed",
     "GetFramebufferBindingSlot",
-    "GetImageTextureBinding",
     "GetLineWidth",
     "GetLogicOp",
-    "GetMaxTouchedTextureUnit",
     "GetMinSampleShadingValue",
     "GetPatchDefaultInnerLevel",
     "GetPatchDefaultOuterLevel",
@@ -129,13 +118,8 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "GetProvokingVertexMode",
     "GetRenderStateParameters",
     "GetRenderStateParametersVersion",
-    "GetSamplingResolutionGeneration",
     "GetScissorBox",
     "GetStencilState",
-    "GetTextureBindGeneration",
-    "GetTextureContextId",
-    "GetTextureObject",
-    "GetTextureUnitObject",
     "GetTransformFeedbackCapturedVertices",
     "GetTransformFeedbackGeneration",
     "GetTransformFeedbackPausedPrimitiveCounter",
@@ -155,7 +139,6 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
 // cannot protect, so every true is argued for in Coverage.def's
 // MGP_COVERAGE_STICKY_LIST (the seven forwarded, argument-keyed accessors).
 inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
-    false, // GetActiveTextureUnit
     false, // GetBlendColor
     false, // GetBlendEquationIndexed
     false, // GetBlendFuncIndexed
@@ -176,10 +159,8 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // GetDepthMask
     false, // GetDepthRangeIndexed
     false, // GetFramebufferBindingSlot
-    false, // GetImageTextureBinding
     false, // GetLineWidth
     false, // GetLogicOp
-    false, // GetMaxTouchedTextureUnit
     false, // GetMinSampleShadingValue
     false, // GetPatchDefaultInnerLevel
     false, // GetPatchDefaultOuterLevel
@@ -193,13 +174,8 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // GetProvokingVertexMode
     false, // GetRenderStateParameters
     false, // GetRenderStateParametersVersion
-    false, // GetSamplingResolutionGeneration
     false, // GetScissorBox
     false, // GetStencilState
-    false, // GetTextureBindGeneration
-    false, // GetTextureContextId
-    true,  // GetTextureObject: keyed by GL name: an object lookup, not verb state
-    false, // GetTextureUnitObject
     false, // GetTransformFeedbackCapturedVertices
     false, // GetTransformFeedbackGeneration
     false, // GetTransformFeedbackPausedPrimitiveCounter
@@ -214,12 +190,11 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // GetBoundTransformFeedbackLifetimeId
     true,  // HasOpenTransformFeedbackSpan: keyed by lifetime id: an object lookup, not verb state
 };
-inline constexpr SizeT kMGPipeInputStickyFieldCount = 5;
+inline constexpr SizeT kMGPipeInputStickyFieldCount = 4;
 
 // Which call is expected to have filled a field by the time a verb reads it. Names
 // come from Coverage.def, so this table and the coverage table cannot disagree.
 inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] = {
-    "SetSamplerViews",
     "SetDynamicState",
     "CreateRenderState",
     "CreateRenderState",
@@ -240,10 +215,8 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "CreateRenderState",
     "SetDynamicState",
     "SetFramebufferState",
-    "SetShaderImages",
     "SetDynamicState",
     "CreateRenderState",
-    "SetSamplerViews",
     "CreateRenderState",
     "SetPatchState",
     "SetPatchState",
@@ -257,13 +230,8 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "CreateRenderState",
     "CreateRenderState",
     "BindRenderState",
-    "SetSamplerViews",
     "SetDynamicState",
     "CreateRenderState",
-    "SetSamplerViews",
-    "SetSamplerViews",
-    "SetSamplerViews",
-    "SetSamplerViews",
     "SetContextValues",
     "kClientResolved", // pseudo-call: not filled by a forward record
     "SetContextValues",
@@ -291,8 +259,6 @@ enum class MGPipeFieldEmitter : Uint8 {
     SetDynamicState,
     SetFramebufferState,
     SetPatchState,
-    SetSamplerViews,
-    SetShaderImages,
     SetVertexAttribDefaults,
 };
 
@@ -304,13 +270,10 @@ inline constexpr const char* kMGPipeFieldEmitterNames[] = {
     "SetDynamicState",
     "SetFramebufferState",
     "SetPatchState",
-    "SetSamplerViews",
-    "SetShaderImages",
     "SetVertexAttribDefaults",
 };
 
 inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount] = {
-    MGPipeFieldEmitter::SetContextValues, // GetActiveTextureUnit
     MGPipeFieldEmitter::SetDynamicState, // GetBlendColor
     MGPipeFieldEmitter::CreateRenderState, // GetBlendEquationIndexed
     MGPipeFieldEmitter::CreateRenderState, // GetBlendFuncIndexed
@@ -331,10 +294,8 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::CreateRenderState, // GetDepthMask
     MGPipeFieldEmitter::SetDynamicState, // GetDepthRangeIndexed
     MGPipeFieldEmitter::SetFramebufferState, // GetFramebufferBindingSlot
-    MGPipeFieldEmitter::SetShaderImages, // GetImageTextureBinding
     MGPipeFieldEmitter::SetDynamicState, // GetLineWidth
     MGPipeFieldEmitter::CreateRenderState, // GetLogicOp
-    MGPipeFieldEmitter::SetContextValues, // GetMaxTouchedTextureUnit
     MGPipeFieldEmitter::CreateRenderState, // GetMinSampleShadingValue
     MGPipeFieldEmitter::SetPatchState, // GetPatchDefaultInnerLevel
     MGPipeFieldEmitter::SetPatchState, // GetPatchDefaultOuterLevel
@@ -348,13 +309,8 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::CreateRenderState, // GetProvokingVertexMode
     MGPipeFieldEmitter::CreateRenderState, // GetRenderStateParameters
     MGPipeFieldEmitter::BindRenderState, // GetRenderStateParametersVersion
-    MGPipeFieldEmitter::kNone, // GetSamplingResolutionGeneration
     MGPipeFieldEmitter::SetDynamicState, // GetScissorBox
     MGPipeFieldEmitter::CreateRenderState, // GetStencilState
-    MGPipeFieldEmitter::kNone, // GetTextureBindGeneration
-    MGPipeFieldEmitter::kNone, // GetTextureContextId
-    MGPipeFieldEmitter::kNone, // GetTextureObject
-    MGPipeFieldEmitter::SetSamplerViews, // GetTextureUnitObject
     MGPipeFieldEmitter::SetContextValues, // GetTransformFeedbackCapturedVertices
     MGPipeFieldEmitter::SetContextValues, // GetTransformFeedbackGeneration
     MGPipeFieldEmitter::kNone, // GetTransformFeedbackPausedPrimitiveCounter
@@ -369,7 +325,7 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::SetContextValues, // GetBoundTransformFeedbackLifetimeId
     MGPipeFieldEmitter::kNone, // HasOpenTransformFeedbackSpan
 };
-inline constexpr SizeT kMGPipeEmittedFieldCount = 43;
+inline constexpr SizeT kMGPipeEmittedFieldCount = 39;
 
 struct MGPipeFilledState {
     Uint64 CurrentVerbSerial;

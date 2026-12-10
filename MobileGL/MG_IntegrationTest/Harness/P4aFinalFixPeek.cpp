@@ -23,28 +23,6 @@ namespace MGITest {
         namespace MGP = MobileGL::MG_Pipe;
     } // namespace
 
-    bool PeekPipeTextureResourceRecord(unsigned glTextureName, PipeTextureResourceRecordPeek* out) {
-        if (out == nullptr) return false;
-        const MGP::MGPipeApplierState& applier = MGP::MGPipeApplier();
-        // Slot 0 is the reserved null slot; the walk is the same shape PipeApplyPeek.cpp's
-        // params reading takes. A GL name is never an identity on the wire, which is exactly
-        // why it is the right key for a harness that starts from the application's view.
-        for (MobileGL::SizeT slot = 1; slot < applier.TextureResources.size(); ++slot) {
-            const MGP::MGPipeResourceRecord& record = applier.TextureResources[slot];
-            if (!record.Live) continue;
-            if (record.Desc.GlNameForDiag != static_cast<MobileGL::Uint32>(glTextureName)) continue;
-            out->Slot = static_cast<unsigned>(slot);
-            out->Gen = static_cast<unsigned>(record.Gen);
-            out->Serial = static_cast<unsigned long long>(record.Serial);
-            out->BindMask = static_cast<unsigned>(record.Desc.BindMask);
-            out->ImageBindableHint = static_cast<unsigned>(record.Desc.ImageBindableHint);
-            out->Levels = static_cast<unsigned>(record.Desc.Levels);
-            out->PendingUploads = static_cast<unsigned>(record.PendingUploads.size());
-            return true;
-        }
-        return false;
-    }
-
     bool PeekPipeStatsTextureRemintPulls(unsigned long long* out) {
         if (out == nullptr) return false;
         namespace Stats = MobileGL::MG_Util::PipeStats;
@@ -61,9 +39,6 @@ namespace MGITest {
         return true;
     }
 #else
-    bool PeekPipeTextureResourceRecord(unsigned, PipeTextureResourceRecordPeek*) {
-        return false;
-    }
     bool PeekPipeStatsTextureRemintPulls(unsigned long long*) {
         return false;
     }

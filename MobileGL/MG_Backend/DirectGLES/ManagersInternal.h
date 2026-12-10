@@ -19,7 +19,6 @@
 // needs only the name - the deleter is captured where the archive is constructed - but the
 // program build reads through it, so the one translation unit that does needs the whole type.
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
-#include <MG_Backend/Record/StagedTextureStore.h>
 
 #include "Utils.h"
 #include "DirectGLES.h"
@@ -243,10 +242,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void DrainResidentWritesNow(GLESBufferResource& resource);
 
-        const Vector<TextureUploadTarget>& StagedUploadTargetsForPipeTarget(Uint8 pipeResourceTarget);
-
-        TextureTarget StagedTextureTargetForPipeTarget(Uint8 pipeResourceTarget);
-
         void BumpBufferMutationEpoch();
 
         void BindBufferId(GLenum target, Uint id);
@@ -361,20 +356,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return &record;
         }
     } // namespace
-
-    const MG_Pipe::MGPipeResourceRecord* PipeTextureRecordForHandle(MG_Pipe::MGPipeHandle res);
-
-    const MG_Pipe::MGPipeSamplerCsoRecord* PipeSamplerCsoRecordForHandle(MG_Pipe::MGPipeHandle cso);
-
-    void NotePipeSubDataTargetLowByte(const MG_Pipe::MGPipeResourceRecord& record, Uint16 packedTarget, Uint16 level);
-
-    const MG_Pipe::MGPipeResourceRecord::PendingUpload* FindPipeTextureUpload(
-        const MG_Pipe::MGPipeResourceRecord& record, Uint16 uploadTarget, Uint16 level);
-
-    void ConsumePipeTextureUpload(MG_Pipe::MGPipeHandle res, Uint16 uploadTarget, Uint16 level);
-
-    Bool RearmPipeTextureLevelUpload(MG_Pipe::MGPipeHandle res, Uint16 packedTarget, Uint16 level,
-                                     const MG_Pipe::MGPBox& wholeLevel);
 
     namespace TextureImpl {
         // Sets the backend GL unpack state to MobileGL's upload default for the scope,
@@ -528,7 +509,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                      MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;
 
-        void NoteDriverSideTextureWriteByHandle(MG_Pipe::MGPipeHandle res, Bool storeFollowsTheWrite);
     } // namespace TextureImpl
 
     namespace ScratchFBOImpl {

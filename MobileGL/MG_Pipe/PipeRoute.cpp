@@ -191,9 +191,6 @@ namespace MobileGL::MG_Pipe {
         // -- context, plain -----------------------------------------------------------
         MGP_MONO_PLAIN(BindRenderState, MGPBindRenderState)
         MGP_MONO_PLAIN(DeleteRenderState, MGPHandleOnly)
-        MGP_MONO_PLAIN(DeleteSamplerState, MGPHandleOnly)
-        MGP_MONO_PLAIN(CreateSamplerView, MGPSamplerView)
-        MGP_MONO_PLAIN(DeleteSamplerView, MGPHandleOnly)
         MGP_MONO_PLAIN(SetFramebufferState, MGPFramebufferState)
         MGP_MONO_PLAIN(SetPixelPackState, MGPPixelPackState)
         MGP_MONO_PLAIN(SetPatchState, MGPPatchState)
@@ -208,9 +205,6 @@ namespace MobileGL::MG_Pipe {
         MGP_MONO_BLOB(SetDynamicState, MGPDynamicState)
 
         // -- context, variable tail ---------------------------------------------------
-        MGP_MONO_TAIL(SetSamplerViews, MGPSamplerViews, MGPBoundView)
-        MGP_MONO_TAIL(BindSamplerStates, MGPSamplerStates, MGPipeHandle)
-        MGP_MONO_TAIL(SetShaderImages, MGPShaderImages, MGPImageView)
         // P5e (sb, CONTRACT-P5E.md §5.6). Cataloged since P4a with no producer and no
         // consumer; the adapter lands with the applier's body. The generic tail shape fits
         // because the SECOND tail is absent on every Espryt configuration (HostSpanCount is 0
@@ -228,10 +222,6 @@ namespace MobileGL::MG_Pipe {
         // stages sizeof(SamplerParameters) bytes of the same object (CONTRACT-P5 table 1
         // row 17, including its padding trap - the bytes staged must be the bytes a later
         // memcmp compares).
-        void Mono_CreateSamplerState(const MGPSamplerDesc* payload, const void* blobBytes, Uint64) {
-            MGPipeApplyCreateSamplerState(*payload, static_cast<const SamplerParameters*>(blobBytes));
-        }
-
         // set_residual_value_state: RETIRED (P13 W3c). Nothing emits it any more; the row stays
         // installed so the table is total, and reaching it is a named death.
         void Mono_SetResidualValueState(const MGPResidualValueState*, const void*, Uint64) {
@@ -249,23 +239,10 @@ namespace MobileGL::MG_Pipe {
             MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
         }
 
-        void Mono_SetTextureParams(const MGPTextureParams* payload, MGPReplySlot* reply) {
-            const Bool accepted = MGPipeApplySetTextureParams(*payload);
-            MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
-        }
-
-        void Mono_ResourceSubData(const MGPSubData* payload, const void* blobBytes, Uint64, const void* varTail, Uint32,
-                                  MGPReplySlot* reply) {
-            const Bool accepted =
-                MGPipeApplyResourceSubData(*payload, blobBytes, static_cast<const MGPSubRegion*>(varTail));
-            MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
-        }
-
         // -- the four escapes ----------------------------------------------------------
 
-        Bool Mono_Escape_ResourceRespecify(const MGPResourceDesc* desc, const void* initialBytes,
-                                           const MGPRespecifiedLevel* level) {
-            return MGPipeApplyResourceRespecify(*desc, initialBytes, level);
+        Bool Mono_Escape_ResourceRespecify(const MGPResourceDesc* desc) {
+            return MGPipeApplyResourceRespecify(*desc);
         }
 
     } // namespace
@@ -277,22 +254,13 @@ namespace MobileGL::MG_Pipe {
         gMGPipeContext.CreateRenderState = &Mono_CreateRenderState;
         gMGPipeContext.BindRenderState = &Mono_BindRenderState;
         gMGPipeContext.DeleteRenderState = &Mono_DeleteRenderState;
-        gMGPipeContext.CreateSamplerState = &Mono_CreateSamplerState;
-        gMGPipeContext.DeleteSamplerState = &Mono_DeleteSamplerState;
-        gMGPipeContext.CreateSamplerView = &Mono_CreateSamplerView;
-        gMGPipeContext.DeleteSamplerView = &Mono_DeleteSamplerView;
         gMGPipeContext.SetDynamicState = &Mono_SetDynamicState;
         gMGPipeContext.SetFramebufferState = &Mono_SetFramebufferState;
-        gMGPipeContext.SetSamplerViews = &Mono_SetSamplerViews;
-        gMGPipeContext.BindSamplerStates = &Mono_BindSamplerStates;
-        gMGPipeContext.SetShaderImages = &Mono_SetShaderImages;
         gMGPipeContext.SetVertexAttribDefaults = &Mono_SetVertexAttribDefaults;
         gMGPipeContext.SetPixelPackState = &Mono_SetPixelPackState;
         gMGPipeContext.SetPatchState = &Mono_SetPatchState;
         gMGPipeContext.SetContextValues = &Mono_SetContextValues;
         gMGPipeContext.SetResidualValueState = &Mono_SetResidualValueState;
-        gMGPipeContext.SetTextureParams = &Mono_SetTextureParams;
-        gMGPipeContext.ResourceSubData = &Mono_ResourceSubData;
 
         gMGPipeRouteEscapes.ResourceRespecify = &Mono_Escape_ResourceRespecify;
 

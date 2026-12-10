@@ -44,9 +44,6 @@ namespace MobileGL::MG_Pipe {
         NewVertexBuffers, // -> set_vertex_buffers (P3a)
         NewIndexBuffer,   // -> set_index_buffer   (P3a)
         NewFramebuffer,   // -> set_framebuffer_state, per bound target (P4a)
-        NewSamplerViews,  // -> set_sampler_views   (P4a)
-        NewSamplers,      // -> bind_sampler_states (P4a)
-        NewShaderImages,  // -> set_shader_images   (P4a)
         NewConstBuffers,
         NewShaderBuffers,
         NewSoTargets,
@@ -75,9 +72,7 @@ namespace MobileGL::MG_Pipe {
 
     // Framebuffer and texture/image unit state still use the pipe.
     inline constexpr Uint32 kMGPipeDirtyEmittedAtP4a =
-        kMGPipeDirtyEmittedAtP3a | MGPipeDirtyBit(MGPipeDirty::NewFramebuffer) |
-        MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewSamplers) |
-        MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
+        kMGPipeDirtyEmittedAtP3a | MGPipeDirtyBit(MGPipeDirty::NewFramebuffer);
 
     // The THREE P5e adds, all one subsystem (kMGPipeSubsystemBufferBindings): the indexed
     // buffer binding points, whose three bits have been computed and counted since P2 and have
@@ -93,21 +88,10 @@ namespace MobileGL::MG_Pipe {
         MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) | MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
 
     inline constexpr const char* kMGPipeDirtyNames[kMGPipeDirtyCount] = {
-        "NEW_RENDER_STATE",
-        "NEW_PIPELINE_STATE",
-        "NEW_PIXEL_PACK",
-        "NEW_PATCH_STATE",
-        "NEW_VERTEX_ATTRIB_DEFAULTS",
-        "NEW_VERTEX_ELEMENTS",
-        "NEW_VERTEX_BUFFERS",
-        "NEW_INDEX_BUFFER",
-        "NEW_FRAMEBUFFER",
-        "NEW_SAMPLER_VIEWS",
-        "NEW_SAMPLERS",
-        "NEW_SHADER_IMAGES",
-        "NEW_CONST_BUFFERS",
-        "NEW_SHADER_BUFFERS",
-        "NEW_SO_TARGETS",
+        "NEW_RENDER_STATE",   "NEW_PIPELINE_STATE",         "NEW_PIXEL_PACK",
+        "NEW_PATCH_STATE",    "NEW_VERTEX_ATTRIB_DEFAULTS", "NEW_VERTEX_ELEMENTS",
+        "NEW_VERTEX_BUFFERS", "NEW_INDEX_BUFFER",           "NEW_FRAMEBUFFER",
+        "NEW_CONST_BUFFERS",  "NEW_SHADER_BUFFERS",         "NEW_SO_TARGETS",
     };
 
     // Which runtime MOBILEGL_PIPE_PUSH subsystem bit gates a dirty bit's emission. Zero for
@@ -134,10 +118,6 @@ namespace MobileGL::MG_Pipe {
             return kMGPipeSubsystemVertexInput;
         case MGPipeDirty::NewFramebuffer:
             return kMGPipeSubsystemFramebuffer;
-        case MGPipeDirty::NewSamplerViews:
-        case MGPipeDirty::NewSamplers:
-        case MGPipeDirty::NewShaderImages:
-            return kMGPipeSubsystemSamplers;
             // P5e's three, one subsystem (§1): the indexed buffer
             // binding points. Bits 15/16/17 have been computed and counted since P2 and have named
             // no subsystem since - "the remaining bits have no call of their own until P4b", which
@@ -260,32 +240,6 @@ namespace MobileGL::MG_Pipe {
                 m_lastAttribDefGen = attribDefGen;
             }
 
-            Bool opaqueUnitsChanged = !m_primed;
-            Bool programImagesChanged = !m_primed;
-            const auto trackUnits = [&](OpaqueUnitsStamp& previous, const MG_State::GLState::ProgramObject* program) {
-                const OpaqueUnitsStamp current =
-                    program ? OpaqueUnitsStamp{program->GetLifetimeId(), program->GetLinkVersion(),
-                                               program->GetBackendStateVersion(), program->GetImageUnitVersion()}
-                            : OpaqueUnitsStamp{};
-                const Bool replacement = previous.Lifetime != current.Lifetime || previous.Link != current.Link;
-                opaqueUnitsChanged |= replacement || previous.Sampler != current.Sampler;
-                programImagesChanged |= replacement || previous.Image != current.Image;
-                previous = current;
-            };
-            const auto& program = ctx.GetCurrentProgram();
-            if (program || m_lastOpaqueProgram.Lifetime) trackUnits(m_lastOpaqueProgram, program.get());
-            if (!program) {
-                const auto& pipeline = ctx.GetBoundProgramPipeline();
-                if (pipeline || m_hadOpaquePipeline) {
-                    for (SizeT stage = 0; stage < m_lastPipelineUnits.size(); ++stage) {
-                        trackUnits(m_lastPipelineUnits[stage],
-                                   pipeline ? pipeline->GetStageProgram(static_cast<ShaderStage>(stage)).get()
-                                            : nullptr);
-                    }
-                    m_hadOpaquePipeline = static_cast<Bool>(pipeline);
-                }
-            }
-
             const Uint64 fbAttach = ctx.GetAnyFramebufferAttachmentGeneration();
             const Uint64 fbDraw =
                 m_framebufferBind.Observe(ctx.GetFramebufferBindingSlot(FramebufferTarget::Draw).GetVersion());
@@ -298,56 +252,14 @@ namespace MobileGL::MG_Pipe {
                 m_lastFbRead = fbRead;
             }
 
-            const Uint64 textureContent = ctx.GetAnyTextureContentGeneration();
-            const Uint64 textureParams = ctx.GetAnyTextureParamsGeneration();
-            const Uint64 textureBind = ctx.GetTextureBindGeneration();
-            const Uint64 samplingRes = ctx.GetSamplingResolutionGeneration();
-            const Bool texContentChanged = !m_primed || textureContent != m_lastTexContent;
-            const Bool texParamsChanged = !m_primed || textureParams != m_lastTexParams;
-            const Bool texBindChanged = !m_primed || textureBind != m_lastTexBind;
-            const Bool samplingResChanged = !m_primed || samplingRes != m_lastSamplingRes;
-            if (texContentChanged || texParamsChanged || texBindChanged || opaqueUnitsChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplerViews);
-            }
-            if (texParamsChanged || samplingResChanged || texBindChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplers);
-            }
-            if (texContentChanged || texParamsChanged || texBindChanged || programImagesChanged) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
-            }
-            if (texContentChanged || texParamsChanged || texBindChanged || samplingResChanged) {
-                m_lastTexContent = textureContent;
-                m_lastTexParams = textureParams;
-                m_lastTexBind = textureBind;
-                m_lastSamplingRes = samplingRes;
-            }
-
-            const Int maxTextureUnit = ctx.GetMaxTouchedTextureUnit();
-            if (!m_primed || maxTextureUnit != m_lastMaxTextureUnit) {
-                dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewSamplers);
-                m_lastMaxTextureUnit = maxTextureUnit;
-            }
-
             const auto& group = *ctx.GetShareGroup();
             if (group.HasSeveralContexts()) {
-                using SharedClock = MG_State::GLState::ShareGroupState::SharedClock;
-                const SharedClocks clocks{group.ReadSharedClock(SharedClock::FramebufferAttachment),
-                                          group.ReadSharedClock(SharedClock::TextureContent),
-                                          group.ReadSharedClock(SharedClock::TextureParams),
-                                          group.ReadSharedClock(SharedClock::SamplingResolution)};
-                const Bool content = clocks.TextureContent != m_lastSharedClocks.TextureContent;
-                const Bool params = clocks.TextureParams != m_lastSharedClocks.TextureParams;
-                if (clocks.FramebufferAttachment != m_lastSharedClocks.FramebufferAttachment) {
+                const Uint64 clock =
+                    group.ReadSharedClock(MG_State::GLState::ShareGroupState::SharedClock::FramebufferAttachment);
+                if (clock != m_lastSharedFramebufferAttachment) {
                     dirty |= MGPipeDirtyBit(MGPipeDirty::NewFramebuffer);
+                    m_lastSharedFramebufferAttachment = clock;
                 }
-                if (content || params) {
-                    dirty |=
-                        MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
-                }
-                if (params || clocks.SamplingResolution != m_lastSharedClocks.SamplingResolution) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewSamplers);
-                }
-                m_lastSharedClocks = clocks;
             }
 
             const Uint64 packVersion = ctx.GetPixelStorePackVersion();
@@ -398,8 +310,6 @@ namespace MobileGL::MG_Pipe {
             m_lastPipeVer = 0;
             m_lastAttribDefGen = 0;
             m_lastPackVersion = ~Uint64{0};
-            m_lastMaxTextureUnit = -1;
-            m_lastSharedClocks = SharedClocks{};
             m_renderStateVersion.Reset();
             m_pipelineStateVersion.Reset();
             m_framebufferBind.Reset();
@@ -466,31 +376,13 @@ namespace MobileGL::MG_Pipe {
             Float Outer[4];
             Float Inner[2];
         };
-        // The share group's four clocks as of this context's last walk (C8).
-        struct SharedClocks {
-            Uint64 FramebufferAttachment;
-            Uint64 TextureContent;
-            Uint64 TextureParams;
-            Uint64 SamplingResolution;
-        };
+        Uint64 m_lastSharedFramebufferAttachment = 0;
 
         Uint64 m_lastRenderVer = 0;
         Uint64 m_lastPipeVer = 0;
         Uint64 m_lastAttribDefGen = 0;
-        struct OpaqueUnitsStamp {
-            Uint64 Lifetime = 0;
-            Uint32 Link = 0;
-            Uint32 Sampler = 0;
-            Uint32 Image = 0;
-        };
-        OpaqueUnitsStamp m_lastOpaqueProgram;
-        Array<OpaqueUnitsStamp, MG_State::GLState::ProgramPipelineObject::kGraphicsStageCount> m_lastPipelineUnits{};
-        Bool m_hadOpaquePipeline = false;
         Uint64 m_lastFbAttach = 0, m_lastFbDraw = 0, m_lastFbRead = 0;
-        Uint64 m_lastTexContent = 0, m_lastTexParams = 0, m_lastTexBind = 0, m_lastSamplingRes = 0;
         Uint64 m_lastPackVersion = ~Uint64{0};
-        Int m_lastMaxTextureUnit = -1;
-        SharedClocks m_lastSharedClocks{};
         MGPipeWidenedCounter m_renderStateVersion;
         MGPipeWidenedCounter m_pipelineStateVersion;
         // The draw framebuffer BINDING slot version, widened for the same reason: a Uint16

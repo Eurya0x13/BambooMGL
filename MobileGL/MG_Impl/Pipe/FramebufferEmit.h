@@ -14,7 +14,6 @@
 // same object, and before a DSA call that names a framebuffer (EmitFramebufferByName).
 #include <MG_Impl/Pipe/SetHashSuppressor.h>
 #include <MG_Impl/Pipe/SlotAllocator.h>
-#include <MG_Impl/Pipe/TextureEmit.h>
 #include <MG_Impl/Pipe/Tracker.h>
 #include <MG_Pipe/MGPipe.h>
 #include <MG_Pipe/PipeApply.h>
@@ -52,6 +51,39 @@ namespace MobileGL::MG_Pipe {
     // ---------------------------------------------------------------------------------
 
     // MGPSurface::Kind's three constants ARE THE CONTRACT'S (ID-12 DV-4, c0c):
+    inline MGPResourceDesc MGPipeBuildRenderbufferResourceDesc(
+        const MG_State::GLState::RenderbufferObject& renderbuffer, MGPipeHandle handle, Bool storageDefined) {
+        MGPResourceDesc desc{};
+        desc.Resource = handle;
+        desc.Target = kMGPipeRenderbufferTarget;
+        if (storageDefined) {
+            desc.InternalFormat = static_cast<Uint32>(renderbuffer.GetInternalFormat());
+            desc.Width = renderbuffer.GetWidth() > 0 ? static_cast<Uint32>(renderbuffer.GetWidth()) : 0;
+            desc.Height = renderbuffer.GetHeight() > 0 ? static_cast<Uint32>(renderbuffer.GetHeight()) : 0;
+            desc.Samples = static_cast<Uint16>(std::max<Int>(renderbuffer.GetSamples(), 0));
+            desc.HasDefinedContent = renderbuffer.IsAllocated() ? 1 : 0;
+        }
+        desc.GlNameForDiag = static_cast<Uint32>(renderbuffer.GetExternalIndex());
+        return desc;
+    }
+
+    inline void PublishRenderbuffer(MG_State::GLState::RenderbufferObject& renderbuffer, Bool allocate) {
+        const auto handle = MGPipeSlots().Acquire(MGPipeKind::Renderbuffer, renderbuffer.GetLifetimeId());
+        const auto create = [&] {
+            if (!MGPipeRouteResourceCreate(MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle, false)))
+                return false;
+            MGPipeNoteHandlePublished(MGPipeKind::Renderbuffer, handle);
+            return true;
+        };
+        if (!allocate) {
+            create();
+            return;
+        }
+        if (!MGPipeHandleIsPublished(MGPipeKind::Renderbuffer, handle) && !create()) return;
+        const auto desc = MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle, true);
+        if (!MGPipeRouteResourceRespecify(desc) && create()) MGPipeRouteResourceRespecify(desc);
+    }
+
     // kMGPipeSurfaceKindNone / ...Texture / ...Renderbuffer live in MG_Pipe/MGPipeTypes.h under
     // exactly these names with the same MGPipeKind derivation and the same static_assert. This
     // package's copies were a redefinition in the same namespace and are deleted.
@@ -106,6 +138,9 @@ namespace MobileGL::MG_Pipe {
         surface.Res = res;
         if (attachment.IsTexture()) {
             const auto& texture = attachment.GetTexture();
+            surface.Res = kMGPipeNullHandle;
+            surface.Texture = texture.get();
+            surface.TextureLifetime = texture->GetLifetimeId();
             surface.Kind = kMGPipeSurfaceKindTexture;
             surface.InternalFormat = static_cast<Uint32>(texture->GetFormat());
             surface.Layered = attachment.IsLayered() ? 1 : 0;
@@ -119,7 +154,9 @@ namespace MobileGL::MG_Pipe {
             // TextureUploadTarget -> TextureTarget inverse exists anywhere in the tree, so
             // without this the inline InternalFormat cannot make them fall out at push time and
             // the backend keeps reading the frontend attachment objects.
-            surface.TextureTarget = static_cast<Uint16>(MGPipeWireTextureTarget(texture->GetTarget()));
+            const auto target = texture->GetTarget();
+            surface.TextureTarget =
+                static_cast<Uint16>(target == TextureTarget::External ? TextureTarget::Texture2D : target);
             return surface;
         }
         const auto& renderbuffer = attachment.GetRenderbuffer();
@@ -189,6 +226,7 @@ namespace MobileGL::MG_Pipe {
         // the attachment's texture target - and that field decides three of the four
         // cross-object masks.
         dst.TextureTarget = src.TextureTarget;
+        dst.TextureLifetime = src.TextureLifetime;
     }
 
     inline Uint64 MGPipeFramebufferStateContentHash(const MGPFramebufferState& state) {
@@ -591,24 +629,9 @@ namespace MobileGL::MG_Pipe {
             }
             const auto& attachment = fbo.GetAttachment(type);
             if (attachment.IsEmpty()) return MGPipeEmptySurface();
-            MGPipeTextureEmitter& textures = MGPipeTextureEmitterInstance();
-            // D-A4's two producers: an attachment point is what sets RENDER_TARGET and
-            // DEPTH_STENCIL, the two sticky bind bits nothing set before P4a. Sticky and ORed,
-            // so a texture that was ever a color attachment keeps saying so, and the mask is
-            // republished on the resource's next respecify.
-            const Uint16 bit = (type == FramebufferAttachmentType::Depth || type == FramebufferAttachmentType::Stencil)
-                                   ? static_cast<Uint16>(kMGPipeBindDepthStencil)
-                                   : static_cast<Uint16>(kMGPipeBindRenderTarget);
             MGPipeHandle res = kMGPipeNullHandle;
-            if (attachment.IsTexture()) {
-                const auto& texture = attachment.GetTexture();
-                res = textures.AcquireTexture(texture->GetLifetimeId(), texture.get());
-                textures.NoteTextureBoundAs(res, bit);
-            } else if (attachment.IsRenderbuffer()) {
-                const auto& renderbuffer = attachment.GetRenderbuffer();
-                res = textures.AcquireRenderbuffer(renderbuffer->GetLifetimeId());
-                textures.NoteRenderbufferBoundAs(res, bit);
-            }
+            if (attachment.IsRenderbuffer())
+                res = MGPipeSlots().Acquire(MGPipeKind::Renderbuffer, attachment.GetRenderbuffer()->GetLifetimeId());
             return MGPipeBuildSurface(attachment, res);
         }
 
@@ -658,7 +681,6 @@ namespace MobileGL::MG_Pipe {
             Uint16 ObjectVersion = 0;
             Uint64 FboLifetimeId = 0;
             Uint64 AllocatorEpoch = 0;
-            Uint64 TextureTableEpoch = 0;
             Uint32 AttachmentCount = 0;
             Array<MemoAttachment, static_cast<SizeT>(FramebufferAttachmentType::FramebufferAttachmentTypeCount)>
                 Attachments{};
@@ -682,8 +704,7 @@ namespace MobileGL::MG_Pipe {
 
         Bool MemoHolds(const BuildMemo& memo, const FramebufferObject& fbo, MGPipeFramebufferTarget target) const {
             if (memo.Target != static_cast<Uint8>(target) || memo.FboLifetimeId != fbo.GetLifetimeId() ||
-                memo.ObjectVersion != fbo.GetObjectVersion() || memo.AllocatorEpoch != MGPipeSlots().ResetEpoch() ||
-                memo.TextureTableEpoch != MGPipeTextureEmitterInstance().TableEpoch()) {
+                memo.ObjectVersion != fbo.GetObjectVersion() || memo.AllocatorEpoch != MGPipeSlots().ResetEpoch()) {
                 return false;
             }
             const auto& all = fbo.GetAllAttachmentObjects();
@@ -700,7 +721,6 @@ namespace MobileGL::MG_Pipe {
             memo.FboLifetimeId = fbo.GetLifetimeId();
             memo.ObjectVersion = fbo.GetObjectVersion();
             memo.AllocatorEpoch = MGPipeSlots().ResetEpoch();
-            memo.TextureTableEpoch = MGPipeTextureEmitterInstance().TableEpoch();
             memo.AttachmentCount = 0;
             const auto& all = fbo.GetAllAttachmentObjects();
             for (SizeT point = 0; point < all.size(); ++point) {

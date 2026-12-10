@@ -44,7 +44,7 @@ namespace MobileGL::MG_State::GLState {
             // to reach the applier before the texture's first sync - at
             // the bind, not at the next validate point's image walk. Push-only through the
             // contract's door, like every other hook in this directory (G1).
-            if (Texture) MG_Pipe::MGPipeNoteTextureImageBound(*Texture);
+            if (Texture) Texture->NoteShaderImageBinding();
         }
     };
 
@@ -89,7 +89,6 @@ namespace MobileGL::MG_State::GLState {
                 // PipeInputs field, and a bind reached from inside a verb - a backend binding
                 // its own synthesised fallback texture - would otherwise leave the block
                 // describing a smaller scan range than the live context has.
-                MGP_NOTE_MUTATION(GetMaxTouchedTextureUnit);
             }
             // Every texture/sampler bind entry point (glBindTexture / glBindTextureUnit /
             // glBindTextures / glBindSampler) routes through here, so bumping the generation here
@@ -102,7 +101,6 @@ namespace MobileGL::MG_State::GLState {
             // and the backend fast path survives the redundant re-binds apps issue every frame.
             if (bindingChanged) {
                 ++m_textureBindGeneration;
-                MGP_NOTE_MUTATION(GetTextureBindGeneration);
             }
         }
         Int GetMaxTouchedUnit() const { return m_maxTouchedUnit; }
@@ -147,10 +145,7 @@ namespace MobileGL::MG_State::GLState {
         // default texture becoming defined. Every such path funnels through these two
         // methods (and the bind branch above), so noticing here covers the whole family
         // rather than each writer (P1 lane finding F2; MG_Pipe/PipeMutation.h).
-        void BumpTextureBindGeneration() {
-            ++m_textureBindGeneration;
-            MGP_NOTE_MUTATION(GetTextureBindGeneration);
-        }
+        void BumpTextureBindGeneration() { ++m_textureBindGeneration; }
 
         // Sibling of the bind generation for everything that changes WHICH native texture a
         // backend ends up putting on a unit WITHOUT any binding moving. Two families feed it:
@@ -169,10 +164,7 @@ namespace MobileGL::MG_State::GLState {
         // its sampled-set memo carries THIS generation alongside the bind one. Any memo of a
         // resolved per-unit binding - or of which textures a draw samples at all - needs both.
         Uint64 GetSamplingResolutionGeneration() const { return m_samplingResolutionGeneration; }
-        void BumpSamplingResolutionGeneration() {
-            ++m_samplingResolutionGeneration;
-            MGP_NOTE_MUTATION(GetSamplingResolutionGeneration);
-        }
+        void BumpSamplingResolutionGeneration() { ++m_samplingResolutionGeneration; }
 
         // Globally-unique, never-reused id of THIS texture state, i.e. of the context that owns
         // it. Both generations above restart at 0 with a new context, so a backend memo keyed on

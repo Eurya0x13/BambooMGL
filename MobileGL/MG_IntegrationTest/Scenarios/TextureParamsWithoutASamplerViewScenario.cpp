@@ -332,69 +332,6 @@ void main() {
                 const char* const movedName =
                     moved == MovedParameter::Swizzle ? "GL_TEXTURE_SWIZZLE_*" : "GL_DEPTH_STENCIL_TEXTURE_MODE";
 
-                PipeTextureParamsRecordPeek record{};
-                if (!PeekPipeTextureParamsRecord(static_cast<unsigned>(texture), &record)) {
-                    DeclineTheWhiteBoxReading("no set_texture_params record for this texture in the applier. Either "
-                                              "there is no applier here (a PULL build: MGPipeApplierState is "
-                                              "#if MOBILEGL_PIPE_PUSH), or this lane's MOBILEGL_PIPE_PUSH leaves "
-                                              "kMGPipeSubsystemTextureResources (bit 10) clear, or no backend "
-                                              "registered MGPipeResourceOps so the client never emitted (c0f). The "
-                                              "end-to-end half of this case below is unaffected and still decides it.");
-                    return;
-                }
-
-                // From here the reading WAS taken, so everything is a hard assertion: a record
-                // that exists and does not carry the parameter is exactly the finding.
-                EXPECT_NE(record.ParamsSerial, 0u)
-                    << "the applier holds a resource record for texture " << texture << " at handle {" << record.Slot
-                    << ", " << record.Gen
-                    << "} but its ParamsSerial is 0, i.e. NO set_texture_params has ever been "
-                       "applied to it - and this case moved "
-                    << movedName
-                    << " while the texture "
-                       "was "
-                    << whatMadeItReachable
-                    << ". A parameter change on a texture with no sampler view has to produce a "
-                       "record addressed BY RESOURCE (D10, D-E1); a zero here means the client "
-                       "never emitted one, which is the coupling P4a exists to remove reappearing "
-                       "on the emitter's side of the seam.";
-
-                if (moved == MovedParameter::Swizzle) {
-                    for (int channel = 0; channel < 4; ++channel) {
-                        EXPECT_EQ(record.Swizzle[channel], static_cast<int>(expectedSwizzle[channel]))
-                            << "the applier's set_texture_params record for texture " << texture
-                            << " carries the wrong swizzle in channel " << channel << " (record 0x" << std::hex
-                            << record.Swizzle[channel] << ", expected 0x" << expectedSwizzle[channel] << std::dec
-                            << "). The record is what Espryt reads, so a wrong value here is a "
-                               "wrong value everywhere downstream of it.";
-                    }
-                } else {
-                    EXPECT_EQ(record.DepthStencilMode, static_cast<int>(expectedDepthStencilMode))
-                        << "the applier's set_texture_params record for texture " << texture
-                        << " carries GL_DEPTH_STENCIL_TEXTURE_MODE 0x" << std::hex << record.DepthStencilMode
-                        << ", expected 0x" << expectedDepthStencilMode << std::dec << ".";
-                }
-
-                // (c) - and it is checked BEFORE (b) is read, because (b) reads the driver and a
-                // reader of a failure needs to know the view question was answered on the state
-                // this case built rather than on anything the peek did.
-                bool hasSamplerView = true;
-                if (!PeekEsprytHasSamplerViewForTexture(static_cast<unsigned>(texture), &hasSamplerView)) {
-                    DeclineTheWhiteBoxReading(
-                        "Espryt holds no twin for this texture, so neither the sampler-view "
-                        "question nor the applied-value one can be asked here. On a backend other "
-                        "than DirectGLES that is the designed state (P4a touches no DirectVulkan "
-                        "source but MagmaPipeArms.h, D-Q).");
-                    return;
-                }
-                EXPECT_FALSE(hasSamplerView)
-                    << "Espryt already holds a SAMPLER VIEW for texture " << texture << ", which was "
-                    << whatMadeItReachable
-                    << " and has never been bound to a sampler unit in this case. The whole claim "
-                       "of D10 is that a texture reached this way has no view, so if one exists "
-                       "the reading below cannot separate 'applied by resource' from 'applied "
-                       "through the view' and this case has stopped measuring G9.";
-
                 EsprytAppliedTextureParamsPeek applied{};
                 if (!PeekEsprytAppliedTextureParams(static_cast<unsigned>(texture), static_cast<unsigned>(target),
                                                     &applied)) {
@@ -403,10 +340,9 @@ void main() {
                     return;
                 }
 
-                std::cout << "[ TextureParamsWithoutASamplerView ] white-box: texture " << texture
-                          << " -> applier handle {" << record.Slot << ", " << record.Gen << "} paramsSerial "
-                          << record.ParamsSerial << ", Espryt ES name " << applied.BackendTextureId
-                          << ", sampler view: none, " << movedName << " applied before any sample" << std::endl;
+                std::cout << "[ TextureParamsWithoutASamplerView ] GLES texture " << applied.BackendTextureId << ", "
+                          << movedName << " applied before the first sample" << std::endl;
+                (void)whatMadeItReachable;
 
                 if (moved == MovedParameter::Swizzle) {
                     for (int channel = 0; channel < 4; ++channel) {

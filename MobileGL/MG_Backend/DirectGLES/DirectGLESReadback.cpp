@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "ManagersInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     // A readback on the server writes REPLY SCRATCH, so it has no pack buffer - and this
@@ -1816,47 +1817,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return s_refused.x() > 0 && extent == s_refused;
     }
 
-    // P8-E: THE STORE ROUTE, for a level the driver refused to read back. The server's staged store
-    // is the only CPU copy of the level on this side, and it answers only while its bytes ARE the
-    // level: every byte crossed (IsCovered), at the extent asked for, and the texture was never
-    // written by the driver except by copies the store followed (!IsDriverWritten - see
-    // StagedTextureStore's P8-E block and FollowCopyImageInStagedStore). The conversion is
-    // GetTexImageViaShadowConversion's, into tight rows: a packed format read with its own type
-    // takes the stored words verbatim, everything else decodes to wide RGBA and converts row by row.
-    // Anything else DECLINES BY NAME: the reply is an error, and the client's
-    // Fatal{ReplyError, "ReadPixels"} ends the session instead of handing back bytes the driver has
-    // since overwritten.
-    static Bool ReadWireLevelFromStagedStore(MG_Pipe::MGPipeHandle res, TextureInternalFormat logicalFormat,
-                                             TextureUploadTarget uploadTarget, GLint level, const IntVec3& extent,
-                                             GLenum format, GLenum type, Vector<Uint8>& bytes) {
-        auto& store = MG_Record::ServerStagedTexture();
-        const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(res);
-        const auto target = static_cast<Uint16>(uploadTarget);
-        const auto mip = static_cast<Uint16>(level);
+    static Bool ReadTextureLevelFromShadow(MG_State::GLState::ITextureObject& texture,
+                                           TextureInternalFormat logicalFormat, TextureUploadTarget uploadTarget,
+                                           GLint level, const IntVec3& extent, GLenum format, GLenum type,
+                                           Vector<Uint8>& bytes) {
+        auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
+        const auto* twin = TextureImpl::FindTextureTwin(&texture);
+        if (!mipmap || mipmap->IsTextureView() || !twin || twin->CpuShadowStale() ||
+            mipmap->GetMipmapTexelSize(uploadTarget, level) != extent) {
+            return false;
+        }
         ReadbackChannelMapping mapping{};
         const SizeT pixelBytes =
             GetReadbackChannelMapping(format, mapping) ? GetReadbackDstPixelSize(mapping, type) : 0;
         const SizeT texels = static_cast<SizeT>(std::max(extent.x(), 0)) * static_cast<SizeT>(std::max(extent.y(), 0)) *
                              static_cast<SizeT>(std::max(extent.z(), 0));
+        if (!pixelBytes || !texels || mipmap->GetMipmapByteSize(uploadTarget, level) == 0) return false;
         const char* declined = nullptr;
-        if (!store.Holds()) {
-            declined = "this arm keeps no staged store";
-        } else if (store.IsDriverWritten(key)) {
-            declined = "the driver has written the texture since its bytes crossed";
-        } else if (!store.IsCovered(key, target, mip)) {
-            declined = "not every byte of the level crossed";
-        } else if (store.LevelExtentOrUndefined(key, target, mip) != extent) {
-            declined = "the staged level is not the extent asked for";
-        } else if (pixelBytes == 0 || texels == 0) {
-            declined = "the format/type pair has no readback mapping";
-        }
         Vector<Uint8> out;
         if (declined == nullptr) {
-            const Uint8* staged = store.RequireLevelBytes(key, target, mip, "texture-readback-from-store");
+            const auto* staged = static_cast<const Uint8*>(mipmap->MapMipmapData(uploadTarget, level));
             if (MG_Util::PixelStoreProcessor::IsRawPackedPixelTransfer(
                     logicalFormat, MG_Util::ConvertGLEnumToTextureInputFormat(format),
                     MG_Util::ConvertGLEnumToTexturePixelDataType(type))) {
-                if (store.LevelByteSize(key, target, mip) != texels * pixelBytes) {
+                if (mipmap->GetMipmapByteSize(uploadTarget, level) != texels * pixelBytes) {
                     declined = "the staged words are not the client's word size";
                 } else {
                     out.assign(staged, staged + texels * pixelBytes);
@@ -1885,31 +1869,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (declined != nullptr) {
-            MGLOG_E_ONCE("MGPipe: texture {%u,%u} level %d: the driver refused the readback and the staged store "
+            MGLOG_E_ONCE("MGPipe: texture %u level %d: the driver refused the readback and the frontend shadow "
                          "cannot answer it (%s) - DECLINED (texture-readback-store-declined)",
-                         res.Slot, res.Gen, level, declined);
+                         texture.GetExternalIndex(), level, declined);
             return false;
         }
-        MGLOG_W_ONCE("MGPipe: texture {%u,%u} level %d: the driver refused the readback (internal format %u); "
-                     "answered from the server's staged store (texture-readback-from-store)",
-                     res.Slot, res.Gen, level, static_cast<unsigned>(logicalFormat));
+        MGLOG_W_ONCE("MGPipe: texture %u level %d: the driver refused the readback (internal format %u); "
+                     "answered from the frontend shadow (texture-readback-from-store)",
+                     texture.GetExternalIndex(), level, static_cast<unsigned>(logicalFormat));
         bytes = Move(out);
         return true;
     }
 
-    Bool ReadTextureImageTight(MG_Pipe::MGPipeHandle handle, GLenum imageTarget, GLint level, const IntVec3& extent,
-                               GLenum format, GLenum type, Vector<Uint8>& bytes) {
-        const auto* record = PipeTextureRecordForHandle(handle);
-        if (!record) return false;
-        TextureTarget target = TextureTarget::Unknown;
-        for (Int i = 0; i < static_cast<Int>(TextureTarget::TextureTargetCount); ++i)
-            if (MG_Pipe::MGPipeResourceTargetForTextureTarget(static_cast<TextureTarget>(i)) == record->Desc.Target)
-                target = static_cast<TextureTarget>(i);
-        if (target == TextureTarget::Unknown) return false;
-        const auto twin = TextureImpl::SyncTextureToBackendByHandle(handle);
-        if (!twin) return false;
+    Bool ReadTextureImageTight(MG_State::GLState::ITextureObject& texture, GLenum imageTarget, GLint level,
+                               const IntVec3& extent, GLenum format, GLenum type, Vector<Uint8>& bytes) {
+        const auto target = texture.GetTarget();
+        const auto& twin = TextureImpl::SyncTexture(texture);
         const Bool wholeCube = imageTarget == GL_TEXTURE_CUBE_MAP;
-        const auto logicalFormat = static_cast<TextureInternalFormat>(record->Desc.InternalFormat);
+        const auto logicalFormat = texture.GetFormat();
         // The R32UI word leg never goes through a framebuffer, so the knob leaves it alone (it is
         // ReadTextureLevelTight's first choice for exactly these reads).
         const Bool packedWordRead =
@@ -1930,8 +1907,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (refusedForTesting ||
                 !ReadTextureLevelTight(twin->GetBackendTextureId(), target, uploadTarget, logicalFormat, level, extent,
                                        twin->RequiresImageBindableStorage(), format, type, slice)) {
-                if (!ReadWireLevelFromStagedStore(handle, logicalFormat, uploadTarget, level, extent, format, type,
-                                                  slice))
+                if (!ReadTextureLevelFromShadow(texture, logicalFormat, uploadTarget, level, extent, format, type,
+                                                slice))
                     return false;
             }
             result.insert(result.end(), slice.begin(), slice.end());

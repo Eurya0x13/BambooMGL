@@ -106,30 +106,9 @@
     X(SetCurrentVertexAttributeInt,       NEW_VERTEX_ATTRIB_DEFAULTS)                           \
     X(SetCurrentVertexAttributeUint,      NEW_VERTEX_ATTRIB_DEFAULTS)                           \
     /* ---- object class ---- */                                                                \
-    X(BumpTextureBindGeneration,          NEW_SAMPLER_VIEWS)                                    \
-    /* P3a, FOUND BY THE WIDENED SCAN ROOT and not by anything before it: every caller of  */   \
-    /* this one is inside MG_State/GLState (SamplerObject::BumpVersion for any sampler     */   \
-    /* parameter, TextureObjectBase's shape bump), which the scan did not read, so it had  */   \
-    /* no row at all while its sibling above did. NEW_SAMPLERS is the bit whose shutter    */   \
-    /* mixes the texture-params aggregate with exactly this generation, and the bump is    */   \
-    /* unconditional on every path that reaches it - the early-outs are in the setters     */   \
-    /* above it, which is the redundant-write guard this file's rule explicitly allows.    */   \
-    X(BumpSamplingResolutionGeneration,   NEW_SAMPLERS)                                         \
-    /* P3a, and the reason the scan now reads MGP_NOTE_MUTATION as a publish mechanism of  */   \
-    /* its own: this function is not a pGLContext-> mutator at all - every texture and     */   \
-    /* sampler bind entry point routes THROUGH it - and it moves two pushed PipeInputs     */   \
-    /* fields with two different answers.                                                   */  \
-    /*   GetTextureBindGeneration moves only on the bindingChanged arm, so NEW_SAMPLER_    */   \
-    /*     VIEWS fires on SOME of the paths that mutate and not all: a redundant re-bind   */   \
-    /*     of the object a unit already holds advances the high-water mark alone. That is  */   \
-    /*     precisely what kPulledPartialShutter is for.                                     */  \
-    /*   GetMaxTouchedTextureUnit has no shutter at all; it is in its verb class's may-read */  \
-    /*     mask and the residual fill copies it at every verb.                              */  \
-    /* Both are ALSO published inline by MGP_NOTE_MUTATION when the write happens inside a */   \
-    /* verb already in flight - a backend binding its own synthesised fallback texture -    */  \
-    /* which is the window no shutter and no pull can cover, and the reason those sites     */  \
-    /* had to come inside this gate rather than stay a recorded blind spot.                 */  \
-    X(NoteUnitTouched,                    kPulledPartialShutter|NEW_SAMPLER_VIEWS)              \
+    /* The backend observes these generations through frontend state. */                       \
+    X(BumpTextureBindGeneration,          kImmediate)                                           \
+    X(BumpSamplingResolutionGeneration,   kImmediate)                                           \
     /* P5e (sb) REWRITES THIS ROW, AND THE OLD ONE ENDED WITH ITS OWN CONDITION: "narrowing */  \
     /* it is P3b's, when it takes the subsystem over and the binding points get a           */  \
     /* generation of their own". They have one now (BufferState::NoteBindPointChanged), bit */  \
@@ -152,21 +131,8 @@
     /* NEW_SHADER_BUFFERS or NEW_SO_TARGETS through a different member, so this row must    */  \
     /* not name them.                                                                       */  \
     X(TouchBufferBindingPoint,            kPulledEveryVerb)                                     \
-    /* ---- P4a, THE FOUR THE WIDENED PREFIX SET SURFACES. Every one of them moves a field */  \
-    /* P3a or P4a pushes and none of them was visible to the scan before, because none     */  \
-    /* begins with one of the ten words the pattern matched.                                */ \
-    /*   UseProgram is bit 6's whole subject: the shutter is                                */ \
-    /*     Mix(GetCurrentProgram()->GetLifetimeId(), GetLinkVersion()) and glUseProgram is  */  \
-    /*     what moves the object it reads through. Two call sites. AND SINCE THE FABLE     */  \
-    /*     SEAM ROUND (F-1 / F-2) IT IS BITS 12 AND 14's TOO: set_sampler_views is         */  \
-    /*     resolved for the program in use and set_shader_images' window is the highest    */  \
-    /*     image unit the program in use names, so both shutters mix the same identity     */  \
-    /*     bit 6 reads, and a glUseProgram alone moves all three. Undecided for the same    */  \
-    /*     reason as bit 6 (the taint below), marked the same way.                          */  \
-    /*   BindVertexArray is bit 5's, for the same reason one level down: the shutter mixes  */  \
-    /*     the bound VAO's identity with its configuration version, and this is the bind.   */  \
-    /*     Three call sites.                                                                */ \
-    X(UseProgram,                         NEW_SAMPLER_VIEWS|NEW_SHADER_IMAGES)      \
+    /* The backend resolves the current Program and its opaque bindings from frontend state. */ \
+    X(UseProgram,                         kImmediate)                                           \
     X(BindVertexArray,                    NEW_VERTEX_ELEMENTS)                                 \
     X(BindProgramPipelineObject,          kPulledEveryVerb)                                    \
     /* No shutter at all, and none is needed: the transform-feedback binding reaches the    */  \
@@ -213,8 +179,6 @@
 // MGPipeSlots().Acquire() (reference parameter `buffer`). Marking keeps the taint rule strict;
 // for SetNamedTransformFeedbackBinding only the bit after kPulledPartialShutter is suspended.
 #define MGP_DIRTY_SURFACE_UNDECIDED_LIST(X)                                                     \
-    X(UseProgram,      NEW_SAMPLER_VIEWS)                                                       \
-    X(UseProgram,      NEW_SHADER_IMAGES)                                                       \
     X(BindVertexArray, NEW_VERTEX_ELEMENTS)                                                     \
     X(SetNamedTransformFeedbackBinding, NEW_SO_TARGETS)
 

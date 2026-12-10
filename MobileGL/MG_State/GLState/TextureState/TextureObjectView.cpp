@@ -92,7 +92,6 @@ namespace MobileGL::MG_State::GLState {
         // ONE HOP ALWAYS REACHES STORAGE: glTextureView composes a view-of-a-view onto the ROOT
         // at creation, which is what the spec's additive min-level rule describes and what the
         // assertion above pins, so the owner named here is never itself a view.
-        PipePublishDescriptor();
     }
 
     Uint TextureObjectView::GetImmutableLevels() const {

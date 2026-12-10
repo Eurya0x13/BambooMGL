@@ -15,6 +15,10 @@
 #include <MG_Util/Math/VectorTypes.h>
 #include <MG_Pipe/PipeMutation.h>
 
+namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
+    class BackendTextureObject;
+} // namespace MobileGL::MG_Backend::DirectGLES::TextureImpl
+
 namespace MobileGL::MG_State::GLState {
     // Texture objects are always SharedPtr-owned (TextureState creates every instance via
     // MakeShared, including the per-target default objects). enable_shared_from_this lets
@@ -24,6 +28,16 @@ namespace MobileGL::MG_State::GLState {
     public:
         using TargetEnum = TextureTarget;
         virtual ~ITextureObject() = default;
+
+        SharedPtr<MG_Backend::DirectGLES::TextureImpl::BackendTextureObject>& BackendTexture() {
+            return m_backendTexture;
+        }
+        const SharedPtr<MG_Backend::DirectGLES::TextureImpl::BackendTextureObject>& BackendTexture() const {
+            return m_backendTexture;
+        }
+
+        void NoteShaderImageBinding() { m_shaderImageBinding = true; }
+        Bool HasShaderImageBinding() const { return m_shaderImageBinding; }
 
         virtual TextureStorageType GetStorageType() const = 0;
 
@@ -87,14 +101,6 @@ namespace MobileGL::MG_State::GLState {
         virtual Bool HasFixedSampleLocations() const = 0;
         virtual void SetFixedSampleLocations(Bool fixedSampleLocations) = 0;
         virtual Uint64 GetLifetimeId() const = 0;
-        // P15: the pipe client's last handles for this texture, one per kind it is looked up under
-        // (MGPipeSlotAllocator::AcquireHinted). Only hints: checked against the allocator on use.
-        enum class PipeHintKind : Uint8 {
-            Texture = 0,
-            SamplerView = 1,
-            Count = 2
-        };
-        virtual Uint64& PipeHandleHint(PipeHintKind kind) const = 0;
         // Which aspect of a packed depth/stencil texture a sampler reads (GL 4.6 core 8.10).
         // DEPTH_COMPONENT until set, and meaningless for every other format.
         virtual GLenum GetDepthStencilTextureMode() const = 0;
@@ -128,6 +134,10 @@ namespace MobileGL::MG_State::GLState {
 
     protected:
         virtual Uint GetIndexOfTextureUploadTarget(TextureUploadTarget target) const = 0;
+
+    private:
+        SharedPtr<MG_Backend::DirectGLES::TextureImpl::BackendTextureObject> m_backendTexture;
+        Bool m_shaderImageBinding = false;
     };
 
     class TextureObjectBase : public ITextureObject {
@@ -181,9 +191,6 @@ namespace MobileGL::MG_State::GLState {
         Bool HasFixedSampleLocations() const override;
         void SetFixedSampleLocations(Bool fixedSampleLocations) override;
         Uint64 GetLifetimeId() const override;
-        Uint64& PipeHandleHint(PipeHintKind kind) const override {
-            return m_textureHandleHints[static_cast<SizeT>(kind)];
-        }
         // A plain texture owns its storage; TextureObjectView overrides this.
         const SharedPtr<ITextureObject>& GetViewStorageOwner() const override;
         Uint GetViewMinLevel() const override { return m_viewMinLevel; }
@@ -209,7 +216,6 @@ namespace MobileGL::MG_State::GLState {
             // D-E3's whole point, at the one site that proves it: the depth-stencil mode of a
             // texture that is ONLY the READ framebuffer's attachment reaches the driver, because
             // set_texture_params is addressed by resource and is independent of every binding.
-            PipePublishParams();
         }
         Bool GetAutoGenerateMipmap() const override { return m_autoGenerateMipmap; }
         void SetAutoGenerateMipmap(Bool enabled) override { m_autoGenerateMipmap = enabled; }
@@ -232,7 +238,7 @@ namespace MobileGL::MG_State::GLState {
         //
         // DECLARED HERE AND DEFINED IN TextureObject.cpp, which calls the contract's own hooks
         // in MG_Pipe/PipeMutation.h - the same door BufferObject.cpp uses, and no MG_State
-        // translation unit sees MG_Impl/Pipe/TextureEmit.h at all (c0b, ID-13). They stay
+
         // members rather than free calls so the cube's, the view's and the buffer texture's
         // translation units keep calling an inherited helper.
         //
@@ -241,7 +247,6 @@ namespace MobileGL::MG_State::GLState {
         // sample count, fixed sample locations), and a view's creation. The emitter dedupes
         // this form on the built descriptor, so an over-call costs one 88-byte compare and
         // never an extra record.
-        void PipePublishDescriptor();
         // Re-derives m_levelRange from the specified range; true when the effective range moved.
         Bool UpdateEffectiveLevelRange();
         // The PER-LEVEL and the CHAIN-CUT forms of the same call (P4a final review C-1). The
@@ -253,19 +258,14 @@ namespace MobileGL::MG_State::GLState {
         // that really redefine the whole store. A per-level form is NOT deduped on the
         // descriptor: a non-base level redefined at a new size moves no descriptor field, and
         // the applier's box against the old level has to go regardless.
-        void PipePublishLevelDescriptor(TextureUploadTarget uploadTarget, Uint mipmapLevel);
-        void PipePublishTruncatedDescriptor(TextureUploadTarget uploadTarget, Uint levelCount);
         // set_texture_params, from every mutator that bumps m_textureParamsVersion.
-        void PipePublishParams();
         // The sub-data DRAIN LIST's append, on a level's first dirty mark. There is no clean
         // arm: the contract's hook (MG_Pipe/PipeMutation.h) carries no `dirty` flag, and a
         // level that goes clean is collected at the next drain, where !IsStorageDirty is the
         // first test EmitOneLevel makes.
-        void PipeNoteLevelDirty(TextureUploadTarget uploadTarget, Uint mipmapLevel);
 
         const Uint m_externalIndex;
         const Uint64 m_lifetimeId;
-        mutable Uint64 m_textureHandleHints[static_cast<SizeT>(PipeHintKind::Count)] = {};
         const TextureTarget m_target = TextureTarget::Unknown;
         TextureInternalFormat m_internalFormat = TextureInternalFormat::Unknown;
         SharedPtr<SamplerObject> m_sampler = nullptr;

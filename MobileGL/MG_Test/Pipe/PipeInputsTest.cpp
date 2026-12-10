@@ -33,6 +33,7 @@
 #include <Config.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Impl/Pipe/PipeFill.h>
+#include <MG_Pipe/PipeMutation.h>
 #include <MG_State/GLState/Core.h>
 
 #if !defined(_WIN32)
@@ -96,8 +97,7 @@ namespace {
     }
 #endif
 
-    [[maybe_unused]] constexpr const char* kOmittedFatal =
-        "Fatal{UnmigratedPipeInput, \"GetActiveTextureUnit@GenerateMipmap\"}";
+    [[maybe_unused]] constexpr const char* kOmittedFatal = "Fatal{UnmigratedPipeInput, \"GetClearDepth@Clear\"}";
 
 #if MGTEST_HAVE_FORK
     struct ChildResult {
@@ -150,42 +150,42 @@ TEST_F(PipeInputsTest, OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
 #if !MOBILEGL_PIPE_POISON
     GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
 #else
-    MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-    EXPECT_TRUE(Fresh(MGPipeInputField::GetActiveTextureUnit));
-    EXPECT_TRUE(Fresh(MGPipeInputField::GetTextureUnitObject));
+    MGPipeValidateForVerb(MGPipeVerb::Clear);
+    EXPECT_TRUE(Fresh(MGPipeInputField::GetClearDepth));
+    EXPECT_TRUE(Fresh(MGPipeInputField::GetClearColor));
 
-    FillWithholdingTheStamp(MGPipeVerb::GenerateMipmap, MGPipeInputField::GetActiveTextureUnit);
-    EXPECT_TRUE(Fresh(MGPipeInputField::GetTextureUnitObject));
-    EXPECT_FALSE(Fresh(MGPipeInputField::GetActiveTextureUnit));
+    FillWithholdingTheStamp(MGPipeVerb::Clear, MGPipeInputField::GetClearDepth);
+    EXPECT_TRUE(Fresh(MGPipeInputField::GetClearColor));
+    EXPECT_FALSE(Fresh(MGPipeInputField::GetClearDepth));
     // The value was still copied: only the stamp is withheld.
-    EXPECT_EQ(gPipeInputs->CurrentVerb(), MGPipeVerb::GenerateMipmap);
-    // Exactly that field: a field is fresh iff its bit is in kTextureOp's mask and it is not
+    EXPECT_EQ(gPipeInputs->CurrentVerb(), MGPipeVerb::Clear);
+    // Exactly that field: a field is fresh iff its bit is in kClear's mask and it is not
     // the omitted one.
     {
-        const auto cls = kMGPipeVerbClass[static_cast<SizeT>(MGPipeVerb::GenerateMipmap)];
+        const auto cls = kMGPipeVerbClass[static_cast<SizeT>(MGPipeVerb::Clear)];
         const MGPipeFieldMask& mask = kMGPipeClassFieldMask[static_cast<SizeT>(cls)];
         for (SizeT f = 0; f < kMGPipeInputFieldCount; ++f) {
             const auto field = static_cast<MGPipeInputField>(f);
-            const Bool expected = MGPipeFieldMaskHas(mask, field) && field != MGPipeInputField::GetActiveTextureUnit;
-            EXPECT_EQ(Fresh(field), expected) << kMGPipeInputFieldNames[f] << " after the omitted GenerateMipmap fill";
+            const Bool expected = MGPipeFieldMaskHas(mask, field) && field != MGPipeInputField::GetClearDepth;
+            EXPECT_EQ(Fresh(field), expected) << kMGPipeInputFieldNames[f] << " after the omitted Clear fill";
         }
     }
 
     MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-    EXPECT_FALSE(Fresh(MGPipeInputField::GetActiveTextureUnit));
+    EXPECT_FALSE(Fresh(MGPipeInputField::GetClearDepth));
     EXPECT_TRUE(Fresh(MGPipeInputField::GetRenderStateParameters));
     // A sticky field stays fresh across every verb.
     EXPECT_TRUE(Fresh(MGPipeInputField::RecordError));
 
     // And the omission is scoped to its fill: the next verb of the same class stamps it again.
-    MGPipeValidateForVerb(MGPipeVerb::BindImageTexture);
-    EXPECT_TRUE(Fresh(MGPipeInputField::GetActiveTextureUnit));
+    MGPipeValidateForVerb(MGPipeVerb::ClearBufferfv);
+    EXPECT_TRUE(Fresh(MGPipeInputField::GetClearDepth));
 
 #endif
 }
 
-// Negative control B, layer 2 (G5): the read itself. The child fills GenerateMipmap with the
-// stamp of GetActiveTextureUnit withheld and reads gPipeInputs->GetActiveTextureUnit(); the
+// Negative control B, layer 2 (G5): the read itself. The child fills Clear with the
+// stamp of GetClearDepth withheld and reads gPipeInputs->GetClearDepth(); the
 // parent expects SIGABRT and the exact Fatal line, and that nothing else was fatal.
 TEST_F(PipeInputsTest, ReadingAnOmittedFieldAbortsNamingTheVerb) {
 #if !MOBILEGL_PIPE_POISON
@@ -197,15 +197,15 @@ TEST_F(PipeInputsTest, ReadingAnOmittedFieldAbortsNamingTheVerb) {
     const ChildResult r = RunInChild([] {
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
         (void)gPipeInputs->GetRenderStateParameters(); // a filled field of the preceding draw: must not abort
-        FillWithholdingTheStamp(MGPipeVerb::GenerateMipmap, MGPipeInputField::GetActiveTextureUnit);
-        (void)gPipeInputs->GetTextureUnitObject(0); // the sibling field: filled, must not abort
-        (void)gPipeInputs->GetActiveTextureUnit();  // the omitted field: Fatal
+        FillWithholdingTheStamp(MGPipeVerb::Clear, MGPipeInputField::GetClearDepth);
+        (void)gPipeInputs->GetClearColor();         // the sibling field: filled, must not abort
+        (void)gPipeInputs->GetClearDepth();         // the omitted field: Fatal
         ::_exit(3);                                 // reached only if the poison failed
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find(kOmittedFatal), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("@DrawArrays"), std::string::npos) << r.Log;
-    EXPECT_EQ(r.Log.find("GetTextureUnitObject@"), std::string::npos) << r.Log;
+    EXPECT_EQ(r.Log.find("GetClearColor@"), std::string::npos) << r.Log;
 #endif
 }
 
@@ -218,9 +218,9 @@ TEST_F(PipeInputsTest, ReadingAFilledFieldCompletes) {
     const ChildResult r = RunInChild([] {
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
         (void)gPipeInputs->GetRenderStateParameters();
-        MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-        (void)gPipeInputs->GetTextureUnitObject(0);
-        (void)gPipeInputs->GetActiveTextureUnit();
+        MGPipeValidateForVerb(MGPipeVerb::Clear);
+        (void)gPipeInputs->GetClearColor();
+        (void)gPipeInputs->GetClearDepth();
     });
     ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_EQ(r.Log.find("Fatal{"), std::string::npos) << r.Log;
@@ -305,29 +305,10 @@ TEST_F(PipeInputsTest, EveryVerbFillsItsClassAndNothingElse) {
 // Without the notice the two reads below differ and the pushed value is the stale one.
 TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbRefreshesThePushedField) {
     auto& ctx = *MG_State::pGLContext;
-    MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-    ASSERT_EQ(gPipeInputs->GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
-    ASSERT_EQ(gPipeInputs->GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
-    ASSERT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
-
-    // What UniformManager's fallback path does mid-draw: change a sampler object's filter,
-    // which bumps the context-wide sampling-resolution generation (SamplerObject.cpp).
-    const Uint64 samplingBefore = ctx.GetSamplingResolutionGeneration();
-    auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
-    sampler->SetMinFilter(sampler->GetMinFilter() == SamplerFilterMode::Nearest ? SamplerFilterMode::Linear
-                                                                                : SamplerFilterMode::Nearest);
-    ASSERT_NE(ctx.GetSamplingResolutionGeneration(), samplingBefore) << "the mutation did not move the counter";
-    EXPECT_EQ(gPipeInputs->GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
-
-    // And a bind reached from inside a verb moves both the bind generation and the
-    // high-water mark of touched units (TextureState::NoteUnitTouched).
-    const Uint64 bindBefore = ctx.GetTextureBindGeneration();
-    const Int unit = ctx.GetMaxTouchedTextureUnit() + 1;
-    ctx.NoteTextureUnitTouched(unit);
-    ASSERT_NE(ctx.GetTextureBindGeneration(), bindBefore) << "the bind did not move the counter";
-    ASSERT_EQ(ctx.GetMaxTouchedTextureUnit(), unit);
-    EXPECT_EQ(gPipeInputs->GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
-    EXPECT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
+    MGPipeValidateForVerb(MGPipeVerb::Clear);
+    ctx.SetClearDepth(0.25);
+    MGPipeNoteFrontendMutation(MGPipeInputField::GetClearDepth);
+    EXPECT_EQ(gPipeInputs->GetClearDepth(), ctx.GetClearDepth());
 }
 
 // The notice refreshes the VALUE and never the stamp: a field this verb withheld the stamp
@@ -338,19 +319,20 @@ TEST_F(PipeInputsTest, TheMutationNoticeRefreshesTheValueButNotTheStamp) {
     GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
 #else
     auto& ctx = *MG_State::pGLContext;
-    FillWithholdingTheStamp(MGPipeVerb::DrawArrays, MGPipeInputField::GetSamplingResolutionGeneration);
-    ASSERT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration));
-    ctx.BumpSamplingResolutionGeneration();
-    EXPECT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration))
+    FillWithholdingTheStamp(MGPipeVerb::Clear, MGPipeInputField::GetClearDepth);
+    ASSERT_FALSE(Fresh(MGPipeInputField::GetClearDepth));
+    ctx.SetClearDepth(0.5);
+    MGPipeNoteFrontendMutation(MGPipeInputField::GetClearDepth);
+    EXPECT_FALSE(Fresh(MGPipeInputField::GetClearDepth))
         << "the notice restamped a field whose stamp the fill withheld";
 
     // FenceSync is a kQuery verb: its mask holds no texture field at all, so the notice must
     // leave the generation unfilled and a read of it Fatal{UnmigratedPipeInput}.
     MGPipeValidateForVerb(MGPipeVerb::FenceSync);
-    ASSERT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration));
-    ctx.BumpSamplingResolutionGeneration();
-    EXPECT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration))
-        << "the notice stamped a field the verb class never fills";
+    ASSERT_FALSE(Fresh(MGPipeInputField::GetClearDepth));
+    ctx.SetClearDepth(0.5);
+    MGPipeNoteFrontendMutation(MGPipeInputField::GetClearDepth);
+    EXPECT_FALSE(Fresh(MGPipeInputField::GetClearDepth)) << "the notice stamped a field the verb class never fills";
 #endif
 }
 

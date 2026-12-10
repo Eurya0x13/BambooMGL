@@ -146,21 +146,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ReleaseTwinByHandle is static and is answered by every table of the kind that
         // exists, this global's own and any by-value copy a fixture or a context reset holds.
         switch (kind) {
-        case MG_Pipe::MGPipeKind::Texture:
-            return TextureImpl::g_backendTextureObjects.ReleaseByHandle(handle);
         case MG_Pipe::MGPipeKind::Framebuffer:
             return FramebufferImpl::g_backendFramebufferObjects.ReleaseByHandle(handle);
         case MG_Pipe::MGPipeKind::Renderbuffer:
             return RenderbufferImpl::g_backendRenderbufferObjects.ReleaseByHandle(handle);
-        case MG_Pipe::MGPipeKind::SamplerCso:
-            return SamplerImpl::g_backendSamplerObjects.ReleaseByHandle(handle);
-        case MG_Pipe::MGPipeKind::SamplerViewCso:
-            // The notice arm's REDUNDANT SECOND PATH, keyed by the view's handle the same
-            // way (CONTRACT-P5C.md §5.2): the client's delete_sampler_view may already have
-            // released the twin, in which case the generation check inside fails and this
-            // answers false. A false here is idempotency, never a leak - the view twin owns
-            // no driver id of its own.
-            return SamplerViewImpl::BackendSamplerViewTable::ReleaseTwinByHandle(handle);
         default:
             // Buffer's death crosses as resource_destroy (P3a), exactly as the notice
             // switch's default arm rules; every other kind has no twin table here.
@@ -644,7 +633,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Bool ResolveTextureResourceSubsystemArm() {
         const Uint64 mask = MG_Config::Features.PipePush;
-        const Bool bitSet = (mask & MG_Pipe::kMGPipeSubsystemTextureResources) != 0;
+        const Bool bitSet = (mask & MG_Pipe::kMGPipeSubsystemRenderbuffers) != 0;
         Bool refused = false;
         if (bitSet) {
             // The texture family's row, from MG_Pipe/SubsystemDeps.def. It is the ONLY row with
@@ -658,54 +647,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // The mirror pairs live in MGPipe.h with the rest. The one worth remembering at this
             // call site is that bits 10 and 11 are SYMMETRIC - each row names the other - so the
             // only two masks that reach the texture handle arm are "both set" and "neither set".
-            refused = PipeSubsystemDependencyMissing(mask, MG_Pipe::kMGPipeSubsystemTextureResources,
-                                                     "kMGPipeSubsystemTextureResources (bit 10)");
+            refused = PipeSubsystemDependencyMissing(mask, MG_Pipe::kMGPipeSubsystemRenderbuffers,
+                                                     "kMGPipeSubsystemRenderbuffers (bit 10)");
         }
         const BufferImpl::PipeSubsystemArmVerdict verdict =
             BufferImpl::ClassifyPipeSubsystemArm(bitSet && !refused, /*legacyMemosEnabled=*/true,
                                                  /*legacyArmSurvivesLegacyMemos=*/false);
         if (verdict == BufferImpl::PipeSubsystemArmVerdict::NoArm) {
             BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemTextureResources (bit 10) clear (or "
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemRenderbuffers (bit 10) clear (or "
                 "refuses it) and MOBILEGL_PIPE_LEGACY_MEMOS=0 disables the pre-handle texture "
                 "cheap-gate trio");
         }
         if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
             BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemTextureResources (bit 10) clear (or refuses it)");
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemRenderbuffers (bit 10) clear (or refuses it)");
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt texture-resource family runs the %s arm", enabled ? "handle" : "legacy");
-        return enabled;
-    }
-
-    Bool ResolveSamplerSubsystemArm() {
-        const Uint64 mask = MG_Config::Features.PipePush;
-        const Bool bitSet = (mask & MG_Pipe::kMGPipeSubsystemSamplers) != 0;
-        Bool refused = false;
-        if (bitSet) {
-            // The sampler family's row, from MG_Pipe/SubsystemDeps.def, and this is the pair G12
-            // drives at 0x9ff. Its mirror (bit 10 set, bit 11 clear) is NOT fine either - that is
-            // D-K2's fourth row, refused by ResolveTextureResourceSubsystemArm above - so the
-            // dependency is SYMMETRIC and the table carries both halves.
-            refused = PipeSubsystemDependencyMissing(mask, MG_Pipe::kMGPipeSubsystemSamplers,
-                                                     "kMGPipeSubsystemSamplers (bit 11)");
-        }
-        const BufferImpl::PipeSubsystemArmVerdict verdict =
-            BufferImpl::ClassifyPipeSubsystemArm(bitSet && !refused, /*legacyMemosEnabled=*/true,
-                                                 /*legacyArmSurvivesLegacyMemos=*/false);
-        if (verdict == BufferImpl::PipeSubsystemArmVerdict::NoArm) {
-            BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemSamplers (bit 11) clear (or refuses "
-                "it) and MOBILEGL_PIPE_LEGACY_MEMOS=0 disables UnitSamplerLookupMemo's WeakPtr "
-                "arm and SamplerPassMemo's raw-pointer rows");
-        }
-        if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemSamplers (bit 11) clear (or refuses it)");
-        }
-        const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
-        MGLOG_D("MGPipe: Espryt sampler family runs the %s arm", enabled ? "handle" : "legacy");
         return enabled;
     }
 
@@ -726,193 +685,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     }
 
-    const MG_Pipe::MGPipeResourceRecord* PipeTextureRecordForHandle(MG_Pipe::MGPipeHandle res) {
-        return PipeRecordAt(MG_Pipe::MGPipeApplier().TextureResources, res);
+    Int TextureBackendSampleCount(const MG_State::GLState::ITextureObject* texture) {
+        if (!texture || !TextureImpl::IsMultisampleTextureTarget(texture->GetTarget())) return 0;
+        const auto target = texture->GetTarget();
+        const auto format = texture->GetFormat();
+        GLenum glInternal = 0, glFormat = 0, glType = 0;
+        TextureImpl::GenerateTextureFormatInfo(format, &glInternal, &glFormat, &glType, target);
+        return ClampSamplesToBackendSupport(GetFormatCapabilityTargetIndex(target), format, glFormat,
+                                            texture->GetSamples());
     }
 
-    MobileGL::TextureTarget PipeTextureTargetForHandle(MG_Pipe::MGPipeHandle res) {
-        const auto* record = PipeTextureRecordForHandle(res);
-        if (record == nullptr) return MobileGL::TextureTarget::Unknown;
-        // THE INVERSE OF MG_Pipe::MGPipeResourceTargetForTextureTarget, COMPUTED FROM IT rather
-        // than restated as a second table. MGPipeTypes.h already static_asserts that the
-        // forward map covers the frontend enum and that it separates the one pair anybody has
-        // ever folded together (2D vs rectangle), so a linear search over a dozen enumerators
-        // is total, cannot drift, and runs at most once per image unit per sweep. A second
-        // switch here is exactly how the two spellings end up disagreeing about a target that
-        // was added to only one of them.
-        for (SizeT i = 0; i < static_cast<SizeT>(MobileGL::TextureTarget::TextureTargetCount); ++i) {
-            const auto target = static_cast<MobileGL::TextureTarget>(i);
-            if (MG_Pipe::MGPipeResourceTargetForTextureTarget(target) == static_cast<Uint32>(record->Desc.Target)) {
-                return target;
-            }
-        }
-        return MobileGL::TextureTarget::Unknown;
-    }
-
-    Int PipeTextureBackendSampleCountForHandle(MG_Pipe::MGPipeHandle res) {
-        const auto* record = PipeTextureRecordForHandle(res);
-        if (record == nullptr) return 0;
-        const MobileGL::TextureTarget target = PipeTextureTargetForHandle(res);
-        if (!TextureImpl::IsMultisampleTextureTarget(target)) return 0;
-        // The same three inputs the storage allocation clamps with (SyncToBackend's multisample
-        // arm): the record's format and requested count, and the format's ES transfer format,
-        // which only decides the integer-vs-color fallback when the probe has no answer.
-        const auto internalFormat = static_cast<TextureInternalFormat>(record->Desc.InternalFormat);
-        GLenum glInternalFormat = 0, glFormat = 0, glType = 0;
-        TextureImpl::GenerateTextureFormatInfo(internalFormat, &glInternalFormat, &glFormat, &glType, target);
-        return ClampSamplesToBackendSupport(GetFormatCapabilityTargetIndex(target), internalFormat, glFormat,
-                                            static_cast<Int>(record->Desc.Samples));
-    }
-
-    const MG_Pipe::MGPipeSamplerCsoRecord* PipeSamplerCsoRecordForHandle(MG_Pipe::MGPipeHandle cso) {
-        return PipeRecordAt(MG_Pipe::MGPipeApplier().SamplerCsos, cso);
-    }
-
-    const MG_Pipe::MGPipeSamplerViewRecord* PipeSamplerViewRecordForHandle(MG_Pipe::MGPipeHandle view) {
-        return PipeRecordAt(MG_Pipe::MGPipeApplier().SamplerViewCsos, view);
-    }
-
-    // N-7: D KEYS ON THE UPLOAD HALF; WIRE (AccumulatePendingUpload, PipeApply.cpp) KEYS ON
-    // THE WHOLE PACKED FIELD. That asymmetry is resolved HERE, in D's favor and with the
-    // reason, rather than by widening the two comparisons: D's question is per (uploadTarget,
-    // level) because that is the granularity its upload loop iterates - it is handed a
-    // TextureUploadTarget and a level and has no second key to offer - while wire's is per
-    // record, where the whole field arrived. They agree because a texture's resource-target
-    // byte is constant for the object's life; if that ever stopped holding, wire would store
-    // two entries where D sees one and D's consume would strand the second in the set for ever
-    // (a full re-upload of that level on every sync, silently).
-    //
-    // So the low byte is CROSS-CHECKED instead of ignored. The comparand is the resource's own
-    // descriptor Target, which B fills from exactly the expression the sub-data's low byte
-    // comes from (TextureEmit.h's MGPipeBuildTextureResourceDesc and EmitResourceCreate against
-    // EmitOneLevel), so the two are carried and equal by construction and any disagreement is a
-    // seam defect, not a shape to learn. This is also MGPResourceDesc::Target's first reader in
-    // this package (esprytobj-v2.md §2(6) recorded it as having none).
-    void NotePipeSubDataTargetLowByte(const MG_Pipe::MGPipeResourceRecord& record, Uint16 packedTarget, Uint16 level) {
-        const Uint8 carried = MG_Pipe::MGPipeSubDataResourceTargetOf(packedTarget);
-        if (carried == record.Desc.Target) return;
-        MGLOG_E_ONCE("MGPipe: a pending upload for level %u carries resource target %u while its "
-                     "resource's descriptor says %u - D matches on the upload half only, so this "
-                     "entry was matched anyway; the two sides disagree about what the resource is",
-                     static_cast<Uint>(level), static_cast<Uint>(carried), static_cast<Uint>(record.Desc.Target));
-    }
-
-    const MG_Pipe::MGPipeResourceRecord::PendingUpload* FindPipeTextureUpload(
-        const MG_Pipe::MGPipeResourceRecord& record, Uint16 uploadTarget, Uint16 level) {
-        // Linear, and deliberately so: the set holds one entry per DIRTY (uploadTarget, level)
-        // of one texture, which is at most six faces x the level count and in practice one or
-        // two entries. A map would cost an allocation per texture per frame to save a walk of
-        // three.
-        //
-        // THE STORED KEY IS THE PACKED MGPSubData::Target (ID-12): low byte
-        // MGPipeResourceTarget, HIGH byte TextureUploadTarget. The applier stores the whole
-        // field verbatim (PipeApply.cpp's `entry.UploadTarget = record.Target`) because
-        // MGPRespecifiedLevel::UploadTarget has to pair with it byte for byte, so the decode is
-        // the reader's - here and at the consume, the only two places D compares it. `uploadTarget`
-        // is static_cast<Uint16>(MobileGL::TextureUploadTarget), i.e. already the half.
-        // Without the decode every texture upload would be dropped silently: Texture1D is 0 and
-        // Texture2D is 1, which collide with the resource-target byte of Buffer and Tex1D.
-        for (const auto& pending : record.PendingUploads) {
-            if (MG_Pipe::MGPipeSubDataUploadTargetOf(pending.UploadTarget) == static_cast<Uint8>(uploadTarget) &&
-                pending.Level == level) {
-                NotePipeSubDataTargetLowByte(record, pending.UploadTarget, level);
-                return &pending;
-            }
-        }
-        return nullptr;
-    }
-
-    void ConsumePipeTextureUpload(MG_Pipe::MGPipeHandle res, Uint16 uploadTarget, Uint16 level) {
-        // Re-resolved rather than taken as a reference from the caller: between the read and
-        // the consume the caller has issued driver work, and the applier's Vector may have been
-        // grown by a re-entrant call in between. Cheap - the resolve is a bounds check and two
-        // compares - and it is the difference between a dangling reference and a no-op.
-        auto& applier = MG_Pipe::MGPipeApplier();
-        if (MG_Pipe::MGPipeHandleIsNull(res) || res.Slot >= applier.TextureResources.size()) return;
-        auto& record = applier.TextureResources[res.Slot];
-        if (!record.Live || record.Gen != res.Gen) return;
-        for (SizeT index = 0; index < record.PendingUploads.size(); ++index) {
-            const auto& pending = record.PendingUploads[index];
-            // The same HIGH-byte decode FindPipeTextureUpload makes, and it has to be the same
-            // one: a consume that missed here after a find that hit would leave the entry in the
-            // set forever and re-upload the level on every sync.
-            if (MG_Pipe::MGPipeSubDataUploadTargetOf(pending.UploadTarget) != static_cast<Uint8>(uploadTarget) ||
-                pending.Level != level) {
-                continue;
-            }
-            NotePipeSubDataTargetLowByte(record, pending.UploadTarget, level);
-            // Swap-and-pop: the set is unordered by construction (it is a per-(target, level)
-            // accumulation, not a queue), and an ordered erase would be quadratic over a full
-            // cube-map drain.
-            record.PendingUploads[index] = std::move(record.PendingUploads.back());
-            record.PendingUploads.pop_back();
-            if (record.PendingUploads.empty()) applier.Objects.ForgetPendingTexture(record);
-            return;
-        }
-    }
-
-    Bool RearmPipeTextureLevelUpload(MG_Pipe::MGPipeHandle res, Uint16 packedTarget, Uint16 level,
-                                     const MG_Pipe::MGPBox& wholeLevel) {
-        // THE SERVER RE-DIRTYING THE CLIENT'S MODEL IS THE ONE DIRECTION D-D5's INVERSION DOES
-        // NOT COVER, and this is the server-side answer to it (esprytobj review M-1).
-        //
-        // D-D5 moves the rect model and the emission cursor to the CLIENT, which clears its own
-        // flags at emission - so on the handle arm IsStorageDirty is already false for every
-        // level the applier accepted, and the upload loop reads the applier's pending set
-        // instead. But three sites in this backend still write into the frontend dirty model,
-        // and the pending set cannot see them:
-        //
-        //   Managers.cpp  RequireImageBindableStorage  - re-dirties every defined level so the
-        //                 widened image carrier is replayed rather than allocated empty (LIVE,
-        //                 and it is this helper's only caller);
-        //   GenerateThreeChannelFloatMipmapOnCpu, since removed - same shape, milder
-        //                 outcome (package E's file; E's verification round calls this helper
-        //                 there, or states why not);
-        //   the CLEAR half (MarkStorageDirty(..., false), since removed) after a
-        //                 glGetTexImage shadow refresh - it clears rather than dirties, so
-        //                 nothing is owed and there is nothing to re-arm.
-        //
-        // The alternative the review offered - OR the frontend flag back into the per-level
-        // question - was NOT taken: it would put two authorities back on the handle arm, and
-        // "the server never clears the client's flag" (D-D5) would then have to grow an
-        // exception for the levels the OR consumed. Re-arming the set keeps ONE authority; the
-        // consume path is unchanged and clears exactly what it uploaded.
-        //
-        // The entry is WHOLE-LEVEL and carries no regions (RegionCount 0 = "the union box is the
-        // whole story", D-D3), because a replay owes every texel of the level, and it MERGES
-        // with an entry the client already emitted rather than duplicating it - a whole-level
-        // box subsumes any scatter behind it. Returns false, loudly, when the set is at its
-        // bound: a dropped replay is the bug this exists to stop, so it must not be silent.
-        auto& applier = MG_Pipe::MGPipeApplier();
-        if (MG_Pipe::MGPipeHandleIsNull(res) || res.Slot >= applier.TextureResources.size()) return false;
-        auto& record = applier.TextureResources[res.Slot];
-        if (!record.Live || record.Gen != res.Gen) return false;
-        const Uint8 uploadHalf = MG_Pipe::MGPipeSubDataUploadTargetOf(packedTarget);
-        for (auto& pending : record.PendingUploads) {
-            if (MG_Pipe::MGPipeSubDataUploadTargetOf(pending.UploadTarget) != uploadHalf || pending.Level != level) {
-                continue;
-            }
-            pending.UnionBox = wholeLevel;
-            pending.Regions.clear();
-            return true;
-        }
-        if (record.PendingUploads.size() >= MG_Pipe::kMGPipeMaxPendingUploads) {
-            MGLOG_E_ONCE("MGPipe: texture handle {%u, %u} already holds the applier's %u pending "
-                         "uploads, so the server's own re-dirty of (uploadTarget=%u, level=%u) "
-                         "cannot be armed - that level will not be replayed",
-                         res.Slot, res.Gen, MG_Pipe::kMGPipeMaxPendingUploads, uploadHalf, level);
-            return false;
-        }
-        MG_Pipe::MGPipeResourceRecord::PendingUpload entry;
-        entry.UploadTarget = packedTarget;
-        entry.Level = level;
-        entry.UnionBox = wholeLevel;
-        record.PendingUploads.push_back(std::move(entry));
-        applier.Objects.UpdatePendingTexture(record);
-        return true;
-    }
-
-    namespace TextureImpl {
-#undef MGB_RECT_SRC_PTR
-    } // namespace TextureImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

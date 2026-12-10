@@ -15,7 +15,6 @@
 #include <MG_Impl/Pipe/OwnedDrawInputs.h>
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Impl/Pipe/PipeFill.h>
-#include <MG_Impl/Pipe/TextureEmit.h>
 #include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
@@ -36,21 +35,6 @@ namespace BambooMGL_Backend::DirectGLES {
         void BeforeReadOnlyCommand() {
             MG_Record::PushPersistentMapsBeforeVerb();
             MGPipeDrainDeferredDestroys();
-        }
-
-        // The fills at the GL entry point publish texture/sampler windows before either
-        // execution path starts. Check their coverage on the paths that consume them here.
-        Bool TextureWindowsCoverBoundUnits() {
-            const auto& state = MGPipeApplier();
-            if (!state.SamplerViewCount && !state.SamplerStateCount) return true;
-            const Int maxTouched = gPipeInputs->GetMaxTouchedTextureUnit();
-            if (maxTouched < 0) return true;
-            const auto required = static_cast<Uint32>(maxTouched) + 1;
-            if (!state.SamplerViewStart && !state.SamplerStateStart && state.SamplerViewCount >= required &&
-                state.SamplerStateCount >= required)
-                return true;
-            MGLOG_E_ONCE("Draw or dispatch skipped: the published sampler windows omit a bound texture unit");
-            return false;
         }
 
         constexpr Uint8 IndexSize(GLenum type) {
@@ -120,7 +104,6 @@ namespace BambooMGL_Backend::DirectGLES {
         void DrawArraysWithInputs(const char* caller, const GLint* first, const GLsizei* count, GLsizei draws,
                                   GLsizei instances, GLuint baseInstance, Issue&& issue) {
             BeforeDraw();
-            if (!TextureWindowsCoverBoundUnits()) return;
             MGPipeClientDrawInputs inputs{};
             inputs.Firsts = first;
             inputs.Counts = count;
@@ -134,7 +117,6 @@ namespace BambooMGL_Backend::DirectGLES {
         void DrawIndexedWithInputs(const char* caller, GLenum type, GLsizei count, const void* indices,
                                    GLint baseVertex, GLsizei instances, GLuint baseInstance, Issue&& issue) {
             BeforeDraw();
-            if (!TextureWindowsCoverBoundUnits()) return;
             const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
             if (vao && vao->GetIndexBufferBindingSlot().GetBoundObject() && !vao->UsesClientAttributes()) {
                 const auto previousBase = std::exchange(Native::VertexArrayImpl::drawBaseInstance, baseInstance);
@@ -159,7 +141,6 @@ namespace BambooMGL_Backend::DirectGLES {
         void DrawIndirectWithInputs(const char* caller, GLenum type, const void* indirect, GLsizei drawcount,
                                     GLsizei stride, GLintptr parameterOffset, Bool counted, Issue&& issue) {
             BeforeDraw();
-            if (!TextureWindowsCoverBoundUnits()) return;
             const MGPipeClientIndirect commands{reinterpret_cast<SizeT>(indirect), static_cast<Uint64>(parameterOffset),
                                                 static_cast<Uint32>(stride), static_cast<Uint32>(drawcount), counted};
             MGPipeClientDrawInputs inputs{};
@@ -172,7 +153,6 @@ namespace BambooMGL_Backend::DirectGLES {
                               GLsizei drawcount, const GLint* basevertex) {
             if (drawcount <= 0 || !count || !indices) return;
             BeforeDraw();
-            if (!TextureWindowsCoverBoundUnits()) return;
             MGPipeClientDrawInputs inputs{};
             inputs.IndexSize = IndexSize(type);
             inputs.Counts = count;
@@ -391,40 +371,17 @@ namespace BambooMGL_Backend::DirectGLES {
             return MGPipeSlots().FindByLifetimeId(kind, lifetime);
         }
 
-        MG_Backend::CopyImageEndpoint PublishedEndpoint(const MG_Backend::CopyImageEndpoint& image) {
-            MG_Backend::CopyImageEndpoint endpoint;
-            if (image.IsRenderbuffer()) {
+        MG_Backend::CopyImageEndpoint PrepareEndpoint(const MG_Backend::CopyImageEndpoint& image) {
+            auto endpoint = image;
+            if (image.Renderbuffer)
                 endpoint.RenderbufferHandle =
                     PublishedHandle(MGPipeKind::Renderbuffer, image.Renderbuffer->GetLifetimeId());
-            } else {
-                endpoint.TextureHandle = PublishedHandle(MGPipeKind::Texture, image.Texture->GetLifetimeId());
-            }
             return endpoint;
         }
 
-        void GenerateMipmapFor(const Texture& texture, GLenum target) {
+        void GenerateMipmapFor(Texture& texture) {
             BeforeReadOnlyCommand();
-            auto& state = MGPipeApplier();
-            state.VerbMipRes = MGPipeTextureEmitterInstance().FindTexture(texture);
-            state.VerbMipBaseLevel = texture.GetLevelRange().x();
-            const auto* mipmap = dynamic_cast<const MG_State::GLState::TextureObjectMipmap*>(&texture);
-            if (mipmap && !texture.GetUploadTargets().empty()) {
-                const auto range =
-                    MG_Impl::GLImpl::ComputeMipmapGenerationRange(*mipmap, texture.GetUploadTargets()[0]);
-                state.VerbMipLevelCount = std::min<Uint>(range.End, mipmap->GetMipmapLevelCount());
-            }
-            Native::GenerateMipmap(target);
-            state.VerbMipRes = kMGPipeNullHandle;
-            state.VerbMipBaseLevel = state.VerbMipLevelCount = 0;
-        }
-
-        template <typename Copy>
-        void CopyToTexture(const Texture& texture, Copy&& copy) {
-            BeforeReadOnlyCommand();
-            auto& state = MGPipeApplier();
-            state.VerbCopyTexDst = MGPipeTextureEmitterInstance().FindTexture(texture);
-            copy();
-            state.VerbCopyTexDst = kMGPipeNullHandle;
+            if (auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture)) Native::GenerateMipmap(*mipmap);
         }
     } // namespace
 
@@ -501,42 +458,38 @@ namespace BambooMGL_Backend::DirectGLES {
     }
 
     void GenerateMipmap(GLenum target) {
-        GenerateMipmapFor(*BoundTexture(target), target);
+        GenerateMipmapFor(*BoundTexture(target));
     }
 
     void GenerateTextureMipmap(const SharedPtr<MG_State::GLState::ITextureObject>& texture, GLenum target) {
-        GenerateMipmapFor(*texture, target);
+        GenerateMipmapFor(*texture);
     }
 
     void CopyTexImage2D(GLenum target, GLint level, GLenum format, GLint x, GLint y, GLsizei width, GLsizei height,
                         GLint border) {
-        CopyToTexture(*BoundTexture(target),
-                      [&] { Native::CopyTexImage2D(target, level, format, x, y, width, height, border); });
+        BeforeReadOnlyCommand();
+        Native::CopyTexImage2D(*BoundTexture(target), target, level, format, x, y, width, height, border);
     }
 
     void CopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                            GLsizei height) {
-        CopyToTexture(*BoundTexture(target),
-                      [&] { Native::CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height); });
+        BeforeReadOnlyCommand();
+        Native::CopyTexSubImage2D(*BoundTexture(target), target, level, xoffset, yoffset, x, y, width, height);
     }
 
     void CopyTextureSubImage2D(const SharedPtr<MG_State::GLState::ITextureObject>& texture, GLenum target, GLint level,
                                GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height) {
-        CopyToTexture(*texture,
-                      [&] { Native::CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height); });
+        BeforeReadOnlyCommand();
+        Native::CopyTexSubImage2D(*texture, target, level, xoffset, yoffset, x, y, width, height);
     }
 
     void CopyImageSubData(const MG_Backend::CopyImageEndpoint& src, GLenum srcTarget, GLint srcLevel, GLint srcX,
                           GLint srcY, GLint srcZ, const MG_Backend::CopyImageEndpoint& dst, GLenum dstTarget,
                           GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight,
                           GLsizei srcDepth) {
-        const auto source = PublishedEndpoint(src);
-        const auto destination = PublishedEndpoint(dst);
-        if ((MGPipeHandleIsNull(source.TextureHandle) && MGPipeHandleIsNull(source.RenderbufferHandle)) ||
-            (MGPipeHandleIsNull(destination.TextureHandle) && MGPipeHandleIsNull(destination.RenderbufferHandle))) {
-            MGLOG_E_ONCE("Image copy skipped: source or destination storage has not been published");
-            return;
-        }
+        BeforeReadOnlyCommand();
+        const auto source = PrepareEndpoint(src);
+        const auto destination = PrepareEndpoint(dst);
         Native::CopyImageSubData(source, srcTarget, srcLevel, srcX, srcY, srcZ, destination, dstTarget, dstLevel, dstX,
                                  dstY, dstZ, srcWidth, srcHeight, srcDepth);
     }
@@ -544,7 +497,6 @@ namespace BambooMGL_Backend::DirectGLES {
     void BindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access,
                           GLenum format) {
         Native::BindImageTexture(unit, texture, level, layered, layer, access, format);
-        MGPipeApplierNoteTextureStateMoved();
     }
 
     void ShaderStorageBlockBinding(GLuint program, const GLchar* storageBlockName, GLuint storageBlockBinding) {
@@ -555,14 +507,12 @@ namespace BambooMGL_Backend::DirectGLES {
 
     void DispatchCompute(GLuint numGroupsX, GLuint numGroupsY, GLuint numGroupsZ) {
         MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
-        if (!TextureWindowsCoverBoundUnits()) return;
         Native::DispatchCompute(numGroupsX, numGroupsY, numGroupsZ);
         MG_Record::MarkGpuWritesForDispatch();
     }
 
     void DispatchComputeIndirect(GLintptr indirect) {
         MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
-        if (!TextureWindowsCoverBoundUnits()) return;
         Native::DispatchComputeIndirect(indirect);
         MG_Record::MarkGpuWritesForDispatch();
     }
@@ -821,13 +771,11 @@ namespace BambooMGL_Backend::DirectGLES {
         }
 
         BeforeReadOnlyCommand();
-        MGPipeTextureEmitterInstance().DrainTextureSubData(*MG_State::pGLContext);
         if (!destination.Begin()) return;
-        const auto handle = PublishedHandle(MGPipeKind::Texture, texture->GetLifetimeId());
         const GLenum glTarget =
             wholeCube ? GL_TEXTURE_CUBE_MAP : MG_Util::ConvertTextureUploadTargetToGLEnum(uploadTarget);
         Vector<Uint8> bytes;
-        if (!Native::ReadTextureImageTight(handle, glTarget, level, size, format, type, bytes) ||
+        if (!Native::ReadTextureImageTight(*texture, glTarget, level, size, format, type, bytes) ||
             bytes.size() != layout.Tight) {
             MGPipeRecordLatch(MGFatalFamily::ReplyError, "Texture readback failed to produce the requested level.");
             return;

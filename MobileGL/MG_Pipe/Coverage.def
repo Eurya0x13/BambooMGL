@@ -17,7 +17,6 @@
 
 // X(Accessor, PipeCall)
 #define MGP_COVERAGE_ACCESSOR_LIST(X)                                    \
-    X(GetActiveTextureUnit,                     SetSamplerViews)         \
     X(GetBlendColor,                            SetDynamicState)         \
     X(GetBlendEquationIndexed,                  CreateRenderState)       \
     X(GetBlendFuncIndexed,                      CreateRenderState)       \
@@ -47,10 +46,8 @@
     X(GetDepthMask,                             CreateRenderState)       \
     X(GetDepthRangeIndexed,                     SetDynamicState)         \
     X(GetFramebufferBindingSlot,                SetFramebufferState)     \
-    X(GetImageTextureBinding,                   SetShaderImages)         \
     X(GetLineWidth,                             SetDynamicState)         \
     X(GetLogicOp,                               CreateRenderState)       \
-    X(GetMaxTouchedTextureUnit,                 SetSamplerViews)         \
     X(GetMinSampleShadingValue,                 CreateRenderState)       \
     X(GetPatchDefaultInnerLevel,                SetPatchState)           \
     X(GetPatchDefaultOuterLevel,                SetPatchState)           \
@@ -68,13 +65,8 @@
     X(GetProvokingVertexMode,                   CreateRenderState)       \
     X(GetRenderStateParameters,                 CreateRenderState)       \
     X(GetRenderStateParametersVersion,          BindRenderState)         \
-    X(GetSamplingResolutionGeneration,          SetSamplerViews)         \
     X(GetScissorBox,                            SetDynamicState)         \
     X(GetStencilState,                          CreateRenderState)       \
-    X(GetTextureBindGeneration,                 SetSamplerViews)         \
-    X(GetTextureContextId,                      SetSamplerViews)         \
-    X(GetTextureObject,                         SetSamplerViews)         \
-    X(GetTextureUnitObject,                     SetSamplerViews)         \
     X(GetTransformFeedbackCapturedVertices,     SetContextValues)                 \
     X(GetTransformFeedbackGeneration,           kClientResolved)  \
     X(GetTransformFeedbackPausedPrimitiveCounter, SetContextValues)       \
@@ -103,7 +95,6 @@
 // gen_pipe.py refuses a name that is not an accessor above.
 #define MGP_COVERAGE_STICKY_LIST(X)                                                                        \
     X(GetBufferBindingPointCount, "keyed by target: a constexpr capacity table, not verb state")           \
-    X(GetTextureObject,           "keyed by GL name: an object lookup, not verb state")                    \
     X(HasOpenTransformFeedbackSpan, "keyed by lifetime id: an object lookup, not verb state")              \
     X(InvalidateCompileEnv,       "reverse channel: a write into the frontend, not a state read")          \
     X(RecordError,                "reverse channel: a write into the frontend, not a state read")
@@ -124,7 +115,6 @@
 // but the field holds a frontend pointer. Deliberately absent: GetPixelStoreParameters (pack
 // half only), the texture shutters (answered from applier serials) and the sticky lookups.
 #define MGP_COVERAGE_EMITTED_LIST(X)                                     \
-    X(GetActiveTextureUnit,                     SetContextValues)        \
     X(GetBlendColor,                            SetDynamicState)         \
     X(GetBlendEquationIndexed,                  CreateRenderState)       \
     X(GetBlendFuncIndexed,                      CreateRenderState)       \
@@ -140,10 +130,8 @@
     X(GetDepthMask,                             CreateRenderState)       \
     X(GetDepthRangeIndexed,                     SetDynamicState)         \
     X(GetFramebufferBindingSlot,                SetFramebufferState)     \
-    X(GetImageTextureBinding,                   SetShaderImages)         \
     X(GetLineWidth,                             SetDynamicState)         \
     X(GetLogicOp,                               CreateRenderState)       \
-    X(GetMaxTouchedTextureUnit,                 SetContextValues)        \
     X(GetMinSampleShadingValue,                 CreateRenderState)       \
     X(GetPatchDefaultInnerLevel,                SetPatchState)           \
     X(GetPatchDefaultOuterLevel,                SetPatchState)           \
@@ -158,7 +146,6 @@
     X(GetRenderStateParametersVersion,          BindRenderState)         \
     X(GetScissorBox,                            SetDynamicState)         \
     X(GetStencilState,                          CreateRenderState)       \
-    X(GetTextureUnitObject,                     SetSamplerViews)         \
     X(GetTransformFeedbackCapturedVertices,     SetContextValues)        \
     X(GetTransformFeedbackGeneration,           SetContextValues)        \
     X(GetViewport,                              SetDynamicState)         \

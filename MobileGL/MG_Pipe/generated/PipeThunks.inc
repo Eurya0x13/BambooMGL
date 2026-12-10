@@ -85,40 +85,12 @@ inline void MGP_DeleteRenderState(const MGPHandleOnly* payload) {
     gMGPipeContext.DeleteRenderState(payload);
 }
 
-inline void MGP_CreateSamplerState(const MGPSamplerDesc* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.CreateSamplerState(payload, blobBytes, blobByteCount);
-}
-
-inline void MGP_DeleteSamplerState(const MGPHandleOnly* payload) {
-    gMGPipeContext.DeleteSamplerState(payload);
-}
-
-inline void MGP_CreateSamplerView(const MGPSamplerView* payload) {
-    gMGPipeContext.CreateSamplerView(payload);
-}
-
-inline void MGP_DeleteSamplerView(const MGPHandleOnly* payload) {
-    gMGPipeContext.DeleteSamplerView(payload);
-}
-
 inline void MGP_SetDynamicState(const MGPDynamicState* payload, const void* blobBytes, Uint64 blobByteCount) {
     gMGPipeContext.SetDynamicState(payload, blobBytes, blobByteCount);
 }
 
 inline void MGP_SetFramebufferState(const MGPFramebufferState* payload) {
     gMGPipeContext.SetFramebufferState(payload);
-}
-
-inline void MGP_SetSamplerViews(const MGPSamplerViews* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetSamplerViews(payload, varTail, varTailCount);
-}
-
-inline void MGP_BindSamplerStates(const MGPSamplerStates* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.BindSamplerStates(payload, varTail, varTailCount);
-}
-
-inline void MGP_SetShaderImages(const MGPShaderImages* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetShaderImages(payload, varTail, varTailCount);
 }
 
 inline void MGP_SetVertexAttribDefaults(const MGPVertexAttribDefaults* payload, const void* varTail, Uint32 varTailCount) {
@@ -135,18 +107,6 @@ inline void MGP_SetPatchState(const MGPPatchState* payload) {
 
 inline void MGP_SetResidualValueState(const MGPResidualValueState* payload, const void* blobBytes, Uint64 blobByteCount) {
     gMGPipeContext.SetResidualValueState(payload, blobBytes, blobByteCount);
-}
-
-inline void MGP_SetTextureParams(const MGPTextureParams* payload, MGPReplySlot* reply) {
-    gMGPipeContext.SetTextureParams(payload, reply);
-}
-
-inline void MGP_ResourceSubData(const MGPSubData* payload, const void* blobBytes, Uint64 blobByteCount, const void* varTail, Uint32 varTailCount, MGPReplySlot* reply) {
-    gMGPipeContext.ResourceSubData(payload, blobBytes, blobByteCount, varTail, varTailCount, reply);
-}
-
-inline void MGP_ResourceSubDataComplete(const MGPSubDataComplete* payload) {
-    gMGPipeContext.ResourceSubDataComplete(payload);
 }
 
 inline void MGP_Flush(const MGPFlush* payload) {

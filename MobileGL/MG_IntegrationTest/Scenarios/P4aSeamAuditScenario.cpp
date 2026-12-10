@@ -169,27 +169,6 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 glReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, out);
             }
 
-            // The white-box gate shared by F-2 and F-4: true when Espryt's sampler family is on
-            // its handle arm in this process, so the applier's unit sets are consumed and an
-            // assertion about them can only be red for its own reason. Prints the decline.
-            bool SamplerHandleArmIsLive(const char* what) {
-                bool live = false;
-                std::string why;
-                if (!PeekEsprytSamplerHandleArmIsLive(&live)) {
-                    why = "the reading cannot be taken here (a pull build, Android, or a backend that "
-                          "is not DirectGLES)";
-                } else if (!live) {
-                    why = "Espryt's sampler family runs its legacy arm in this process "
-                          "(MOBILEGL_PIPE_PUSH leaves bit 11 clear or refuses it)";
-                }
-                if (why.empty()) return true;
-                std::cout << "[ P4aSeamAudit ] white-box reading DECLINED for " << what << ": " << why
-                          << "; the public-GL half of the case still runs" << std::endl;
-                RecordProperty("p4a_seam_white_box", "declined");
-                RecordProperty("p4a_seam_white_box_reason", why);
-                return false;
-            }
-
             // A 2x2 RGBA8 texture filled with one color, NEAREST, single level - complete under
             // every rule, so nothing about completeness can enter the F-1 and F-4 sequences.
             static GLuint MakeSolidTexture2D(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
@@ -665,33 +644,15 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             glBindImageTexture(1, image1, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
             ASSERT_EQ(FirstGLError(), 0u) << "binding the buffer images left a GL error behind";
 
-            const bool whiteBox = SamplerHandleArmIsLive("F-2 / SD-4");
-
             glUseProgram(one);
             glDispatchCompute(1, 1, 1);
             glMemoryBarrier(GL_ALL_BARRIER_BITS);
             EXPECT_EQ(FirstGLError(), 0u) << "the first dispatch leaked a GL error";
-            if (whiteBox) {
-                PipeShaderImageWindowPeek window{};
-                ASSERT_TRUE(PeekPipeShaderImageWindow(&window));
-                EXPECT_EQ(window.Start, 0u);
-                EXPECT_EQ(window.Count, 1u)
-                    << "set_shader_images never arrived for a program whose only image is a BUFFER "
-                       "image (SD-4): the null -> program transition moved nothing bit 14 read";
-            }
 
             glUseProgram(two);
             glDispatchCompute(1, 1, 1);
             glMemoryBarrier(GL_ALL_BARRIER_BITS);
             EXPECT_EQ(FirstGLError(), 0u) << "the second dispatch leaked a GL error";
-            if (whiteBox) {
-                PipeShaderImageWindowPeek window{};
-                ASSERT_TRUE(PeekPipeShaderImageWindow(&window));
-                EXPECT_EQ(window.Start, 0u);
-                EXPECT_EQ(window.Count, 2u)
-                    << "the image window did not follow the program switch: two programs with equal "
-                       "image-unit counters, and bit 14 mixed only the counter (F-2)";
-            }
 
             EXPECT_EQ(ReadBufferTexel0(buffer0), 7u) << "the first program's store did not land";
             EXPECT_EQ(ReadBufferTexel0(buffer1), 9u) << "the second program's store did not land";
@@ -721,7 +682,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
         // HANDLE bind_sampler_states named for the unit. On the tree the audit read that twin did
         // not exist - the handle is content-addressed, the registry's twins were minted off
         // lifetime ids - so the record arm bound nothing on every draw.
-        TEST_F(P4aSeamAuditScenario, ABoundSamplerObjectIsDrivenThroughItsCsoTwinOnTheHandleArm) {
+        TEST_F(P4aSeamAuditScenario, ABoundSamplerObjectUsesItsOwnTwin) {
             if (!Ready()) return;
 
             std::string error;
@@ -764,26 +725,10 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 << "red means the texture's own REPEAT sampler applied instead of the bound object's "
                    "CLAMP_TO_BORDER";
 
-            if (SamplerHandleArmIsLive("F-4")) {
-                EsprytUnitSamplerPeek peek{};
-                ASSERT_TRUE(PeekEsprytUnitSampler(0, sampler, &peek));
-                std::cout << "[ P4aSeamAudit ] white-box: unit 0 driver sampler " << peek.BoundSamplerId
-                          << ", bind_sampler_states handle {" << peek.CsoHandleSlot << ", " << peek.CsoHandleGen
-                          << "} inside window " << (peek.UnitInsideWindow ? "yes" : "no") << ", CSO twin "
-                          << peek.CsoTwinSamplerId << ", identity twin " << peek.IdentityTwinSamplerId << std::endl;
-                EXPECT_TRUE(peek.UnitInsideWindow) << "bind_sampler_states did not describe unit 0";
-                EXPECT_NE(peek.CsoHandleSlot, 0u) << "bind_sampler_states names no CSO for a unit that carries "
-                                                     "a sampler object";
-                EXPECT_NE(peek.CsoTwinSamplerId, 0u)
-                    << "Espryt holds no twin at the CSO handle bind_sampler_states named: the record arm's "
-                       "lookup went to the identity-keyed registry with a content-addressed handle and "
-                       "could never hit (F-4)";
-                EXPECT_EQ(peek.BoundSamplerId, peek.CsoTwinSamplerId)
-                    << "the driver sampler on unit 0 is not the CSO's twin, so it was put there by the "
-                       "pre-handle program pass and not by the record arm (F-4)";
-                EXPECT_EQ(peek.IdentityTwinSamplerId, 0u)
-                    << "an identity-keyed twin was minted for the sampler object on the handle arm: the "
-                       "pre-handle pass is still the one doing the binding";
+            EsprytUnitSamplerPeek peek{};
+            if (PeekEsprytUnitSampler(0, sampler, &peek)) {
+                EXPECT_NE(peek.TwinSamplerId, 0u);
+                EXPECT_EQ(peek.BoundSamplerId, peek.TwinSamplerId);
             }
 
             glBindSampler(0, 0);

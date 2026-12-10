@@ -133,7 +133,7 @@ def macro_block(text, name):
 
 
 def parse_coverage(text=None):
-    """The ordered 58 accessors, the 5 sticky and the 40 emitted, out of Coverage.def."""
+    """Return the ordered accessors, sticky forwards, and emitted fields from Coverage.def."""
     text = read(COVERAGE_DEF) if text is None else text
     accessors = re.findall(r"X\(\s*(\w+)\s*,\s*\w+\s*\)",
                            macro_block(text, "MGP_COVERAGE_ACCESSOR_LIST"))
@@ -562,7 +562,7 @@ inline constexpr const char* kMGPipeFieldOwnershipNames[] = {
     add("// One ownership row per field and one per sticky forward.")
     add("inline constexpr SizeT kMGPipeFieldOwnershipRowCount =")
     add("    kMGPipeInputFieldCount + kMGPipeFieldOwnershipForwardCount;")
-    add("static_assert(kMGPipeFieldOwnershipRowCount == 63, \"table 2's row count moved\");\n")
+    add("static_assert(kMGPipeFieldOwnershipRowCount == 54, \"table 2's row count moved\");\n")
 
     add("""// An ARGUMENT-KEYED narrowing of one field. The field keeps its single row above; this
 // says that one argument value of it belongs to a different class. Coverage.def's comment on the
@@ -755,7 +755,7 @@ def require_no_barrier_pulls(ownership):
 def self_test():
     """The negative controls (gen_pipe.py --self-test's shape): each gate must go red for its
     own reason, and zero trips is itself an error."""
-    coverage = read(COVERAGE_DEF)
+    production_coverage = read(COVERAGE_DEF)
     production_ownership_text = read(OWNERSHIP_DEF)
     # P5f has no live debt. Exercise admission's historical branches on an explicit
     # synthetic fixture, rather than requiring real client reads to keep tests alive.
@@ -777,14 +777,29 @@ def self_test():
     ownership_text = production_ownership_text.replace(op_macro, op_macro + fixture_map, 1)
     calls_fixture = "".join(f"    X({op}, FixturePayload, kCtxVerb, kNone, {wait})" + continuation
                            for op, _, wait in fixture_rows)
+    def insert_fixture_rows(text, macro, rows):
+        marker = "#define " + macro + "(X)"
+        offset = text.index(chr(10), text.index(marker)) + 1
+        return text[:offset] + "".join("    " + row + continuation for row in rows) + text[offset:]
+
+    fixture_fields = ("FixtureTextureUnit", "FixtureTextureLookup")
+    coverage = insert_fixture_rows(production_coverage, "MGP_COVERAGE_ACCESSOR_LIST",
+                                   [f"X({name}, kClientResolved)" for name in fixture_fields])
+    coverage = insert_fixture_rows(coverage, "MGP_COVERAGE_STICKY_LIST",
+                                   ['X(FixtureTextureLookup, "synthetic sticky lookup")'])
+    ownership_text = insert_fixture_rows(
+        ownership_text, "MGP_FIELD_OWNERSHIP_LIST",
+        [f'X({name}, FATAL, "-", "synthetic lookup")' for name in fixture_fields])
+    ownership_text = insert_fixture_rows(
+        ownership_text, "MGP_FIELD_OWNERSHIP_FORWARD_LIST",
+        ['X(FixtureTextureLookup, FATAL, "-", "synthetic sticky lookup")'])
     fixture_phases = {
         "GetBoundVertexArray": "P5e (Espryt unbarriered), P7 (Magma)",
         "GetBufferBindingSlot": "P8/P9/P13",
         "GetBufferBindingPoint": "P5e (Espryt unbarriered), P7 (Magma)",
         "GetFramebufferBindingSlot": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetImageTextureBinding": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetTextureUnitObject": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetTextureObject": "P7",
+        "FixtureTextureUnit": "P5e (Espryt unbarriered), P7 (Magma)",
+        "FixtureTextureLookup": "P7",
         "RecordError": "P9",
     }
     for field, phase in fixture_phases.items():
@@ -795,7 +810,7 @@ def self_test():
     prefix, forward = ownership_text.split("#define MGP_FIELD_OWNERSHIP_FORWARD_LIST(X)", 1)
     forward = re.sub(r'(X\(RecordError,\s*BARRIER_PULLED,\s*"P9",\s*)"[^\"]*"',
                      r'\1"OnGlError, synthetic legacy error forward"', forward, count=1)
-    forward = re.sub(r'(X\(GetTextureObject,\s*BARRIER_PULLED,\s*"P7",\s*)"[^\"]*"',
+    forward = re.sub(r'(X\(FixtureTextureLookup,\s*BARRIER_PULLED,\s*"P7",\s*)"[^\"]*"',
                      r'\1"a server-side texture handle table"', forward, count=1)
     ownership_text = prefix + "#define MGP_FIELD_OWNERSHIP_FORWARD_LIST(X)" + forward
     fill = read(PIPE_FILL)
@@ -808,6 +823,15 @@ def self_test():
     wire_inc = wire_inc[:fixture_at] + calls_fixture + wire_inc[fixture_at:]
     calls, verbs = parse_ops_and_verbs(wire_inc)
     points_inc = read(FILL_POINTS_INC)
+    fixture_bits = {name: 1 << accessors.index(name) for name in fixture_fields}
+
+    def add_mask(match):
+        extra = fixture_bits["FixtureTextureLookup"]
+        if match[1] == "kBlitOrCopy":
+            extra |= fixture_bits["FixtureTextureUnit"]
+        return f"{match[0][:match.start(2) - match.start()]}{(int(match[2], 16) << len(fixture_fields)) | extra:016x}"
+
+    points_inc = re.sub(r"// (k\w+):[^\n]*\n\s*\{\{0x([0-9a-f]+)", add_mask, points_inc)
 
     def run(own_text=None, cov=None, fill_text=None, calls_text=None):
         acc, stk, emt = parse_coverage(cov if cov is not None else coverage)
@@ -890,10 +914,10 @@ def self_test():
                      lambda: run(own_text=no_forward)))
 
     # 7. A forward row that disagrees with its field row.
-    disagree = edit(r"X\(GetTextureObject," + GAP + r"BARRIER_PULLED," + GAP + r"\"P7\"," + GAP
+    disagree = edit(r"X\(FixtureTextureLookup," + GAP + r"BARRIER_PULLED," + GAP + r"\"P7\"," + GAP
                     + r"\"a server-side texture handle table\"\)",
-                    "X(GetTextureObject, FATAL, \"-\", \"a server-side texture handle table\")",
-                    "contradict GetTextureObject's field row")
+                    "X(FixtureTextureLookup, FATAL, \"-\", \"a server-side texture handle table\")",
+                    "contradict FixtureTextureLookup's field row")
     controls.append(("a forward row that contradicts its field row",
                      "field row says BARRIER_PULLED and its forward row says FATAL",
                      lambda: run(own_text=disagree)))
@@ -1010,24 +1034,25 @@ def self_test():
         trips += expect_trip(name, because, fn)
 
     # The positive control: the real tables pass, and they partition the real field set.
-    production = run(own_text=production_ownership_text)
+    production = run(own_text=production_ownership_text, cov=production_coverage)
     require_no_barrier_pulls(production[0])
     counts = production[-1]
     total = sum(counts.values())
-    if total != len(accessors):
+    production_accessors, production_sticky, _ = parse_coverage(production_coverage)
+    if total != len(production_accessors):
         sys.exit("gen_pipe_field_ownership: self-test: the positive control does not partition "
-                 "the field set (%d of %d)" % (total, len(accessors)))
-    if len(sticky) != 5:
-        sys.exit("gen_pipe_field_ownership: self-test: Coverage.def no longer has five sticky fields")
+                 "the field set (%d of %d)" % (total, len(production_accessors)))
+    if len(production_sticky) != 4:
+        sys.exit("gen_pipe_field_ownership: self-test: Coverage.def no longer has four sticky fields")
     # EIGHT SINCE P5e (5.6): GetBufferBindingPoint joined the seven
     # when set_shader_buffers got its Coverage.def emitted row. The number is pinned rather
     # than merely derived because it is the SIZE OF THE SHAPE-ONLY SET - the rows where an
     # emitted call exists and still does not supply the field - and a row that quietly left
     # that set would flip to RECORD_SUPPLIED and let the residual fill skip a pull nothing
     # replaces. Every addition to it is a phase's deliberate act, so it is spelled here.
-    if len(refused) != 6:
+    if len(refused) != 4:
         sys.exit("gen_pipe_field_ownership: self-test: EmittedCallSuppliesTheWholeField refuses %d "
-                 "fields, not the six the contract's derivation is written against" % len(refused))
+                 "fields, not the four the contract's derivation is written against" % len(refused))
     # ---- THE ADMISSION DERIVATION, MOVED AND READ BACK (P5e gl, ID-116) ------------------
     #
     # Controls 16-18 prove the three sources are READ. These prove the three CONJUNCTS are
@@ -1051,14 +1076,14 @@ def self_test():
     # P15 moved the second: copy_framebuffer_to_texture is fire-and-forget (kWaitNone), so
     # CopyTexImage2D is no longer statically barriered and its P5e-owed pair leaves too. The
     # control below barriers that op again and the pair must come back by disjunct 1.
-    expect("GetTextureUnitObject@CopyTexImage2D is REJECTED since P15 (copy_framebuffer_to_texture "
+    expect("FixtureTextureUnit@CopyTexImage2D is REJECTED since P15 (copy_framebuffer_to_texture "
            "waits for nothing)",
-           "GetTextureUnitObject@CopyTexImage2D" not in derived)
+           "FixtureTextureUnit@CopyTexImage2D" not in derived)
     # Disjunct 2's three. Each is a debt some LATER phase owes, on a verb this phase does not
     # barrier - and CONTRACT-P5E §5.7 rules transform feedback out of P5e entirely, so the
     # static rule alone would have failed the lane on a row no package here may touch.
-    expect("GetTextureObject@CopyImageSubData is admitted (retires P7)",
-           "GetTextureObject@CopyImageSubData" in derived)
+    expect("FixtureTextureLookup@CopyImageSubData is admitted (retires P7)",
+           "FixtureTextureLookup@CopyImageSubData" in derived)
     # ... and the two rows this phase OWES are still rejected: both are P5e rows on an
     # unbarriered verb, which is exactly the debt pa and mv are retiring.
     expect("GetBoundVertexArray@DrawArrays is REJECTED (a P5e row on an unbarriered verb)",
@@ -1094,30 +1119,30 @@ def self_test():
     expect("unbarriering ReadPixels' own op drops the pair again "
            "(GetFramebufferBindingSlot@ReadPixels) and keeps the later phases' pairs",
            "GetFramebufferBindingSlot@ReadPixels" not in admitted_pairs_for(wire_text=unwaited)
-           and "GetTextureObject@ReadPixels" in admitted_pairs_for(wire_text=unwaited))
+           and "FixtureTextureLookup@ReadPixels" in admitted_pairs_for(wire_text=unwaited))
 
     recopied = set_wait("CopyFramebufferToTexture", "kWaitApplied")
-    expect("barriering copy_framebuffer_to_texture brings GetTextureUnitObject@CopyTexImage2D back "
+    expect("barriering copy_framebuffer_to_texture brings FixtureTextureUnit@CopyTexImage2D back "
            "(disjunct 1)",
-           "GetTextureUnitObject@CopyTexImage2D" in admitted_pairs_for(wire_text=recopied))
+           "FixtureTextureUnit@CopyTexImage2D" in admitted_pairs_for(wire_text=recopied))
 
     # The same disjunct from the other side. ID-118 moved ResourceCopyRegion to a barriered wait
-    # class; unbarrier it again and its P5e-owed pairs go, while GetTextureObject stays admitted
+    # class; unbarrier it again and its P5e-owed pairs go, while FixtureTextureLookup stays admitted
     # on ID-125's second disjunct because it retires in P7. BOTH disjuncts hold for that pair
     # today and this control is what says they are independent rather than one masking the other.
     uncopied = unbarrier("ResourceCopyRegion")
     expect("unbarriering ResourceCopyRegion drops its P5e-owed @CopyImageSubData pairs",
            "GetFramebufferBindingSlot@CopyImageSubData"
            not in admitted_pairs_for(wire_text=uncopied))
-    expect("GetTextureObject@CopyImageSubData is admitted by BOTH disjuncts (ID-118 and ID-125)",
-           "GetTextureObject@CopyImageSubData" in admitted_pairs_for(wire_text=uncopied)
-           and "GetTextureObject@CopyImageSubData" in derived)
+    expect("FixtureTextureLookup@CopyImageSubData is admitted by BOTH disjuncts (ID-118 and ID-125)",
+           "FixtureTextureLookup@CopyImageSubData" in admitted_pairs_for(wire_text=uncopied)
+           and "FixtureTextureLookup@CopyImageSubData" in derived)
 
-    owed_now = edit(r"X\(GetTextureObject," + GAP + r"BARRIER_PULLED," + GAP + r'"[^"]*",',
-                    'X(GetTextureObject, BARRIER_PULLED, "P5e (moved by the control)",',
+    owed_now = edit(r"X\(FixtureTextureLookup," + GAP + r"BARRIER_PULLED," + GAP + r'"[^"]*",',
+                    'X(FixtureTextureLookup, BARRIER_PULLED, "P5e (moved by the control)",',
                     "move the texture lookup into the current phase")
     expect("a current-phase row leaves the unbarriered verb's allowlist",
-           "GetTextureObject@CopyImageSubData" not in admitted_pairs_for(own_text=owed_now, wire_text=uncopied))
+           "FixtureTextureLookup@CopyImageSubData" not in admitted_pairs_for(own_text=owed_now, wire_text=uncopied))
 
     # Conjunct 1, the ownership row: a field that stops being a debt stops being admitted.
     not_a_debt = edit(r"X\(GetFramebufferBindingSlot," + GAP + r"BARRIER_PULLED," + GAP
@@ -1159,7 +1184,8 @@ def self_test():
                  % (len(controls) - trips, len(controls)))
     print("gen_pipe_field_ownership: self-test: %d negative-control trip(s), each asserted against "
           "its OWN message; harness control OK; positive control OK "
-          "(%d fields partitioned, 5 sticky forwards, 6 refusals)" % (trips, total))
+          "(%d fields partitioned, %d sticky forwards, %d refusals)"
+          % (trips, total, len(production_sticky), len(refused)))
     print("gen_pipe_field_ownership: self-test: %d admission-derivation control(s) held; the "
           "synthetic legacy allowlist is %d pair(s); production has zero debt"
           % (len(derivation), len(derived)))

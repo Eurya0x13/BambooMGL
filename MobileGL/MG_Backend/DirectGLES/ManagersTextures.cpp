@@ -7,32 +7,67 @@
 // End of Source File Header
 
 #include "ManagersInternal.h"
+#include "DirectGLESInternal.h"
+#include <MG_Util/Metrics/TextureMetrics.h>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     static Bool IsAngleLlvmpipeRenderer() {
         return g_GLESCapabilities.IsAngleLlvmpipeRenderer;
     }
 
-    // P3b/P4b (wave 2-D, package D3). See the declaration for why a view's storage clauses are
-    // asked of another record, why null means "ask again" and why the deletion order cannot
-    // strand this walk.
-    const MG_Pipe::MGPipeResourceRecord* PipeTextureStorageRecordForRecord(
-        const MG_Pipe::MGPipeResourceRecord& record) {
-        // ONE hop is the shape the client emits and the second is already generous; the bound is
-        // here so a cyclic chain is a null answer rather than a hang, not because a real chain
-        // is ever this long.
-        constexpr Uint32 kViewChainBound = 4;
-        const MG_Pipe::MGPipeResourceRecord* storage = &record;
-        for (Uint32 hop = 0; hop < kViewChainBound; ++hop) {
-            if (MG_Pipe::MGPipeHandleIsNull(storage->Desc.ViewOf)) return storage;
-            storage = PipeTextureRecordForHandle(storage->Desc.ViewOf);
-            if (storage == nullptr) return nullptr;
-        }
-        return nullptr;
-    }
-
     namespace TextureImpl {
-        BackendTextureObject::BackendTextureObject() {
+        namespace {
+            struct RetiredTexture {
+                TwinKey owner;
+                Uint generation;
+                Array<GLuint, 2> names;
+            };
+
+            auto& RetiredTextures() {
+                static auto& textures = *new Vector<RetiredTexture>();
+                return textures;
+            }
+
+            TwinKey TextureOwner() {
+                TwinKey owner{};
+                CurrentTwinKey(&owner);
+                return owner;
+            }
+
+            void DrainRetiredTextures() {
+                auto& retired = RetiredTextures();
+                if (retired.empty() || !IsBackendContextCurrentOnThisThread()) return;
+                const auto owner = TextureOwner();
+                std::erase_if(retired, [&](const RetiredTexture& texture) {
+                    if (texture.generation != g_backendContextGeneration) return true;
+                    if (texture.owner != owner) return false;
+                    g_GLESFuncs.glDeleteTextures(texture.names.size(), texture.names.data());
+                    return true;
+                });
+            }
+        } // namespace
+
+        BackendTextureObject* FindTextureTwin(const MG_State::GLState::ITextureObject* texture) {
+            auto* twin = texture ? texture->BackendTexture().get() : nullptr;
+            return twin && twin->OwnsCurrentNamespace() ? twin : nullptr;
+        }
+
+        const SharedPtr<BackendTextureObject>& EnsureTextureTwin(MG_State::GLState::ITextureObject& texture) {
+            auto& twin = texture.BackendTexture();
+            DrainRetiredTextures();
+            if (!twin || !twin->OwnsCurrentNamespace()) twin = MakeShared<BackendTextureObject>();
+            return twin;
+        }
+
+        void OnShareGroupDestroyed(TwinKey owner) {
+            std::erase_if(RetiredTextures(), [owner](const RetiredTexture& texture) { return texture.owner == owner; });
+        }
+
+        Bool BackendTextureObject::OwnsCurrentNamespace() const {
+            return m_contextGeneration == g_backendContextGeneration && m_owner == TextureOwner();
+        }
+
+        BackendTextureObject::BackendTextureObject() : m_owner(TextureOwner()) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -76,9 +111,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }();
             if (m_contextGeneration == g_backendContextGeneration && g_GLESFuncs.glDeleteTextures &&
                 !s_expLeakTextureDeletes) {
-                g_GLESFuncs.glDeleteTextures(1, &m_backendTextureId);
-                if (m_bufferImageSplitViewId != 0) {
-                    g_GLESFuncs.glDeleteTextures(1, &m_bufferImageSplitViewId);
+                if (OwnsCurrentNamespace() && IsBackendContextCurrentOnThisThread()) {
+                    g_GLESFuncs.glDeleteTextures(1, &m_backendTextureId);
+                    if (m_bufferImageSplitViewId != 0) g_GLESFuncs.glDeleteTextures(1, &m_bufferImageSplitViewId);
+                } else {
+                    RetiredTextures().push_back(
+                        {m_owner, m_contextGeneration, {m_backendTextureId, m_bufferImageSplitViewId}});
                 }
             }
             m_backendTextureId = 0;
@@ -108,174 +146,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         // P5e (tx2), CONTRACT-P5E §5.2 / scout G-S2-5. See the declaration.
-        void BackendTextureObject::RequireImageBindableStorageByHandle(MG_Pipe::MGPipeHandle res,
-                                                                       const MG_Pipe::MGPipeResourceRecord& record) {
-            if (m_imageBindableStorageRequired) {
-                return;
-            }
-            // P13 W4b (defect h): monolith's record arm takes the body too; its old arm only
-            // cleared m_isInitialized and replayed the frontend shadow at the next sync.
-            const auto format = static_cast<TextureInternalFormat>(record.Desc.InternalFormat);
-            // ES image binding needs immutable storage, but an already
-            // immutable core-format allocation needs no replacement. Keep
-            // its GPU contents and native name; normal serial/shape checks
-            // below still consume pending uploads and real redefinitions.
-            if (m_isInitialized && m_backendStorageImmutable && !GetImageBindableStorageWidening(format)) {
-                m_imageBindableStorageRequired = true;
-                m_forceTextureParamsResync = true;
-                return;
-            }
-            // P9 W2: EVERY BYTE THIS RE-MINT REPLAYS IS ALREADY ON THE
-            // SERVER. The GPU image holds what the GPU wrote (render targets, clears, copies,
-            // generated mips, image stores) and the staged store holds what the client uploaded;
-            // the client is never asked, so no pull protocol exists. Reading only the store would
-            // be wrong: a GPU-written level's store run is stale or absent - both host corpus
-            // re-mints (iris-photon, iris-derivative) are render targets with no staged bytes.
-            const Bool hadBackendStorage = m_isInitialized;
-            // The R-16 control for W2-b's fallback below: a readback the driver refuses cannot be
-            // produced on the host (llvmpipe renders every image format), so the test lane forces
-            // one. Read by the SERVER, like the MGITEST_MAGMA_FORCE_* knobs.
-            static const Bool s_forceReadbackFailure =
-                std::getenv("MGITEST_ESPRYT_FORCE_REMINT_READBACK_FAILURE") != nullptr;
-            auto& store = MG_Record::ServerStagedTexture();
-            const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(res);
-            const auto target = BufferImpl::StagedTextureTargetForPipeTarget(record.Desc.Target);
-            GLenum canonicalFormat = GL_NONE, canonicalType = GL_NONE;
-            MG_Util::TextureFormatProcessor::NormalizePixelFormat(MG_Util::ConvertTextureInternalFormatToGLEnum(format),
-                                                                  {}, nullptr, &canonicalFormat, &canonicalType);
-            for (const auto& uploadTarget : BufferImpl::StagedUploadTargetsForPipeTarget(record.Desc.Target)) {
-                for (Uint32 level = 0; level < record.Desc.Levels; ++level) {
-                    const auto targetCode = static_cast<Uint16>(uploadTarget);
-                    const auto levelCode = static_cast<Uint16>(level);
-                    const IntVec3 extent = store.LevelExtentOrUndefined(key, targetCode, levelCode);
-                    if (extent.x() <= 0 || extent.y() <= 0 || extent.z() <= 0) continue;
-                    const auto* pending = FindPipeTextureUpload(record, targetCode, levelCode);
-                    const Bool covered = store.IsCovered(key, targetCode, levelCode);
-                    const MG_Pipe::MGPBox whole{0,
-                                                0,
-                                                0,
-                                                static_cast<Uint32>(extent.x()),
-                                                static_cast<Uint32>(extent.y()),
-                                                static_cast<Uint32>(extent.z())};
-                    // A genuinely full pending write owns every byte. A
-                    // union box covering the level is not sufficient when
-                    // its explicit rectangles leave GPU-written gaps.
-                    const auto coversWhole = [&](const auto& box) {
-                        return box.X == 0 && box.Y == 0 && box.Z == 0 && box.W == whole.W && box.H == whole.H &&
-                               box.D == whole.D;
-                    };
-                    const Bool pendingWhole =
-                        pending && (pending->Regions.empty()
-                                        ? coversWhole(pending->UnionBox)
-                                        : std::any_of(pending->Regions.begin(), pending->Regions.end(), coversWhole));
-                    // W2-a: ONLY A LEVEL THE DRIVER ACTUALLY HOLDS IS READ BACK. The store's
-                    // Defined-ness follows the client's respecifies, the driver's follows this
-                    // twin's last sync, and the two differ for a level defined (null data, or null
-                    // data plus a partial upload) after that sync: the driver has no such level, so
-                    // the GPU cannot have written it. A covered level then replays its staged run
-                    // (the client's whole-level shadow, pending boxes included) and an uncovered one
-                    // is undefined content with nothing to preserve. Reading it anyway was
-                    // Fatal{ResourceUnavailable, "image-promotion-readback"} on legal GL.
-                    const Bool nativeLevel =
-                        m_isInitialized && NativeTextureLevelHasExtent(m_backendTextureId, target, uploadTarget,
-                                                                       static_cast<GLint>(level), extent);
-                    if (nativeLevel && !(covered && pendingWhole)) {
-                        Vector<Uint8> snapshot;
-                        const Bool readBack =
-                            !s_forceReadbackFailure && ReadTextureLevelTight(m_backendTextureId, target, uploadTarget,
-                                                                             format, static_cast<GLint>(level), extent,
-                                                                             /*sourceUsesImageCarrier=*/false,
-                                                                             canonicalFormat, canonicalType, snapshot);
-                        if (!readBack && !covered) {
-                            // The GPU holds this level, the driver will not hand it back, and no
-                            // CPU byte of it exists anywhere: the one case with no honest answer.
-                            MGLOG_F("MGPipe: Fatal{ResourceUnavailable, \"image-promotion-readback\"} {%u,%u} level=%u",
-                                    res.Slot, res.Gen, level);
-                            std::abort();
-                        }
-                        if (!readBack) {
-                            // W2-b: the driver refused the readback (a format it cannot attach
-                            // to a framebuffer - SNORM without EXT_render_snorm, 16-bit norm
-                            // without EXT_texture_norm16, float without EXT_color_buffer_float)
-                            // but the store covers the level. Its staged run is exactly what the
-                            // monolith re-mint replays; texels the GPU wrote since that upload
-                            // are not preserved, which is monolith's answer too.
-                            MGLOG_W_ONCE("MGPipe: image promotion of texture {%u,%u} level %u: the driver "
-                                         "refused the readback (internal format %u); replaying the level's "
-                                         "staged bytes instead (remint-readback-fallback)",
-                                         res.Slot, res.Gen, level, record.Desc.InternalFormat);
-                        }
-                        if (readBack && pending) {
-                            // Native contents include prior draws/image
-                            // writes; the pending stage owns ONLY its boxes.
-                            // Merge those boxes before adopting a whole-level
-                            // snapshot, never overwrite untouched GPU texels
-                            // with the rest of a stale client staging run.
-                            const SizeT pixels = static_cast<SizeT>(extent.x()) * extent.y() * extent.z();
-                            const SizeT stagedSize = store.LevelByteSize(key, targetCode, levelCode);
-                            if (!covered || !pixels || snapshot.size() != stagedSize || stagedSize % pixels) {
-                                MGLOG_F("MGPipe: Fatal{StageSnapshotTooNarrow, \"image-promotion-pending\"}");
-                                std::abort();
-                            }
-                            const SizeT bpp = stagedSize / pixels;
-                            const Uint8* staged =
-                                store.RequireLevelBytes(key, targetCode, levelCode, "image-promotion");
-                            const auto merge = [&](Int32 x, Int32 y, Int32 z, Uint32 w, Uint32 h, Uint32 d) {
-                                if (x < 0 || y < 0 || z < 0 || Uint64(x) + w > whole.W || Uint64(y) + h > whole.H ||
-                                    Uint64(z) + d > whole.D) {
-                                    MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"image-promotion-region\"}");
-                                    std::abort();
-                                }
-                                for (Uint32 slice = 0; slice < d; ++slice) {
-                                    for (Uint32 row = 0; row < h; ++row) {
-                                        const SizeT offset =
-                                            ((static_cast<SizeT>(z + slice) * whole.H + y + row) * whole.W + x) * bpp;
-                                        Memcpy(snapshot.data() + offset, staged + offset, static_cast<SizeT>(w) * bpp);
-                                    }
-                                }
-                            };
-                            if (pending->Regions.empty()) {
-                                const auto& box = pending->UnionBox;
-                                merge(box.X, box.Y, box.Z, box.W, box.H, box.D);
-                            } else {
-                                for (const auto& box : pending->Regions)
-                                    merge(box.X, box.Y, box.Z, box.W, box.H, box.D);
-                            }
-                        }
-                        if (readBack) {
-                            store.Adopt(key, targetCode, levelCode, extent, snapshot.data(), snapshot.size());
-                        }
-                    }
-                    // Undefined contents have no byte run to preserve. A
-                    // first allocation can still be image-bindable without
-                    // inventing an upload or consulting the frontend.
-                    if (!store.IsCovered(key, targetCode, levelCode)) continue;
-                    if (!RearmPipeTextureLevelUpload(
-                            res,
-                            MG_Pipe::MGPipePackSubDataTarget(record.Desc.Target, static_cast<Uint32>(uploadTarget)),
-                            levelCode, whole)) {
-                        MGLOG_F("MGPipe: Fatal{ResourceUnavailable, \"image-promotion-pending-capacity\"}");
-                        std::abort();
-                    }
-                }
-            }
-            // W2-d: `trp=` counts a re-mint of storage the backend ALREADY held, on this arm as
-            // on the frontend one (which counts in RequireImageBindableStorage). The keep path
-            // above is not a re-mint and returns before this; a first allocation holds nothing.
-            if (hadBackendStorage && MG_Util::PipeStats::Enabled()) {
-                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureRemintPulls, 1);
-            }
-            // Every defined byte now belongs to the server and every required
-            // replay is in its pending set. The existing upload path builds and
-            // fills the immutable/widened carrier from those records.
-            m_imageBindableStorageRequired = true;
-            m_isInitialized = false;
-            // The widened carrier's swizzle override, exactly as the frontend overload's tail
-            // sets it and for the same reason: the parameter sync is gated on a params version
-            // this transition does not move.
-            m_forceTextureParamsResync = true;
-        }
-
         // Replaces one level's shadow bytes with what the driver texture holds for it, then copies
         // back the client writes the driver has not been sent yet - exactly the texels written
         // (the level's dirty footprint), not the union box or the rect list, which also span texels
@@ -285,21 +155,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // image at this level and extent (defined after the last sync), or the readback cannot be
         // served (a multisample image, a format the driver will not attach to a framebuffer).
         //
-        // P11 M, `pipePending` (push builds): THE CLIENT WRITES THE DRIVER HAS NOT BEEN SENT MAY
-        // LIVE IN THE APPLIER'S PENDING SET INSTEAD. On the texture handle arm the client clears its
-        // own dirty flags when it emits a level (D-D5), so the frontend model below answers "clean"
-        // for a write that is still only in the shadow; the entry the applier accumulated for this
-        // (uploadTarget, level) names the same shadow-grid boxes. Both are merged over the
-        // snapshot. Only a box-only entry whose box IS the level owns every byte of it (dev's rule:
-        // a union box spanning the level with gaps in it is not a whole-level write); an entry with
-        // regions never short-circuits, since accumulated regions may overlap and their texels do
-        // not add up - the readback and the merge below give the same bytes when they do cover it.
-        // Null on the pull build's arm and the legacy arm.
         static Bool AdoptDriverLevelIntoShadow(GLuint backendTextureId, BackendTextureObject& backendTexture,
                                                const MG_State::GLState::ITextureObject& stateTextureObject,
                                                MG_State::GLState::TextureObjectMipmap& mipmapObject,
-                                               TextureUploadTarget uploadTarget, Uint level,
-                                               const MG_Pipe::MGPipeResourceRecord::PendingUpload* pipePending) {
+                                               TextureUploadTarget uploadTarget, Uint level) {
             const IntVec3 texelSize = mipmapObject.GetMipmapTexelSize(uploadTarget, level);
             const IntVec3 extent{texelSize.x(), texelSize.y(), std::max(texelSize.z(), 1)};
             const SizeT texelCount =
@@ -311,36 +170,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (const auto& box : pending) {
                 pendingTexels += box.TexelCount();
             }
-            if (!pending.empty() && pendingTexels >= texelCount) return false;
-            // Every box the entry names, checked against the level before anything is read: a box
-            // outside it is a corrupt record, and the answer is the pre-readback one (keep the
-            // shadow) rather than a copy out of bounds.
-            const auto pipeBoxInLevel = [&](Int32 x, Int32 y, Int32 z, Uint32 w, Uint32 h, Uint32 d) {
-                return x >= 0 && y >= 0 && z >= 0 && Uint64(x) + w <= Uint64(extent.x()) &&
-                       Uint64(y) + h <= Uint64(extent.y()) && Uint64(z) + d <= Uint64(extent.z());
-            };
-            if (pipePending != nullptr) {
-                const auto& box = pipePending->UnionBox;
-                if (!pipeBoxInLevel(box.X, box.Y, box.Z, box.W, box.H, box.D)) {
-                    MGLOG_E_ONCE("MGPipe: texture %u level %u: a pending upload's box lies outside the level; the "
-                                 "image-bindable re-mint replays the shadow as it stands",
-                                 stateTextureObject.GetExternalIndex(), level);
-                    return false;
-                }
-                for (const auto& region : pipePending->Regions) {
-                    if (!pipeBoxInLevel(region.X, region.Y, region.Z, region.W, region.H, region.D)) {
-                        MGLOG_E_ONCE("MGPipe: texture %u level %u: a pending upload's region lies outside the "
-                                     "level; the image-bindable re-mint replays the shadow as it stands",
-                                     stateTextureObject.GetExternalIndex(), level);
-                        return false;
-                    }
-                }
-                if (pipePending->Regions.empty() && box.X == 0 && box.Y == 0 && box.Z == 0 &&
-                    box.W == static_cast<Uint32>(extent.x()) && box.H == static_cast<Uint32>(extent.y()) &&
-                    box.D == static_cast<Uint32>(extent.z())) {
-                    return false;
-                }
-            }
+            if (pendingTexels >= texelCount) return true;
             if (mipmapObject.GetMipmapCompressedFormat(uploadTarget, level) != GL_NONE) return false;
             if (!g_GLESFuncs.glGetTexLevelParameteriv) return false;
 
@@ -356,7 +186,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glGetTexLevelParameteriv(faceTarget, static_cast<GLint>(level), GL_TEXTURE_DEPTH, &driverDepth);
             if (driverWidth != backendExtent.x() || driverHeight != backendExtent.y() ||
                 std::max(driverDepth, 1) != std::max(backendExtent.z(), 1)) {
-                return false;
+                // The frontend defined this extent after the last driver sync.
+                return true;
             }
 
             const TextureInternalFormat format = stateTextureObject.GetFormat();
@@ -393,33 +224,52 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                 }
             }
-            if (pipePending != nullptr) {
-                // The same merge for the applier's entry: its regions when it carries a list, its
-                // union box when it does not (RegionCount 0 = "the box is the whole story", D-D3).
-                const SizeT bpp = shadowBytes / texelCount;
-                const SizeT rowBytes = static_cast<SizeT>(extent.x()) * bpp;
-                const SizeT sliceBytes = static_cast<SizeT>(extent.y()) * rowBytes;
-                const auto mergePipeBox = [&](Int32 x, Int32 y, Int32 z, Uint32 w, Uint32 h, Uint32 d) {
-                    for (Uint32 slice = 0; slice < d; ++slice) {
-                        for (Uint32 row = 0; row < h; ++row) {
-                            const SizeT offset = static_cast<SizeT>(z + static_cast<Int32>(slice)) * sliceBytes +
-                                                 static_cast<SizeT>(y + static_cast<Int32>(row)) * rowBytes +
-                                                 static_cast<SizeT>(x) * bpp;
-                            Memcpy(snapshot.data() + offset, shadow + offset, static_cast<SizeT>(w) * bpp);
-                        }
-                    }
-                };
-                if (pipePending->Regions.empty()) {
-                    const auto& box = pipePending->UnionBox;
-                    mergePipeBox(box.X, box.Y, box.Z, box.W, box.H, box.D);
-                } else {
-                    for (const auto& region : pipePending->Regions) {
-                        mergePipeBox(region.X, region.Y, region.Z, region.W, region.H, region.D);
-                    }
-                }
-            }
             Memcpy(shadow, snapshot.data(), shadowBytes);
             return true;
+        }
+
+        void BackendTextureObject::RequireImageBindableStorage(MG_State::GLState::ITextureObject& texture) {
+            if (m_imageBindableStorageRequired) return;
+
+            auto* frontend = &texture;
+            const auto format = frontend->GetFormat();
+            if (m_isInitialized && m_backendStorageImmutable && !GetImageBindableStorageWidening(format) &&
+                frontend->GetStorageType() != TextureStorageType::Buffer) {
+                m_imageBindableStorageRequired = true;
+                m_forceTextureParamsResync = true;
+                return;
+            }
+
+            auto* mipmap = MG_State::GLState::AsMipmapTexture(frontend);
+            if (mipmap != nullptr && !frontend->IsTextureView()) {
+                static const Bool forceReadbackFailure =
+                    std::getenv("MGITEST_ESPRYT_FORCE_REMINT_READBACK_FAILURE") != nullptr;
+                Vector<std::pair<TextureUploadTarget, Uint>> levels;
+                for (const auto uploadTarget : frontend->GetUploadTargets()) {
+                    for (Uint level = 0; level < mipmap->GetMipmapLevelCount(); ++level) {
+                        const auto extent = mipmap->GetMipmapTexelSize(uploadTarget, level);
+                        if (extent.x() <= 0 || extent.y() <= 0 || extent.z() <= 0) continue;
+                        if (m_isInitialized && m_cpuShadowStale &&
+                            (forceReadbackFailure || !AdoptDriverLevelIntoShadow(m_backendTextureId, *this, *frontend,
+                                                                                 *mipmap, uploadTarget, level))) {
+                            MGLOG_E_ONCE("Cannot preserve GPU-written pixels during image storage conversion.");
+                            return;
+                        }
+                        levels.emplace_back(uploadTarget, level);
+                    }
+                }
+                if (m_isInitialized && forceReadbackFailure) {
+                    MGLOG_D("remint-readback-fallback: frontend pixels are current");
+                }
+                for (const auto& [target, level] : levels)
+                    mipmap->MarkStorageDirty(target, level);
+            }
+            if (m_isInitialized && MG_Util::PipeStats::Enabled()) {
+                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureRemintPulls, 1);
+            }
+            m_imageBindableStorageRequired = true;
+            m_isInitialized = false;
+            m_forceTextureParamsResync = true;
         }
 
         void BackendTextureObject::RecreateBackendTexture() {
@@ -464,6 +314,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // aspect rather than merely mis-filtering.
             m_cacheLodRange = {0, 1000};
             m_cacheBorderColor = {0.0f, 0.0f, 0.0f, 0.0f};
+            m_cacheBorderColorI = {};
+            m_cacheBorderColorUI = {};
+            m_cacheBorderColorForm = BorderColorForm::Float;
             m_cacheSwizzleParams = {TextureSwizzleParam::Red, TextureSwizzleParam::Green, TextureSwizzleParam::Blue,
                                     TextureSwizzleParam::Alpha};
             m_cacheDepthStencilTextureMode = GL_DEPTH_COMPONENT;
@@ -538,14 +391,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
             }
         }
-// P5e (tx2), CONTRACT-P5E §5.2: THE TEXTURE'S TARGET, from the descriptor whenever a record was
-// resolved. The two live `GetTarget()` reads left INSIDE the handle arm (scout G-S2-2, the
-// parameter sync and the built-in sampler sync) read Desc.Target here, through the same
-// StagedTextureTargetForPipeTarget mapping the storage sync already routes through - so all
-// three bodies answer the question from one carrier rather than two authorities.
-#define MGB_TEXPARAM_TARGET(rec, obj)                                                                                  \
-    ((rec) != nullptr ? BufferImpl::StagedTextureTargetForPipeTarget((rec)->Desc.Target) : (obj)->GetTarget())
-
         // The ES entry point for EXT/OES_texture_view, whichever spelling this driver brought.
         // Callers must have checked g_GLESCapabilities.SupportsTextureView first - the capability
         // is the extension AND the pointer, because eglGetProcAddress hands back live-looking
@@ -557,218 +402,69 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return reinterpret_cast<MG_External::GLES::glTextureViewEXT_PTR>(g_GLESFuncs.glTextureViewOES);
         }
 
-        // P5e (tx2): see the declaration for the split between what the record answers and what
-        // the wire still cannot say about a view.
-        void BackendTextureObject::SyncTextureViewToBackendByRecord(
-            MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPipeResourceRecord& record,
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
+        void BackendTextureObject::SyncTextureViewToBackend(const MG_State::GLState::ITextureObject& view) {
             if (!g_GLESCapabilities.SupportsTextureView) {
-                // Unreachable through the API - the frontend refuses glTextureView without
-                // GL_ARB_texture_view - and kept for the reason the frontend arm keeps its twin.
-                MGLOG_E_ONCE("Texture view %u reached the backend on a driver without "
-                             "EXT/OES_texture_view.",
-                             record.Desc.GlNameForDiag);
+                MGLOG_E_ONCE("Texture view %u requires EXT/OES_texture_view.", view.GetExternalIndex());
                 return;
             }
-            // The storage owner by handle, through the same by-handle entry every other draw-path
-            // texture takes: no frontend object, no allocator probe.
-            const SharedPtr<BackendTextureObject> storageBackendObject =
-                SyncTextureToBackendByHandle(record.Desc.ViewOf, m_imageBindableStorageRequired);
-            if (!storageBackendObject) {
-                MGLOG_E_ONCE("Failed to sync the storage texture {%u, %u} of view %u on the handle arm.",
-                             record.Desc.ViewOf.Slot, record.Desc.ViewOf.Gen, record.Desc.GlNameForDiag);
+
+            const auto& owner = view.GetViewStorageOwner();
+            const auto& storage = SyncTexture(*owner, m_imageBindableStorageRequired);
+            if (!storage || !storage->HasBackendStorage()) return;
+
+            const Uint storageId = storage->GetBackendTextureId();
+            if (m_isInitialized && m_viewSourceBackendTextureId == storageId) {
+                m_syncedShapeVersion = owner->GetShapeVersion();
+                m_syncedContentVersion = owner->GetContentVersion();
                 return;
             }
-            const Uint storageBackendTextureId = storageBackendObject->GetBackendTextureId();
-            if (storageBackendTextureId == 0) {
-                MGLOG_D("Storage texture of view %u has no ES name yet.", record.Desc.GlNameForDiag);
-                return;
-            }
-            // P3b/P4b D3: THE SERIAL THIS TWIN STAMPS IS THE STORAGE'S, not this view's, because
-            // the gate that reads it back (IsDrawSyncCleanByRecord) now asks the same record. It
-            // is read AFTER the storage sync above - which has just consumed the owner's pending
-            // uploads - and taken by VALUE, because the applier's vector may move under any later
-            // call and a Uint64 cannot dangle. A storage record that has gone answers 0, which
-            // the gate reads as "never clean": the direction that re-syncs.
-            const MG_Pipe::MGPipeResourceRecord* storageRecord = PipeTextureStorageRecordForRecord(record);
-            const Uint64 storageSerial = storageRecord != nullptr ? storageRecord->Serial : 0;
-            if (m_isInitialized && m_viewSourceBackendTextureId == storageBackendTextureId) {
-                // The steady case, and the only one this arm has to be fast at: one record read,
-                // one integer compare and the serial stamp that keeps the aggregate clean gate
-                // (IsDrawSyncCleanByRecord) answering true for the next draw.
-                m_syncedResourceSerial = storageSerial;
-                return;
-            }
-            // The view window is a sampler-view CSO, created even when this
-            // texture is only image-bound or attached to an FBO. It is not part
-            // of the resource descriptor, and needs no frontend fallback.
-            (void)stateTextureObject;
-            const auto& applier = MG_Pipe::MGPipeApplier();
-            const auto handle = record.ViewCso;
-            if (MG_Pipe::MGPipeHandleIsNull(handle) || handle.Slot >= applier.SamplerViewCsos.size()) {
-                MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"texture-view-cso\"} {%u,%u}", res.Slot, res.Gen);
-                std::abort();
-            }
-            const auto& cso = applier.SamplerViewCsos[handle.Slot];
-            const auto& view = cso.View;
-            if (!cso.Live || cso.Gen != handle.Gen || view.Texture != res || !view.NumLevels || !view.NumLayers) {
-                MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"texture-view-window\"} {%u,%u}", res.Slot, res.Gen);
-                std::abort();
-            }
-            const auto viewTarget = BufferImpl::StagedTextureTargetForPipeTarget(record.Desc.Target);
-            const GLenum nativeTarget = ConvertTextureTargetToBackendGLEnum(viewTarget);
+
+            const auto target = view.GetTarget();
+            const GLenum nativeTarget = ConvertTextureTargetToBackendGLEnum(target);
             GLenum internalFormat = 0, transferFormat = 0, transferType = 0;
-            GenerateTextureFormatInfo(static_cast<TextureInternalFormat>(view.InternalFormat), &internalFormat,
-                                      &transferFormat, &transferType, viewTarget);
-            // A name already bound or used as a view cannot be redefined by
-            // glTextureView. This also invalidates native binding/FBO caches.
+            GenerateTextureFormatInfo(view.GetFormat(), &internalFormat, &transferFormat, &transferType, target);
+
+            // Native texture view names cannot be rebound to different storage.
             RecreateBackendTexture();
             DebugImpl::ErrorLopper::Clear();
-            ResolveTextureViewEntryPoint()(m_backendTextureId, nativeTarget, storageBackendTextureId, internalFormat,
-                                           view.MinLevel, view.NumLevels, view.MinLayer, view.NumLayers);
+            ResolveTextureViewEntryPoint()(m_backendTextureId, nativeTarget, storageId, internalFormat,
+                                           view.GetViewMinLevel(), view.GetViewNumLevels(), view.GetViewMinLayer(),
+                                           view.GetViewNumLayers());
             const GLenum error = g_GLESFuncs.glGetError();
             if (error != GL_NO_ERROR) {
-                MGLOG_F("MGPipe: Fatal{ResourceUnavailable, \"texture-view-native\"} {%u,%u} error=0x%x", res.Slot,
-                        res.Gen, error);
+                MGLOG_F("Failed to create native texture view %u: error 0x%x", view.GetExternalIndex(), error);
                 std::abort();
             }
-            m_viewSourceBackendTextureId = storageBackendTextureId;
+            const auto size = view.GetBaseSize();
+            m_viewSourceBackendTextureId = storageId;
             m_isInitialized = true;
             m_backendStorageImmutable = true;
-            m_prevTextureInfo = {static_cast<TextureInternalFormat>(record.Desc.InternalFormat),
-                                 record.Desc.Width,
-                                 record.Desc.Height,
-                                 record.Desc.Depth,
-                                 view.NumLevels,
+            m_prevTextureInfo = {view.GetFormat(),
+                                 static_cast<SizeT>(size.x()),
+                                 static_cast<SizeT>(size.y()),
+                                 static_cast<SizeT>(size.z()),
+                                 view.GetViewNumLevels(),
                                  0,
-                                 record.Desc.Samples,
-                                 record.Desc.FixedSampleLocations != 0};
-            // The storage's, for the steady arm's reason above (P3b/P4b D3).
-            m_syncedResourceSerial = storageSerial;
-        }
-
-
-        // Stamps the same per-draw clean-gate keys a completed storage sync stamps, so a view
-        // that needs no work costs the same nothing per draw that any other synced texture does.
-        void BackendTextureObject::StampViewSyncKeys(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
-            if (MG_Pipe::gPipeInputs->IsLive()) {
-                m_syncedShapeContextId = MG_Pipe::gPipeInputs->GetTextureContextId();
-                m_syncedShapeGeneration = MG_Pipe::gPipeInputs->GetSamplingResolutionGeneration();
-                m_syncedShapeParamsVersion = stateTextureObject->GetTextureParamsVersion();
-            }
-            m_syncedContentVersion = stateTextureObject->GetContentVersion();
-        }
-
-        const SamplerParameters* BackendTextureObject::ResolvePushedBuiltinSampler(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject,
-            const MG_Pipe::MGPipeResourceRecord* record) {
-            if (record == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture %u has no applier record on the handle arm, so its "
-                             "built-in sampler cannot be pushed (handle {%u, %u})",
-                             TextureDiagName(stateTextureObject, record), m_pushedSyncHandle.Slot,
-                             m_pushedSyncHandle.Gen);
-                return nullptr;
-            }
-            // NO set_texture_params HAS BEEN APPLIED FOR THIS TEXTURE YET, which is not the same
-            // thing as a malformed one and must not be read as one. ParamsSerial is the
-            // applier's own "have I ever stored a params record here" (it is bumped on every
-            // set_texture_params and starts at 0), and Params is value-initialized beside it -
-            // so on a texture the application has never given a parameter to, BuiltinSampler is
-            // null because the record was never written, not because a client wrote a null.
-            // There is nothing to push in that state; SyncTextureParamsToBackend's own gate
-            // reaches the same conclusion silently (m_syncedParamsSerial starts at 0 too and the
-            // compare skips), and this decline is made silent for the same reason. Found by the
-            // verification round's census: three cases were declining loudly here on textures
-            // that had simply never been glTexParameter'd.
-            if (record->ParamsSerial == 0) {
-                MGLOG_D("Texture %u has no set_texture_params record yet, so it has no built-in "
-                        "sampler to push.",
-                        TextureDiagName(stateTextureObject, record));
-                return nullptr;
-            }
-            // D-E1: kMGPipeNullHandle in a record that WAS written is Fatal{ProtocolCorruption}
-            // territory - EVERY ITextureObject owns a SamplerObject, so a null is a malformed
-            // record and not "no sampler". The applier is where that verdict is raised; this
-            // side names it and declines, because a backend that sampled through whatever the
-            // driver texture last held would be the silent half of the same bug.
-            const MG_Pipe::MGPipeHandle builtin = record->Params.BuiltinSampler;
-            if (MG_Pipe::MGPipeHandleIsNull(builtin)) {
-                MGLOG_E_ONCE("MGPipe: texture %u's set_texture_params names the null handle as its "
-                             "built-in sampler CSO; every texture owns a sampler object, so this "
-                             "record is malformed - declining the built-in sampler push",
-                             TextureDiagName(stateTextureObject, record));
-                return nullptr;
-            }
-            const auto* cso = PipeSamplerCsoRecordForHandle(builtin);
-            if (cso == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture %u's built-in sampler CSO {%u, %u} has no applier "
-                             "record - declining the built-in sampler push",
-                             TextureDiagName(stateTextureObject, record), builtin.Slot, builtin.Gen);
-                return nullptr;
-            }
-            // THE HANDLE IS PART OF THE KEY, not just the serial. Sampler CSOs are
-            // content-addressed at capacity 256 (D-F1), so two textures with identical sampling
-            // share one CSO and a texture whose sampling diverges is re-pointed at a DIFFERENT
-            // CSO whose serial may well be smaller than the one it left. Keying on the serial
-            // alone would then skip the re-push and leave the driver texture filtering with the
-            // old CSO's values for ever.
-            //
-            // SamplerResync is the second half of the gate and it is the one that matters more
-            // than mis-filtering: ES makes a texture INCOMPLETE when its filters do not suit its
-            // level set, and an incomplete texture samples (0,0,0,1) rather than its contents.
-            // The server SETS it (RecreateBackendTexture) and the wire byte exists so the client
-            // can force a resync it knows about; neither side clears the other's copy (D-E2), so
-            // it is read here and never written back.
-            if (m_syncedBuiltinSampler == builtin && m_syncedBuiltinSamplerSerial == cso->Serial &&
-                record->Params.SamplerResync == 0 && !m_forceSamplerResync) {
-                MGLOG_D("Sampler parameters have not changed for texture ID: %u, skipping sync.", m_backendTextureId);
-                return nullptr;
-            }
-            m_syncedBuiltinSampler = builtin;
-            m_syncedBuiltinSamplerSerial = cso->Serial;
-            m_forceSamplerResync = false;
-            return &cso->Params;
+                                 view.GetSamples(),
+                                 view.HasFixedSampleLocations()};
+            m_syncedShapeVersion = owner->GetShapeVersion();
+            m_syncedContentVersion = owner->GetContentVersion();
         }
 
         void BackendTextureObject::SyncBuiltinSamplerToBackend(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
+            const MG_State::GLState::ITextureObject& stateTextureObject) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
 
-            // P5e (tx2): NULL IS THE BY-HANDLE ARM, not an error, once a handle has been noted on
-            // this twin - the record and the built-in sampler's CSO answer everything below and
-            // the frontend object is not consulted at all. Without a handle it is still the
-            // caller's bug it always was. P5e (fix1): and with a handle noted on an arm that
-            // cannot serve it, it is Fatal{RoleViolation, "texture-handle-arm"} - see the
-            // refusal's own comment beside MGB_TEXTURE_HANDLE_ARM_OFF.
-            if (!stateTextureObject && MGB_TEXTURE_NULL_FRONTEND_REFUSED(*this, "SyncBuiltinSamplerToBackend")) {
-                MGLOG_E_ONCE("State texture object is null, cannot sync to backend.");
-                return;
-            }
+            const auto& sampler = stateTextureObject.GetSamplerObject();
+            const auto version = sampler->GetVersion();
+            if (m_samplerSynced && m_syncedSamplerVersion == version && !m_forceSamplerResync) return;
 
-            // P4a (D-E1): the fifteen sampler values are SAMPLER state (GL 4.6 table 23.18) and
-            // Espryt pushes them with glTexParameter* onto the TEXTURE rather than with
-            // glBindSampler onto the unit - behavior P4a preserves exactly. What changes is
-            // where the values and the "did they move" answer come from.
-            //
-            // The whole arm choice is a preprocessor #if/#else rather than a runtime branch
-            // around one shared prologue, and that is a G1 requirement (D-P): the PULL build's
-            // text below the #else is the pre-P4a text token for token, so its object code
-            // cannot move. Routing the pull path through a pointer it did not have before was
-            // measured at -2 bytes on this function, which is a G1 failure.
-            const SamplerParameters* pendingSamplerParams = nullptr;
-            // P5e (tx2): resolved ONCE and shared with the target read below, which used to be
-            // the frontend `GetTarget()` this arm was not allowed to make.
-            const MG_Pipe::MGPipeResourceRecord* pushedDesc = nullptr;
-            pushedDesc = ResolveOwnRecord(stateTextureObject);
-            pendingSamplerParams = ResolvePushedBuiltinSampler(stateTextureObject, pushedDesc);
-            if (pendingSamplerParams == nullptr) return;
-
-            MGLOG_D("Syncing texture built-in sampler with backend ID %u to backend for state ID %u",
-                    m_backendTextureId, TextureDiagName(stateTextureObject, pushedDesc));
-            auto targetInternal = MGB_TEXPARAM_TARGET(pushedDesc, stateTextureObject);
+            m_samplerSynced = true;
+            m_syncedSamplerVersion = version;
+            m_forceSamplerResync = false;
+            const auto targetInternal = stateTextureObject.GetTarget();
             GLenum target = ConvertTextureTargetToBackendGLEnum(targetInternal);
             MGLOG_D("    Texture target for syncing is %s",
                     MG_Util::ConvertTextureTargetToString(targetInternal).c_str());
@@ -778,7 +474,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return;
             }
 
-            const SamplerParameters& samplerParams = *pendingSamplerParams;
+            const auto& samplerParams = sampler->GetAllSamplerParameters();
             if (TextureImpl::IsMultisampleTextureTarget(targetInternal)) {
                 m_cacheSamplerParameters = samplerParams;
                 return;
@@ -854,128 +550,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #undef SYNC_TEX_SAMPLER_PARAM_IF_CHANGED
         }
 
-        const MG_Pipe::MGPipeResourceRecord* BackendTextureObject::ResolvePushedTextureParams(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
-            // P5e (tx2): the handle the caller adopted this twin with, and only failing that the
-            // client allocator - ResolveOwnRecord holds the whole of that rule.
-            const auto* record = ResolveOwnRecord(stateTextureObject);
-            if (record == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture %u has no applier record on the handle arm, so its "
-                             "parameters cannot be pushed (handle {%u, %u})",
-                             TextureDiagName(stateTextureObject, record), m_pushedSyncHandle.Slot,
-                             m_pushedSyncHandle.Gen);
-                return nullptr;
-            }
-            // ParamsSerial + ForceResync replace m_syncedTextureParamsVersion +
-            // m_forceTextureParamsResync. ForceResync exists because the widened-channel
-            // carrier needs a swizzle override the frontend params version does not move for;
-            // it is SET by the server (RequireImageBindableStorage, RecreateBackendTexture set
-            // m_forceTextureParamsResync on the twin) and by the client on the wire, and
-            // NEITHER SIDE CLEARS THE OTHER'S (D-E2) - so the wire byte is read and never
-            // written back, while the twin's own flag is cleared here exactly as it was before.
-            if (m_syncedParamsSerial == record->ParamsSerial && record->Params.ForceResync == 0 &&
-                !m_forceTextureParamsResync) {
-                MGLOG_D("Texture parameters have not changed for texture ID: %u, skipping sync.", m_backendTextureId);
-                return nullptr;
-            }
-            m_syncedParamsSerial = record->ParamsSerial;
-            m_forceTextureParamsResync = false;
-            return record;
-        }
-
-        // P4a (D-E1): the six values SyncTextureParamsToBackend pushes, spelled once per arm.
-        // MACROS, for the reason MGB_LEVEL_NEEDS_UPLOAD gives one function up: in the PULL build
-        // each expands to the pre-P4a expression at its original site, so that build's tokens -
-        // and its object code, whose symbol sizes G1 pins to the byte - are unchanged. Reading
-        // them into locals instead was measured at +9 bytes on this function.
-        //
-        // Four of the six come from MGPTextureParams, which is per texture OBJECT and
-        // independent of any binding - that is what closes D-E3's gap, where a texture that is
-        // only a READ-framebuffer attachment reaches SyncMipmapsToBackend and nothing else. The
-        // FORMAT comes from the descriptor beside them, and the BORDER comes from the built-in
-        // sampler's CSO (D-F4), because a border color is sampler state.
-#define MGB_TEXPARAM_LEVEL_RANGE                                                                                       \
-    (pushedRecord != nullptr ? UintVec2{static_cast<Uint>(pushedRecord->Params.BaseLevel),                             \
-                                        static_cast<Uint>(pushedRecord->Params.MaxLevel)}                              \
-                             : stateTextureObject->GetLevelRange())
-#define MGB_TEXPARAM_FORMAT                                                                                            \
-    (pushedRecord != nullptr ? static_cast<TextureInternalFormat>(pushedRecord->Desc.InternalFormat)                   \
-                             : stateTextureObject->GetFormat())
-#define MGB_TEXPARAM_SWIZZLE                                                                                           \
-    (pushedRecord != nullptr                                                                                           \
-         ? Vec4<TextureSwizzleParam>{static_cast<TextureSwizzleParam>(pushedRecord->Params.Swizzle[0]),                \
-                                     static_cast<TextureSwizzleParam>(pushedRecord->Params.Swizzle[1]),                \
-                                     static_cast<TextureSwizzleParam>(pushedRecord->Params.Swizzle[2]),                \
-                                     static_cast<TextureSwizzleParam>(pushedRecord->Params.Swizzle[3])}                \
-         : stateTextureObject->GetAllSwizzleParams())
-// The contract now spells this encoding (c0c, ID-12 DV-2): kMGPipeDepthStencilModeDepth = 0 =
-// GL_DEPTH_COMPONENT, kMGPipeDepthStencilModeStencil = 1 = GL_STENCIL_INDEX. v1 open-coded the
-// direction as a bare `!= 0` and recorded it as a deviation; the constants are read here instead,
-// so a future re-numbering moves both sides at once. ZERO MEANS THE DEFAULT is still what decides
-// the direction: GL_DEPTH_COMPONENT is the GL and ES default and a texture that never asks for
-// the stencil aspect never emits the call, so a zeroed record has to decode to exactly what such
-// a texture already has.
-#define MGB_TEXPARAM_DS_MODE                                                                                           \
-    (pushedRecord != nullptr                                                                                           \
-         ? (pushedRecord->Params.DepthStencilMode == MG_Pipe::kMGPipeDepthStencilModeStencil ? GL_STENCIL_INDEX        \
-                                                                                             : GL_DEPTH_COMPONENT)     \
-         : stateTextureObject->GetDepthStencilTextureMode())
-#define MGB_TEXPARAM_BORDER_F                                                                                          \
-    (pushedBorder != nullptr ? pushedBorder->borderColor : stateTextureObject->GetBorderColor())
-#define MGB_TEXPARAM_BORDER_I                                                                                          \
-    (pushedBorder != nullptr ? pushedBorder->borderColorI : stateTextureObject->GetBorderColorI())
-#define MGB_TEXPARAM_BORDER_UI                                                                                         \
-    (pushedBorder != nullptr ? pushedBorder->borderColorUI : stateTextureObject->GetBorderColorUI())
-#define MGB_TEXPARAM_BORDER_FORM                                                                                       \
-    (pushedBorder != nullptr ? pushedBorder->borderColorForm : stateTextureObject->GetBorderColorForm())
-
         void BackendTextureObject::SyncTextureParamsToBackend(
-            const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) {
+            const MG_State::GLState::ITextureObject& stateTextureObject) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
 
-            // P5e (tx2): null IS the by-handle arm once a handle has been noted on this twin;
-            // see the twin note in SyncBuiltinSamplerToBackend.
-            if (!stateTextureObject && MGB_TEXTURE_NULL_FRONTEND_REFUSED(*this, "SyncTextureParamsToBackend")) {
-                MGLOG_E_ONCE("State texture object is null, cannot sync to backend.");
-                return;
-            }
+            const auto version = stateTextureObject.GetTextureParamsVersion();
+            if (m_paramsSynced && m_syncedTextureParamsVersion == version && !m_forceTextureParamsResync) return;
 
-            // P4a (D-E1/D-E3): where the parameter values come from, and what says they moved.
-            // Null on the handle arm means "nothing to do" and is NEVER a fall-back to the
-            // frontend; the legacy arm keeps the params-version pair verbatim, token for token,
-            // because the PULL build's object code may not move (D-P).
-            const MG_Pipe::MGPipeResourceRecord* pushedRecord = nullptr;
-            const SamplerParameters* pushedBorder = nullptr;
-            // Whether the four border comparands can be READ at all this sync. On the handle arm
-            // a missing sampler CSO makes them unreadable and the border block below is skipped
-            // with the refusal already named; on the legacy arm they always come from the
-            // frontend object, so it is constant true and folds away.
-            Bool borderColorReadable = true;
-            pushedRecord = ResolvePushedTextureParams(stateTextureObject);
-            if (pushedRecord == nullptr) return;
-            // D-F4: the border color is SAMPLER state (GL 4.6 table 23.18) and lives on the
-            // built-in sampler's CSO, not on MGPTextureParams - P4a deliberately does not
-            // put SamplerParameters on the wire twice. All FOUR comparands (float, int,
-            // uint, form) still cross and are still all compared below, because two integer
-            // borders differing above 2^24 share one float and a Float -> Int transition can
-            // leave every number unchanged while needing a different driver entry point.
-            const auto* borderCso = PipeSamplerCsoRecordForHandle(pushedRecord->Params.BuiltinSampler);
-            if (borderCso != nullptr) {
-                pushedBorder = &borderCso->Params;
-            } else {
-                borderColorReadable = false;
-                MGLOG_E_ONCE("MGPipe: texture %u's built-in sampler CSO {%u, %u} has no applier "
-                             "record, so its border color cannot be pushed",
-                             TextureDiagName(stateTextureObject, pushedRecord),
-                             pushedRecord->Params.BuiltinSampler.Slot, pushedRecord->Params.BuiltinSampler.Gen);
-            }
-
-            MGLOG_D("Syncing texture params with backend ID %u to backend for state ID %u", m_backendTextureId,
-                    TextureDiagName(stateTextureObject, pushedRecord));
-
-            auto targetInternal = MGB_TEXPARAM_TARGET(pushedRecord, stateTextureObject);
+            m_paramsSynced = true;
+            m_syncedTextureParamsVersion = version;
+            m_forceTextureParamsResync = false;
+            const auto targetInternal = stateTextureObject.GetTarget();
             GLenum target = ConvertTextureTargetToBackendGLEnum(targetInternal);
             MGLOG_D("    Texture target for syncing is %s",
                     MG_Util::ConvertTextureTargetToString(targetInternal).c_str());
@@ -994,8 +581,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // change detection below would swallow the very writes we came here to emit.
             const Bool isMultisampleTarget = TextureImpl::IsMultisampleTextureTarget(targetInternal);
             if (isMultisampleTarget) {
-                m_cacheLodRange = MGB_TEXPARAM_LEVEL_RANGE;
-                if (borderColorReadable) m_cacheBorderColor = MGB_TEXPARAM_BORDER_F;
+                m_cacheLodRange = stateTextureObject.GetLevelRange();
+                m_cacheBorderColor = stateTextureObject.GetBorderColor();
             }
 
             Bind(target);
@@ -1006,7 +593,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Update texture parameters
             MGLOG_D("Updating texture parameters for texture with ID: %u", m_backendTextureId);
 
-            const auto& levelRange = MGB_TEXPARAM_LEVEL_RANGE;
+            const auto& levelRange = stateTextureObject.GetLevelRange();
 
             if (!isMultisampleTarget && m_cacheLodRange.x() != levelRange.x()) {
                 g_GLESFuncs.glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, static_cast<GLint>(levelRange.x()));
@@ -1028,8 +615,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // whatever the draw that filled it wrote there is not what GL would report: a format
             // without alpha reads back as 1.0. Answer the ALPHA swizzle source with ONE so the
             // promotion stays invisible, composed with the swizzle the application asked for.
-            Vec4<TextureSwizzleParam> swizzleParams = MGB_TEXPARAM_SWIZZLE;
-            if (TextureImpl::BackendTextureFormatAddsAlpha(MGB_TEXPARAM_FORMAT, targetInternal)) {
+            Vec4<TextureSwizzleParam> swizzleParams = stateTextureObject.GetAllSwizzleParams();
+            if (TextureImpl::BackendTextureFormatAddsAlpha(stateTextureObject.GetFormat(), targetInternal)) {
                 for (SizeT channel = 0; channel < 4; ++channel) {
                     if (swizzleParams[channel] == TextureSwizzleParam::Alpha) {
                         swizzleParams[channel] = TextureSwizzleParam::One;
@@ -1045,9 +632,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // channels are undefined. Composed with the application's own swizzle for the same
             // reason as the alpha case above: GL_TEXTURE_SWIZZLE names a SOURCE channel of the
             // logical texel, so it is the source that is substituted, never the destination.
-            if (const auto imageWidening = m_imageBindableStorageRequired
-                                               ? TextureImpl::GetImageBindableStorageWidening(MGB_TEXPARAM_FORMAT)
-                                               : TextureImpl::ImageBindableStorageWidening{}) {
+            if (const auto imageWidening =
+                    m_imageBindableStorageRequired
+                        ? TextureImpl::GetImageBindableStorageWidening(stateTextureObject.GetFormat())
+                        : TextureImpl::ImageBindableStorageWidening{}) {
                 for (SizeT channel = 0; channel < 4; ++channel) {
                     switch (swizzleParams[channel]) {
                     case TextureSwizzleParam::Green:
@@ -1100,29 +688,31 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // unconditional initializer was a live frontend read on a switched-over path whose
             // value nothing then used. The value a skipped block sees is the cache's own, which
             // cannot make the condition true.
-            const auto borderColorForm = borderColorReadable ? MGB_TEXPARAM_BORDER_FORM : m_cacheBorderColorForm;
-            if (!isMultisampleTarget && borderColorReadable && g_GLESCapabilities.SupportsTextureBorderClamp &&
-                (m_cacheBorderColor != MGB_TEXPARAM_BORDER_F || m_cacheBorderColorI != MGB_TEXPARAM_BORDER_I ||
-                 m_cacheBorderColorUI != MGB_TEXPARAM_BORDER_UI || m_cacheBorderColorForm != borderColorForm)) {
+            const auto borderColorForm = stateTextureObject.GetBorderColorForm();
+            if (!isMultisampleTarget && g_GLESCapabilities.SupportsTextureBorderClamp &&
+                (m_cacheBorderColor != stateTextureObject.GetBorderColor() ||
+                 m_cacheBorderColorI != stateTextureObject.GetBorderColorI() ||
+                 m_cacheBorderColorUI != stateTextureObject.GetBorderColorUI() ||
+                 m_cacheBorderColorForm != borderColorForm)) {
                 if (borderColorForm == BorderColorForm::Int && g_GLESFuncs.glTexParameterIiv) {
-                    const auto& borderColorI = MGB_TEXPARAM_BORDER_I;
+                    const auto& borderColorI = stateTextureObject.GetBorderColorI();
                     const GLint borderColorArray[4] = {borderColorI.x(), borderColorI.y(), borderColorI.z(),
                                                        borderColorI.w()};
                     g_GLESFuncs.glTexParameterIiv(target, GL_TEXTURE_BORDER_COLOR, borderColorArray);
                 } else if (borderColorForm == BorderColorForm::Uint && g_GLESFuncs.glTexParameterIuiv) {
-                    const auto& borderColorUI = MGB_TEXPARAM_BORDER_UI;
+                    const auto& borderColorUI = stateTextureObject.GetBorderColorUI();
                     const GLuint borderColorArray[4] = {borderColorUI.x(), borderColorUI.y(), borderColorUI.z(),
                                                         borderColorUI.w()};
                     g_GLESFuncs.glTexParameterIuiv(target, GL_TEXTURE_BORDER_COLOR, borderColorArray);
                 } else {
-                    const auto& borderColor = MGB_TEXPARAM_BORDER_F;
+                    const auto& borderColor = stateTextureObject.GetBorderColor();
                     const GLfloat borderColorArray[4] = {borderColor.x(), borderColor.y(), borderColor.z(),
                                                          borderColor.w()};
                     g_GLESFuncs.glTexParameterfv(target, GL_TEXTURE_BORDER_COLOR, borderColorArray);
                 }
-                m_cacheBorderColor = MGB_TEXPARAM_BORDER_F;
-                m_cacheBorderColorI = MGB_TEXPARAM_BORDER_I;
-                m_cacheBorderColorUI = MGB_TEXPARAM_BORDER_UI;
+                m_cacheBorderColor = stateTextureObject.GetBorderColor();
+                m_cacheBorderColorI = stateTextureObject.GetBorderColorI();
+                m_cacheBorderColorUI = stateTextureObject.GetBorderColorUI();
                 m_cacheBorderColorForm = borderColorForm;
                 DebugImpl::ErrorLopper::Loop([file = __FILE__, line = __LINE__, func = __func__](GLenum err) {
                     MGLOG_D("%s(%s:%d) ES error %s", func, file, line, MG_Util::ConvertGLEnumToString(err).c_str());
@@ -1140,7 +730,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_GLESCapabilities.GLESVersion.Major > 3 ||
                 (g_GLESCapabilities.GLESVersion.Major == 3 && g_GLESCapabilities.GLESVersion.Minor >= 1);
             if (supportsStencilTextureMode) {
-                const GLenum depthStencilTextureMode = MGB_TEXPARAM_DS_MODE;
+                const GLenum depthStencilTextureMode = stateTextureObject.GetDepthStencilTextureMode();
                 if (m_cacheDepthStencilTextureMode != depthStencilTextureMode) {
                     g_GLESFuncs.glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE,
                                                 static_cast<GLint>(depthStencilTextureMode));
@@ -1151,14 +741,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             }
         }
-#undef MGB_TEXPARAM_LEVEL_RANGE
-#undef MGB_TEXPARAM_FORMAT
-#undef MGB_TEXPARAM_SWIZZLE
-#undef MGB_TEXPARAM_DS_MODE
-#undef MGB_TEXPARAM_BORDER_F
-#undef MGB_TEXPARAM_BORDER_I
-#undef MGB_TEXPARAM_BORDER_UI
-#undef MGB_TEXPARAM_BORDER_FORM
 
         void ActivateTextureUnit(Uint unit) {
             if (unit == g_activeTextureUnit) {
@@ -1181,83 +763,71 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Array<Array<BackendTextureObject*, (SizeT)TextureTarget::TextureTargetCount>,
               MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;
-        TwinRegistry<MG_State::GLState::ITextureObject, BackendTextureObject, MG_Pipe::MGPipeKind::Texture>
-            g_backendTextureObjects;
-
 
         // P5e (id), CONTRACT-P5E §4.1. See Managers.h for the contract.
-        BackendTextureObject* ResolveTextureTwin(MG_Pipe::MGPipeHandle res) {
-            if (MG_Pipe::MGPipeHandleIsNull(res)) return nullptr;
-            // THE RECORD FIRST: a texture handle with no resource record is a seam defect - the
-            // client named a texture it never created, or one whose resource_destroy has
-            // already applied while a binding still names it - and a twin adopted for it would
-            // own a driver texture nothing ever uploads to.
-            if (PipeTextureRecordForHandle(res) == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture {%u, %u} has no applier resource record on the handle "
-                             "arm, so no driver texture can be built for it and the unit keeps what "
-                             "it holds",
-                             res.Slot, res.Gen);
-                return nullptr;
-            }
-            auto* slot = AdoptTwinByHandle(g_backendTextureObjects, res, "texture");
-            if (slot == nullptr) return nullptr;
-            if (!*slot) *slot = MakeShared<BackendTextureObject>();
-            return slot->get();
+        void NoteDriverSideTextureWrite(MG_State::GLState::ITextureObject& texture, Bool followsInShadow) {
+            const auto& owner = texture.GetViewStorageOwner();
+            auto& twin = *EnsureTextureTwin(owner ? *owner : texture);
+            twin.NoteDriverSideWrite();
+            if (!followsInShadow) twin.MarkCpuShadowStale();
         }
 
-        void NoteDriverSideTextureWriteByHandle(MG_Pipe::MGPipeHandle res, Bool storeFollowsTheWrite) {
-            // The storage owner's handle, one hop per view like the frontend walk above (the
-            // client composes a view of a view onto its root, so one hop is the real shape).
-            MG_Pipe::MGPipeHandle storage = res;
-            for (Uint hop = 0; hop < 4 && !MG_Pipe::MGPipeHandleIsNull(storage); ++hop) {
-                const auto* record = PipeTextureRecordForHandle(storage);
-                if (record == nullptr || MG_Pipe::MGPipeHandleIsNull(record->Desc.ViewOf)) break;
-                storage = record->Desc.ViewOf;
-            }
-            if (auto* twin = ResolveTextureTwin(storage)) twin->NoteDriverSideWrite();
-            // P8-E: the staged store stops standing for this texture's content (a no-op on a
-            // monolith arm, where the store does not copy).
-            if (!storeFollowsTheWrite && !MG_Pipe::MGPipeHandleIsNull(storage)) {
-                MG_Record::ServerStagedTexture().MarkDriverWritten(
-                    MG_Record::StagedTextureStore::KeyForHandle(storage));
-            }
-        }
-        Bool FollowCopyImageInStagedStore(MG_Pipe::MGPipeHandle source, Uint32 sourceLevel, const IntVec3& sourceOrigin,
-                                          MG_Pipe::MGPipeHandle destination, Uint32 destinationLevel,
-                                          const IntVec3& destinationOrigin, const IntVec3& size) {
-            auto& store = MG_Record::ServerStagedTexture();
-            // P13 W4b: an aliasing store (monolith's record arm) follows too; see FollowCopy.
-            if (!store.Holds()) return false;
-            // The store's level key for an endpoint copy-image addresses as ONE image with its
-            // layers on z: exactly one upload target (not a cube map, whose faces are six store
-            // levels) and not a 1D array (the store keeps its layers as rows). A view's own levels
-            // are byteless, so FollowCopy answers false for it by itself.
-            const auto storeTarget = [](MG_Pipe::MGPipeHandle handle, Uint16& target) {
-                const auto* record = PipeTextureRecordForHandle(handle);
-                if (record == nullptr ||
-                    record->Desc.Target == static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex1DArray)) {
-                    return false;
-                }
-                const auto& targets = BufferImpl::StagedUploadTargetsForPipeTarget(record->Desc.Target);
-                if (targets.size() != 1) return false;
-                target = static_cast<Uint16>(targets[0]);
-                return true;
-            };
-            Uint16 sourceTarget = 0, destinationTarget = 0;
-            if (!storeTarget(source, sourceTarget) || !storeTarget(destination, destinationTarget)) return false;
-            // ONE FORMAT BOTH ENDS. Copy-image moves the GL texel bits; the store holds each
-            // format's canonical shadow, which for most formats IS those bits and for some is not
-            // (the 16-bit packed formats are kept as UNorm8, RGB10 / RGB12 as UNorm16). Between two
-            // levels of one format the canonical move and the GL move agree whatever the format;
-            // across two compatible formats they need not, so that copy is not followed.
-            if (PipeTextureRecordForHandle(source)->Desc.InternalFormat !=
-                PipeTextureRecordForHandle(destination)->Desc.InternalFormat) {
+        Bool FollowCopyImageInTextureShadow(MG_State::GLState::ITextureObject& source, Uint32 sourceLevel,
+                                            const IntVec3& sourceOrigin, MG_State::GLState::ITextureObject& destination,
+                                            Uint32 destinationLevel, const IntVec3& destinationOrigin,
+                                            const IntVec3& size) {
+            auto* src = MG_State::GLState::AsMipmapTexture(&source);
+            auto* dst = MG_State::GLState::AsMipmapTexture(&destination);
+            const auto* srcTwin = FindTextureTwin(&source);
+            const auto* dstTwin = FindTextureTwin(&destination);
+            if (!src || !dst || !srcTwin || !dstTwin || srcTwin->CpuShadowStale() || dstTwin->CpuShadowStale() ||
+                src->IsTextureView() || dst->IsTextureView() || src->GetUploadTargets().size() != 1 ||
+                dst->GetUploadTargets().size() != 1 || src->GetTarget() == TextureTarget::Texture1DArray ||
+                dst->GetTarget() == TextureTarget::Texture1DArray || src->GetSamples() > 0 || dst->GetSamples() > 0) {
                 return false;
             }
-            return store.FollowCopy(MG_Record::StagedTextureStore::KeyForHandle(source), sourceTarget,
-                                    static_cast<Uint16>(sourceLevel), sourceOrigin,
-                                    MG_Record::StagedTextureStore::KeyForHandle(destination), destinationTarget,
-                                    static_cast<Uint16>(destinationLevel), destinationOrigin, size);
+
+            const auto srcTarget = src->GetUploadTargets().front();
+            const auto dstTarget = dst->GetUploadTargets().front();
+            if (src->GetMipmapCompressedFormat(srcTarget, sourceLevel) != GL_NONE ||
+                dst->GetMipmapCompressedFormat(dstTarget, destinationLevel) != GL_NONE)
+                return false;
+            const auto srcExtent = src->GetMipmapTexelSize(srcTarget, sourceLevel);
+            const auto dstExtent = dst->GetMipmapTexelSize(dstTarget, destinationLevel);
+            const auto fits = [&](const IntVec3& start, const IntVec3& extent) {
+                for (Int axis = 0; axis < 3; ++axis) {
+                    if (size[axis] <= 0 || start[axis] < 0 ||
+                        static_cast<Int64>(start[axis]) + size[axis] > extent[axis])
+                        return false;
+                }
+                return true;
+            };
+            if (!fits(sourceOrigin, srcExtent) || !fits(destinationOrigin, dstExtent)) return false;
+
+            const SizeT texelBytes = MG_Util::GetSizedInternalFormatSizeInBytes(src->GetFormat());
+            if (!texelBytes || texelBytes != MG_Util::GetSizedInternalFormatSizeInBytes(dst->GetFormat())) return false;
+            const auto bytesAtExtent = [&](const IntVec3& extent) {
+                return static_cast<SizeT>(extent.x()) * extent.y() * extent.z() * texelBytes;
+            };
+            if (src->GetMipmapByteSize(srcTarget, sourceLevel) != bytesAtExtent(srcExtent) ||
+                dst->GetMipmapByteSize(dstTarget, destinationLevel) != bytesAtExtent(dstExtent))
+                return false;
+
+            const auto* read = static_cast<const Uint8*>(src->MapMipmapData(srcTarget, sourceLevel));
+            auto* write = static_cast<Uint8*>(dst->MapMipmapData(dstTarget, destinationLevel));
+            const SizeT rowBytes = static_cast<SizeT>(size.x()) * texelBytes;
+            const auto offset = [&](const IntVec3& e, const IntVec3& origin, Int y, Int z) {
+                return ((static_cast<SizeT>(origin.z() + z) * e.y() + origin.y() + y) * e.x() + origin.x()) *
+                       texelBytes;
+            };
+            // The GL copy forbids overlapping regions of one mip level.
+            for (Int z = 0; z < size.z(); ++z) {
+                for (Int y = 0; y < size.y(); ++y) {
+                    Memcpy(write + offset(dstExtent, destinationOrigin, y, z),
+                           read + offset(srcExtent, sourceOrigin, y, z), rowBytes);
+                }
+            }
+            return true;
         }
     } // namespace TextureImpl
 
@@ -1286,132 +856,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // second definition elsewhere, or the linker's answer depends on link order.
 
     namespace TextureImpl {
-        // ---- P5e (tx2): THE TEXTURE FAMILY'S BY-HANDLE ENTRY, CONTRACT-P5E §5.2 --------------
-        //
-        // SamplerImpl::ResolveSamplerCsoTwin is the shape (Managers.cpp, the sampler half was
-        // already run-ahead clean on its record arm and this is that shape brought to the texture
-        // half): RECORD FIRST, twin by GetOrCreateByHandle, three syncs driven from the record,
-        // no frontend touch and no allocator probe anywhere on the path.
-        //
-        // WHAT THE FRONTEND ENTRY PAYS AND THIS ONE DOES NOT. SyncTextureObjectToBackend takes a
-        // by-VALUE copy of the twin and does a second Find at the tail, because its registry's
-        // Find returns a reference INTO an open-addressed map that a NESTED sync (a view syncing
-        // its storage texture) can rehash out from under it. A slot-table entry is an ARRAY
-        // ELEMENT: a nested GetOrCreateByHandle can only grow the vector, so the answer is
-        // re-INDEXED at the tail rather than pinned by a refcount, and the copy is a refcount
-        // this arm does not pay.
-        //
-        // A null return is a NAMED decline and never a mint: no record (the client named a
-        // texture it never created, or one whose resource_destroy has already applied), or a slot
-        // whose live generation is ahead of the handle's. A caller binds nothing and the unit
-        // keeps what it holds.
-        SharedPtr<BackendTextureObject>& SyncTextureToBackendByHandle(MG_Pipe::MGPipeHandle texture,
-                                                                      Bool imageBindableStorageRequired) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            // The one storage every decline arm can return a reference to. Never written.
-            static SharedPtr<BackendTextureObject> s_noTwin{};
-            s_noTwin = nullptr;
-
-            const auto* record = PipeTextureRecordForHandle(texture);
-            if (record == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture {%u, %u} has no applier resource record on the handle "
-                             "arm, so no driver texture can be built for it and the caller keeps "
-                             "what it holds",
-                             texture.Slot, texture.Gen);
-                return s_noTwin;
-            }
-            auto* slot = g_backendTextureObjects.GetOrCreateByHandle(texture);
-            if (slot == nullptr) {
-                MGLOG_E_ONCE("MGPipe: texture {%u, %u} cannot be adopted on the handle arm (the slot's "
-                             "live generation is %u), so no driver texture is built for it",
-                             texture.Slot, texture.Gen, g_backendTextureObjects.LiveGenAt(texture.Slot));
-                return s_noTwin;
-            }
-            if (!*slot) *slot = MakeShared<BackendTextureObject>();
-            // THE HANDLE IS NOTED BEFORE ANY SYNC RUNS. It is what the three prologues read
-            // instead of probing the client allocator, and what selects the by-handle arm inside
-            // them, so it has to be in place before the first of them is called.
-            (*slot)->NotePushedSyncHandle(texture);
-
-            const SharedPtr<BackendTextureObject> twin = *slot;
-            if (imageBindableStorageRequired) {
-                twin->RequireImageBindableStorageByHandle(texture, *record);
-            }
-            static const SharedPtr<MG_State::GLState::ITextureObject> kNoFrontendTexture{};
-            twin->SyncTextureParamsToBackend(kNoFrontendTexture);
-            twin->SyncBuiltinSamplerToBackend(kNoFrontendTexture);
-            twin->SyncMipmapsToBackend(kNoFrontendTexture);
-            // The storage sync may RE-MINT the driver texture, which discards every parameter the
-            // two calls above just pushed - the frontend entry's argument, unchanged.
-            if (twin->NeedsParameterResync()) {
-                twin->SyncTextureParamsToBackend(kNoFrontendTexture);
-                twin->SyncBuiltinSamplerToBackend(kNoFrontendTexture);
-            }
-            // ONE re-index, and only because a nested adopt may have GROWN the vector; nothing on
-            // this arm erases a live slot, so the entry itself cannot have gone.
-            auto* refreshed = g_backendTextureObjects.FindByHandle(texture);
-            if (refreshed != nullptr && *refreshed) {
-                return *refreshed;
-            }
-            s_noTwin = twin;
-            return s_noTwin;
+        const SharedPtr<BackendTextureObject>& SyncTexture(MG_State::GLState::ITextureObject& texture,
+                                                           Bool imageBindable) {
+            const auto& twin = EnsureTextureTwin(texture);
+            if (twin->IsDrawSyncClean(texture) && (!imageBindable || twin->RequiresImageBindableStorage())) return twin;
+            if (imageBindable || texture.HasShaderImageBinding()) twin->RequireImageBindableStorage(texture);
+            twin->SyncMipmapsToBackend(texture);
+            twin->SyncTextureParamsToBackend(texture);
+            twin->SyncBuiltinSamplerToBackend(texture);
+            return twin;
         }
 
-        void BackendTextureObject::SyncMipmapsToBackendByHandle(MG_Pipe::MGPipeHandle texture) {
-            // The STORAGE half alone, for fb's attachment sync and the image sweep: an attachment
-            // needs its levels on the driver, not its sampler parameters (§5.4). The handle note
-            // is what routes the body below onto the record.
-            NotePushedSyncHandle(texture);
-            static const SharedPtr<MG_State::GLState::ITextureObject> kNoFrontendTexture{};
-            SyncMipmapsToBackend(kNoFrontendTexture);
-        }
-
-        // P5e (tx2), CONTRACT-P5E §5.2. See the declaration for the clause-by-clause derivation
-        // and for why BOTH halves of each resync pair are read here.
-        Bool BackendTextureObject::IsDrawSyncCleanByRecord(MG_Pipe::MGPipeHandle res,
-                                                           const MG_Pipe::MGPipeResourceRecord& record) const {
-            // Texture-buffer contents and buffer-name changes come directly from the bound buffer.
-            if (record.Desc.Target == static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer)) return false;
-            (void)res;
-            // P3b/P4b D3: THE TWO STORAGE CLAUSES ARE ASKED OF THE STORAGE RECORD, which is this
-            // record for every texture that owns its texels and the record named by Desc.ViewOf
-            // for a glTextureView. A view's own Serial is moved by nothing an upload does - the
-            // client keys every resource_subdata on the storage owner, and the applier moves that
-            // record's Serial and PendingUploads alone - so reading the view's here answered
-            // "clean" for every owner write after the view's first sample. The three PARAMETER
-            // clauses below stay this record's: a view has its own texture parameters and its own
-            // built-in sampler, which is the whole point of the name existing. See
-            // PipeTextureStorageRecordForRecord and CONTRACT-P5E.md §5.2.
-            const MG_Pipe::MGPipeResourceRecord* storage = PipeTextureStorageRecordForRecord(record);
-            if (storage == nullptr) return false;
-            // SyncMipmapsToBackend's own early-out, verbatim.
-            if (!m_isInitialized || m_syncedResourceSerial == 0 || m_syncedResourceSerial != storage->Serial ||
-                !storage->PendingUploads.empty()) {
+        Bool BackendTextureObject::IsDrawSyncClean(const MG_State::GLState::ITextureObject& texture) const {
+            if (!m_isInitialized || (!m_imageBindableStorageRequired && texture.HasShaderImageBinding()) ||
+                !m_paramsSynced || !m_samplerSynced || NeedsParameterResync() ||
+                m_syncedTextureParamsVersion != texture.GetTextureParamsVersion() ||
+                m_syncedSamplerVersion != texture.GetSamplerObject()->GetVersion()) {
                 return false;
             }
-            // SyncTextureParamsToBackend's (ResolvePushedTextureParams' gate).
-            if (m_syncedParamsSerial != record.ParamsSerial || record.Params.ForceResync != 0 ||
-                m_forceTextureParamsResync) {
-                return false;
+            if (const auto& owner = texture.GetViewStorageOwner()) {
+                const auto* twin = FindTextureTwin(owner.get());
+                return twin && twin->GetBackendTextureId() == m_viewSourceBackendTextureId &&
+                       twin->IsStorageSyncClean(*owner);
             }
-            // SyncBuiltinSamplerToBackend's (ResolvePushedBuiltinSampler's gate). A texture whose
-            // params have never been set has no built-in sampler to push and that prologue
-            // declines SILENTLY - so a zero ParamsSerial is clean here for the same reason, and
-            // the CSO lookup below is only made when there is a CSO to look up.
-            if (record.ParamsSerial != 0) {
-                const MG_Pipe::MGPipeHandle builtin = record.Params.BuiltinSampler;
-                if (m_syncedBuiltinSampler != builtin) return false;
-                const auto* cso = PipeSamplerCsoRecordForHandle(builtin);
-                if (cso == nullptr || m_syncedBuiltinSamplerSerial != cso->Serial) return false;
-                if (record.Params.SamplerResync != 0 || m_forceSamplerResync) return false;
-            } else if (m_forceSamplerResync) {
-                return false;
-            }
-            // The storage-kind restriction the frontend gate carries, from the descriptor: a
-            // buffer texture's backing store can move without any serial above noticing.
-            return static_cast<TextureStorageType>(record.Desc.StorageKind) == TextureStorageType::Mipmap;
+            return IsStorageSyncClean(texture);
         }
     } // namespace TextureImpl
 

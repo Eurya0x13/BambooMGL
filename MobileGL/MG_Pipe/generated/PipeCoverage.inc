@@ -29,7 +29,7 @@ struct MGPipeCoverageEntry {
 
 inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
     {"Buffer ops delta", "kClientResolved", 17},
-    {"GetActiveTextureUnit", "SetSamplerViews", 8},
+    {"GetActiveTextureUnit", "kClientResolved", 8},
     {"GetBlendColor", "SetDynamicState", 1},
     {"GetBlendEquationIndexed", "CreateRenderState", 1},
     {"GetBlendFuncIndexed", "CreateRenderState", 1},
@@ -49,10 +49,10 @@ inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
     {"GetDepthMask", "CreateRenderState", 5},
     {"GetDepthRangeIndexed", "SetDynamicState", 1},
     {"GetFramebufferBindingSlot", "SetFramebufferState", 19},
-    {"GetImageTextureBinding", "SetShaderImages", 14},
+    {"GetImageTextureBinding", "kClientResolved", 14},
     {"GetLineWidth", "SetDynamicState", 1},
     {"GetLogicOp", "CreateRenderState", 1},
-    {"GetMaxTouchedTextureUnit", "SetSamplerViews", 1},
+    {"GetMaxTouchedTextureUnit", "kClientResolved", 1},
     {"GetMinSampleShadingValue", "CreateRenderState", 1},
     {"GetPatchDefaultInnerLevel", "SetPatchState", 3},
     {"GetPatchDefaultOuterLevel", "SetPatchState", 3},
@@ -69,13 +69,13 @@ inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
     {"GetProvokingVertexMode", "CreateRenderState", 1},
     {"GetRenderStateParameters", "CreateRenderState", 11},
     {"GetRenderStateParametersVersion", "BindRenderState", 2},
-    {"GetSamplingResolutionGeneration", "SetSamplerViews", 9},
+    {"GetSamplingResolutionGeneration", "kClientResolved", 9},
     {"GetScissorBox", "SetDynamicState", 3},
     {"GetStencilState", "CreateRenderState", 8},
-    {"GetTextureBindGeneration", "SetSamplerViews", 5},
-    {"GetTextureContextId", "SetSamplerViews", 6},
-    {"GetTextureObject", "SetSamplerViews", 1},
-    {"GetTextureUnitObject", "SetSamplerViews", 19},
+    {"GetTextureBindGeneration", "kClientResolved", 5},
+    {"GetTextureContextId", "kClientResolved", 6},
+    {"GetTextureObject", "kClientResolved", 1},
+    {"GetTextureUnitObject", "kClientResolved", 19},
     {"GetTouchedBufferBindingPointCount", "kClientResolved", 2},
     {"GetTransformFeedbackCapturedVertices", "SetContextValues", 1},
     {"GetTransformFeedbackGeneration", "kClientResolved", 1},
@@ -95,8 +95,8 @@ inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
 
 inline constexpr SizeT kMGPipeCoverageEntryCount = 63;
 inline constexpr Uint32 kMGPipeInventoryReadPoints = 477;
-inline constexpr Uint32 kMGPipeInventoryMappedToCall = 199;
-inline constexpr Uint32 kMGPipeInventoryClientResolved = 105;
+inline constexpr Uint32 kMGPipeInventoryMappedToCall = 136;
+inline constexpr Uint32 kMGPipeInventoryClientResolved = 168;
 inline constexpr Uint32 kMGPipeInventoryReverseChannel = 6;
 inline constexpr Uint32 kMGPipeInventoryStructuralHandle = 167;
 inline constexpr Uint32 kMGPipeInventoryUnmapped = 0;

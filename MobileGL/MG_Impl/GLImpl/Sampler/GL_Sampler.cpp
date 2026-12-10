@@ -384,7 +384,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
 
         auto& textureUnit = MG_State::pGLContext->GetTextureUnitObject((Int)unit);
-        MG_State::pGLContext->NoteTextureUnitTouched((Int)unit);
+        MG_State::pGLContext->NoteTextureUnitTouched(static_cast<Int>(unit), /*bindingChanged=*/false);
         if (sampler == 0) {
             textureUnit.SetSamplerObject(nullptr);
         } else {

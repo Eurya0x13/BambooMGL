@@ -47,11 +47,7 @@
 // G4 comparands - a verify build that let the scope differ silently would be blind to the one
 // thing that decides whether a respecify drops one pending upload or all of them.
 #define MGP_FIELDS_MGPResourceDesc(F) \
-    F(Resource) F(Target) F(StorageKind) F(BindMask) F(InternalFormat) F(Width) F(Height) F(Depth) \
-    F(ArrayLayers) F(Levels) F(Samples) F(FixedSampleLocations) F(Immutable) F(Usage) F(StorageFlags) \
-    F(HasDefinedContent) F(ImageBindableHint) F(HasRespecifiedLevel) F(GlNameForDiag) \
-    F(RespecifiedUploadTarget) F(RespecifiedLevel) F(ViewOf) \
-    F(LevelWidthHeight) F(LevelDepth)
+    F(Resource) F(InternalFormat) F(Width) F(Height) F(GlNameForDiag) F(Samples) F(Target) F(HasDefinedContent)
 
 #define MGP_FIELDS_MGPFenceWait(F) \
     F(Fence) F(TimeoutNs) F(Flags)
@@ -75,26 +71,18 @@
     F(ChunkMask) F(Version) F(Blob)
 
 
-#define MGP_FIELDS_MGPSamplerDesc(F) \
-    F(Cso) F(Parameters)
 
-#define MGP_FIELDS_MGPSamplerView(F) \
-    F(Cso) F(Texture) F(InternalFormat) F(Target) F(MinLevel) F(NumLevels) F(MinLayer) F(NumLayers) \
-    F(Samples) F(FixedSampleLocations)
 
 // P4a, D-E1: BuiltinSampler and SamplerResync. Pad0 stays unlisted - gen_pipe.py's
 // PADDING_MEMBER_RE (^Pad\d*$) excludes it, and a member that stops being called Pad<n> MUST
 // gain a row here or pipe-gates goes red.
-#define MGP_FIELDS_MGPTextureParams(F) \
-    F(Res) F(BuiltinSampler) F(BaseLevel) F(MaxLevel) F(Swizzle) F(DepthStencilMode) F(ForceResync) \
-    F(SamplerResync) F(MinLod) F(MaxLod) F(LodBias)
 
 // P4a, ID-12 / esprytobj DV-5: Pad0 became Uint16 TextureTarget. Same trip wire as
 // MGPFramebufferState's Target below - PADDING_MEMBER_RE only excludes a member still NAMED
 // Pad<n>, so the rename without this row is a pipe-gates failure, and the row without the
 // rename is one too. A meaning-carrying byte cannot enter this record silently.
 #define MGP_FIELDS_MGPSurface(F) \
-    F(Res) F(InternalFormat) F(Kind) F(Layered) F(Level) F(NumViews) F(Layer) F(UploadTarget) F(TextureTarget)
+    F(Res) F(InternalFormat) F(Kind) F(Layered) F(Level) F(NumViews) F(Layer) F(UploadTarget) F(TextureTarget) F(TextureLifetime) F(Texture)
 
 // P4a, D-C2: Pad0 became Uint8 Target, and gen_pipe.py's PADDING_MEMBER_RE only excludes a
 // member still NAMED Pad<n> - so the rename without this row is a pipe-gates failure, which
@@ -107,20 +95,10 @@
 
 
 
-#define MGP_FIELDS_MGPBoundView(F) \
-    F(View) F(Texture) F(Unit)
 
-#define MGP_FIELDS_MGPSamplerViews(F) \
-    F(Start) F(Count) F(ContentHash)
 
-#define MGP_FIELDS_MGPSamplerStates(F) \
-    F(Start) F(Count) F(ContentHash)
 
-#define MGP_FIELDS_MGPImageView(F) \
-    F(Res) F(Unit) F(InternalFormat) F(Layer) F(Level) F(Layered) F(Access)
 
-#define MGP_FIELDS_MGPShaderImages(F) \
-    F(Start) F(Count) F(ContentHash)
 #define MGP_FIELDS_MGPAttribValue(F) \
     F(Location) F(ValueClass) F(FloatView) F(IntView) F(UintView)
 
@@ -139,14 +117,12 @@
 #define MGP_FIELDS_MGPResidualValueState(F) \
     F(Version) F(Blob)
 
-#define MGP_FIELDS_MGPSubRegion(F) \
-    F(X) F(Y) F(Z) F(W) F(H) F(D) F(SrcOffset) F(SrcRowStride) F(SrcSliceStride)
 
 // 40c5443f's four appended words, in declaration order. LevelWidth/Height/Depth carry the FULL
 // staged mip extent - "mutable GL images may define a lone mip or a noncanonical mip size", so
 // the dirty box below is what CHANGED, not what exists - which is what
 // MGPipeOp::ResourceSubData's "ResourceSubData.LevelExtent" arm holds the box inside
-// (PipeWireCodec.cpp) and what StagedTextureStore derives the server row/slice strides from.
+
 //
 // LevelPad IS PADDING BY ROLE AND NOT BY NAME, and that is the whole reason it has a row here:
 // the cover check excuses only the members NAMED Pad<n>, so this one left out is a pipe-gates
@@ -154,12 +130,7 @@
 // `MGPSubData{}` (so the word is a deterministic zero, not an uninitialized byte) and the
 // payload rides the wire as one POD memcpy - MGP_ASSERT_POD(MGPSubData, 88) is the whole
 // record, with no untransferred tail - so both sides of a comparison read the same zero.
-#define MGP_FIELDS_MGPSubData(F) \
-    F(Res) F(Target) F(Level) F(SourceIsVerbatimLevelShadow) F(UnionBox) \
-    F(RegionCount) F(Blob) F(LevelWidth) F(LevelHeight) F(LevelDepth) F(LevelPad)
 
-#define MGP_FIELDS_MGPSubDataComplete(F) \
-    F(Res) F(Target) F(FirstLevel) F(LevelCount) F(PullSerial)
 
 
 
@@ -198,7 +169,6 @@
 // P5c rv (CONTRACT-P5C.md §5.3): set_context_values' POD, one row per member. The 15-entry
 // array is one field, exactly as MGPFramebufferState's Color[8] is one.
 #define MGP_FIELDS_MGPContextValues(F) \
-    F(ActiveTextureUnit) F(MaxTouchedTextureUnit) \
     F(IsTransformFeedbackActive) F(IsTransformFeedbackPaused) \
     F(TransformFeedbackGeneration) F(BoundTransformFeedbackLifetimeId) \
     F(TransformFeedbackCapturedVertices)
@@ -310,13 +280,13 @@
 #define MGP_CALL_PAYLOAD_LIST(P) \
     P(MGPBlobRef) P(MGPRange) P(MGPBox) P(MGPReplySlot) P(MGPStateChunk) P(MGPHandleOnly) P(MGPCaps) \
     P(MGPResourceDesc) P(MGPFenceWait) P(MGPQueryDesc) P(MGPQueryResultRequest) P(MGPTimestampRequest) P(MGPRenderStateDesc) \
-    P(MGPBindRenderState) P(MGPDynamicState) P(MGPSamplerDesc) P(MGPSamplerView) \
-    P(MGPTextureParams) P(MGPSurface) P(MGPFramebufferState) \
-    P(MGPBoundView) P(MGPSamplerViews) \
-    P(MGPSamplerStates) P(MGPImageView) P(MGPShaderImages) \
+    P(MGPBindRenderState) P(MGPDynamicState) \
+    P(MGPSurface) P(MGPFramebufferState) \
+    \
+    \
     P(MGPAttribValue) P(MGPVertexAttribDefaults) \
     P(MGPPixelPackState) P(MGPPatchState) P(MGPResidualValueState) \
-    P(MGPSubRegion) P(MGPSubData) P(MGPSubDataComplete) \
+    \
     P(MGPFlush) P(MGPPresent) P(MGPSwapInterval) \
     P(MGPSurfaceInfo) \
     P(MGPApplierReset) P(MGPBindContext) P(MGPSharedImageOp) P(MGPContextValues) \

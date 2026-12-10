@@ -16,35 +16,35 @@ namespace {
     TEST(DrawTextureReads, RecordsOnlyOffscreenBatches) {
         DrawTextureReads reads;
         EXPECT_FALSE(reads.NeedsSamplerWalk(1, 1)) << "the window surface is not tracked";
-        reads.NoteRead(3, 7);
-        EXPECT_FALSE(reads.WasRead(3, 7));
+        reads.NoteRead(37);
+        EXPECT_FALSE(reads.WasRead(37));
 
         reads.BindFramebuffer(5);
         EXPECT_TRUE(reads.NeedsSamplerWalk(1, 1));
-        reads.NoteRead(3, 7);
-        EXPECT_TRUE(reads.WasRead(3, 7));
-        EXPECT_FALSE(reads.WasRead(3, 8)) << "a recycled slot has a new generation";
-        EXPECT_FALSE(reads.WasRead(4, 7));
+        reads.NoteRead(37);
+        EXPECT_TRUE(reads.WasRead(37));
+        EXPECT_FALSE(reads.WasRead(38)) << "a replacement texture has a different lifetime";
+        EXPECT_FALSE(reads.WasRead(47));
     }
 
     TEST(DrawTextureReads, FramebufferChangesAndSwapsEndTheBatch) {
         DrawTextureReads reads;
         reads.BindFramebuffer(5);
-        reads.NoteRead(2, 1);
+        reads.NoteRead(21);
         reads.BindFramebuffer(5);
-        EXPECT_TRUE(reads.WasRead(2, 1)) << "rebinding the same framebuffer keeps the batch";
+        EXPECT_TRUE(reads.WasRead(21)) << "rebinding the same framebuffer keeps the batch";
 
         reads.BindFramebuffer(6);
-        EXPECT_FALSE(reads.WasRead(2, 1));
-        reads.NoteRead(2, 1);
+        EXPECT_FALSE(reads.WasRead(21));
+        reads.NoteRead(21);
         reads.EndBatch();
-        EXPECT_FALSE(reads.WasRead(2, 1));
+        EXPECT_FALSE(reads.WasRead(21));
 
-        reads.NoteRead(9, 4);
+        reads.NoteRead(94);
         reads.DeleteFramebuffer(7);
-        EXPECT_TRUE(reads.WasRead(9, 4)) << "deleting another framebuffer changes nothing";
+        EXPECT_TRUE(reads.WasRead(94)) << "deleting another framebuffer changes nothing";
         reads.DeleteFramebuffer(6);
-        EXPECT_FALSE(reads.WasRead(9, 4));
+        EXPECT_FALSE(reads.WasRead(94));
         EXPECT_FALSE(reads.NeedsSamplerWalk(1, 1));
     }
 

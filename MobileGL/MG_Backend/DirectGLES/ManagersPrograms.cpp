@@ -280,14 +280,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // outside the frontend's array, which cannot be addressed at all.
             Uint BoundImageUnitFormat(Int unit) {
                 if (unit < 0 || unit >= MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS) return 0;
-                // P5e (fb, §5.4): the format-less image bake asks what format the APPLICATION
-                // named at this unit, and under a transport the record is the only statement of
-                // it - MGPImageView::InternalFormat is that same GLenum, copied by the client
-                // out of the unit's own binding. A unit the applier has never been told about
-                // answers 0, which is what an unbound unit answers on the frontend arm too.
-                const auto& st = MG_Pipe::MGPipeApplier();
-                if (static_cast<SizeT>(unit) >= st.BoundShaderImages.size()) return 0;
-                return static_cast<Uint>(st.BoundShaderImages[static_cast<SizeT>(unit)].InternalFormat);
+                if (!MG_State::pGLContext) return GL_NONE;
+                const auto& binding = MG_State::pGLContext->GetImageTextureBinding(unit);
+                return binding.Texture ? binding.Format : GL_NONE;
             }
 
             // Combines one (unit, format) pair into a running digest. Commutative, so the order

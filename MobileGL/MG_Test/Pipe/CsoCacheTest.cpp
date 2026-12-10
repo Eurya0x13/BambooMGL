@@ -158,13 +158,13 @@ namespace {
     TEST(SetHashSuppressorTest, SlotsAreIndependent) {
         MGPipeSetHashSuppressor suppressor;
         EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState, 42));
-        EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetSamplerViews, 42));
+        EXPECT_TRUE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetVertexAttribDefaults, 42));
         EXPECT_FALSE(suppressor.ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState, 42));
     }
 
     TEST(SetHashSuppressorTest, InvalidateMakesTheNextSetGoOutWhateverItHashesTo) {
         MGPipeSetHashSuppressor suppressor;
-        const auto slot = MGPipeSuppressorSlot::SetShaderImages;
+        const auto slot = MGPipeSuppressorSlot::SetVertexAttribDefaults;
         EXPECT_TRUE(suppressor.ShouldEmit(slot, 99));
         EXPECT_FALSE(suppressor.ShouldEmit(slot, 99));
         suppressor.Invalidate(slot);

@@ -242,12 +242,11 @@ namespace {
             // content-addressed cache) and bit 10 requires bit 7 (a buffer texture's
             // BufferForTexBuffer names a Buffer handle, D-D1). Bit 7 changes nothing else here:
             // this file constructs no BufferObject.
-            MG_Config::Features.PipePush |= kMGPipeSubsystemResources | kMGPipeSubsystemFramebuffer |
-                                            kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers;
+            MG_Config::Features.PipePush |=
+                kMGPipeSubsystemResources | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemRenderbuffers;
             m_previousContext = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
             MGPipeFramebufferEmitterInstance().ForgetSession();
-            MGPipeTextureEmitterInstance().ForgetSession();
             MGPipeSetHashSuppressorInstance().InvalidateAll();
             // The applier is a process singleton and its object records outlive a case; with both
             // families' wired constants set the emissions actually land, so a case must start
@@ -258,7 +257,6 @@ namespace {
         }
         ~FramebufferScope() {
             MGPipeFramebufferEmitterInstance().ForgetSession();
-            MGPipeTextureEmitterInstance().ForgetSession();
             MGPipeSetHashSuppressorInstance().InvalidateAll();
             MGPipeApplierReset();
             MGPipeApplierReleaseObjectRecords();
@@ -323,18 +321,12 @@ TEST(FramebufferEmit, EveryRecordsReadSurfaceComesFromItsOwnFramebuffersReadBuff
     Framebuffers().EmitFramebufferState(Ctx());
     EXPECT_EQ(Framebuffers().EmissionCount(), 2u) << "two distinct bindings are two records";
 
-    const MGPipeHandle readColor1Handle =
-        MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, readColor1->GetLifetimeId());
-    ASSERT_FALSE(MGPipeHandleIsNull(readColor1Handle));
-    const MGPipeHandle drawColorHandle =
-        MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, drawColor->GetLifetimeId());
-    ASSERT_FALSE(MGPipeHandleIsNull(drawColorHandle));
     EXPECT_EQ(Framebuffers().LastDraw().Target, static_cast<Uint8>(MGPipeFramebufferTarget::Draw));
-    EXPECT_TRUE(Framebuffers().LastDraw().ReadSurface.Res == drawColorHandle)
+    EXPECT_TRUE(Framebuffers().LastDraw().ReadSurface.Texture == drawColor.get())
         << "the DRAW record's ReadSurface names a surface that is not part of the framebuffer its "
            "own Fbo names";
     EXPECT_EQ(Framebuffers().LastRead().Target, static_cast<Uint8>(MGPipeFramebufferTarget::Read));
-    EXPECT_TRUE(Framebuffers().LastRead().ReadSurface.Res == readColor1Handle)
+    EXPECT_TRUE(Framebuffers().LastRead().ReadSurface.Texture == readColor1.get())
         << "MGPFramebufferState::ReadSurface on the READ record did not come from that "
            "framebuffer's own read buffer";
 
@@ -364,8 +356,8 @@ TEST(FramebufferEmit, OneObjectBoundToBothTargetsEmitsOneRecordWithTargetBoth) {
     Framebuffers().EmitFramebufferState(Ctx());
     EXPECT_EQ(Framebuffers().EmissionCount(), 1u) << "one object on both targets is ONE record";
     EXPECT_EQ(Framebuffers().LastDraw().Target, static_cast<Uint8>(MGPipeFramebufferTarget::Both));
-    const MGPipeHandle color1Handle = MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, color1->GetLifetimeId());
-    EXPECT_TRUE(Framebuffers().LastDraw().ReadSurface.Res == color1Handle)
+
+    EXPECT_TRUE(Framebuffers().LastDraw().ReadSurface.Texture == color1.get())
         << "the shared-FBO record's ReadSurface is not that object's own read buffer";
 }
 
@@ -468,9 +460,7 @@ TEST(FramebufferEmit, EveryAttachmentFieldSurvivesTheSurfaceConversion) {
                                                                  static_cast<Int>(i));
         const auto& attachment = fbo->GetAttachment(type);
         const MGPSurface& surface = record.Color[i];
-        const MGPipeHandle expected =
-            MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, attachment.GetTexture()->GetLifetimeId());
-        EXPECT_TRUE(surface.Res == expected) << "MGPSurface::Res at color point " << i;
+        EXPECT_TRUE(surface.Texture == attachment.GetTexture().get()) << "MGPSurface::Texture at color point " << i;
         EXPECT_EQ(surface.Kind, kMGPipeSurfaceKindTexture) << "MGPSurface::Kind at color point " << i;
         EXPECT_EQ(surface.InternalFormat, static_cast<Uint32>(attachment.GetTexture()->GetFormat()))
             << "MGPSurface::InternalFormat at color point " << i;
@@ -496,8 +486,7 @@ TEST(FramebufferEmit, EveryAttachmentFieldSurvivesTheSurfaceConversion) {
     EXPECT_EQ(record.Depth.TextureTarget, kMGPipeSurfaceNoTextureTarget)
         << "MGPSurface::TextureTarget on the RENDERBUFFER point must be the Unknown sentinel";
     EXPECT_EQ(record.Stencil.Kind, kMGPipeSurfaceKindTexture) << "MGPSurface::Kind on the stencil point";
-    EXPECT_TRUE(record.Stencil.Res == MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, stencil->GetLifetimeId()))
-        << "MGPSurface::Res on the stencil point";
+    EXPECT_TRUE(record.Stencil.Texture == stencil.get()) << "MGPSurface::Texture on the stencil point";
 
     EXPECT_EQ(record.Width, 32u) << "MGPFramebufferState::Width";
     EXPECT_EQ(record.Height, 32u) << "MGPFramebufferState::Height";
@@ -594,9 +583,8 @@ TEST(FramebufferEmit, TheRecordsElevenSurfacesAreTheWholePointSetTheServerReads)
     const MGPFramebufferState* const applied = MGPipeApplier().DrawFramebuffer();
     ASSERT_NE(applied, nullptr);
     for (Uint i = 0; i < kMGPipeMaxColorAttachments; ++i) {
-        const MGPipeHandle expected = MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, colors[i]->GetLifetimeId());
-        EXPECT_FALSE(MGPipeHandleIsNull(expected)) << "color point " << i << " minted no handle";
-        EXPECT_TRUE(applied->Color[i].Res == expected) << "color point " << i << " did not reach the server's record";
+        EXPECT_TRUE(applied->Color[i].Texture == colors[i].get())
+            << "color point " << i << " did not reach the server's record";
         EXPECT_EQ(applied->Color[i].Kind, kMGPipeSurfaceKindTexture) << "at color point " << i;
     }
     EXPECT_EQ(applied->Depth.Kind, kMGPipeSurfaceKindRenderbuffer) << "the Depth point";
@@ -724,16 +712,10 @@ TEST(FramebufferEmit, ARestoragedAttachedRenderbufferPublishesItsNewExtent) {
 
     const MGPipeHandle handle = MGPipeSlots().FindByLifetimeId(MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId());
     ASSERT_FALSE(MGPipeHandleIsNull(handle));
-    const Uint64 respecifiesBefore = MGPipeTextureEmitterInstance().RespecifyCount();
-
-    // NO BIND, NO ATTACHMENT CHANGE, NO DIRTY BIT - only the storage entry point.
     renderbuffer->AllocateStorage(IntVec2{128, 96});
-    EXPECT_GT(MGPipeTextureEmitterInstance().RespecifyCount(), respecifiesBefore)
-        << "a re-storaged attached renderbuffer published nothing";
-    const MGPResourceDesc desc = MGPipeTextureEmitterInstance().LastDesc();
-    EXPECT_TRUE(desc.Resource == handle);
-    EXPECT_EQ(desc.Width, 128u);
-    EXPECT_EQ(desc.Height, 96u);
+    Framebuffers().EmitFramebufferState(Ctx());
+    EXPECT_EQ(Framebuffers().LastDraw().Width, 128u);
+    EXPECT_EQ(Framebuffers().LastDraw().Height, 96u);
 }
 
 TEST(FramebufferEmit, AnUnchangedBindingPairEmitsNothing) {
@@ -1074,32 +1056,8 @@ TEST(FramebufferEmit, AReleaseOfTheObjectRecordsAlsoClearsTheWorkingHandlesThatC
     ApplierGuard guard;
     MGPipeApplySetFramebufferState(FramebufferRecord(MGPipeHandle{4, 1}, MGPipeFramebufferTarget::Both, 100));
 
-    // The three kVarTail sets, each with one entry naming a record the release is about to
-    // drop, and each at a non-zero Start so the window itself is visible in the assertions.
-    MGPBoundView view{};
-    view.View = MGPipeHandle{3, 1};
-    view.Texture = MGPipeHandle{9, 1};
-    view.Unit = 2;
-    MGPipeApplySetSamplerViews(MGPSamplerViews{2, 1, 0xAAAAu}, &view);
-
-    const MGPipeHandle samplerState{5, 1};
-    MGPipeApplyBindSamplerStates(MGPSamplerStates{2, 1, 0xBBBBu}, &samplerState);
-
-    MGPImageView image{};
-    image.Res = MGPipeHandle{9, 1};
-    image.Unit = 2;
-    image.InternalFormat = 0x8058u; // GL_RGBA8
-    MGPipeApplySetShaderImages(MGPShaderImages{2, 1, 0xCCCCu}, &image);
-
     ASSERT_NE(MGPipeApplier().DrawFramebuffer(), nullptr);
     ASSERT_EQ(MGPipeApplier().DrawFramebuffer()->Color[0].Res, (MGPipeHandle{9, 1}));
-    ASSERT_EQ(MGPipeApplier().SamplerViewCount, 1u);
-    ASSERT_EQ(MGPipeApplier().BoundSamplerViews[2].View, (MGPipeHandle{3, 1}));
-    ASSERT_EQ(MGPipeApplier().SamplerStateCount, 1u);
-    ASSERT_EQ(MGPipeApplier().BoundSamplerStates[2], samplerState);
-    ASSERT_EQ(MGPipeApplier().ShaderImageCount, 1u);
-    ASSERT_EQ(MGPipeApplier().BoundShaderImages[2].Res, (MGPipeHandle{9, 1}));
-
     MGPipeApplierReleaseObjectRecords();
 
     EXPECT_EQ(MGPipeApplier().DrawFramebuffer(), nullptr);
@@ -1108,15 +1066,6 @@ TEST(FramebufferEmit, AReleaseOfTheObjectRecordsAlsoClearsTheWorkingHandlesThatC
         << "a framebuffer record holding eleven MGPSurface::Res into the emptied texture and "
            "renderbuffer tables survived the teardown";
     EXPECT_TRUE(MGPipeApplier().FramebufferRecords.empty());
-    EXPECT_EQ(MGPipeApplier().SamplerViewStart, 0u);
-    EXPECT_EQ(MGPipeApplier().SamplerViewCount, 0u);
-    EXPECT_EQ(MGPipeApplier().BoundSamplerViews[2].View, kMGPipeNullHandle);
-    EXPECT_EQ(MGPipeApplier().SamplerStateStart, 0u);
-    EXPECT_EQ(MGPipeApplier().SamplerStateCount, 0u);
-    EXPECT_EQ(MGPipeApplier().BoundSamplerStates[2], kMGPipeNullHandle);
-    EXPECT_EQ(MGPipeApplier().ShaderImageStart, 0u);
-    EXPECT_EQ(MGPipeApplier().ShaderImageCount, 0u);
-    EXPECT_EQ(MGPipeApplier().BoundShaderImages[2].Res, kMGPipeNullHandle);
 }
 
 // ID-19's CORRECTION, AND THE CASE THAT SAYS WHAT THE FOURTH TARGET IS FOR. Every DSA entry
@@ -1251,12 +1200,6 @@ TEST(FramebufferEmit, AFramebufferRecordThatNamesNoUsableHandleIsRefusedRatherTh
 // nothing the build reads has moved (MGPipeFramebufferEmitter::BuildBoundFramebufferState). Each
 // case first proves the memo ENGAGED (an unchanged second emission is a hit), then moves one input
 // the framebuffer's own version does not see and expects the record to follow it, by field name.
-namespace {
-    MGPipeHandle HandleOfTexture(const SharedPtr<TextureObject2D>& texture) {
-        return MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, texture->GetLifetimeId());
-    }
-} // namespace
-
 TEST(FramebufferEmit, TheBuildMemoEngagesAndFollowsAnAttachedTexturesRespecify) {
     FramebufferScope scope;
     const auto color = MakeColorTexture(80, 32);
@@ -1324,30 +1267,10 @@ TEST(FramebufferEmit, TheBuildMemoFollowsAnAttachedTexturesSampleCount) {
     Framebuffers().EmitFramebufferState(Ctx());
     Framebuffers().EmitFramebufferState(Ctx());
 
-    // Samples move the params version, not the shape.
+    // Changing the sample count updates the attachment memo.
     color->SetSamples(4);
     Framebuffers().EmitFramebufferState(Ctx());
     EXPECT_EQ(Framebuffers().LastDraw().Samples, 4u) << "MGPFramebufferState::Samples";
-}
-
-TEST(FramebufferEmit, TheBuildMemoReNotesBindBitsAfterTheTextureTableIsDropped) {
-    FramebufferScope scope;
-    const auto color = MakeColorTexture(82, 32);
-    const auto fbo = MakeShared<FramebufferObject>(23);
-    fbo->AttachTexture(FramebufferAttachmentType::Color0, color, TextureUploadTarget::Texture2D);
-    BindDrawAndRead(fbo, fbo);
-    Framebuffers().EmitFramebufferState(Ctx());
-    const MGPipeHandle handle = HandleOfTexture(color);
-    ASSERT_FALSE(MGPipeHandleIsNull(handle));
-    ASSERT_NE(MGPipeTextureEmitterInstance().TextureBindMask(handle) & kMGPipeBindRenderTarget, 0)
-        << "the attachment's RENDER_TARGET bit was never noted";
-
-    // A dropped table (a replaced session) forgets the sticky bits; the next build must note them again.
-    MGPipeTextureEmitterInstance().ForgetSession();
-    MGPipeSetHashSuppressorInstance().InvalidateAll();
-    Framebuffers().EmitFramebufferState(Ctx());
-    EXPECT_NE(MGPipeTextureEmitterInstance().TextureBindMask(handle) & kMGPipeBindRenderTarget, 0)
-        << "MGPResourceDesc::BindMask lost RENDER_TARGET after the texture table was dropped";
 }
 
 int main(int argc, char** argv) {
@@ -1374,7 +1297,7 @@ int main(int argc, char** argv) {
     // the shipped DirectGLES configuration, so it installs the same signal that backend
     // installs. The table is empty because none of its hooks is on a framebuffer path at all:
     // set_framebuffer_state stores a record and dispatches nothing. The two arms of the rule
-    // itself are pinned in ResourceEmitTest and TextureEmitTest.
+    // itself are pinned in ResourceEmitTest.
     static const MGPipeResourceOps kConsumerPresent{};
     MGPipeSetResourceOps(&kConsumerPresent);
     ::testing::InitGoogleTest(&argc, argv);

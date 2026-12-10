@@ -87,10 +87,10 @@ namespace {
 
         // Kinds are independent slot spaces: a Buffer slot 1 and a Texture slot 1 are
         // different objects, and freeing one must not touch the other.
-        const MGPipeHandle texture = allocator.Allocate(MGPipeKind::Texture);
+        const MGPipeHandle texture = allocator.Allocate(MGPipeKind::Query);
         EXPECT_EQ(texture.Slot, kMGPipeFirstAllocatableSlot);
         EXPECT_EQ(texture.Gen, 0u);
-        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Texture, texture));
+        EXPECT_TRUE(allocator.IsLive(MGPipeKind::Query, texture));
         EXPECT_TRUE(allocator.IsLive(MGPipeKind::Renderbuffer, reused));
     }
 

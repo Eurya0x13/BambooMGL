@@ -1642,15 +1642,16 @@ def self_test(scanned, bits, publishers, movers, moved, outside=None, undecided_
                  and p.startswith(("UNDER-FIRING", "UNDECIDED"))) for p in problems)
             and verdicts[("SetNamedTransformFeedbackBinding", "NEW_VERTEX_ELEMENTS")][0] != SUPPORTED,
             "6 (an object-class answer whose shutter the mutator never moves)")
-    # 6b. the same family, on a mutator the analysis reads completely, so the red is the
-    #     verdict itself: a sampling-resolution bump moves nothing NEW_SHADER_IMAGES compares.
-    with_dead_object = dict(real)
-    with_dead_object["BumpSamplingResolutionGeneration"] = "NEW_SHADER_IMAGES"
-    problems = check_mapping(with_dead_object, real_duplicates, scanned, bits, publishers,
-                             movers, moved, outside, real_marks)
-    tripped(any("UNDER-FIRING answer NEW_SHADER_IMAGES for BumpSamplingResolutionGeneration" in p
-                for p in problems),
-            "6b (an object-class answer that is UNDER-FIRING outright)")
+    # Exercise a fully analyzed object shutter with a setter that writes an unrelated member.
+    fixture_pair = ("SetFixtureSampler", "NEW_FIXTURE_FRAMEBUFFER")
+    fixture_verdicts = derive_bit_answers(
+        dict([fixture_pair]),
+        {fixture_pair[1]},
+        {fixture_pair[1]: ({"MEM:m_fixtureFramebuffer"}, True)},
+        {fixture_pair[0]: {"MEM:m_fixtureSampler"}},
+    )
+    tripped(fixture_verdicts[fixture_pair][0] == UNDER_FIRING,
+            "6b (a fully analyzed object shutter is under-fired)")
 
     # 7. the same check pointed at a value-class bit, so one passing control cannot stand in
     #    for the whole family: a vertex-attribute default does not move the pixel-store bytes.

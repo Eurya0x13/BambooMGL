@@ -26,7 +26,6 @@
 // twice.
 //
 // WHY THE TWO READERS DO NOT YET READ THE .def THEMSELVES. PipeFill.cpp is the contract
-// package's file for the whole phase (MG_Impl/Pipe/TextureEmit.h states that rule in full) and
 // Managers.cpp belongs to wave 2-D package D1 while it is in flight. Switching them is two
 // one-line changes for the integrator; the anti-drift property does not wait for it, because
 // this file supplies it from the outside.
@@ -106,25 +105,15 @@ TEST(SubsystemDepsTest, EveryRowNamesExactlyOneFamilyAndNoRowRequiresItself) {
     }
     // The families the rule is about. Bit 8 and bit 13 are in the table too, which is the half
     // MGPipe.h's old "THREE OF THEM" comment was missing.
-    EXPECT_EQ(seen, kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers);
+    EXPECT_EQ(seen, kMGPipeSubsystemFramebuffer | kMGPipeSubsystemRenderbuffers);
 }
 
-TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine) {
-    // ID-14/ID-15. This is the row two comments in the tree denied existed, and the reason this
-    // case is written as an assertion rather than a paragraph.
-    EXPECT_NE(MGPipeSubsystemRequires(kMGPipeSubsystemTextureResources) & kMGPipeSubsystemSamplers, 0ull)
-        << "bit 10 no longer requires bit 11. If that is intended, the withdrawal recorded in "
-           "PipeFill.cpp and in BRIEF-P4A's amendment has been reversed and Espryt's "
-           "ResolveTextureResourceSubsystemArm must stop refusing 0x7ff in the same commit";
-    EXPECT_FALSE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x7ffull));
-    EXPECT_FALSE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemSamplers,
-                                                   kMGPipeSubsystemsMigratedAtP5e & ~kMGPipeSubsystemTextureResources))
-        << "bit 11 without bit 10 must not be live - the symmetric half of the fourth row";
-    // ...and the mirrors that really are fine.
-    EXPECT_TRUE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources,
-                                                  kMGPipeSubsystemResources | kMGPipeSubsystemSamplers |
-                                                      kMGPipeSubsystemTextureResources))
-        << "bit 10 with 7 and 11 and WITHOUT bit 9 is fine and is not a row";
+TEST(SubsystemDepsTest, FramebufferRequiresRenderbufferRecords) {
+    EXPECT_EQ(MGPipeSubsystemRequires(kMGPipeSubsystemFramebuffer), kMGPipeSubsystemRenderbuffers);
+    EXPECT_FALSE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemFramebuffer, kMGPipeSubsystemFramebuffer));
+    EXPECT_TRUE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemFramebuffer,
+                                                  kMGPipeSubsystemFramebuffer | kMGPipeSubsystemRenderbuffers));
+    EXPECT_EQ(MGPipeSubsystemRequires(kMGPipeSubsystemRenderbuffers), 0ull);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -142,7 +131,7 @@ TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine)
 // disagreement means records crossing to a server whose matching handle arm did not come up.
 // ---------------------------------------------------------------------------------------------
 TEST(SubsystemDepsTest, TheClientNeverEmitsAFamilyTheTableRefuses) {
-    const Uint64 families[] = {kMGPipeSubsystemFramebuffer, kMGPipeSubsystemTextureResources, kMGPipeSubsystemSamplers};
+    const Uint64 families[] = {kMGPipeSubsystemFramebuffer, kMGPipeSubsystemRenderbuffers};
     int emitted = 0;
     for (const Uint64 mask : InterestingMasks()) {
         for (const Uint64 family : families) {

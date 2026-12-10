@@ -34,7 +34,6 @@ namespace MGITest {
     // dependency satisfied) - i.e. exactly when bind_sampler_states / set_shader_images are
     // consumed, so a white-box assertion about them can be red for its own reason and for no
     // other. Written only on true.
-    bool PeekEsprytSamplerHandleArmIsLive(bool* outLive);
 
     // The same question for the FRAMEBUFFER family (bit 9): true when Espryt consumes
     // set_framebuffer_state in this process. The renderbuffer half of the F-3 case asserts only
@@ -54,23 +53,17 @@ namespace MGITest {
         unsigned long long Serial;
     };
 
-    bool PeekPipeShaderImageWindow(PipeShaderImageWindowPeek* out);
-
     // ---- which driver sampler a texture unit is bound to, and whose twin it is -------------
     //
     // For F-4. `BoundSamplerId` is the ES sampler name Espryt's own binding shadow says unit
     // `unit` carries (0 = none). `CsoHandleSlot/Gen` is bind_sampler_states' handle for the unit,
     // `CsoTwinSamplerId` the ES name of the twin Espryt holds AT THAT HANDLE (0 = no twin at the
-    // content-addressed slot - the F-4 shape), and `IdentityTwinSamplerId` the ES name of a twin
+    // content-addressed slot - the F-4 shape), and `TwinSamplerId` the ES name of a twin
     // keyed on the frontend SamplerObject named `glSamplerName` (0 = none). On a correct handle
     // arm the unit's driver sampler IS the CSO twin. Push build, DirectGLES only.
     struct EsprytUnitSamplerPeek {
         unsigned BoundSamplerId;
-        unsigned CsoHandleSlot;
-        unsigned CsoHandleGen;
-        bool UnitInsideWindow;
-        unsigned CsoTwinSamplerId;
-        unsigned IdentityTwinSamplerId;
+        unsigned TwinSamplerId;
     };
 
     bool PeekEsprytUnitSampler(unsigned unit, unsigned glSamplerName, EsprytUnitSamplerPeek* out);

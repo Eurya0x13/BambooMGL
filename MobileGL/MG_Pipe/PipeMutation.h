@@ -138,7 +138,7 @@ namespace MobileGL::MG_Pipe {
     // ResourceDestroy, and then the SamplerViewCso minted off this same lifetime id (P4a
     // D-F2: one sampler view per ITextureObject). Called from TextureObjectBase's VIRTUAL
     // destructor, so 2D / 3D / cube / buffer / view all announce exactly once.
-    Bool MGPipeEmitTextureDestroyAndFree(Uint64 lifetimeId);
+
     // ResourceDestroy.
     Bool MGPipeEmitRenderbufferDestroyAndFree(Uint64 lifetimeId);
     // NO WIRE CALL AT ALL (D-I2). PipeCalls.def has no framebuffer delete, because a
@@ -150,10 +150,10 @@ namespace MobileGL::MG_Pipe {
     Bool MGPipeEmitFramebufferDestroyAndFree(Uint64 lifetimeId);
     // DeleteSamplerState. Also the path the content-addressed CSO cache's LRU eviction takes,
     // which is why it is addressed by lifetime id and not by "the object that owns it".
-    Bool MGPipeEmitSamplerCsoDestroyAndFree(Uint64 lifetimeId);
+
     // DeleteSamplerView. Called by the texture helper above; a sampler view has no frontend
     // object of its own, so this is the only path there is.
-    Bool MGPipeEmitSamplerViewCsoDestroyAndFree(Uint64 lifetimeId);
+
     // P13 W5: without a transport nothing applies off the GL thread, so no destroy is ever
     // deferred to the next verb hook (the record arm's BeforeReadOnlyVerb still calls this).
     inline void MGPipeDrainDeferredDestroys() {}
@@ -197,102 +197,14 @@ namespace MobileGL::MG_Pipe {
     // one. Gating the mint on the family bit would make those emit null handles in exactly the
     // A/B arm that exists to isolate the families. Each costs one free-list pop and one map
     // insert per object and emits nothing.
-    void MGPipeMintTextureHandle(MG_State::GLState::ITextureObject& texture);
+
     void MGPipeMintRenderbufferHandle(MG_State::GLState::RenderbufferObject& renderbuffer);
     // A framebuffer has a handle and NO wire lifetime (D-I2): set_framebuffer_state is the only
     // call that names one, and there is no create or destroy for the kind. The mint is still
     // the object's, so the identity exists before the first validate point that pushes it.
     void MGPipeMintFramebufferHandle(MG_State::GLState::FramebufferObject& framebuffer);
-    // ---- textures and renderbuffers: MG_Impl/Pipe/TextureEmit.h ----
-    //
-    // resource_create from the ITextureObject and RenderbufferObject constructors,
-    // resource_respecify from every storage-defining entry point (renderbuffer storage included),
-    // set_texture_params from the parameter mutators. MGPipeTextureEmitter provides, as void:
-    //   EmitResourceCreate, EmitResourceRespecify(.., scope, uploadTarget, level),
-    //   EmitTextureParams, NoteLevelDirty(storageOwner, uploadTarget, level),
-    //   EmitRenderbufferCreate, EmitRenderbufferRespecify. Each takes the object by reference.
-    void MGPipeEmitTextureResourceCreate(MG_State::GLState::ITextureObject& texture);
-
-    // WHICH STORAGE A TEXTURE RESPECIFY REPLACES (P4a final review C-1). The applier scopes
-    // its pending-upload clear on this answer and not on the descriptor, because the
-    // descriptor cannot give it: AllocateStorage is per (uploadTarget, level) and
-    // TruncateMipmapLevels removes every level at or above a cut, while MGPResourceDesc
-    // carries only the base extent and the level count. A level the applier had ACCEPTED at
-    // one verb (the client's dirty flag already clear, D-D5 step 1) and that a later per-level
-    // definition redefined AROUND was dropped by the whole-resource arm with nobody owing its
-    // texels - so every respecify states its scope, and "whole resource" is said, never
-    // defaulted. The emitter builds wire's MGPRespecifiedLevel from the pair, packed exactly
-    // as the drain packs a sub-data record's Target (MGPipePackSubDataTarget), so the key it
-    // drops is the key that level's emission made.
-    enum class MGPipeTextureRespecifyScope : Uint32 {
-        // The whole store is redefined or restated: a format, sample-count or
-        // fixed-sample-locations change, an immutable allocation completing
-        // (SetImmutableLevels), a texture view's creation. Every pending upload goes.
-        WholeResource = 0,
-        // ONE (uploadTarget, level) was (re)allocated: glTexImage*D, glCompressedTexImage*D,
-        // glCopyTexImage*D, one level of a glTexStorage* loop, one level of a generated-mipmap
-        // grow. That level's pending upload goes; every other level's stays. `uploadTarget` and
-        // `level` name it.
-        OneLevel = 1,
-        // The chain was cut: every level of `uploadTarget` at or above `level` is gone and the
-        // levels below it are untouched (glGenerateMipmap fitting the chain, a base-level
-        // redefinition discarding its tail, glTexStorage* fitting the chain to its level
-        // count). `level` is the first level removed; a cut at 0 is the whole resource.
-        LevelsFrom = 2,
-    };
-    void MGPipeEmitTextureResourceRespecify(MG_State::GLState::ITextureObject& texture,
-                                            MGPipeTextureRespecifyScope scope, Uint32 uploadTarget, Uint32 level);
-    void MGPipeEmitTextureParams(MG_State::GLState::ITextureObject& texture);
-    // The DRAIN LIST's append, on a level's FIRST dirty mark, keyed on the STORAGE OWNER from
-    // day one (D-D4: a view and its owner already share one dirty state, so an upload through
-    // either lands on the same key). The record itself is emitted at the validate point by
-    // MGPipeTextureEmitter::DrainTextureSubData; this is only what puts the level on the list,
-    // and walking every live texture per verb is the cost it exists to avoid.
-    void MGPipeNoteTextureLevelDirty(MG_State::GLState::ITextureObject& storageOwner, Uint32 uploadTarget,
-                                     Uint32 level);
     void MGPipeEmitRenderbufferResourceCreate(MG_State::GLState::RenderbufferObject& renderbuffer);
     void MGPipeEmitRenderbufferResourceRespecify(MG_State::GLState::RenderbufferObject& renderbuffer);
-
-    // ---- D-A4's two sticky bind-mask producers (P4a final review M-A) ----
-    //
-    // kMGPipeBindSampler is "any texture the sampler-view resolution names in an emitted
-    // MGPBoundView" and kMGPipeBindShaderImage "any texture named in an emitted MGPImageView"
-    // - both the SAMPLER package's emitters (SamplerEmit.h, ImageEmit.h), which the texture
-    // emitter's header includes and which therefore cannot include it back - and, earliest of
-    // all, glBindImageTexture's state setter (TextureState.h, MG_State), which may include no
-    // emit header at all. So the note goes through this door, exactly as the birth hooks do.
-    // Nothing produced either bit before the fix round: ImageBindableHint was always 0, the
-    // metadata respecify (ID-18 M4) had no live trigger, and the re-mint the hint exists to
-    // prevent was neither prevented nor counted.
-    //
-    // UNCONDITIONAL IN A PUSH BUILD, like the mints: the mask is CLIENT state the framebuffer
-    // emitter ORs into whether or not the texture family is on, and the emission a mask move
-    // causes (the metadata respecify) is gated inside the emitter on the family's own pair.
-    void MGPipeNoteTextureBoundAs(MGPipeHandle texture, Uint32 bindBit);
-    // glBindImageTexture. The hint PREVENTS the texture re-mint (a server-side readback and
-    // re-upload of every defined level, P9 W2) - a texture the server knows may be image-bound is
-    // allocated image-bindable up front - so it
-    // has to reach the applier before the texture's first sync, i.e. at the bind itself, not at
-    // the validate point's image walk (which notes it as well, D-A4's letter).
-    void MGPipeNoteTextureImageBound(MG_State::GLState::ITextureObject& texture);
-
-    // ---- sampler CSOs and sampler views: MG_Impl/Pipe/SamplerEmit.h, package C ----
-    //
-    // Entry points MGPipeSamplerEmitter must provide, returning void:
-    //   EmitSamplerCso(SamplerObject&)     - D-F1's content-addressed mint-or-share at
-    //                                        capacity 256, hashed field-wise over a canonical
-    //                                        zero-initialized copy, behind the version-first
-    //                                        skip. The HANDLE RULE FOR THIS KIND IS THE
-    //                                        EMITTER'S, not this file's: two identical
-    //                                        samplers share one CSO, so there is deliberately
-    //                                        no per-object mint above, and it is the emitter
-    //                                        that decides which lifetime id (if any) owns the
-    //                                        slot the death helper will resolve.
-    //   EmitSamplerView(ITextureObject&)   - D-F2's ONE view per texture object, minted off
-    //                                        the texture's own lifetime id and re-issued on
-    //                                        the SAME handle when the restrictions move.
-    void MGPipeEmitSamplerCsoCreate(MG_State::GLState::SamplerObject& sampler);
-    void MGPipeEmitSamplerViewCreate(MG_State::GLState::ITextureObject& texture);
 
 } // namespace MobileGL::MG_Pipe
 #define MGP_NOTE_MUTATION(Field)                                                                                       \

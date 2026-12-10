@@ -22,6 +22,10 @@
 #include <BackendCaps.h>
 #include "MGPipeValueTypes.h"
 
+namespace MobileGL::MG_State::GLState {
+    class ITextureObject;
+} // namespace MobileGL::MG_State::GLState
+
 namespace MobileGL::MG_Pipe {
     using MG_Backend::DynamicBackendParameters;
     // Both live directly in namespace MobileGL and, since P0.5, are declared in
@@ -174,269 +178,19 @@ namespace MobileGL::MG_Pipe {
                   "MGPCaps gained padding or a member; update the wire format");
 
     // ---------------------------------------------------------------------------------
-    // MGPResourceDesc's two discriminators (P4a, D-A3 / D-A4)
-    // ---------------------------------------------------------------------------------
+    // Local descriptor for the renderbuffer publication still used by framebuffer records.
+    inline constexpr Uint8 kMGPipeRenderbufferTarget = 10;
 
-    // MGPResourceDesc::Target. P3a minted no enum for this list because it had exactly one
-    // producer and used the leading member's value (0) for it; P4a's texture family is the
-    // second producer, so the list is written out here, beside the field, in the order the
-    // field's own comment already wrote it.
-    //
-    // TexRect IS A THIRTEENTH ENUMERATOR AND THE BRIEF'S LIST HAS TWELVE. MobileGL's
-    // TextureTarget has TextureRectangle (MG_State/GLState/TextureState/TextureEnum.h), the
-    // table below may not have a `default:` arm, and folding rectangle onto Tex2D would erase
-    // a distinction the frontend keeps and both backends switch on (Espryt's
-    // MapToBackendTextureTarget lowers Tex1D the same way and Tex1D still has its own
-    // enumerator here). It is appended AFTER TexBuffer so every value the design document
-    // names keeps the number it was given.
-    enum class MGPipeResourceTarget : Uint8 {
-        Tex1D = 1,
-        Tex2D,
-        Tex3D,
-        Tex1DArray,
-        Tex2DArray,
-        TexCube,
-        TexCubeArray,
-        Tex2DMS,
-        Tex2DMSArray,
-        Renderbuffer,
-        TexBuffer,
-        TexRect,
-        Count,
-    };
-
-    // predicate at the bottom of this header now names the buffer target explicitly (D-A2) and
-    // may not reach into MG_Impl to do it. The static_assert is what keeps the two spellings
-    // from drifting; nothing may open-code either.
-
-    // A sentinel the table below returns for a TextureTarget enumerator it does not name. It
-    // is NOT a legal Target value - it does not fit the field's Uint8 - so an unmapped
-    // enumerator is a build break at the static_assert rather than a descriptor that quietly
-    // describes the wrong kind of storage. Exactly kMGPipeBindUnmapped's shape.
-    inline constexpr Uint32 kMGPipeResourceTargetUnmapped = 0x100u;
-
-    // The one table. No `default:` arm on purpose - that is what makes the static_assert
-    // below able to see an unnamed enumerator, and it is the shape
-    // MGPipeBindMaskForBufferTarget already uses for BufferTarget.
-    constexpr Uint32 MGPipeResourceTargetForTextureTarget(MobileGL::TextureTarget target) {
-        switch (target) {
-        case MobileGL::TextureTarget::Texture1D:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex1D);
-        case MobileGL::TextureTarget::Texture2D:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex2D);
-        case MobileGL::TextureTarget::Texture3D:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex3D);
-        case MobileGL::TextureTarget::TextureCubeMap:
-            return static_cast<Uint32>(MGPipeResourceTarget::TexCube);
-        // Its own enumerator rather than Tex2D: see the enum's comment.
-        case MobileGL::TextureTarget::TextureRectangle:
-            return static_cast<Uint32>(MGPipeResourceTarget::TexRect);
-        case MobileGL::TextureTarget::Texture2DMultisample:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex2DMS);
-        case MobileGL::TextureTarget::TextureBuffer:
-            return static_cast<Uint32>(MGPipeResourceTarget::TexBuffer);
-        case MobileGL::TextureTarget::Texture1DArray:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex1DArray);
-        case MobileGL::TextureTarget::Texture2DArray:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex2DArray);
-        case MobileGL::TextureTarget::TextureCubeMapArray:
-            return static_cast<Uint32>(MGPipeResourceTarget::TexCubeArray);
-        case MobileGL::TextureTarget::Texture2DMultisampleArray:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex2DMSArray);
-        // THE ONE FOLD (rather than an enumerator of its own, D-A3): an external texture
-        // (GL_OES_EGL_image_external) is a 2D texture to every backend - a single RGBA level 0,
-        // sampled through a sampler2D - and only the frontend tells the two binding points apart.
-        case MobileGL::TextureTarget::External:
-            return static_cast<Uint32>(MGPipeResourceTarget::Tex2D);
-        // NOT TEXTURE TARGETS. Listed rather than defaulted so the completeness assert still
-        // sees them, and mapped to the sentinel because no descriptor may carry either: the
-        // count is the enum's bound and Unknown is what an unresolved GL enum becomes.
-        case MobileGL::TextureTarget::TextureTargetCount:
-        case MobileGL::TextureTarget::Unknown:
-            return kMGPipeResourceTargetUnmapped;
-        }
-        return kMGPipeResourceTargetUnmapped;
-    }
-
-    // The TextureTarget a record that carries one raw (MGPSamplerView, MGPSurface) names: the
-    // frontend's own, but for the external target, which is a 2D texture below the frontend.
-    constexpr MobileGL::TextureTarget MGPipeWireTextureTarget(MobileGL::TextureTarget target) {
-        return target == MobileGL::TextureTarget::External ? MobileGL::TextureTarget::Texture2D : target;
-    }
-
-    constexpr Bool MGPipeEveryTextureTargetIsMapped() {
-        for (SizeT i = 0; i < static_cast<SizeT>(MobileGL::TextureTarget::TextureTargetCount); ++i) {
-            if (MGPipeResourceTargetForTextureTarget(static_cast<MobileGL::TextureTarget>(i)) ==
-                kMGPipeResourceTargetUnmapped) {
-                return false;
-            }
-        }
-        return true;
-    }
-    static_assert(MGPipeEveryTextureTargetIsMapped(),
-                  "a TextureTarget enumerator has no MGPResourceDesc::Target row: add it to "
-                  "MGPipeResourceTargetForTextureTarget, and give it an enumerator of its own "
-                  "rather than folding it onto a neighbor (D-A3)");
-    static_assert(MGPipeResourceTargetForTextureTarget(MobileGL::TextureTarget::Texture2D) !=
-                      MGPipeResourceTargetForTextureTarget(MobileGL::TextureTarget::TextureRectangle),
-                  "a rectangle texture is not a 2D texture on the wire; both backends switch on "
-                  "the difference");
-
-    // MGPResourceDesc::BindMask's twelve bits, in the order the field's comment names them.
-    //
-    // saying "the integrator moves them beside the field when a second producer appears
-    // (P4a's texture family)". P4a is that producer: a texture sets kMGPipeBindSampler,
-    // kMGPipeBindShaderImage, kMGPipeBindRenderTarget and kMGPipeBindDepthStencil, which are
-    // the four bits nothing set before. The mask is STICKY - ORed, never cleared - and is
-    // emitted on both resource_create and every resource_respecify.
-    enum MGPipeBindBit : Uint16 {
-        kMGPipeBindNone = 0,
-        kMGPipeBindVertex = 1u << 0,
-        kMGPipeBindIndex = 1u << 1,
-        kMGPipeBindConstant = 1u << 2,
-        kMGPipeBindShaderBuffer = 1u << 3,
-        kMGPipeBindIndirect = 1u << 4,
-        kMGPipeBindSampler = 1u << 5,
-        kMGPipeBindShaderImage = 1u << 6,
-        kMGPipeBindRenderTarget = 1u << 7,
-        kMGPipeBindDepthStencil = 1u << 8,
-        kMGPipeBindStreamOutput = 1u << 9,
-        kMGPipeBindAtomic = 1u << 10,
-        // It was THE D-B7 SWITCH: with kCapNeedsHostIndexBytes the server would mirror this
-        // resource's bytes for restart rewriting and multi-draw flattening (ARCHITECTURE.md
-        // 10.3). That cap is RESERVED (P8-F) and the mirror was never built, so no reader
-        // consumes this bit today; it stays on the wire, at this position.
-        kMGPipeBindElementArray = 1u << 11,
-    };
-
-    // Discriminated resource descriptor: buffers, every texture target and renderbuffers
-    // share one create/respecify shape (section 4.5.1).
     struct MGPResourceDesc {
         MGPipeHandle Resource;
-        // MGPipeResourceTarget: Buffer | Tex1D..TexCubeArray | Tex2DMS.. | Renderbuffer |
-        // TexBuffer | TexRect. Never open-coded; the texture half comes from
-        // MGPipeResourceTargetForTextureTarget above.
-        Uint8 Target;
-        Uint8 StorageKind; // == TextureStorageType (Mipmap | Buffer)
-        // MGPipeBindBit, above: VERTEX|INDEX|CONSTANT|SHADER_BUFFER|INDIRECT|SAMPLER|
-        // SHADER_IMAGE|RENDER_TARGET|DEPTH_STENCIL|STREAM_OUTPUT|ATOMIC|ELEMENT_ARRAY. The
-        // ELEMENT_ARRAY bit was the D-B7 switch; kCapNeedsHostIndexBytes is RESERVED (P8-F)
-        // and no server mirrors this resource.
-        Uint16 BindMask;
-        Uint32 InternalFormat; // already resolved to an uncompressed fallback by the client
-        Uint32 Width, Height, Depth;
-        Uint16 ArrayLayers, Levels, Samples;
-        Uint8 FixedSampleLocations, Immutable;
-        Uint32 Usage;            // BufferUsage
-        Uint32 StorageFlags;     // glBufferStorage flags
-        Uint8 HasDefinedContent; // false after a NULL-data respecify - STORAGE-DEFINING
-        Uint8 ImageBindableHint; // client-side everImageBound; pre-emptive allocation
-        // The scope of this respecify. Zero: it redefines the whole resource and the applier
-        // drops every pending upload. Non-zero: it redefines only the (RespecifiedUploadTarget,
-        // RespecifiedLevel) pair below and drops only that level's uploads, so a per-level
-        // glTexImage*D keeps the other levels' texels. Use the helpers below: the presence byte,
-        // the pair and the level's exact extent are one value, and for a named level
-        // LevelWidthHeight/LevelDepth carry W/H/D (a texture buffer cannot name a level) until the applier
-        // clears them. It describes what the call replaces, not the resource, so it is neither
-        // storage-defining nor metadata (see MGPipeResourceRespecifyNeedsAck below).
-        Uint8 HasRespecifiedLevel;
-        Uint8 Pad0;
-        // ImageBindableHint and BindMask above are the two METADATA fields the rule exists
-        // for: a respecify that moves only them - every storage-defining field equal to the
-        // stored descriptor - is a metadata update, with no reallocation ack and no
-        // PendingUploads clear. The rule, the full storage-defining field set and the third
-        // field allowed to differ (GlNameForDiag) are stated beside
-        // MGPipeResourceRespecifyNeedsAck below (P4a, ID-18 M4), which is where the applier
-        // and both twins read them from.
-        // Diagnostics only. A GL name is NEVER an identity, never a memo key and never part
-        // of a content hash (section 4.2.1). Widened from the plan's two bytes, which
-        // cannot hold one.
+        Uint32 InternalFormat;
+        Uint32 Width, Height;
         Uint32 GlNameForDiag;
-        // The pair HasRespecifiedLevel above gates. Byte for byte the first two members of
-        // MGPRespecifiedLevel (PipeApply.h), in that order, so the applier's existing
-        // struct and this carrier share that pair's layout - but spelled as two Uint16s rather than as
-        // that type, because PipeApply.h includes THIS header and not the other way round.
-        Uint16 RespecifiedUploadTarget;
-        Uint16 RespecifiedLevel;
-        MGPipeHandle ViewOf;             // storage owner for a texture view
-        // TexBuffer's backing range; on a named non-buffer mip respecify the same words carry
-        // exact width/height/depth until the applier accepts and normalizes the descriptor.
-        Uint64 LevelWidthHeight, LevelDepth;
+        Uint16 Samples;
+        Uint8 Target;
+        Uint8 HasDefinedContent;
     };
-    MGP_ASSERT_POD(MGPResourceDesc, 80);
-    // The scope fields went into the two existing pads, so the descriptor did not grow and this
-    // number did not move. That was the deciding argument against giving MGPResourceDesc an
-    // MGPBlobRef for the OTHER uncarried companion (initialBytes): a blobref is 24 bytes, the
-    // pads are 6, and it would have taken the struct to 112. The scope needs 5 and fits.
-    static_assert(offsetof(MGPResourceDesc, RespecifiedUploadTarget) + sizeof(Uint16) ==
-                      offsetof(MGPResourceDesc, RespecifiedLevel),
-                  "the respecify scope pair must stay adjacent and in MGPRespecifiedLevel's order");
-
-    // ---- the only supported reads of the respecify scope --------------------------------
-    //
-    // Three fields, one value. Open-coding them is how a reader that forgets the presence byte
-    // turns "whole resource" into "upload target 0, level 0" - a real scope, and the wrong one.
-
-    // True when this respecify replaces the whole resource, which is every glBufferData, every
-    // glBufferStorage, every glTexStorage* and every texture view. The applier drops every
-    // pending upload for it.
-    inline constexpr Bool MGPipeRespecifyIsWholeResource(const MGPResourceDesc& desc) {
-        return desc.HasRespecifiedLevel == 0;
-    }
-
-    // The single (uploadTarget, level, width, height, depth) a per-level respecify replaces.
-    // Reading any component of a whole-resource descriptor is a caller error; helpers answer
-    // zero so a misuse is deterministic rather than whatever the pad/range held.
-    inline constexpr Uint16 MGPipeRespecifiedUploadTargetOf(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) ? Uint16(0) : desc.RespecifiedUploadTarget;
-    }
-    inline constexpr Uint16 MGPipeRespecifiedLevelOf(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) ? Uint16(0) : desc.RespecifiedLevel;
-    }
-
-    // A producer sets the scope and its exact mutable-level extent with one call so the
-    // presence byte cannot be left behind, and clears scope with the other. A descriptor built
-    // by value-initialization is already whole-resource, which is the safe default.
-    inline constexpr Uint32 MGPipeRespecifiedWidthOf(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) ? 0u : static_cast<Uint32>(desc.LevelWidthHeight >> 32);
-    }
-    inline constexpr Uint32 MGPipeRespecifiedHeightOf(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) ? 0u : static_cast<Uint32>(desc.LevelWidthHeight);
-    }
-    inline constexpr Uint32 MGPipeRespecifiedDepthOf(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) ? 0u : static_cast<Uint32>(desc.LevelDepth);
-    }
-    // A ZERO COMPONENT IS CANONICAL. glTexImage1D(width 0), glTexImage2D(0 x 0) and friends are
-    // legal GL that define an EMPTY level - dEQP's resetStateGLCore issues exactly that for every
-    // texture target after every case - and the frontend reports the level's exact extent as
-    // e.g. {0, 1, 1}. Requiring nonzero components made that legal call a session Fatal on every
-    // split arm. The carrier's only noncanonical shape is a depth word past 32 bits; whether an
-    // extent is USABLE is the staged store's question (an empty level has no byte bound, so any
-    // resource_subdata against it is refused there).
-    inline constexpr Bool MGPipeRespecifiedExtentCarrierIsCanonical(const MGPResourceDesc& desc) {
-        return MGPipeRespecifyIsWholeResource(desc) || (desc.LevelDepth >> 32) == 0;
-    }
-
-    inline constexpr void MGPipeSetRespecifiedLevel(MGPResourceDesc& desc, Uint16 uploadTarget, Uint16 level,
-                                                    Uint32 width = 0, Uint32 height = 0, Uint32 depth = 0) {
-        desc.HasRespecifiedLevel = 1;
-        desc.RespecifiedUploadTarget = uploadTarget;
-        desc.RespecifiedLevel = level;
-        // Non-buffer texture targets leave this descriptor range unused. A named-level
-        // respecify repurposes it as exact W/H/D; TexBuffer cannot legally name a mip level.
-        desc.LevelWidthHeight = (static_cast<Uint64>(width) << 32) | static_cast<Uint64>(height);
-        desc.LevelDepth = depth;
-    }
-    inline constexpr void MGPipeClearRespecifiedLevel(MGPResourceDesc& desc) {
-        if (desc.HasRespecifiedLevel != 0 && desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer)) {
-            desc.LevelWidthHeight = 0;
-            desc.LevelDepth = 0;
-        }
-        desc.HasRespecifiedLevel = 0;
-        desc.RespecifiedUploadTarget = 0;
-        desc.RespecifiedLevel = 0;
-    }
-
+    MGP_ASSERT_POD(MGPResourceDesc, 28);
 
     struct MGPFenceWait {
         MGPipeHandle Fence;
@@ -519,78 +273,6 @@ namespace MobileGL::MG_Pipe {
     // Fatal{ProtocolCorruption}; zero means "not declared" (monolith passes the bytes beside the
     // record). The other fields always bound the read; Blob.Size is only a cross-check.
 
-    // SamplerParameters crosses byte for byte INCLUDING borderColorForm: without it the
-    // backend cannot choose between glSamplerParameterIiv and fv, or between the
-    // VkBorderColor families, because all three representations are always numerically
-    // populated (section 4.5.4). Carried as a blob until P0.5 gives it a value header.
-    struct MGPSamplerDesc {
-        MGPipeHandle Cso;
-        MGPBlobRef Parameters;
-    };
-    MGP_ASSERT_POD(MGPSamplerDesc, 32);
-
-    // = pipe_sampler_view, and ONLY the view restrictions. Everything a glTexParameter
-    // writes lives on set_texture_params instead, because a texture that is only an FBO
-    // attachment, only an image binding or only a glCopyImageSubData endpoint has no
-    // sampler view to hang it on (section 4.4.3).
-    struct MGPSamplerView {
-        MGPipeHandle Cso;
-        MGPipeHandle Texture;
-        Uint32 InternalFormat; // aliasing format for glTextureView
-        Uint8 Target;
-        Uint8 Pad0[3];
-        Uint16 MinLevel, NumLevels, MinLayer, NumLayers;
-        Uint16 Samples;
-        Uint8 FixedSampleLocations;
-        Uint8 Pad1;
-    };
-    MGP_ASSERT_POD(MGPSamplerView, 36);
-
-    // Per texture OBJECT, independent of any view.
-    //
-    // P4a, D-E1: 32 -> 40 bytes. BuiltinSampler is the SamplerCso carrying the
-    // SamplerParameters of the SamplerObject every ITextureObject owns
-    // (TextureState/TextureObject.h's m_sampler, constructed by TextureObjectBase's
-    // constructor). GL 4.6 core table 23.18 makes filter/wrap/compare/border SAMPLER state,
-    // and Espryt pushes it with glTexParameter* onto the TEXTURE rather than with
-    // glBindSampler onto the unit - behavior P4a preserves exactly. Naming the CSO rather
-    // than widening this payload with a filter/wrap/border block is what keeps ONE authority
-    // for one value: SyncTextureParamsToBackend reads this record, SyncBuiltinSamplerToBackend
-    // reads that CSO's SamplerParameters, and the two pushes stay two pushes.
-    struct MGPTextureParams {
-        MGPipeHandle Res; //  0
-        // Kind SamplerCso. kMGPipeNullHandle is ILLEGAL - every texture object owns a sampler
-        // object, so a null here is Fatal{ProtocolCorruption} rather than "no sampler".
-        MGPipeHandle BuiltinSampler; //  8
-        Uint16 BaseLevel, MaxLevel;  // 16
-        Uint8 Swizzle[4];            // 20
-        Uint8 DepthStencilMode;      // 24
-        // Mirrors m_forceTextureParamsResync: the widened-channel carrier needs a swizzle
-        // override that the frontend params version does not move for.
-        Uint8 ForceResync; // 25
-        // Mirrors m_forceSamplerResync, which had no wire spelling at all before P4a. What it
-        // guards is not mis-filtering but an INCOMPLETE texture sampling (0,0,0,1) after a
-        // driver re-mint, which is why it is a second bit and not folded into ForceResync.
-        Uint8 SamplerResync;           // 26
-        Uint8 Pad0;                    // 27
-        Float MinLod, MaxLod, LodBias; // 28
-    };
-    MGP_ASSERT_POD(MGPTextureParams, 40);
-
-    // MGPTextureParams::DepthStencilMode's two legal values, and the ONLY spelling of them
-    // (P4a, ID-12 / esprytobj DV-2). The frontend keeps a GLenum - GL_DEPTH_COMPONENT 0x1902,
-    // GL_STENCIL_INDEX 0x1901 - and a Uint8 cannot hold one, so the aspect is NUMBERED here
-    // rather than truncated there. The GLenum -> byte helper belongs to the client emitter;
-    // this header owns the two numbers, so the emitter and both backends cannot disagree.
-    //
-    // 0 IS DEPTH, AND THAT IS THE WHOLE REASON FOR THIS ORDER RATHER THAN THE ENUM'S LOW BYTE.
-    // GL_DEPTH_COMPONENT is the GL initial value of GL_DEPTH_STENCIL_TEXTURE_MODE and a
-    // texture that never asks for the stencil aspect never emits the call at all, so A ZEROED
-    // RECORD MUST DECODE TO EXACTLY WHAT AN UNTOUCHED TEXTURE ALREADY HAS. Numbering by the
-    // low byte would have made depth 0x02 and stencil 0x01 and left zero meaning nothing.
-    inline constexpr Uint8 kMGPipeDepthStencilModeDepth = 0;   // GL_DEPTH_COMPONENT
-    inline constexpr Uint8 kMGPipeDepthStencilModeStencil = 1; // GL_STENCIL_INDEX
-
     // ---------------------------------------------------------------------------------
     // set_*
     // ---------------------------------------------------------------------------------
@@ -602,8 +284,8 @@ namespace MobileGL::MG_Pipe {
     // and every other field zero. The static_assert is what keeps that true if MGPipeKind is
     // ever reordered.
     inline constexpr Uint8 kMGPipeSurfaceKindNone = static_cast<Uint8>(MGPipeKind::None);
-    inline constexpr Uint8 kMGPipeSurfaceKindTexture = static_cast<Uint8>(MGPipeKind::Texture);
-    inline constexpr Uint8 kMGPipeSurfaceKindRenderbuffer = static_cast<Uint8>(MGPipeKind::Renderbuffer);
+    inline constexpr Uint8 kMGPipeSurfaceKindTexture = 1;
+    inline constexpr Uint8 kMGPipeSurfaceKindRenderbuffer = 2;
     static_assert(kMGPipeSurfaceKindNone == 0,
                   "a zero-initialized MGPSurface must already be the empty attachment point");
 
@@ -637,8 +319,22 @@ namespace MobileGL::MG_Pipe {
         // Read it only when Kind == kMGPipeSurfaceKindTexture: a zeroed record carries 0
         // (Texture1D), which is harmless only because its Kind is None.
         Uint16 TextureTarget;
+        // Borrowed from the frontend framebuffer attachment. Lifetime is used in
+        // attachment comparisons and hashes, so aliasing addresses cannot match.
+        Uint64 TextureLifetime;
+        MG_State::GLState::ITextureObject* Texture;
+
+        Bool HasAttachment() const {
+            return Kind == kMGPipeSurfaceKindTexture
+                       ? Texture != nullptr
+                       : Kind == kMGPipeSurfaceKindRenderbuffer && !MGPipeHandleIsNull(Res);
+        }
+        Bool SameObject(const MGPSurface& other) const {
+            return Kind == other.Kind &&
+                   (Kind == kMGPipeSurfaceKindTexture ? TextureLifetime == other.TextureLifetime : Res == other.Res);
+        }
     };
-    MGP_ASSERT_POD(MGPSurface, 24);
+    static_assert(std::is_trivially_copyable_v<MGPSurface>);
 
     // Every framebuffer record describes the object named by Fbo; Target says whether it also
     // moves a binding. Draw/Read/Both set the named binding(s), Named sets none. GL has two
@@ -710,7 +406,7 @@ namespace MobileGL::MG_Pipe {
         // Target is one of its inputs, and the suppressor is keyed per framebuffer.
         Uint64 ContentHash;
     };
-    MGP_ASSERT_POD(MGPFramebufferState, 304);
+    static_assert(std::is_trivially_copyable_v<MGPFramebufferState>);
 
     // GL_MAX_VERTEX_ATTRIBS as MobileGL advertises it, on the MG_Pipe side of the boundary.
     // arrays and the vertex-buffer set. It MUST equal VertexArrayObject::MAX_VERTEX_ATTRIBS;
@@ -729,8 +425,6 @@ namespace MobileGL::MG_Pipe {
     // Pinned against the frontend constant in MG_Impl/Pipe/PipeFill.cpp, the one translation
     // unit that sees both, exactly as kMGPipeMaxVertexAttribs is: this header may not include
     // a frontend one.
-    inline constexpr Uint32 kMGPipeMaxTextureUnits = 192;
-    inline constexpr Uint32 kMGPipeMaxImageUnits = 192;
 
     // P5e (CONTRACT-P5E.md §1, ruling 10). How many INDEXED BUFFER BINDING POINTS one
     // set_shader_buffers record may describe per class. 84 is the frontend's capacity
@@ -747,53 +441,16 @@ namespace MobileGL::MG_Pipe {
 
     // An independent call, NOT a subset of the VAO configuration version (D5).
 
-
     // One entry of set_sampler_views. No stage dimension: MobileGL's texture unit space is
     // MERGED (TextureState::m_textureUnits is one Array of MAX_TEXTURE_IMAGE_UNITS = 192),
     // and the same unit may be sampled from two stages (section 4.4.3).
-    struct MGPBoundView {
-        MGPipeHandle View;
-        MGPipeHandle Texture;
-        Uint32 Unit;
-        Uint32 Pad0;
-    };
-    MGP_ASSERT_POD(MGPBoundView, 24);
-
-    struct MGPSamplerViews {
-        Uint32 Start, Count;
-        Uint64 ContentHash;
-    };
-    MGP_ASSERT_POD(MGPSamplerViews, 16);
 
     // Var-tail header: MGPipeHandle[Count] of sampler CSOs follows.
-    struct MGPSamplerStates {
-        Uint32 Start, Count;
-        Uint64 ContentHash;
-    };
-    MGP_ASSERT_POD(MGPSamplerStates, 16);
-
-    struct MGPImageView {
-        MGPipeHandle Res;
-        Uint32 Unit;
-        Uint32 InternalFormat;
-        Uint32 Layer;
-        Uint16 Level;
-        Uint8 Layered;
-        Uint8 Access;
-    };
-    MGP_ASSERT_POD(MGPImageView, 24);
 
     // MGPImageView::Level of a binding GL 4.6 core 8.26 calls INVALID (an incomplete level, one
     // outside [BASE_LEVEL, MAX_LEVEL], a level the texture does not have): Res still names the
     // texture, so a backend can shape the stand-in it binds after it, and no texture has this
     // level, so every "is that texel there" walk answers no.
-    inline constexpr Uint16 kMGPipeImageLevelNone = 0xFFFF;
-
-    struct MGPShaderImages {
-        Uint32 Start, Count;
-        Uint64 ContentHash;
-    };
-    MGP_ASSERT_POD(MGPShaderImages, 16);
 
     // One bound buffer range: 24 bytes, no inline host span. The named-UBO host bytes a
     // backend would need under kCapNeedsHostUboBytes (D-B8; that cap is RESERVED since P8-F
@@ -946,102 +603,6 @@ namespace MobileGL::MG_Pipe {
     // are CARRIED, not inferred from a pointer comparison: the old
     // `uploadData == mipData` test cannot survive a split, where the client neither ships
     // the whole level nor keeps a server-side mirror of it (section 4.5.6).
-    struct MGPSubRegion {
-        Int32 X, Y, Z;
-        Uint32 W, H, D;
-        Uint64 SrcOffset;      // into the blob
-        Uint32 SrcRowStride;   // bytes; 0 = tightly packed (w * bpp)
-        Uint32 SrcSliceStride; // bytes; 0 = tightly packed
-    };
-    MGP_ASSERT_POD(MGPSubRegion, 40);
-
-    // Carries the union box and the region list so the server picks the upload shape
-    // (ARCHITECTURE.md §6). Target packs MGPipeResourceTarget in the low byte and the
-    // TextureUploadTarget (the cube face) in the high byte; use MGPipePackSubDataTarget and the
-    // accessors below. That order keeps a buffer record's Target exactly
-    // kMGPipeResourceTargetBuffer (SubDataNamesABuffer tests the whole field) and no texture
-    // record 0. For a buffer, UnionBox.X/W are the byte offset/size (MGPipeSetSubDataBufferRange);
-    // one record holds at most a 2^31-1 offset and a 2^32-1 size, and the emitter splits beyond.
-    struct MGPSubData {
-        MGPipeHandle Res;
-        // Target is PACKED - see the block above, and read it only through
-        // MGPipeSubDataResourceTargetOf / MGPipeSubDataUploadTargetOf below.
-        Uint16 Target, Level;
-        // Replaces the backend's `uploadData == mipData` pointer comparison: are these
-        // bytes an untransformed level shadow?
-        Uint8 SourceIsVerbatimLevelShadow;
-        // Whether the buffer has a live host writer (a persistent write map) right now. It rides
-        // the content record, not MGPResourceDesc: a buffer resource_respecify is never
-        // metadata-only, so announcing a map there would reallocate. Every buffer content emitter
-        // in PipeFill.cpp sets it from BufferObject::HasLiveHostWritesForWire, and ApplyBufferWrite
-        // assigns it to MGPipeResourceRecord::HasLiveHostWrites, so zero means "no live writer".
-        // IsBufferDrawCleanByHandle reads that record instead of the frontend's IsMapped().
-        Uint8 Pad0[2];
-        MGPBox UnionBox;
-        Uint32 RegionCount; // MGPSubRegion[] in the variable tail
-        Uint32 Pad1;
-        MGPBlobRef Blob;
-        // Mutable GL images may define a lone mip or a noncanonical mip size.
-        // The dirty box describes changed texels, not the full staged image.
-        Uint32 LevelWidth, LevelHeight, LevelDepth, LevelPad;
-    };
-    MGP_ASSERT_POD(MGPSubData, 88);
-
-    // The one spelling of MGPSubData::Target's encoding, stated above the struct.
-    //
-    // Uint32 ARGUMENTS RATHER THAN THE TWO ENUM TYPES, and that is deliberate. This header is
-    // the contract: MGPipeResourceTarget is minted in it, but the upload half is MG_State's
-    // TextureUploadTarget, and nobody who reads the packed field ever needs that type - the
-    // applier and both backends read the halves BACK, as bytes, through the two accessors.
-    // Naming it in a signature would pin the contract's own API to a frontend enum for no
-    // reader's benefit, and would stop kMGPipeResourceTargetBuffer being passed as it stands.
-    // Callers pass static_cast<Uint32>(MobileGL::TextureUploadTarget) for `uploadTarget` and
-    // static_cast<Uint32>(MGPipeResourceTarget) - or kMGPipeResourceTargetBuffer - for
-    // `resourceTarget`.
-    constexpr inline Uint16 MGPipePackSubDataTarget(Uint32 resourceTarget, Uint32 uploadTarget) {
-        return static_cast<Uint16>((resourceTarget & 0xFFu) | ((uploadTarget & 0xFFu) << 8));
-    }
-    // Comparable against static_cast<Uint8>(MGPipeResourceTarget) / kMGPipeResourceTargetBuffer.
-    constexpr inline Uint8 MGPipeSubDataResourceTargetOf(Uint16 packed) {
-        return static_cast<Uint8>(packed & 0xFFu);
-    }
-    // Comparable against static_cast<Uint8>(MobileGL::TextureUploadTarget).
-    constexpr inline Uint8 MGPipeSubDataUploadTargetOf(Uint16 packed) {
-        return static_cast<Uint8>((packed >> 8) & 0xFFu);
-    }
-    // THE INVARIANT P3a's records and the applier's buffer test both rest on: a buffer
-    // record's Target is exactly kMGPipeResourceTargetBuffer, whole field, upload byte and
-    // all. TextureUploadTarget::Texture1D is 0, so the buffer case is the one place where the
-    // packed form and a bare enumerator agree - and it has to stay that place.
-
-    // Encodes a buffer byte range into the record's box. False, with the record untouched,
-    // when the range does not fit one record: the emitter has to split it.
-    // The per-record half of resource_respecify's kNeedsAck: the call flag says a record may
-    // need an acknowledgment, and this decides. Only an immutable buffer (glBufferStorage) is a
-    // synchronous allocation; glBufferData is not. glTexStorage* also sets Immutable, but texture
-    // and renderbuffer storage is allocated lazily at sync time, so neither may ack
-    // (ARCHITECTURE.md §8.3). PipeCatalog.ResourceRespecifyAcksOnlyImmutableStorage
-    // (PipeCatalogTest.cpp) is the negative control against widening it.
-    // A non-buffer respecify whose storage-defining fields all equal the stored descriptor is a
-    // metadata update: it republishes a BindMask or ImageBindableHint learned after allocation
-    // (an immutable texture has no later respecify to carry them). It gets no reallocation ack
-    // and, naming no level, clears no PendingUploads; the descriptor is still replaced whole (the
-    // mask is the client's sticky OR) and the twin re-derives its storage flags at its next sync.
-    // Storage-defining is every MGPResourceDesc member but Resource, BindMask, ImageBindableHint,
-    // GlNameForDiag, the respecify scope and padding. RespecifyRedefinesNoStorage (PipeApply.cpp)
-    // compares them field by field, so a new member must be added there.
-
-    // The forward terminator for a server-initiated texture pull (section 7.1). May carry
-    // zero regions - that is how a pull that needs nothing is answered.
-    struct MGPSubDataComplete {
-        MGPipeHandle Res;
-        Uint16 Target, FirstLevel, LevelCount, Pad0;
-        Uint64 PullSerial;
-    };
-    MGP_ASSERT_POD(MGPSubDataComplete, 24);
-
-    // Carries the application's REAL access flags, not a normalized subset.
-
 
     struct MGPFlush {
         Uint32 Flags;
@@ -1192,8 +753,6 @@ namespace MobileGL::MG_Pipe {
     // deliberately carry NO field here: they are APPLIER_DERIVED, answered by the accessor
     // from the applier's own Serial (MG_Backend/MGPipe/PipeInputs.h).
     struct MGPContextValues {
-        Uint32 ActiveTextureUnit;     // feeds GetActiveTextureUnit
-        Uint32 MaxTouchedTextureUnit; // feeds GetMaxTouchedTextureUnit
         // 15 = BufferTarget::BufferTargetCount (BufferObject.h:15-33). MG_Pipe may not include
         // MG_State, so the pairing is asserted where both sides are visible (PipeFill.cpp).
         Uint8 IsTransformFeedbackActive;
@@ -1203,7 +762,7 @@ namespace MobileGL::MG_Pipe {
         Uint64 BoundTransformFeedbackLifetimeId;
         Uint64 TransformFeedbackCapturedVertices;
     };
-    MGP_ASSERT_POD(MGPContextValues, 40);
+    static_assert(std::is_trivially_copyable_v<MGPContextValues>);
 
     // ---------------------------------------------------------------------------------
     // Reverse channel payloads (section 7.1)

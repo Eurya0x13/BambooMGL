@@ -774,195 +774,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             };
         } // namespace
 
-        const Vector<TextureUploadTarget>& StagedUploadTargetsForPipeTarget(Uint8 pipeResourceTarget) {
-            static const Vector<TextureUploadTarget> kUnknown{};
-            static const Vector<TextureUploadTarget> kTex1D{TextureUploadTarget::Texture1D};
-            static const Vector<TextureUploadTarget> kTex2D{TextureUploadTarget::Texture2D};
-            static const Vector<TextureUploadTarget> kTex3D{TextureUploadTarget::Texture3D};
-            static const Vector<TextureUploadTarget> kTex1DArray{TextureUploadTarget::Texture1DArray};
-            static const Vector<TextureUploadTarget> kTex2DArray{TextureUploadTarget::Texture2DArray};
-            static const Vector<TextureUploadTarget> kTexCube{
-                TextureUploadTarget::CubeMapPositiveX, TextureUploadTarget::CubeMapNegativeX,
-                TextureUploadTarget::CubeMapPositiveY, TextureUploadTarget::CubeMapNegativeY,
-                TextureUploadTarget::CubeMapPositiveZ, TextureUploadTarget::CubeMapNegativeZ};
-            static const Vector<TextureUploadTarget> kTexCubeArray{TextureUploadTarget::CubeMapArray};
-            static const Vector<TextureUploadTarget> kTex2DMS{TextureUploadTarget::Texture2DMultisample};
-            static const Vector<TextureUploadTarget> kTex2DMSArray{TextureUploadTarget::Texture2DMultisampleArray};
-            static const Vector<TextureUploadTarget> kTexRect{TextureUploadTarget::TextureRectangle};
-            static const Vector<TextureUploadTarget> kTexBuffer{TextureUploadTarget::TextureBuffer};
-            switch (static_cast<MG_Pipe::MGPipeResourceTarget>(pipeResourceTarget)) {
-            case MG_Pipe::MGPipeResourceTarget::Tex1D:
-                return kTex1D;
-            case MG_Pipe::MGPipeResourceTarget::Tex2D:
-                return kTex2D;
-            case MG_Pipe::MGPipeResourceTarget::Tex3D:
-                return kTex3D;
-            case MG_Pipe::MGPipeResourceTarget::Tex1DArray:
-                return kTex1DArray;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DArray:
-                return kTex2DArray;
-            case MG_Pipe::MGPipeResourceTarget::TexCube:
-                return kTexCube;
-            case MG_Pipe::MGPipeResourceTarget::TexCubeArray:
-                return kTexCubeArray;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DMS:
-                return kTex2DMS;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DMSArray:
-                return kTex2DMSArray;
-            case MG_Pipe::MGPipeResourceTarget::TexRect:
-                return kTexRect;
-            case MG_Pipe::MGPipeResourceTarget::TexBuffer:
-                return kTexBuffer;
-            default:
-                return kUnknown;
-            }
-        }
-
-        // P5e (ID-124): OUT OF THE DISAGGREGATED BLOCK ON PURPOSE. This is a pure
-        // MGPipeResourceTarget -> TextureTarget switch with no wire, no record and no role in it, but
-
-        // MGB_TEXPARAM_TARGET, is guarded by `#if MOBILEGL_PIPE_PUSH` alone - so a push build without
-        // disaggregation did not compile. The narrower fix (guarding the macro block too) is wrong:
-        // that block also carries TextureDiagName and MGB_TEXTURE_RECORD_ARM_SELECTED, which the push
-        // flavour does need. Caught by the `flavours` gate step; see ID-124.
-        // The inverse of MG_Pipe::MGPipeResourceTargetForTextureTarget, for the sync's
-        // target reads (ConvertTextureTargetToBackendGLEnum and MapToBackendTextureTarget
-        // both want the frontend enum).
-        TextureTarget StagedTextureTargetForPipeTarget(Uint8 pipeResourceTarget) {
-            switch (static_cast<MG_Pipe::MGPipeResourceTarget>(pipeResourceTarget)) {
-            case MG_Pipe::MGPipeResourceTarget::Tex1D:
-                return TextureTarget::Texture1D;
-            case MG_Pipe::MGPipeResourceTarget::Tex2D:
-                return TextureTarget::Texture2D;
-            case MG_Pipe::MGPipeResourceTarget::Tex3D:
-                return TextureTarget::Texture3D;
-            case MG_Pipe::MGPipeResourceTarget::Tex1DArray:
-                return TextureTarget::Texture1DArray;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DArray:
-                return TextureTarget::Texture2DArray;
-            case MG_Pipe::MGPipeResourceTarget::TexCube:
-                return TextureTarget::TextureCubeMap;
-            case MG_Pipe::MGPipeResourceTarget::TexCubeArray:
-                return TextureTarget::TextureCubeMapArray;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DMS:
-                return TextureTarget::Texture2DMultisample;
-            case MG_Pipe::MGPipeResourceTarget::Tex2DMSArray:
-                return TextureTarget::Texture2DMultisampleArray;
-            case MG_Pipe::MGPipeResourceTarget::TexRect:
-                return TextureTarget::TextureRectangle;
-            case MG_Pipe::MGPipeResourceTarget::TexBuffer:
-                return TextureTarget::TextureBuffer;
-            default:
-                return TextureTarget::Unknown;
-            }
-        }
-
-        namespace {
-            void Ops_H_TextureSubData(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPSubData& record, const void* bytes,
-                                      const MG_Pipe::MGPSubRegion* regions) {
-                // The region set is the upload planner's shape and stays in the applier's
-                // pending set; the store's coverage is the staged run itself
-                // (StagedTextureStore.h's coverage ruling). It is ALSO what places that run in
-                // the level image when the record carries a piece of the level rather than the
-                // whole of it (fix A2), which is why it is read here now.
-                auto& store = MG_Record::ServerStagedTexture();
-                // P13 W4b: an aliasing store (monolith's record arm) adopts too - it records where
-                // the run sits in the frontend's level shadow instead of copying it.
-                if (!store.Holds()) return;
-                // The applier's gate has already faulted every shape that reaches here without
-                // bytes, and under split the codec declared the run's length (Blob.Size) -
-                // TextureEmit.h's "the bytes this record declares ARE the level shadow".
-                if (bytes == nullptr || record.Blob.Size == 0) return;
-                const auto* stored = PipeTextureRecordForHandle(res);
-                if (stored == nullptr) return;
-                const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(res);
-                const Uint16 uploadTarget = MG_Pipe::MGPipeSubDataUploadTargetOf(record.Target);
-                const IntVec3 extent = MG_Record::StagedTextureUploadExtent(stored->Desc, record);
-                const SizeT runBytes = static_cast<SizeT>(record.Blob.Size);
-                // P8-E: THE LEVEL HOLDS A COPY THE CLIENT NEVER SAW
-                // (FollowCopyImageInStagedStore). The run is the client's shadow, stale everywhere it
-                // did not write, so only the texels it names land - its regions, or its union box
-                // when it carries none (D-D3's "the box is the whole story"). A run the store cannot
-                // place that way is adopted as ever, and the store stops standing for the texture.
-                if (store.LevelHoldsFollowedCopy(key, uploadTarget, record.Level) &&
-                    (record.RegionCount == 0 || regions != nullptr)) {
-                    Vector<MG_Record::StagedTextureStore::ClientTexelBox> boxes;
-                    if (record.RegionCount == 0) {
-                        const auto& box = record.UnionBox;
-                        boxes.push_back({box.X, box.Y, box.Z, box.W, box.H, box.D});
-                    } else {
-                        for (Uint32 i = 0; i < record.RegionCount; ++i) {
-                            const auto& region = regions[i];
-                            boxes.push_back({region.X, region.Y, region.Z, region.W, region.H, region.D});
-                        }
-                    }
-                    const Uint64 imageOffset =
-                        record.RegionCount == 0 ? 0 : MG_Record::StagedTextureRunImageOffset(record, regions);
-                    if (store.AdoptClientBoxes(key, uploadTarget, record.Level, extent, imageOffset, bytes, runBytes,
-                                               boxes.data(), boxes.size())) {
-                        return;
-                    }
-                    store.MarkDriverWritten(key);
-                }
-                // RegionCount == 0 IS the whole-level spelling - "the run is the level shadow",
-                // beginning at the level's first byte - so it is adopted with the spelling that
-                // replaces the level; every other record names a RUN of the level by its own box.
-                // A client record's run: under monolith's record arm it IS the frontend level shadow,
-                // the one source an aliasing store keeps by address.
-                if (record.RegionCount == 0) {
-                    store.Adopt(key, uploadTarget, record.Level, extent, bytes, runBytes, /*frontendShadow=*/true);
-                    return;
-                }
-                store.AdoptRun(key, uploadTarget, record.Level, extent,
-                               MG_Record::StagedTextureRunImageOffset(record, regions), bytes, runBytes,
-                               /*frontendShadow=*/true);
-            }
-
-            void Ops_H_TextureRespecify(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPResourceDesc& desc,
-                                        const MG_Pipe::MGPRespecifiedLevel* level) {
-                auto& store = MG_Record::ServerStagedTexture();
-                if (!store.Holds()) return;
-                const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(res);
-                if (level != nullptr) {
-                    // ONE glTexImage*D redefined one level: its exact extent crossed with the
-                    // accepted scope carrier, including a legal noncanonical mutable mip.
-                    store.NoteLevelDefined(key, MG_Pipe::MGPipeSubDataUploadTargetOf(level->UploadTarget), level->Level,
-                                           IntVec3{static_cast<Int>(level->Width), static_cast<Int>(level->Height),
-                                                   static_cast<Int>(level->Depth)},
-                                           desc.Target, desc.InternalFormat);
-                    return;
-                }
-                // A whole-resource redefinition: every level's old coordinate system is gone.
-                // glTexStorage* then defines the WHOLE chain at once (GL 4.6 core 8.19 - all six
-                // cube faces included), so an immutable descriptor re-marks every level of every
-                // upload target; a mutable whole-resource respecify (a texture view) defines
-                // nothing here and the store simply forgets the old levels.
-                store.ResetLevels(key);
-                if (desc.Immutable == 0 || desc.Levels == 0) return;
-                for (const auto& uploadTarget : StagedUploadTargetsForPipeTarget(desc.Target)) {
-                    for (Uint32 levelIndex = 0; levelIndex < desc.Levels; ++levelIndex) {
-                        store.NoteLevelDefined(key, static_cast<Uint16>(uploadTarget), static_cast<Uint16>(levelIndex),
-                                               MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height,
-                                                                                 desc.Depth, levelIndex),
-                                               desc.Target, desc.InternalFormat);
-                    }
-                }
-            }
-
-            void Ops_H_TextureDestroy(MG_Pipe::MGPipeHandle res) {
-                // Deliberately NOT gated on CopiesIntoServerStorage(): Drop's own m_any gate
-                // makes the monolith call one acquire load, and an unconditional drop cannot
-                // strand a key the latch state was misread for.
-                MG_Record::ServerStagedTexture().Drop(MG_Record::StagedTextureStore::KeyForHandle(res));
-            }
-
-            const MG_Pipe::MGPipeResourceOps g_glesTextureOps = {
-                .TextureSubData = Ops_H_TextureSubData,
-                .TextureRespecify = Ops_H_TextureRespecify,
-                .TextureDestroy = Ops_H_TextureDestroy,
-            };
-        } // namespace
-
         Uint64 CurrentBufferMutationEpoch() {
             return g_bufferMutationEpoch.load(std::memory_order_acquire);
         }
@@ -1015,14 +826,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         Uint64 g_bufferBackendIdGeneration = 0;
 
+        // The local framebuffer and renderbuffer state publisher still uses this
+        // registration to detect the DirectGLES consumer.
+        static const MG_Pipe::MGPipeResourceOps kLocalResourceConsumer{};
+
         void RegisterBufferBackendOps() {
+            MG_Pipe::MGPipeSetResourceOps(&kLocalResourceConsumer);
             MG_State::GLState::SetBufferBackendOps(&kBufferOps);
-            MG_Pipe::MGPipeSetResourceOps(&g_glesTextureOps);
         }
 
         void UnregisterBufferBackendOps() {
+            if (MG_Pipe::MGPipeGetResourceOps() == &kLocalResourceConsumer) MG_Pipe::MGPipeSetResourceOps(nullptr);
             MG_State::GLState::SetBufferBackendOps(nullptr);
-            if (MG_Pipe::MGPipeGetResourceOps() == &g_glesTextureOps) MG_Pipe::MGPipeSetResourceOps(nullptr);
             BumpBufferMutationEpoch();
         }
 
@@ -1075,7 +890,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             InvalidatePixelBufferBindingCaches();
             ResetRingForNewContext(UboRing());
             ResetRingForNewContext(UnpackRing());
-            MG_Record::ServerStagedTexture().DropAll();
         }
 
         void ProcessDeferredBufferReleases() {

@@ -16,7 +16,6 @@
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Backend/DirectGLES/DirectGLES.h>
-#include <MG_Impl/Pipe/SlotAllocator.h>
 #define MGITEST_PIPE_APPLY_PEEK_LIVE 1
 #endif
 
@@ -44,25 +43,7 @@ namespace MGITest {
         MGB::TextureImpl::BackendTextureObject* EsprytTwin(unsigned glTextureName) {
             MobileGL::MG_State::GLState::ITextureObject* const object = FrontendTexture(glTextureName);
             if (object == nullptr) return nullptr;
-            // The harness is the client: it resolves the handle in the client's allocator and asks
-            // Espryt's table by handle, as the record does (P13 retired the object-keyed lookup).
-            const MGP::MGPipeHandle handle =
-                MGP::MGPipeSlots().FindByLifetimeId(MGP::MGPipeKind::Texture, object->GetLifetimeId());
-            auto* const found = MGB::TextureImpl::g_backendTextureObjects.FindByHandle(handle);
-            if (found == nullptr || !*found) return nullptr;
-            return found->get();
-        }
-
-        int SwizzleToGLEnum(MobileGL::Uint8 encoded) {
-            return static_cast<int>(MobileGL::MG_Util::ConvertTextureSwizzleParamToGLEnum(
-                static_cast<MobileGL::TextureSwizzleParam>(encoded)));
-        }
-
-        // MGPipeTypes.h owns the two numbers and says why depth is 0 (a zeroed record must decode
-        // to what an untouched texture already has). This is that decode, and nothing else in
-        // this module may open-code it.
-        int DepthStencilModeToGLEnum(MobileGL::Uint8 encoded) {
-            return encoded == MGP::kMGPipeDepthStencilModeStencil ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT;
+            return MGB::TextureImpl::FindTextureTwin(object);
         }
 
         // The GL_TEXTURE_BINDING_* query for a target, or 0 where this file has no answer. A
@@ -80,32 +61,6 @@ namespace MGITest {
 
     static bool ReadAppliedTextureParams(MGB::TextureImpl::BackendTextureObject* twin, unsigned glTarget,
                                          EsprytAppliedTextureParamsPeek* out);
-
-    static void CopyTextureParamsRecord(const MGP::MGPipeResourceRecord& record, unsigned slot,
-                                        PipeTextureParamsRecordPeek& out) {
-        out.Slot = slot;
-        out.Gen = static_cast<unsigned>(record.Gen);
-        out.ParamsSerial = static_cast<unsigned long long>(record.ParamsSerial);
-        for (int channel = 0; channel < 4; ++channel)
-            out.Swizzle[channel] = SwizzleToGLEnum(record.Params.Swizzle[channel]);
-        out.DepthStencilMode = DepthStencilModeToGLEnum(record.Params.DepthStencilMode);
-    }
-
-
-    bool PeekPipeTextureParamsRecord(unsigned glTextureName, PipeTextureParamsRecordPeek* out) {
-        if (out == nullptr) return false;
-        const MGP::MGPipeApplierState& applier = MGP::MGPipeApplier();
-        // Slot 0 is the reserved null handle and is never live (MGPipeHandles.h), so the scan
-        // starts at 1 and a match at 0 is impossible rather than merely unlikely.
-        for (MobileGL::SizeT slot = 1; slot < applier.TextureResources.size(); ++slot) {
-            const MGP::MGPipeResourceRecord& record = applier.TextureResources[slot];
-            if (!record.Live) continue;
-            if (record.Desc.GlNameForDiag != static_cast<MobileGL::Uint32>(glTextureName)) continue;
-            CopyTextureParamsRecord(record, static_cast<unsigned>(slot), *out);
-            return true;
-        }
-        return false;
-    }
 
     bool PeekEsprytAppliedTextureParams(unsigned glTextureName, unsigned glTarget,
                                         EsprytAppliedTextureParamsPeek* out) {
@@ -160,40 +115,13 @@ namespace MGITest {
         return true;
     }
 
-    bool PeekEsprytHasSamplerViewForTexture(unsigned glTextureName, bool* outExists) {
-        if (outExists == nullptr) return false;
-        MobileGL::MG_State::GLState::ITextureObject* const object = FrontendTexture(glTextureName);
-        if (object == nullptr) return false;
-        // Espryt must be the backend running, or "no view" would be true of every texture on
-        // every other backend and the assertion would be vacuous where it is loudest.
-        if (EsprytTwin(glTextureName) == nullptr) return false;
-        // The view's handle is minted off the TEXTURE's lifetime id (D-F2: one view per
-        // ITextureObject); the harness resolves it in the client's allocator and asks Espryt's own
-        // table by it - it does not consult the applier record's ViewCso, which is the client's
-        // statement about the same fact and would make one side of the seam vouch for the other.
-        const MGP::MGPipeHandle view =
-            MGP::MGPipeSlots().FindByLifetimeId(MGP::MGPipeKind::SamplerViewCso, object->GetLifetimeId());
-        if (MGP::MGPipeHandleIsNull(view)) {
-            *outExists = false;
-            return true;
-        }
-        *outExists = MGB::SamplerViewImpl::FindSamplerViewForHandle(view) != nullptr;
-        return true;
-    }
-
     bool PeekPipeApplierRefusedNoConsumer(unsigned long long* outCount) {
         if (outCount == nullptr) return false;
         *outCount = static_cast<unsigned long long>(MGP::MGPipeApplier().RefusedNoConsumer);
         return true;
     }
 #else
-    bool PeekPipeTextureParamsRecord(unsigned, PipeTextureParamsRecordPeek*) {
-        return false;
-    }
     bool PeekEsprytAppliedTextureParams(unsigned, unsigned, EsprytAppliedTextureParamsPeek*) {
-        return false;
-    }
-    bool PeekEsprytHasSamplerViewForTexture(unsigned, bool*) {
         return false;
     }
     bool PeekPipeApplierRefusedNoConsumer(unsigned long long*) {

@@ -11,6 +11,7 @@
 #include <Includes.h>
 #include <atomic>
 #include <mutex>
+#include <span>
 #include "DirectGLES.h"
 #include "MG_State/GLState/SamplerState/SamplerObject.h"
 #include "MG_State/GLState/TextureState/TextureEnum.h"
@@ -274,6 +275,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void EndViewportRoutingPasses(Uint passCount);
 
     namespace TextureImpl {
+        struct SampledTextureBinding;
         void NoteDrawTextureReads();
     } // namespace TextureImpl
 
@@ -529,7 +531,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // truncating silently is the bug class this phase is closing.
     Bool ResolveFramebufferSubsystemArm();
     Bool ResolveTextureResourceSubsystemArm();
-    Bool ResolveSamplerSubsystemArm();
     // P13 W6: every family runs the record arm - the frontend arms these resolvers used to choose
     // between are gone, so no draw-path site asks them any more (the integration peeks still read
     // the latches). The one refusal a running process can still meet - a driver whose color-
@@ -538,10 +539,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     inline Bool FramebufferSubsystemEnabled() {
         static const Bool enabled = ResolveFramebufferSubsystemArm();
-        return enabled;
-    }
-    inline Bool SamplerSubsystemEnabled() {
-        static const Bool enabled = ResolveSamplerSubsystemArm();
         return enabled;
     }
     // ---- P4a: what the twins read INSTEAD of the frontend object ----
@@ -562,16 +559,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // The returned pointer is into a Vector the applier may grow, so it is valid only until the
     // next applier call - the same rule the legacy arm's map-into pointers carried, and every
     // caller here reads what it needs and lets go.
-    const MG_Pipe::MGPipeResourceRecord* PipeTextureRecordForHandle(MG_Pipe::MGPipeHandle res);
     const MG_Pipe::MGPipeResourceRecord* PipeRenderbufferRecordForHandle(MG_Pipe::MGPipeHandle res);
-    const MG_Pipe::MGPipeSamplerCsoRecord* PipeSamplerCsoRecordForHandle(MG_Pipe::MGPipeHandle cso);
-    const MG_Pipe::MGPipeSamplerViewRecord* PipeSamplerViewRecordForHandle(MG_Pipe::MGPipeHandle view);
     // P3b/P4b (wave 2-D, package D3): THE STORAGE RECORD BEHIND A TEXTURE RECORD - the record of
     // the texture it views for a glTextureView, and itself for every other texture.
     //
     // WHY THERE IS A SECOND READER. A view owns no texels, and the client keeps ONE emission
     // cursor per storage: an upload through a view's own name is remapped onto its storage owner
-    // before it is emitted (MG_Impl/Pipe/TextureEmit.h, `ViewOf names the storage owner, and ONE
+
     // HOP always reaches storage`), so every resource_subdata for either name is keyed on the
     // OWNER and the applier moves the OWNER's Serial and PendingUploads alone
     // (MG_Pipe/PipeApply.cpp, ApplyTextureUpload). A view therefore has a Serial that no upload
@@ -605,20 +599,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // view record is live with Desc.ViewOf naming a freed slot. No draw can land in between, and
     // PipeTextureRecordForHandle tests Live and Gen, so that window answers null (= not clean)
     // rather than a recycled stranger's record.
-    const MG_Pipe::MGPipeResourceRecord* PipeTextureStorageRecordForRecord(const MG_Pipe::MGPipeResourceRecord& record);
 
     // P5e (fb): the texture's own TARGET, from its descriptor. The image-unit bind needs it
     // (glBindImageTexture's layered/format rules are per target) and MGPImageView has no room
     // for it - 24 bytes, no pad - so it is read off the resource record instead of being added
     // to the wire. TextureTarget::Unknown when the handle names no live texture record, which
     // every caller treats as "decline", never as a default.
-    MobileGL::TextureTarget PipeTextureTargetForHandle(MG_Pipe::MGPipeHandle res);
 
     // The sample count the backend really allocates for the multisample texture this handle
     // names - the requested count clamped by ClampSamplesToBackendSupport, exactly as the
     // storage allocation clamps it - or 0 when the handle names no live multisample texture.
     // What a usampler2DMS fetch's runtime bound (ClampUnsignedMultisampleFetches) is set from.
-    Int PipeTextureBackendSampleCountForHandle(MG_Pipe::MGPipeHandle res);
+    Int TextureBackendSampleCount(const MG_State::GLState::ITextureObject* texture);
 
     // The pending-upload entry the applier accumulated for this (uploadTarget, level) of this
     // texture record, or null (D-D5). SERVER-SIDE STATE, and that is the whole point: the
@@ -632,9 +624,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // packed field. The stored key is MGPSubData::Target whole (low byte MGPipeResourceTarget,
     // high byte TextureUploadTarget, ID-12) and both functions decode it with
     // MGPipeSubDataUploadTargetOf; they are the only two places this package compares it.
-    const MG_Pipe::MGPipeResourceRecord::PendingUpload* FindPipeTextureUpload(
-        const MG_Pipe::MGPipeResourceRecord& record, Uint16 uploadTarget, Uint16 level);
-    void ConsumePipeTextureUpload(MG_Pipe::MGPipeHandle res, Uint16 uploadTarget, Uint16 level);
 
     // THE SERVER'S OWN RE-DIRTY, armed in the applier's set instead of in the frontend's model
     // (esprytobj review M-1). `packedTarget` is a full MGPSubData::Target built with
@@ -642,8 +631,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // one the client emitted. Whole-level, no regions, merged with any entry already there;
     // false (and one named log line) when the applier's pending set is at its bound. The three
     // server-side MarkStorageDirty sites are enumerated at the definition.
-    Bool RearmPipeTextureLevelUpload(MG_Pipe::MGPipeHandle res, Uint16 packedTarget, Uint16 level,
-                                     const MG_Pipe::MGPBox& wholeLevel);
 
     namespace BufferImpl {
         const GLenum TempBufferTarget = GL_ARRAY_BUFFER;
@@ -1297,45 +1284,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ~BackendTextureObject();
             BackendTextureObject(const BackendTextureObject&) = delete;
             BackendTextureObject& operator=(const BackendTextureObject&) = delete;
-            void SyncMipmapsToBackend(const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
-            // P5e SEAM (declared by c0e, bodied by tx2): the same storage sync keyed on the
-            // texture HANDLE, reading the applier's resource record and the server's staged
-            // store instead of the frontend object's levels and pending uploads. fb's
-            // attachment sync and the image sweep both call it, which is why it is declared
-            // once here rather than twice in two packages' worktrees.
-            void SyncMipmapsToBackendByHandle(MG_Pipe::MGPipeHandle texture);
-            void StampViewSyncKeys(const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
-            // P5e (tx2). THE VIEW ARM UNDER A TRANSPORT, and what it can and cannot answer.
-            //
-            // `Desc.ViewOf` names the storage owner BY HANDLE, so the STEADY question - "is my ES
-            // name still a view of the same storage name" - is answered entirely server-side: sync
-            // the storage twin by handle, compare its id against m_viewSourceBackendTextureId,
-            // stamp the record's Serial. That is the per-draw cost of every already-synced view
-            // and it reads nothing from the client.
-            //
-            // Creation/recreation resolves record.ViewCso's complete view window
-            // and issues the native view call against that server-owned storage.
-            // No frontend texture is used to recover the level/layer range.
-            void SyncTextureViewToBackendByRecord(
-                MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPipeResourceRecord& record,
-                const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
+            void SyncMipmapsToBackend(MG_State::GLState::ITextureObject& texture);
+            void SyncTextureViewToBackend(const MG_State::GLState::ITextureObject& view);
             // The storage half of the sync for a texture created by glTextureView. Instead of
             // allocating storage and replaying uploads, it makes this object's ES name BE a view
             // of the storage texture's ES name (EXT/OES_texture_view), which is what gives the
             // two names one image and independent per-texture parameters at the same time. The
             // parameter and sampler halves are unchanged and run on this name as on any other.
-            void SyncBuiltinSamplerToBackend(const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
-            void SyncTextureParamsToBackend(const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
-            // Server-owned promotion: preserve an already image-bindable native
-            // allocation, or capture the old native contents, merge pending
-            // upload regions and re-arm the server's whole-level replay set.
-            // First allocations use staged bytes directly. No frontend dirty
-            // flag, allocator or pixel-store object participates. P9 W2: a level
-            // the driver does not hold (defined after the last sync) is never read
-            // back, and a readback the driver refuses falls back to the staged
-            // level when the store covers it.
-            void RequireImageBindableStorageByHandle(MG_Pipe::MGPipeHandle res,
-                                                     const MG_Pipe::MGPipeResourceRecord& record);
+            void SyncBuiltinSamplerToBackend(const MG_State::GLState::ITextureObject& stateTextureObject);
+            void SyncTextureParamsToBackend(const MG_State::GLState::ITextureObject& stateTextureObject);
+            void RequireImageBindableStorage(MG_State::GLState::ITextureObject& texture);
             // Whether this texture's ES storage was minted in an image carrier rather than in the
             // frontend format's own layout - the readback has to ask, because for a NORMALIZED
             // carrier the storage is an integer texture holding codes and glGetTexImage still owes
@@ -1344,10 +1302,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // See m_driverMayHoldGpuWrites. Callers holding the STATE texture use
             // NoteDriverSideTextureWrite, which also reaches the storage behind a view.
             void NoteDriverSideWrite() { m_driverMayHoldGpuWrites = true; }
+            Bool CpuShadowStale() const { return m_cpuShadowStale; }
+            void MarkCpuShadowStale() { m_cpuShadowStale = true; }
+            Bool OwnsCurrentNamespace() const;
             Bool HasBackendStorage() const { return m_isInitialized; }
             void Bind(GLenum target, Uint unit = TempTextureUnit);
             Uint GetBackendTextureId() const;
-            static void BatchSampledTextureUploads();
+            static void BatchSampledTextureUploads(std::span<const SampledTextureBinding> textures);
 
             // The id to hand glBindImageTexture for a SPLIT buffer image, or 0 when this texture
             // takes no split. See m_bufferImageSplitViewId.
@@ -1369,67 +1330,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // that no longer exists; SyncTextureObjectToBackend re-pushes them in the same sync.
             Bool NeedsParameterResync() const { return m_forceTextureParamsResync || m_forceSamplerResync; }
 
-            Bool IsDrawSyncClean(const MG_State::GLState::ITextureObject* t, Uint64 contextId,
-                                 Uint64 samplingGeneration) const {
-                if (!m_isInitialized || m_syncedShapeContextId == 0 || m_syncedShapeContextId != contextId ||
-                    m_syncedShapeGeneration != samplingGeneration) {
-                    return false;
-                }
-                const Uint16 paramsVersion = t->GetTextureParamsVersion();
-                if (m_syncedShapeParamsVersion != paramsVersion || m_syncedTextureParamsVersion != paramsVersion) {
-                    return false;
-                }
-                if (m_syncedContentVersion == 0 || m_syncedContentVersion != t->GetContentVersion()) {
-                    return false;
-                }
-                const auto& samplerObject = t->GetSamplerObject();
-                if (!samplerObject || m_syncedSamplerVersion != samplerObject->GetVersion()) {
-                    return false;
-                }
-                return t->GetStorageType() == TextureStorageType::Mipmap;
+            Bool IsStorageSyncClean(const MG_State::GLState::ITextureObject& texture) const {
+                return m_isInitialized && texture.GetStorageType() == TextureStorageType::Mipmap &&
+                       m_syncedShapeVersion == texture.GetShapeVersion() &&
+                       m_syncedContentVersion == texture.GetContentVersion();
             }
 
-            // P5e (tx2), CONTRACT-P5E §5.2. THE SAME AGGREGATE GATE WITH NO FRONTEND OBJECT IN
-            // IT, and it is EXACTLY the conjunction of the three handle-arm prologues' own
-            // early-outs - the relation IsDrawSyncClean states above for the frontend versions,
-            // restated over the server's serials:
-            //
-            //   SyncMipmapsToBackend        m_isInitialized && m_syncedResourceSerial == Serial
-            //                               && PendingUploads.empty()
-            //   SyncTextureParamsToBackend  m_syncedParamsSerial == ParamsSerial
-            //                               && !Params.ForceResync && !m_forceTextureParamsResync
-            //   SyncBuiltinSamplerToBackend m_syncedBuiltinSampler == Params.BuiltinSampler
-            //                               && m_syncedBuiltinSamplerSerial == that CSO's Serial
-            //                               && !Params.SamplerResync && !m_forceSamplerResync
-            //
-            // plus the storage-kind restriction the frontend gate carries, answered from
-            // Desc.StorageKind. No new member and no new wire field: every input already
-            // exists, which is the whole reason the memo-HIT path can stop being frontend-bound.
-            //
-            // BOTH SIDES OF THE RESYNC PAIR ARE READ AND NEITHER CLEARS THE OTHER'S (D-E2, now
-            // load-bearing for a GATE rather than only for a push, scout R4). `Params.ForceResync`
-            // and `Params.SamplerResync` are the CLIENT's bits: the server reads them, acts on
-            // them and never writes them back. `m_forceTextureParamsResync`/`m_forceSamplerResync`
-            // are the SERVER's: set by RecreateBackendTexture / RequireImageBindableStorage and
-            // cleared only by the prologue that consumed them. A gate that read one side would
-            // skip the sync the other side is asking for, which for the sampler half is not
-            // mis-filtering but an INCOMPLETE texture sampling (0,0,0,1).
-            //
-            // The contextId / samplingGeneration arguments are GONE: the applier's ContextSerial
-            // and TextureShutterSerial are what the caller's keys already carry.
-            Bool IsDrawSyncCleanByRecord(MG_Pipe::MGPipeHandle res, const MG_Pipe::MGPipeResourceRecord& record) const;
+            Bool IsDrawSyncClean(const MG_State::GLState::ITextureObject& texture) const;
 
         private:
             void RecreateBackendTexture();
             // SyncMipmapsToBackend's packed path for storage that is unchanged and not sampled in
             // the current draw batch. It commits every eligible level or leaves them all pending.
             void TryPackedLevelUploads(MG_State::GLState::TextureObjectMipmap* textureMipmapObject,
-                                       const MG_Pipe::MGPipeResourceRecord* pushedStorage,
-                                       MG_Pipe::MGPipeHandle pushedRes, TextureTarget target,
-                                       const Vector<TextureUploadTarget>& uploadTargets, SizeT mipmapCount,
+                                       TextureTarget target, const Vector<TextureUploadTarget>& uploadTargets,
                                        TextureInternalFormat storageFormat, GLenum glInternalFormat, GLenum glFormat,
                                        GLenum glType);
 
+            TwinKey m_owner{};
             Uint m_backendTextureId = 0;
             // A SECOND buffer-texture name over the SAME buffer object, viewed in the split's
             // single-channel base format, used only as the glBindImageTexture target.
@@ -1470,6 +1388,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Once a framebuffer, image binding, copy, or mipmap generation may write this texture,
             // the CPU shadow can be stale. Upload only the texels the client wrote from then on.
             Bool m_driverMayHoldGpuWrites = false;
+            Bool m_cpuShadowStale = false;
             // Retry the packed path when the texture's storage changes.
             Bool m_packedUploadRejected = false;
             SharedPtr<const Uint64> m_packedUploadIdentity;
@@ -1507,9 +1426,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // versions below are what actually catch a change, and they are group-independent.
             // 0 = never stamped (real context ids start at 1). Backend-side invalidation rides on
             // m_isInitialized: RequireImageBindableStorage and RecreateBackendTexture clear it.
-            Uint64 m_syncedShapeContextId = 0;
-            Uint64 m_syncedShapeGeneration = 0;
-            Uint16 m_syncedShapeParamsVersion = 0;
+            Uint64 m_syncedShapeVersion = 0;
             SamplerParameters m_cacheSamplerParameters;
             UintVec2 m_cacheLodRange = {0, 1000};
             // All three representations plus the form, because none of them alone identifies the
@@ -1528,7 +1445,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // raw, but only ever on their own scratch textures (never on an application
             // texture), so they cannot desynchronize this cache.
             GLenum m_cacheDepthStencilTextureMode = GL_DEPTH_COMPONENT;
-            Uint16 m_syncedSamplerVersion = 0;
+            Uint64 m_syncedSamplerVersion = 0;
+            Bool m_paramsSynced = false;
+            Bool m_samplerSynced = false;
             Uint16 m_syncedTextureParamsVersion = 0;
             // Set when the driver texture underneath was regenerated and has therefore lost every
             // parameter already pushed onto it: the params-version early-out has to be overridden
@@ -1559,18 +1478,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // the two `HandleOf` probes this pair used to make on every feature path. The record
             // is resolved once by ResolveOwnRecord below and passed to the sampler half rather
             // than looked up twice.
-            const MG_Pipe::MGPipeResourceRecord* ResolveOwnRecord(
-                const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject) const;
-            const SamplerParameters* ResolvePushedBuiltinSampler(
-                const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject,
-                const MG_Pipe::MGPipeResourceRecord* record);
             // Hands back the whole RECORD rather than its Params, because the parameter push
             // reads two things from beside them: Desc.InternalFormat, which decides the two
             // channel-widening swizzle compositions, and Params.BuiltinSampler, which is where
             // the border color lives (it is sampler state, GL 4.6 table 23.18, and P4a does
             // not duplicate it onto MGPTextureParams).
-            const MG_Pipe::MGPipeResourceRecord* ResolvePushedTextureParams(
-                const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject);
 
             // ---- P4a's handle arm (D-B3). Three server-owned serials that REPLACE, on their
             // own arm, the six frontend-version memos above; the legacy members still sit beside
@@ -1587,20 +1499,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // every respecify and every sub-data it applies to this resource, which is exactly
             // the union those four covered, without the coarse "any texture's churn re-opens
             // every gate" behavior the sampling-resolution generation had.
-            Uint64 m_syncedResourceSerial = 0;
             // The record's ParamsSerial at the last SyncTextureParamsToBackend. Replaces
             // m_syncedTextureParamsVersion; MGPTextureParams::ForceResync replaces
             // m_forceTextureParamsResync and is consumed the same way - read, acted on, and
             // NOT written back, because the client never clears a server flag and the server
             // never clears the client's (D-E2, the D-D5 inversion applied to two bits).
-            Uint64 m_syncedParamsSerial = 0;
             // The BuiltinSampler CSO record's Serial at the last SyncBuiltinSamplerToBackend,
             // plus the handle it was read through - a texture whose params name a DIFFERENT
             // CSO than last time has had its sampling state replaced wholesale even if the new
             // CSO's serial happens to match, which is a real sequence under content addressing
             // (two textures sharing one CSO, then one of them diverging).
-            Uint64 m_syncedBuiltinSamplerSerial = 0;
-            MG_Pipe::MGPipeHandle m_syncedBuiltinSampler = MG_Pipe::kMGPipeNullHandle;
 
             // P5e (tx2), CONTRACT-P5E §4.1's `m_handle` (the m_pushedSyncHandle pattern the
             // framebuffer twin already carries). THE HANDLE THIS TWIN WAS ADOPTED FOR.
@@ -1627,8 +1535,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void ActivateTextureUnit(Uint unit);
         void UnbindTexture(Uint unit, GLenum target);
-        extern TwinRegistry<MG_State::GLState::ITextureObject, BackendTextureObject, MG_Pipe::MGPipeKind::Texture>
-            g_backendTextureObjects;
 
         // P5e (id), CONTRACT-P5E §4.1 / §4.2: THE TEXTURE TWIN BY HANDLE - the handle a record
         // carried (`BoundSamplerViews[u].Texture`, `BoundShaderImages[u].Res`, a framebuffer
@@ -1642,7 +1548,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // (the registry's Find could relocate its own return) is not reproduced here: the slot
         // table's answer is an array element and only a GetOrCreate that GROWS the table moves
         // it, which this function has already done by the time it returns.
-        BackendTextureObject* ResolveTextureTwin(MG_Pipe::MGPipeHandle res);
+        const SharedPtr<BackendTextureObject>& SyncTexture(MG_State::GLState::ITextureObject& texture,
+                                                           Bool imageBindable = false);
+        void NoteDriverSideTextureWrite(MG_State::GLState::ITextureObject& texture, Bool followsInShadow = false);
+        BackendTextureObject* FindTextureTwin(const MG_State::GLState::ITextureObject* texture);
+        const SharedPtr<BackendTextureObject>& EnsureTextureTwin(MG_State::GLState::ITextureObject& texture);
+        void OnShareGroupDestroyed(TwinKey owner);
+
         // ---- P5e SEAM (the contract §4.2, §5.2; declared by c0e, bodied by
         // id/tx2) --------------------------------------------------------------------------
         //
@@ -1655,9 +1567,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ResolveTextureTwin is the lookup without the sync, for the callers that need the twin
         // to answer a shape question (an image bind's target and storage format come off the
         // twin, not off a new wire field) after tx2's sync has already run this frame.
-        SharedPtr<BackendTextureObject>& SyncTextureToBackendByHandle(MG_Pipe::MGPipeHandle texture,
-                                                                      Bool imageBindableStorageRequired = false);
-        BackendTextureObject* ResolveTextureTwin(MG_Pipe::MGPipeHandle texture);
         // NoteDriverSideTextureWrite's HANDLE ARM, for the same paths when the caller holds a
         // Texture handle (a framebuffer surface's Res, an image unit's Res, VerbMipRes,
         // VerbCopyTexDst, a copy-image endpoint): the twin the handle's record names is marked, or
@@ -1665,20 +1574,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // frontend object for it.
         //
         // P8-E: under a transport the same storage owner's staged store is marked driver-written
-        // too (StagedTextureStore::MarkDriverWritten), so a refused readback does not answer from
+
         // bytes the driver has since overwritten - unless `storeFollowsTheWrite`, which only
-        // glCopyImageSubData passes: it tries FollowCopyImageInStagedStore first and marks the store
+        // glCopyImageSubData passes: it tries FollowCopyImageInTextureShadow first and marks the store
         // itself when that fails.
-        void NoteDriverSideTextureWriteByHandle(MG_Pipe::MGPipeHandle texture, Bool storeFollowsTheWrite = false);
         // P8-E: make glCopyImageSubData's texel-block move in the server's staged
-        // store too (StagedTextureStore::FollowCopy), so the destination level's bytes stay its
+
         // content. Box in each image's own texel grid. False when the store cannot follow: a cube
         // map or 1D array endpoint (copy-image puts faces / layers on z, the store does not), a view,
         // two different internal formats, a level whose bytes did not all cross, a source the
         // driver has written, or a monolith arm.
-        Bool FollowCopyImageInStagedStore(MG_Pipe::MGPipeHandle source, Uint32 sourceLevel, const IntVec3& sourceOrigin,
-                                          MG_Pipe::MGPipeHandle destination, Uint32 destinationLevel,
-                                          const IntVec3& destinationOrigin, const IntVec3& size);
+        Bool FollowCopyImageInTextureShadow(MG_State::GLState::ITextureObject& source, Uint32 sourceLevel,
+                                            const IntVec3& sourceOrigin, MG_State::GLState::ITextureObject& destination,
+                                            Uint32 destinationLevel, const IntVec3& destinationOrigin,
+                                            const IntVec3& size);
         // A re-upload into storage the driver already holds is a copy the driver may run on a path
         // of its own that the next shader's image loads and stores do not wait for. On Adreno, a
         // compute dispatch that imageStore()s over a texture whose re-upload the same Prepare had
@@ -1703,7 +1612,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void EndDrawTextureBatch();
         void ReclaimPackedDrawFramebuffers();
         void PackedUploadFramePresented();
-        Bool WasTextureReadInDrawBatch(MG_Pipe::MGPipeHandle storage);
+        Bool WasTextureReadInDrawBatch(Uint64 storageLifetime);
         // The barrier bits owed for the uploads noted since the last call (0 when none), and
         // the note cleared: the caller issues them, folded into any barrier of its own.
         GLbitfield TakeInPlaceTextureUploadBarrierBits();
@@ -1878,7 +1787,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The index answers about a TEXTURE SLOT and returns whole FRAMEBUFFER handles, so a
         // recycled framebuffer slot never answers for its predecessor. See the definition for
         // why nothing prunes a dead row.
-        void NoteFramebufferTextureAttachments(MG_Pipe::MGPipeHandle fbo, const MG_Pipe::MGPFramebufferState& record);
         // The record's surface for an attachment POINT, or null when this record does not
         // describe that point at all (Color8..Color31, and the default framebuffer's FRONT/BACK
         // tokens). MGPFramebufferState carries Color[8] + Depth + Stencil, which is every point
@@ -2528,7 +2436,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // the frontend OBJECT. g_backendSamplerObjects mints a SamplerCso slot off the
             // SamplerObject's lifetime id - that handle is this twin's identity and is what
             // FindByHandle memos index - but the client's cache allocates its handles by
-            // CONTENT (MGPipeSlots().Allocate, SamplerEmit.h), so no create_sampler_state ever
+
             // lands at the identity handle and looking a record up by it can only ever miss.
             // The carried fact that DOES name the right record is the applier's own
             // MGPipeApplier().BoundSamplerStates[unit], which the client writes per unit at
@@ -2543,17 +2451,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Push-only spelling on purpose: a defaulted parameter is still part of the
             // signature, so widening it unconditionally would rename this symbol in the PULL
             // build and P4a's admitted-change set is EMPTY (D-P/G1).
-            void SyncToBackend(const SharedPtr<MG_State::GLState::SamplerObject>& stateSamplerObject,
-                               MG_Pipe::MGPipeHandle pushedCso = MG_Pipe::kMGPipeNullHandle);
+            void SyncToBackend(const MG_State::GLState::SamplerObject& sampler);
+            Bool OwnsCurrentNamespace() const;
             void Bind(Uint unit);
             Uint GetBackendSamplerId() const;
 
         private:
+            void ApplyParameters(const SamplerParameters& params);
+
+            TwinKey m_owner{};
             Uint m_backendSamplerId = 0;
             Uint m_contextGeneration = 0;
             Bool m_isInitialized = false;
             SamplerParameters m_cacheSamplerParameters;
-            Uint16 m_syncedSamplerVersion = 0;
+            Uint64 m_syncedSamplerVersion = 0;
             // P4a (D-B3): the SamplerCso record's Serial at the last completed sync. It replaces
             // m_syncedSamplerVersion, which is still declared beside it but no longer read: the
             // pre-handle arm and its MOBILEGL_PIPE_LEGACY_MEMOS switch are retired (ARCHITECTURE.md §9.6).
@@ -2565,17 +2476,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint64 m_syncedSamplerSerial = 0;
         };
 
+        BackendSamplerObject& SyncSampler(const MG_State::GLState::SamplerObject& sampler);
+        void OnShareGroupDestroyed(TwinKey owner);
         void UnbindSampler(Uint unit);
 
         extern Array<BackendSamplerObject*, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundSamplersCache;
-        extern TwinRegistry<MG_State::GLState::SamplerObject, BackendSamplerObject, MG_Pipe::MGPipeKind::SamplerCso>
-            g_backendSamplerObjects;
 
         // P4a FABLE SEAM F-4: THE TWIN FOR A CONTENT-ADDRESSED SamplerCso HANDLE.
         //
         // bind_sampler_states carries, per unit, the handle of a CSO the client allocated BY
-        // CONTENT (SamplerEmit.h: MGPipeSlots().Allocate with no lifetime id), while every twin
+
         // in g_backendSamplerObjects was minted off a SamplerObject's lifetime id - two disjoint
         // slot families out of one allocator. So `g_backendSamplerObjects.FindByHandle(
         // BoundSamplerStates[unit])` (the record arm of BindCurrentUnitSamplers, E's S4) could
@@ -2601,63 +2512,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // (a generation behind the slot's live entry); null silently for the null handle. The
         // pre-handle arm - a twin keyed on the frontend object - is untouched and still serves
         // the raw-depth-fetch sampler and every caller that carries no handle.
-        BackendSamplerObject* ResolveSamplerCsoTwin(MG_Pipe::MGPipeHandle cso);
     } // namespace SamplerImpl
-
-    namespace SamplerViewImpl {
-        // P4a (D-F2/D-F3): the SIXTH Espryt twin table, and the only one of the six whose kind
-        // has no frontend object at all. MobileGL has no sampler-view class: GL binds a texture
-        // to a unit and the sampler uniform's type, the mipmap-completeness predicates and
-        // IsUndefinedDefaultTexture decide what the shader sees. Binding one sampler view per slot IS
-        // that resolved form, the resolution moves to the CLIENT (ARCHITECTURE.md §5.5), and
-        // create_sampler_view carries the restrictions the resolution had to read.
-        //
-        // So this twin owns NO DRIVER ID. There is nothing in ES to create for a view; the id
-        // the unit binds is the texture's, and it lives on BackendTextureObject. What this twin
-        // is, is the server's MEMO of one resolved view: the record it was built from, keyed on
-        // that record's serial, plus the two BACKEND-SPECIFIC POST-PROCESSINGS
-        // ARCHITECTURE.md §5.5 keeps on the server and which act on the already-resolved set.
-        // Espryt's is the raw-depth-fetch sampler substitution; Magma's feedback-loop detection
-        // is its own and is not here.
-        //
-        // A twin with no driver id still earns a table: it is what turns "re-derive the
-        // substitution decision for every sampled unit of every draw" into one serial compare,
-        // and it is the slot space the client's per-texture SamplerViewCso handle indexes.
-        // There is deliberately no destructor: nothing here owns a GPU object, so the teardown
-        // sentinel's whole reason (a twin destructor must not call into an unloaded driver)
-        // does not apply and the default one is correct in every teardown order.
-        struct BackendSamplerViewObject {
-            // The view record as last synced, verbatim. Reading it here rather than re-asking
-            // the applier is what lets a caller hold the twin across another applier call.
-            MG_Pipe::MGPSamplerView View{};
-            // The applier record's Serial this memo was built from. 0 = never synced, and 0 is
-            // never a real serial (the applier's counters start at 1), so a zeroed memo is a
-            // guaranteed miss.
-            Uint64 SyncedSerial = 0;
-            // Espryt's post-processing, decided from the RESOLVED set: the view's
-            // InternalFormat answers IsDepthFormatInternalFormat and the sampler CSO record's
-            // SamplerParameters answer compareMode / minFilter / mipmapMode / magFilter. The
-            // decision is re-derived when either serial moves; the sampler serial is kept
-            // beside it so a sampler mutation alone re-derives it.
-            Uint64 SyncedSamplerSerial = 0;
-            Bool NeedsRawDepthFetchSampler = false;
-        };
-
-        // Handle-keyed ONLY, exactly like P3a's BackendBufferResourceTable: the StateObject
-        // parameter names ITextureObject because the template names one and because the view is
-        // minted off the TEXTURE's lifetime id (D-F2: one view per ITextureObject), which is
-        // what makes HandleOf below resolve at all. Not one member that would dereference it is
-        // instantiated - no Find(StateObject*), no ForEachLive - and the handle overloads never
-        // look at it.
-        // P14 S6: and a bucket registry for the same reason the buffer one above is - a sampler
-        // view's twin is a driver object of the texture's group.
-        using BackendSamplerViewTable = SlotTableRegistry<MG_State::GLState::ITextureObject, BackendSamplerViewObject,
-                                                          MG_Pipe::MGPipeKind::SamplerViewCso>;
-        extern BackendSamplerViewTable g_backendSamplerViews;
-
-        BackendSamplerViewObject* FindSamplerViewForHandle(MG_Pipe::MGPipeHandle view);
-
-    } // namespace SamplerViewImpl
 
     namespace RenderbufferImpl {
         class BackendRenderbufferObject {
