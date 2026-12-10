@@ -18,6 +18,7 @@
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/Record/RecordVerbSink.h>
 #include <MG_Pipe/PipeClientSeam.h>
+#include <MG_Pipe/PipeRoute.h>
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Pipe/PipeVerbSink.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
@@ -663,17 +664,18 @@ namespace MobileGL::MG_Record {
 
 #if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
         Bool TryDrawElementsDirect(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
+            const auto* backend = MG_Backend::pActiveBackendObject.get();
+            if (!g_monolithVerbPort || !MG_Config::RecordArmAliasesFrontend() || !backend ||
+                backend->GetBackendType() != BackendType::DirectGLES || count <= 0 || MG_Util::PipeStats::Enabled())
+                return false;
+#if MOBILEGL_HAS_DIRECT_VULKAN
             constexpr Uint32 vertexAndUniformChanges =
                 MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexElements) |
                 MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexBuffers) |
                 MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewIndexBuffer) |
                 MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewGlobalConstants);
-            const auto* backend = MG_Backend::pActiveBackendObject.get();
-            if (!g_monolithVerbPort || !backend || backend->GetBackendType() != BackendType::DirectGLES || count <= 0 ||
-                MG_Util::PipeStats::Enabled() ||
-                (MG_Pipe::MGPipeTrackerInstance().LastDirty() & ~vertexAndUniformChanges)) {
-                return false;
-            }
+            if (MG_Pipe::MGPipeTrackerInstance().LastDirty() & ~vertexAndUniformChanges) return false;
+#endif
             auto* context = MG_State::pGLContext.get();
             if (!context || context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
                 context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
@@ -1705,6 +1707,11 @@ namespace MobileGL::MG_Record {
         table.GL.BindTransformFeedback = &EmitBindTransformFeedback;
         table.GL.DeleteTransformFeedback = &EmitDeleteTransformFeedback;
         g_monolithVerbPort = true;
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        MG_Pipe::MGPipeEnableDirectGlesState(MG_Config::ActiveBackendType == BackendType::DirectGLES &&
+                                             MG_Config::RecordArmAliasesFrontend() && !MG_Util::PipeStats::Enabled() &&
+                                             !MG_Config::Features.PipeVerify);
+#endif
     }
 
     Bool MonolithVerbPortInstalled() {

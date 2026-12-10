@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Pipe/PipeRoute.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -130,6 +131,22 @@ namespace MobileGL::MG_Pipe {
     MGPipeRouteArm MGPipeInstalledArm();
     void MGPipeNoteInstalledArm(MGPipeRouteArm arm);
 
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+    namespace detail {
+        inline const MGPipeContext* g_directGlesContext = nullptr;
+
+        template <auto Member>
+        inline Bool UsesDirectGlesState() {
+            // The live row must still be local. A wire or instrumented replacement takes its own route.
+            return g_directGlesContext && gMGPipeContext.*Member == g_directGlesContext->*Member;
+        }
+    } // namespace detail
+
+    inline void MGPipeEnableDirectGlesState(Bool enabled) {
+        detail::g_directGlesContext = enabled ? &MGPipeMonolithContext() : nullptr;
+    }
+#endif
+
     // ---------------------------------------------------------------------------------
     // The call-site names: MGPipeRoute<Name> for each routed MGPipeApply* entry point
     // ---------------------------------------------------------------------------------
@@ -255,13 +272,34 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteBindVertexElements(const MGPHandleOnly& handle) {
         MGP_BindVertexElements(&handle);
     }
+    inline void MGPipeRouteBindVertexElements(MGPipeHandle handle) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::BindVertexElements>()) {
+            MGPipeApplyBindVertexElements(handle);
+            return;
+        }
+#endif
+        MGPipeRouteBindVertexElements(MGPHandleOnly{handle, static_cast<Uint32>(MGPipeKind::VertexElementsCso), 0});
+    }
     inline void MGPipeRouteDeleteVertexElements(const MGPHandleOnly& handle) {
         MGP_DeleteVertexElements(&handle);
     }
     inline void MGPipeRouteSetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::SetVertexBuffers>()) {
+            MGPipeApplySetVertexBuffers(hdr.Start, hdr.Count, hdr.BaseInstance, hdr.ContentHash, tail);
+            return;
+        }
+#endif
         MGP_SetVertexBuffers(&hdr, tail, hdr.Count);
     }
     inline void MGPipeRouteSetIndexBuffer(const MGPIndexBuffer& record) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::SetIndexBuffer>()) {
+            MGPipeApplySetIndexBuffer(record);
+            return;
+        }
+#endif
         MGP_SetIndexBuffer(&record);
     }
 
@@ -289,9 +327,21 @@ namespace MobileGL::MG_Pipe {
         return MGPipeTakeReplyBool(reply, "set_texture_params");
     }
     inline void MGPipeRouteSetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::SetSamplerViews>()) {
+            MGPipeApplySetSamplerViews(hdr.Start, hdr.Count, hdr.ContentHash, tail);
+            return;
+        }
+#endif
         MGP_SetSamplerViews(&hdr, tail, hdr.Count);
     }
     inline void MGPipeRouteBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::BindSamplerStates>()) {
+            MGPipeApplyBindSamplerStates(hdr.Start, hdr.Count, hdr.ContentHash, tail);
+            return;
+        }
+#endif
         MGP_BindSamplerStates(&hdr, tail, hdr.Count);
     }
     inline void MGPipeRouteSetShaderImages(const MGPShaderImages& hdr, const MGPImageView* tail) {
@@ -330,6 +380,18 @@ namespace MobileGL::MG_Pipe {
     }
     inline void MGPipeRouteSetGlobalConstants(const MGPGlobalConstants& record, const void* bytes, Uint64 byteCount) {
         MGP_SetGlobalConstants(&record, bytes, byteCount);
+    }
+    inline void MGPipePublishGlobalConstants(const MGPGlobalConstants& record, const void* bytes, Uint32 byteCount,
+                                             std::optional<Uint32> patchOffset = std::nullopt) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        if (detail::UsesDirectGlesState<&MGPipeContext::SetGlobalConstants>()) {
+            MGPipeApplyGlobalConstantBytes(record.ShaderCso, record.Version, bytes, byteCount, patchOffset);
+            return;
+        }
+#else
+        (void)patchOffset;
+#endif
+        MGPipeRouteSetGlobalConstants(record, bytes, byteCount);
     }
     // P5e (pg), opcode 80. The fifth escape; see MGPipeRouteEscapes above for why this row has
     // no generated shape. `storageOverrideNames` is index-aligned with `storageOverrides` and

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/Pipe/VertexInputEmit.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -127,7 +128,7 @@ namespace MobileGL::MG_Pipe {
             const auto& vao = ctx.GetBoundVertexArray();
             if (!vao) {
                 if (!MGPipeHandleIsNull(m_boundHandle)) {
-                    MGPipeRouteBindVertexElements(HandleOnly(kMGPipeNullHandle));
+                    MGPipeRouteBindVertexElements(kMGPipeNullHandle);
                     ++m_binds;
                     m_boundHandle = kMGPipeNullHandle;
                     m_boundLifetimeId = 0;
@@ -177,7 +178,7 @@ namespace MobileGL::MG_Pipe {
                 }
             }
             if (lifetimeId != m_boundLifetimeId || m_boundHandle != handle) {
-                MGPipeRouteBindVertexElements(HandleOnly(handle));
+                MGPipeRouteBindVertexElements(handle);
                 ++m_binds;
                 bytes += sizeof(MGPHandleOnly);
                 m_boundHandle = handle;
@@ -515,13 +516,6 @@ namespace MobileGL::MG_Pipe {
             // hash: the compare decides what the server holds.
             Vector<Uint8> PublishedBlob;
         };
-
-        static MGPHandleOnly HandleOnly(MGPipeHandle handle) {
-            MGPHandleOnly only{};
-            only.Handle = handle;
-            only.Kind = static_cast<Uint32>(MGPipeKind::VertexElementsCso);
-            return only;
-        }
 
         static constexpr SizeT kAttribBytes = kAttribs * sizeof(MGPVertexAttribWire);
         static constexpr SizeT kBindingBytes = kBindings * sizeof(MGPVertexBindingPointWire);

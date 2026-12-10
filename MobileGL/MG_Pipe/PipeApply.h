@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Pipe/PipeApply.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1218,6 +1219,7 @@ namespace MobileGL::MG_Pipe {
     void MGPipeApplyCreateVertexElements(const MGPVertexElements& desc, const void* blobBytes);
     // bind_vertex_elements. The null handle is legal and means "no VAO bound".
     void MGPipeApplyBindVertexElements(const MGPHandleOnly& handle);
+    void MGPipeApplyBindVertexElements(MGPipeHandle handle);
     // delete_vertex_elements: emitted from ONE place, the frontend object's death notice.
     void MGPipeApplyDeleteVertexElements(const MGPHandleOnly& handle);
     // set_vertex_buffers: `tail` is hdr.Count MGPVertexBuffer entries starting at hdr.Start.
@@ -1225,6 +1227,8 @@ namespace MobileGL::MG_Pipe {
     // VertexFetchBaseInstance - the decision whether to emulate the fetch shift is the
     // backend's, for the reason written beside that member. Bumps VertexBuffersSerial.
     void MGPipeApplySetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail);
+    void MGPipeApplySetVertexBuffers(Uint32 start, Uint32 count, Uint32 baseInstance, Uint64 hash,
+                                     const MGPVertexBuffer* buffers);
     // set_index_buffer: an independent call, NOT a subset of the vertex-elements
     // configuration. Bumps IndexBufferSerial.
     void MGPipeApplySetIndexBuffer(const MGPIndexBuffer& record);
@@ -1280,6 +1284,8 @@ namespace MobileGL::MG_Pipe {
     // Fatal{ProtocolCorruption}. Entries outside the declared window are NOT cleared.
     void MGPipeApplySetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail);
     void MGPipeApplyBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail);
+    void MGPipeApplySetSamplerViews(Uint32 start, Uint32 count, Uint64 hash, const MGPBoundView* views);
+    void MGPipeApplyBindSamplerStates(Uint32 start, Uint32 count, Uint64 hash, const MGPipeHandle* samplers);
     void MGPipeApplySetShaderImages(const MGPShaderImages& hdr, const MGPImageView* tail);
 
     // ---------------------------------------------------------------------------------
@@ -1334,6 +1340,8 @@ namespace MobileGL::MG_Pipe {
     // GetUBOContentVersion() and may never be ~0u, which is the backends' "never uploaded"
     // sentinel.
     void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes);
+    void MGPipeApplyGlobalConstantBytes(MGPipeHandle program, Uint32 version, const void* bytes, Uint32 size,
+                                        std::optional<Uint32> patchOffset);
 
     // ---------------------------------------------------------------------------------
     // P4a: the named, greppable unmigrated emulations (D-M)

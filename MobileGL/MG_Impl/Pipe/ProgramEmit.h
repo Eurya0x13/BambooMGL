@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/Pipe/ProgramEmit.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -216,7 +217,7 @@ namespace MobileGL::MG_Pipe {
                     m_lastConstants.Blob.Seg = kMGHostSpanSegNone;
                     m_lastConstants.Blob.Offset = reinterpret_cast<Uint64>(image + first);
                     m_lastConstants.Blob.Size = 0;
-                    MGPipeRouteSetGlobalConstants(m_lastConstants, image + first, static_cast<Uint64>(length));
+                    MGPipePublishGlobalConstants(m_lastConstants, image + first, length, first);
                     latch->ConstantsVersion = version;
                     ++m_constantSets;
                     ++m_constantSpans;
@@ -237,7 +238,7 @@ namespace MobileGL::MG_Pipe {
             // monolith convention (the bytes ride beside the record) that CONTRACT-P5 table 1
             // rule A cannot keep under split. It is the row's largest and least bounded blob,
             // per program per frame, so it is also the one R-10's max-record counter watches.
-            MGPipeRouteSetGlobalConstants(m_lastConstants, image, static_cast<Uint64>(size));
+            MGPipePublishGlobalConstants(m_lastConstants, image, size);
             if (latch != nullptr) {
                 latch->ConstantsLive = true;
                 latch->ConstantsEpoch = m_constantsEpoch;

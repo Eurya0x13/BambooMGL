@@ -177,7 +177,7 @@ all read the `MOBILEGL_BUILD_DISAGGREGATED` and `MOBILEGL_BUILD_DISAGGREGATED_IN
 | `MOBILEGL_BUILD_DISAGGREGATED` | `OFF` | Build the split layer (`inproc`, `spawn`, TCP), the server executable `libMobileGLServer.so` (not on Windows) and, on Linux, the shared-image API and `mobilegl_gbm.so`. Needs the `3rdparty/flatbuffers` submodule; without it the option is turned off with a warning. |
 | `MOBILEGL_BUILD_DISAGGREGATED_INPROC` | `OFF` | Implies `MOBILEGL_BUILD_DISAGGREGATED`. CI and Gradle set both. |
 | `MOBILEGL_ENABLE_LTO` | `OFF` | ThinLTO (or the compiler's IPO) plus `-O3`, section garbage collection and identical-code folding. Gradle turns it on. |
-| `MOBILEGL_BACKEND` | `BOTH` | Compile both backends, only `GLES`, or only `VULKAN`. Select the runtime backend with `MOBILEGL_BACKEND_TYPE` in a `BOTH` build. |
+| `MOBILEGL_BACKEND` | `BOTH` | Compile both backends, only `GLES`, or only `VULKAN`. Select the runtime backend with `MOBILEGL_BACKEND_TYPE` in a `BOTH` build. A `GLES` monolith can publish vertex bindings, sampled texture state, and default uniforms directly to its local draw state. |
 | `MOBILEGL_FORCE_RELEASE_OPT` | `ON` | Apply the `MOBILEGL_ENABLE_LTO` flags in Debug builds too. Has no effect without `MOBILEGL_ENABLE_LTO=ON`. |
 | `MOBILEGL_LOG_ACTIVE_LEVEL` | `MOBILEGL_LOG_LEVEL_INFO` | Lowest log level compiled in |
 | `MOBILEGL_BUILD_TEST` | `ON` for `BOTH`, `OFF` for a single backend or Android | Unit tests (Clang only). Use a `BOTH` build for the full suite. |

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Pipe/PipeApply.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -2740,17 +2741,21 @@ namespace MobileGL::MG_Pipe {
     void MGPipeApplyBindVertexElements(const MGPHandleOnly& handle) {
         MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::VertexElementsCso),
                         "bind_vertex_elements on kind %u", handle.Kind);
+        MGPipeApplyBindVertexElements(handle.Handle);
+    }
+
+    void MGPipeApplyBindVertexElements(MGPipeHandle handle) {
         // The null handle is legal and means "no vertex array bound" - GL's unbound state is a
         // state, not an error, and the backend has a branch for it.
-        if (MGPipeHandleIsNull(handle.Handle)) {
+        if (MGPipeHandleIsNull(handle)) {
             MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
             return;
         }
         // A dead handle leaves the PREVIOUS binding untouched, which is bind_render_state's
         // precedent for the same question, and is counted like every other refusal.
-        const MGPipeVertexElementsRecord* record = ResolveVertexElements("bind_vertex_elements", handle.Handle);
+        const MGPipeVertexElementsRecord* record = ResolveVertexElements("bind_vertex_elements", handle);
         if (record == nullptr) return;
-        MGPipeApplier().BoundVertexElements = handle.Handle;
+        MGPipeApplier().BoundVertexElements = handle;
         // The array's kept bindings come back with it, through the same two applies their
         // records take, so every serial and field moves exactly as it would for the records.
         // The window copy and the serial bumps are the two applies' own (the kept set passed
@@ -2803,14 +2808,16 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeApplySetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail) {
-        // The window is the bound: Start + Count entries land in an array of exactly GL's
-        // attribute limit, and a var-tail header that describes more than its destination can
-        // hold is the same class of fault as a blob outside its segment.
-        const Uint64 end = Uint64{hdr.Start} + Uint64{hdr.Count};
+        MGPipeApplySetVertexBuffers(hdr.Start, hdr.Count, hdr.BaseInstance, hdr.ContentHash, tail);
+    }
+
+    void MGPipeApplySetVertexBuffers(Uint32 start, Uint32 count, Uint32 baseInstance, Uint64 hash,
+                                     const MGPVertexBuffer* tail) {
+        const Uint64 end = Uint64{start} + Uint64{count};
         const char* fault = nullptr;
         if (end > kMGPipeMaxVertexAttribs) {
             fault = "the window runs past GL's attribute limit";
-        } else if (hdr.Count != 0 && tail == nullptr) {
+        } else if (count != 0 && tail == nullptr) {
             fault = "a non-empty set carries no entries";
         }
         if (fault != nullptr) {
@@ -2818,29 +2825,28 @@ namespace MobileGL::MG_Pipe {
                 "MGPipe: " MGP_TRIP_WIRE_TAG(
                     "ProtocolCorruption") " set_vertex_buffers {start=%u, count=%u, hash=%llu}: %s (the applier holds "
                                           "%u entries)",
-                hdr.Start, hdr.Count, static_cast<unsigned long long>(hdr.ContentHash), fault, kMGPipeMaxVertexAttribs);
+                start, count, static_cast<unsigned long long>(hash), fault, kMGPipeMaxVertexAttribs);
             return;
         }
 
         auto& applier = MGPipeApplier();
-        if (hdr.Count != 0) {
-            std::memcpy(applier.VertexBuffers.data() + hdr.Start, tail,
-                        static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
+        if (count != 0) {
+            std::memcpy(applier.VertexBuffers.data() + start, tail,
+                        static_cast<SizeT>(count) * sizeof(MGPVertexBuffer));
         }
-        applier.VertexBufferStart = hdr.Start;
-        applier.VertexBufferCount = hdr.Count;
-        applier.VertexFetchBaseInstance = hdr.BaseInstance;
+        applier.VertexBufferStart = start;
+        applier.VertexBufferCount = count;
+        applier.VertexFetchBaseInstance = baseInstance;
         ++applier.VertexBuffersSerial;
         applier.VertexBuffersOriginSerial = applier.VertexBuffersSerial;
-        applier.VertexBuffersContentHash = hdr.ContentHash;
+        applier.VertexBuffersContentHash = hash;
         if (MGPipeVertexElementsRecord* bound = FindVertexElements(applier.BoundVertexElements)) {
-            bound->StoredBuffersValid = hdr.Start == 0 && hdr.Count <= kMGPipeVaoStoredVertexBuffers;
+            bound->StoredBuffersValid = start == 0 && count <= kMGPipeVaoStoredVertexBuffers;
             if (bound->StoredBuffersValid) {
-                bound->StoredBuffersHeader = hdr;
+                bound->StoredBuffersHeader = {start, count, baseInstance, 0, hash};
                 bound->StoredBuffersOriginSerial = applier.VertexBuffersOriginSerial;
-                if (hdr.Count != 0) {
-                    std::memcpy(bound->StoredBuffers.data(), tail,
-                                static_cast<SizeT>(hdr.Count) * sizeof(MGPVertexBuffer));
+                if (count != 0) {
+                    std::memcpy(bound->StoredBuffers.data(), tail, static_cast<SizeT>(count) * sizeof(MGPVertexBuffer));
                 }
             }
         }
@@ -3232,35 +3238,32 @@ namespace MobileGL::MG_Pipe {
         return true;
     }
 
-    // The three unit sets carry no stage dimension: the texture-unit space is one merged array
-    // of 192, a unit may be sampled from two stages, and the server derives stage from the
-    // reflection archive only where the target API needs it. A null handle in a tail entry is
-    // legal (unresolved unit; no sampler object, so the texture's built-in sampler applies; no
-    // texture), and nothing is resolved here: the backend pairs a set with the object records at
-    // its own sync point. The consumer check runs before ApplyUnitWindow, which validates and
-    // writes in one step, so a backend with no consumer declines a malformed window instead of
-    // tripping; the client's gate never sends it one, and a consuming backend still trips.
+    // The bound windows share one merged texture-unit space. Unbound entries are legal.
     void MGPipeApplySetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail) {
+        MGPipeApplySetSamplerViews(hdr.Start, hdr.Count, hdr.ContentHash, tail);
+    }
+
+    void MGPipeApplySetSamplerViews(Uint32 start, Uint32 count, Uint64 hash, const MGPBoundView* tail) {
         if (NoP4aConsumer()) return;
-        if (!ApplyUnitWindow("set_sampler_views", hdr.Start, hdr.Count, hdr.ContentHash, tail,
-                             MGPipeApplier().BoundSamplerViews, MGPipeApplier().SamplerViewStart,
-                             MGPipeApplier().SamplerViewCount)) {
+        auto& applier = MGPipeApplier();
+        if (!ApplyUnitWindow("set_sampler_views", start, count, hash, tail, applier.BoundSamplerViews,
+                             applier.SamplerViewStart, applier.SamplerViewCount))
             return;
-        }
-        ++MGPipeApplier().SamplerViewsSerial;
-        // P5c (rv): a texture bind is what the bind-generation shutter guarded.
+        ++applier.SamplerViewsSerial;
         MGPipeApplierNoteTextureStateMoved();
     }
 
     void MGPipeApplyBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail) {
+        MGPipeApplyBindSamplerStates(hdr.Start, hdr.Count, hdr.ContentHash, tail);
+    }
+
+    void MGPipeApplyBindSamplerStates(Uint32 start, Uint32 count, Uint64 hash, const MGPipeHandle* tail) {
         if (NoP4aConsumer()) return;
-        if (!ApplyUnitWindow("bind_sampler_states", hdr.Start, hdr.Count, hdr.ContentHash, tail,
-                             MGPipeApplier().BoundSamplerStates, MGPipeApplier().SamplerStateStart,
-                             MGPipeApplier().SamplerStateCount)) {
+        auto& applier = MGPipeApplier();
+        if (!ApplyUnitWindow("bind_sampler_states", start, count, hash, tail, applier.BoundSamplerStates,
+                             applier.SamplerStateStart, applier.SamplerStateCount))
             return;
-        }
-        ++MGPipeApplier().SamplerStatesSerial;
-        // P5c (rv): a sampler bind or parameter change is what the shutters guarded.
+        ++applier.SamplerStatesSerial;
         MGPipeApplierNoteTextureStateMoved();
     }
 
@@ -3675,38 +3678,27 @@ namespace MobileGL::MG_Pipe {
         ++MGPipeApplier().ProgramBindingSerial;
     }
 
-    void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes) {
-        // ON THE PROGRAM'S RECORD, not in the working state, and that is what makes it survive a
-        // make-current: the block is (ShaderCso, Version) keyed and belongs to the program, not
-        // to the context that last uploaded it.
-        //
-        // P4a's belt goes in front of the resolution for set_texture_params' reason, and it is
-        // in front of the fault block too because THIS call's bounds come out of the resolved
-        // program's own GlobalUboSize - there is nothing to validate against until the record
-        // is in hand.
+    // Constants belong to the program record and survive a context switch.
+    static void ApplyGlobalConstantBytes(MGPipeHandle program, Uint32 version, const void* bytes, Uint64 declaredSize,
+                                         std::optional<Uint32> patchOffset, Uint32 spanLength) {
         if (NoP4aConsumer()) return;
-        MGPipeShaderCsoRecord* stored = ResolveShaderCso("set_global_constants", record.ShaderCso);
+        MGPipeShaderCsoRecord* stored = ResolveShaderCso("set_global_constants", program);
         if (stored == nullptr) return;
 
-        // THE LENGTH IS THE PROGRAM'S OWN GlobalUboSize, which arrived on the create and was
-        // bounded there - so this call can only ever allocate what the create already declared,
-        // and the blob rule has a real field to cross-check against for once.
         const Uint32 size = stored->Desc.GlobalUboSize;
-        // A span (MGPGlobalConstants::Range) lands on the block the record already holds.
-        const Uint32 spanOffset = record.Range >> 16;
-        const Uint32 spanLength = record.Range & 0xffffu;
+        const Uint32 offset = patchOffset.value_or(0);
         const char* fault = nullptr;
-        if (record.Version == ~Uint32{0}) {
+        if (version == ~Uint32{0}) {
             fault = "the version is the backends' never-uploaded sentinel, which no record may carry";
-        } else if (record.Range != 0 && (spanLength == 0 || spanOffset + spanLength > size)) {
+        } else if (patchOffset && (spanLength == 0 || static_cast<Uint64>(offset) + spanLength > size)) {
             fault = "the span runs outside the program's default uniform block";
-        } else if (record.Range != 0 && stored->GlobalConstants.size() != size) {
+        } else if (patchOffset && stored->GlobalConstants.size() != size) {
             fault = "a span arrived for a block the record does not hold";
-        } else if (record.Range != 0 && record.Blob.Size != 0 && record.Blob.Size != spanLength) {
+        } else if (patchOffset && declaredSize != 0 && declaredSize != spanLength) {
             fault = "the declared blob length is not the span's length";
-        } else if (record.Range != 0 && bytes == nullptr) {
+        } else if (patchOffset && bytes == nullptr) {
             fault = "a span carries no bytes";
-        } else if (record.Range == 0 && record.Blob.Size != 0 && record.Blob.Size != size) {
+        } else if (!patchOffset && declaredSize != 0 && declaredSize != size) {
             fault = "the declared blob length is not the program's own default uniform block size";
         } else if (size > kMGPipeMaxGlobalConstantsBytes) {
             fault = "the program's default uniform block is larger than any program may declare";
@@ -3718,23 +3710,34 @@ namespace MobileGL::MG_Pipe {
                 "MGPipe: " MGP_TRIP_WIRE_TAG(
                     "ProtocolCorruption") " set_global_constants {slot=%u, gen=%u}: %s (version=%u, the program "
                                           "declares %u bytes, the blob declares %llu)",
-                record.ShaderCso.Slot, record.ShaderCso.Gen, fault, record.Version, size,
-                static_cast<unsigned long long>(record.Blob.Size));
+                program.Slot, program.Gen, fault, version, size, static_cast<unsigned long long>(declaredSize));
             return;
         }
 
-        if (record.Range != 0) {
-            std::memcpy(stored->GlobalConstants.data() + spanOffset, bytes, spanLength);
+        if (patchOffset) {
+            std::memcpy(stored->GlobalConstants.data() + offset, bytes, spanLength);
         } else if (size == 0) {
             stored->GlobalConstants.clear();
         } else {
             const Uint8* image = static_cast<const Uint8*>(bytes);
             stored->GlobalConstants.assign(image, image + size);
         }
-        stored->GlobalConstantsVersion = record.Version;
+        stored->GlobalConstantsVersion = version;
         // Its OWN serial, beside the record's: a block upload is not a relink, and a twin that
         // memoises "which block image have I staged" must not be told the program moved.
         ++stored->GlobalConstantsSerial;
+    }
+
+    void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes) {
+        std::optional<Uint32> offset;
+        if (record.Range != 0) offset = record.Range >> 16;
+        ApplyGlobalConstantBytes(record.ShaderCso, record.Version, bytes, record.Blob.Size, offset,
+                                 record.Range & 0xffffu);
+    }
+
+    void MGPipeApplyGlobalConstantBytes(MGPipeHandle program, Uint32 version, const void* bytes, Uint32 size,
+                                        std::optional<Uint32> patchOffset) {
+        ApplyGlobalConstantBytes(program, version, bytes, size, patchOffset, size);
     }
 
     // MGPipeUnmigratedEmulation, below: a backend emulation that reads or writes client memory
