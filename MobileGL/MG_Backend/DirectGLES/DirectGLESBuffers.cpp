@@ -116,7 +116,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         XfbObjectState& CurrentXfb() {
             auto& state = ActiveXfbState();
-            const Uint64 lifetime = MG_Pipe::MGPipeApplier().BoundStreamOutputLifetimeId;
+            const Uint64 lifetime = MG_State::pGLContext->GetBoundTransformFeedbackLifetimeId();
             if (state.Current != lifetime || state.Cached == nullptr || state.NeedsBind)
                 BindTransformFeedback(0); // identity is the applier's lifetime, not this argument
             auto& g_currentXfbState = state.Cached;
@@ -158,7 +158,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
                 const SizeT packedStride = layout->PackedStride;
                 const SizeT modeledVertices =
-                    static_cast<SizeT>(MG_Pipe::gPipeInputs->GetTransformFeedbackCapturedVertices());
+                    static_cast<SizeT>(MG_State::pGLContext->GetTransformFeedbackCapturedVertices());
                 const SizeT vertices = std::min<SizeT>(modeledVertices, xfb.scatterCapacityVertices);
                 if (packedStride == 0 || vertices == 0) {
                     // The scatter path redirected the DRIVER's capture into the scratch buffer,
@@ -308,7 +308,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             auto& g_currentXfbState = roleState.Cached;
             auto& g_xfbObjects = roleState.Objects;
             auto& g_currentXfbName = roleState.Current;
-            const Uint64 key = MG_Pipe::MGPipeApplier().BoundStreamOutputLifetimeId;
+            const Uint64 key = MG_State::pGLContext->GetBoundTransformFeedbackLifetimeId();
             (void)name;
             roleState.NeedsBind = false;
             g_currentXfbState = nullptr; // name changes; operator[] below may also rehash
@@ -336,7 +336,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             auto& g_currentXfbState = roleState.Cached;
             auto& g_xfbObjects = roleState.Objects;
             auto& g_currentXfbName = roleState.Current;
-            const Uint64 key = MG_Pipe::MGPipeApplier().VerbDeleteStreamOutputLifetimeId;
+            const Uint64 key = MG_State::pGLContext->GetTransformFeedbackLifetimeId(name);
             (void)name;
             // A generated but never-bound name has no native object or lifetime.
             if (key == 0) return;

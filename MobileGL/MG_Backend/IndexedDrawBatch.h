@@ -16,7 +16,6 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
 
     struct State {
         MobileGL::Uint64 commandEpoch = 1;
-        bool reuseBindings = false;
         bool nativeBindingsReady = false;
         bool canRememberBindings = false;
         using NativeDraw = bool (*)(void*, GLenum, GLsizei, GLenum, const void*, GLint);
@@ -41,7 +40,6 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
     inline void Invalidate() {
         if (!enabled) return;
         ++indexedDraw.commandEpoch;
-        indexedDraw.reuseBindings = false;
         indexedDraw.nativeBindingsReady = false;
         indexedDraw.canRememberBindings = false;
         commandOwner = nullptr;

@@ -1932,8 +1932,9 @@ namespace MobileGL::MG_State::GLState {
         // fragment/geometry/tessellation program reflects its own stage inputs here, and those are
         // varyings - registering them as vertex attributes would hand glGetActiveAttrib and the
         // attribute location table interstage varyings.
-        Int inCount =
-            artifacts.program->getIntermediate(EShLangVertex) != nullptr ? artifacts.program->getNumPipeInputs() : 0;
+        Int inCount = artifacts.program->getIntermediate(EShLangVertex) != nullptr
+                          ? artifacts.program->getNumLiveAttributes()
+                          : 0;
         MGLOG_D("ProgramObject %u: Reflection - pipe input count (attributes) = %d", in.externalIndex, inCount);
 
         Int maxLoc = -1;
@@ -2214,7 +2215,7 @@ namespace MobileGL::MG_State::GLState {
             artifacts.uniformReflection.push_back(Move(record));
         }
 
-        const Int pipeInputCount = program.getNumPipeInputs();
+        const Int pipeInputCount = program.getNumLiveAttributes();
         artifacts.pipeInputReflection.clear();
         artifacts.pipeInputReflection.reserve(static_cast<SizeT>(pipeInputCount));
         for (Int i = 0; i < pipeInputCount; ++i) {

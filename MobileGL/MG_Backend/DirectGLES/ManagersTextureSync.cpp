@@ -1509,39 +1509,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             }
                             // Ring-sourced or not: see NoteInPlaceTextureUpload.
                             NoteInPlaceTextureUpload();
-                            if (MG_Util::PipeStats::Enabled()) {
-                                // One emission per (upload target, level) that ships texels;
-                                // the switch below turns it into either one union-box job or
-                                // dirtyRectCount rect jobs. The box/rect split is counted
-                                // separately from the bytes on purpose: SSIM is blind to it
-                                // and the +6 ms/frame Mali cliff was a shape regression, not
-                                // a byte regression (plan section 7.3).
-                                const Bool rectShape = perRectUpload;
-                                Uint64 shippedBytes = 0;
-                                if (rectShape) {
-                                    for (SizeT r = 0; r < uploadRectCount; ++r) {
-                                        const auto& rect = uploadRects[r];
-                                        shippedBytes += static_cast<Uint64>(rect.hi.x() - rect.lo.x()) *
-                                                        static_cast<Uint64>(rect.hi.y() - rect.lo.y()) *
-                                                        static_cast<Uint64>(std::max(rect.hi.z() - rect.lo.z(), 1)) *
-                                                        static_cast<Uint64>(bpp);
-                                    }
-                                } else if (subRectEligible) {
-                                    shippedBytes =
-                                        static_cast<Uint64>(regionSize.x()) * static_cast<Uint64>(regionSize.y()) *
-                                        static_cast<Uint64>(std::max(regionSize.z(), 1)) * static_cast<Uint64>(bpp);
-                                } else {
-                                    shippedBytes = static_cast<Uint64>(uploadBytes == 0 ? byteSize : uploadBytes);
-                                }
-                                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageTexture, shippedBytes);
-                                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureUploadEmissions, 1);
-                                MG_Util::PipeStats::AddCalls(
-                                    rectShape ? MG_Util::PipeStats::CallClass::TextureUploadRectEmissions
-                                              : MG_Util::PipeStats::CallClass::TextureUploadBoxEmissions,
-                                    1);
-                                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureUploadJobs,
-                                                             rectShape ? static_cast<Uint64>(uploadRectCount) : 1u);
-                            }
                             const GLenum glUploadTarget = ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
                             switch (MapToBackendTextureTarget(MGB_TEXTURE_TARGET(stateTextureObject))) {
                             case TextureTarget::Texture2D:
@@ -1707,15 +1674,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             "ID: %u, buffer ID: %u, buffer size: %zu, format: %s",
                             m_backendTextureId, backendId, buffer ? buffer->GetSize() : rangeSize,
                             MG_Util::ConvertGLEnumToString(glInternalFormat).c_str());
-                    // A texture that names a window of the buffer needs the range form; the
-                    // whole-buffer forms report offset 0 and the buffer's current size, which
-                    // glTexBuffer expresses more directly (and works where the range entry point
-                    // is absent).
-                    // The WINDOW is carried: MGPResourceDesc::BufOffset / BufSize, with
-                    // kMGPipeWholeBuffer (~0) meaning "the whole store, resolved live" - which is
-                    // why the whole-buffer arm still asks the BUFFER for its size. That is the
-                    // buffer family's own object (P3a's, not this record's), and resolving it
-                    // here is exactly what the sentinel is documented to mean.
                     m_bufferRangeOffset = rangeOffset;
                     m_bufferRangeSize = rangeSize;
                     m_wholeBufferRange = wholeBufferRange;

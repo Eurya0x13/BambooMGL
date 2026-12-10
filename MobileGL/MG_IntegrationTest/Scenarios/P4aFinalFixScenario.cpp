@@ -5,46 +5,6 @@
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-//
-// Scenario - THE THREE FINDINGS OF THE P4a FINAL WHOLE-DIFF REVIEW (final-review-v1.md C-1, C-2,
-// M-A), each pinned by the public-GL sequence that was red on the tree the review read and is
-// green with its fix. Every sequence here is legal GL and none of the 80-odd scenarios before
-// this file drove it, which is how two criticals shipped through a green gate.
-//
-//   C-1  The client never passed the applier the LEVEL a respecify redefines, so every per-level
-//        glTexImage*D / glGenerateMipmap grow took the applier's whole-resource arm and dropped
-//        EVERY pending upload of the texture - including a level the applier had already
-//        accepted and whose client-side dirty flag was therefore already clear (D-D5 step 1).
-//        Nobody owed those texels any more. The window is "accepted but not yet consumed":
-//        a verb the texture is not reached by (a draw with another texture) drains the level
-//        into the applier, Espryt does not sync the texture, and the next level definition eats
-//        the entry. Two hazard cases (a level-1 definition, a glGenerateMipmap) read a black
-//        level 0 on the handle arm; the three controls beside them (no verb between, level 0
-//        consumed first, an immediate generate) are red on every arm, which is what pins the
-//        window rather than the mip path.
-//   C-2  A dead-but-not-recycled texture handle still resolved to the freed ITextureObject*
-//        inside the client's drain: the death helper freed the slot without telling the emitter,
-//        the drain list kept the level, and the next verb's drain called virtual
-//        GetStorageType() on freed memory - `glTexImage2D; glDeleteTextures; <any verb>` was a
-//        SIGABRT ("pure virtual method called") at the shipping default mask. The same
-//        delete-then-use shape is driven for every kind P4a mints (renderbuffer, sampler object,
-//        program, framebuffer) and for a slot recycled straight after the death (ABA), on both
-//        backends: the death path is backend-neutral by ruling (ID-8) and the DirectVulkan lane
-//        must see it too.
-//   M-A  Nothing produced kMGPipeBindSampler / kMGPipeBindShaderImage, so ImageBindableHint was
-//        dead: the applier never saw a texture become image-bound, the metadata respecify
-//        (ID-18 M4) had no live trigger, and the re-mint the hint exists to prevent was
-//        neither prevented nor counted. The case here reads the applier's record around a
-//        glBindImageTexture: the hint arrives as a metadata update that keeps the pending upload
-//        standing beside it, and the picture after the transition is the texels that upload
-//        carried.
-//
-// A WHITE-BOX READING THAT CANNOT BE TAKEN IS DECLINED BY NAME AND THE CASE CONTINUES with its
-// public-GL half (P4aSeamAuditScenario.cpp's shape): a pull build or a backend with no P4a
-// consumer holds no record to read, and skipping the whole case there would delete the verdict
-// those lanes carry. The C-1 and M-A cases assert their pictures on DirectGLES only - Espryt is
-// the one consumer of the texture records this phase wires, so on any other backend the handle
-// arm is inert by design and the picture proves nothing about it.
 
 #include <cstdint>
 #include <cstdlib>
@@ -53,7 +13,6 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/P4aFinalFixPeek.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -204,32 +163,12 @@ void main() { oColor = texture(uTex, vUv); }
             }
 
             void Report(const char* caseName, const Image& image) {
-                const char* mask = std::getenv("MOBILEGL_PIPE_PUSH");
                 const int cx = image.Width() / 2;
                 const int cy = image.Height() / 2;
                 std::cout << "[ P4aFinalFix ] case=" << caseName << " backend=" << Gl().BackendName()
-                          << " MOBILEGL_PIPE_PUSH=" << (mask ? mask : "(unset)") << " center=" << image.At(cx, cy)
-                          << " (" << image.ColorName(cx, cy) << ")" << std::endl;
+                          << " center=" << image.At(cx, cy) << " (" << image.ColorName(cx, cy) << ")" << std::endl;
             }
 
-            // A REAL BOUNDARY BEFORE ANY WHITE-BOX READ OF THE APPLIER (P12).
-            //
-            // APPLIER, and the records they assert about are the mask moves a sticky-bit change
-            // produces - `resource_respecify` rows. P12 made that row FIRE-AND-FORGET for a texture
-            // whose existence is already confirmed (PipeRoute.h's
-            // MGPipeResourceRespecifyWantsItsReply: the answer only ever said "the applier holds a
-            // record for this handle", which the client's own publication latch already answers), so
-            // the client no longer waits, and a read taken immediately after the setter now races
-            // the apply thread. MEASURED: DirectGLES.P4aFinalFixScenario's DSA case red with
-            // `Serial` 7 vs 7 and the RENDER_TARGET bit clear, twice in a row, on the inproc arm -
-            // and it is exactly the failure the CtWireScenario death gates had, from the same cause.
-            //
-            // A READBACK IS THE BOUNDARY THAT HOLDS ON EVERY ARM: ReadPixels is
-            // kReplySlot|kWaitReply, the client blocks on its answer, and an answer is posted only
-            // after its record has been APPLIED - so every record published before it, the mask move
-            // included, is applied too. (The harness's applied-seq fence would be the other choice
-            // and it is right for inproc only; it times out on the spawn/tcp arms, which this file
-            // has no registrations on today but may grow.)
             void FenceTheApplierRead() {
                 GLubyte fencePixel[4]{};
                 glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fencePixel);
@@ -528,8 +467,6 @@ void main() { oColor = texture(uTex, vUv); }
             // 568090f0 (merged in P11 M), where it used to re-mint from the shadow and count one.
             // A counted re-mint is TextureRemintPullScenario's A and H. Arming the counter here is
             // what makes it readable without a stats-enabled lane.
-            unsigned long long pullsBefore = 0;
-            const bool pullsReadable = PeekPipeStatsTextureRemintPulls(&pullsBefore);
 
             GLuint texture = 0;
             glGenTextures(1, &texture);
@@ -566,13 +503,6 @@ void main() { oColor = texture(uTex, vUv); }
             Report("ImageBindingAndFramebufferAttachmentPreservePendingUploads", image);
             EXPECT_TRUE(Mostly(image, "blue", "the texture after the image bind that followed an unconsumed upload"));
             glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
-            unsigned long long pullsAfter = 0;
-            if (pullsReadable && PeekPipeStatsTextureRemintPulls(&pullsAfter)) {
-
-                EXPECT_EQ(pullsAfter, pullsBefore)
-                    << "an already immutable RGBA8 allocation must be kept on every arm; image binding "
-                       "needs no re-mint (trp= on the stats line is ROADMAP open question 2's number)";
-            }
 
             // THE PREVENTION HALF, measured the other way round: a texture whose hint arrives at
             // the bind, BEFORE its first sync, is allocated image-bindable up front and pulls
@@ -590,12 +520,6 @@ void main() { oColor = texture(uTex, vUv); }
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             EXPECT_TRUE(Mostly(earlyImage, "red", "a texture image-bound before its first sync"));
             glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
-            unsigned long long pullsEarly = 0;
-            if (pullsReadable && PeekPipeStatsTextureRemintPulls(&pullsEarly)) {
-                EXPECT_EQ(pullsEarly, pullsAfter)
-                    << "a texture whose hint preceded its first sync was still re-minted (the prevention "
-                       "half of the hint did not fire)";
-            }
 
             // THE METADATA RESPECIFY KEEPS A STANDING UPLOAD, end to end and with no remint in the
             // way: `early` is image-bindable already, so a NEW sticky bit reaching it - the

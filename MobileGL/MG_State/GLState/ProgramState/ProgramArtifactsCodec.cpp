@@ -6,8 +6,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// ProgramArtifactsCodec.h. Compiled only under MOBILEGL_PIPE_PUSH (the root CMakeLists.txt
-// appends it inside `if (MOBILEGL_PIPE_PUSH)`), so the pull build gains no symbol from it.
 #include "ProgramArtifactsCodec.h"
 
 #include <bit>

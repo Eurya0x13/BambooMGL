@@ -11,101 +11,26 @@
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace FramebufferImpl {
-        // Record that `target` now reflects the applier's record as of `serial`. The two
-        // generations ride along for the reason D-B3 keeps them: they answer questions about
-        // the DRIVER's own ids that no client-side version can answer.
-        // The stamp's opposite, for a path that leaves a target correctly bound WITHOUT having
-        // consulted the record (MINOR-3, ForceBindCurrentFBO). Costs one extra sync at worst.
-        static void InvalidateSyncedFramebufferSerial(FramebufferTarget target) {
-            g_fboSyncedSerials[SizeT(target)].valid = false;
-        }
-    } // namespace FramebufferImpl
-
-    // P5c (hd, CONTRACT-P5C §3.2/§3.3): the handle-keyed form of SyncAndBindFramebufferObject.
-    // With an active transport a framebuffer reaches the server as the handle a record
-    // carried - the named blit's ReadFbo/DrawFbo, or the applier's own bound handle for a
-    // binding restore - and the client's binding slots and slot allocator are never probed
-    // (T2/T3). The twin is resolved (or minted) BY HANDLE; its sync is keyed on THIS handle's
-    // applier record through m_pushedSyncHandle; and the frontend object the sync body still
-    // walks comes from the table's own state note (the object-class channel P3b/P4b retires),
-    // never from a client binding slot. A twin with no noted object was never synced through
-    // any binding - the DSA-on-a-never-bound-framebuffer case, which the split path already
-    // refuses for the named clears - and is loud rather than silently unconfigured.
-    void SyncAndBindFramebufferByHandle(MG_Pipe::MGPipeHandle fbo, FramebufferTarget target, Bool forceSync = false) {
-#ifdef TRACY_ENABLE
-        ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-        if (MG_Pipe::MGPipeHandleIsNull(fbo) || fbo == MG_Pipe::kMGPipeDefaultFramebuffer) {
-            // Same reset as the object form's default branch, for its reason.
-            if (target == FramebufferTarget::Draw) {
-                FramebufferImpl::g_alphaWidenedDrawBufferMask = 0;
-                FramebufferImpl::g_integerColorDrawBufferMask = 0;
+        void SyncAndBindFramebuffer(const FramebufferObject* framebuffer, FramebufferTarget target) {
+            if (!framebuffer || framebuffer->IsDefaultFramebuffer()) {
+                if (target == FramebufferTarget::Draw) {
+                    g_alphaWidenedDrawBufferMask = 0;
+                    g_integerColorDrawBufferMask = 0;
+                    PrgramImpl::g_snormFallbackClampOutputMask = 0;
+                    PrgramImpl::g_unormFallbackClampOutputMask = 0;
+                }
+                if (CurrentFramebufferBinding(target) != 0) FlushAheadOfWindowBufferUse();
+                BindFramebufferId(MG_Util::ConvertFramebufferTargetToGLEnum(target), 0);
+                return;
             }
-            if (FramebufferImpl::CurrentFramebufferBinding(target) != 0) FlushAheadOfWindowBufferUse();
-            FramebufferImpl::BindFramebufferId(
-                target == FramebufferTarget::Draw ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, 0);
-            return;
+            auto& twin = EnsureFramebufferTwin(*framebuffer);
+            twin.SyncToBackend(target);
+            twin.Bind(target);
         }
-
-        auto& registry = FramebufferImpl::g_backendFramebufferObjects;
-        auto* twinSlot = registry.GetOrCreateByHandle(fbo);
-        if (twinSlot == nullptr) {
-            MGLOG_E_ONCE("MGPipe: framebuffer handle {%u, %u} is refused by the twin slot table "
-                         "(live generation %u); nothing is bound for the %s target",
-                         fbo.Slot, fbo.Gen, registry.LiveGenAt(fbo.Slot),
-                         target == FramebufferTarget::Read ? "READ" : "DRAW");
-            return;
-        }
-        auto& backendObj = *twinSlot;
-        if (!backendObj) {
-            backendObj = MakeShared<FramebufferImpl::BackendFramebufferObject>();
-        }
-        backendObj->m_pushedSyncHandle = fbo;
-        // P5e (fb, CONTRACT-P5E.md §5.4): THE STATE NOTE IS GONE. The paragraph above described
-        // a handle arm that still had to find "the frontend object the sync body walks", and
-        // its failure mode - a framebuffer named by a DSA entry point that was never bound, so
-        // no note exists and the twin is bound unconfigured - was the last consequence of that
-        // detour. SyncToBackendByHandle configures the twin from the RECORD, which every named
-        // framebuffer has by construction (a Named record precedes every DSA site, ID-19), so
-        // the never-bound case is now configured correctly rather than named and refused.
-        if (forceSync) {
-            backendObj->InvalidateSyncedState();
-        }
-        backendObj->SyncToBackendByHandle(fbo, target);
-        backendObj->Bind(target);
     }
 
     void ForceBindCurrentFBO(FramebufferTarget target) {
-#ifdef TRACY_ENABLE
-        ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-        // P5c (hd): with an active transport the bound framebuffer's handle is the applier's
-        // own working state; the object form's registry probe never runs (T2).
-        //
-        // P5e (fb, CONTRACT-P5E.md §5.4): AND THE BINDING SLOT IS READ INSIDE THE ELSE, NOT
-        // BEFORE THE IF. The read and the three stamps below used to straddle this arm - S3's
-        // finding #7 - so the handle path still touched a BARRIER_PULLED row on both sides of
-        // the one branch that existed to avoid it. The stamps are the LEGACY memo's
-        // (g_fboSynced*), and skipping them here is safe for exactly the reason the serial memo
-        // below is invalidated rather than stamped: nothing on this path consulted the frontend
-        // trio, so the honest thing is to leave it invalid and pay one extra sync. Under a
-        // transport the legacy arm is never taken anyway (SyncCurrentFBO refuses first), so the
-        // memo it feeds has no reader.
-        SyncAndBindFramebufferByHandle(MG_Pipe::MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(
-                                           target == FramebufferTarget::Read ? MG_Pipe::MGPipeFramebufferTarget::Read
-                                                                             : MG_Pipe::MGPipeFramebufferTarget::Draw)],
-                                       target);
-        // P4a decline-site F9 / MINOR-3: THE HANDLE ARM'S MEMO IS INVALIDATED HERE, NOT
-        //   STAMPED, and it is done per target for the reason the memo is kept per target at
-        //   all - this entry point syncs ONE binding and must not say anything about the other.
-        //
-        //   A stamp would claim "this target reflects the applier's RECORD as of this serial",
-        //   and nothing on this path consulted the record: SyncAndBindFramebufferObject above
-        //   syncs the FRONTEND object out of the binding slot. I could not turn the stamp into
-        //   a wrong-pixel scenario (any edit to the framebuffer moves its ContentHash and hence
-        //   the serial), but it is an invariant break with no demonstrable failure, and the
-        //   honest form costs at most one extra sync on the next draw.
-        FramebufferImpl::InvalidateSyncedFramebufferSerial(target);
+        FramebufferImpl::SyncAndBindFramebuffer(FramebufferImpl::BoundFramebuffer(target), target);
     }
 
     // Sized internal format of the currently bound READ framebuffer's read color
@@ -258,7 +183,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
         g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDraw));
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         if (!resolved) {
             MGLOG_E_ONCE("BlitFramebuffer: multisample resolve fallback failed");
         }
@@ -543,7 +467,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDraw));
         g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         if (!ok) {
             MGLOG_E_ONCE("BlitFramebuffer: could not stage the source for the multisample replicate");
             return false;
@@ -923,7 +846,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
         g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDraw));
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         return copied;
     }
 
@@ -944,43 +866,49 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glGetIntegerv(GL_SAMPLES, &samples.read);
         g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw));
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         return samples;
     }
 
-    static Bool MayNeedMultisampleReplicate(const MG_Pipe::MGPFramebufferState* read,
-                                            const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask) {
+    static Bool MayNeedMultisampleReplicate(const MG_State::GLState::FramebufferObject* read,
+                                            const MG_State::GLState::FramebufferObject* draw, GLbitfield mask) {
         // Only preflight the aspect pair that the replicate shader implements. Check
         // actual completeness before queries since attachment storage can differ from the record.
         return g_GLESCapabilities.MaliGNoErrorContextVerified && mask != 0 &&
-               !(mask & ~(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && read && draw && !read->IsDefault &&
-               !draw->IsDefault && read->Complete && draw->Complete && read->Samples == 0 && draw->Samples > 0 &&
+               !(mask & ~(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && read && draw &&
+               !read->IsDefaultFramebuffer() && !draw->IsDefaultFramebuffer() && read->CheckCompleteness() &&
+               draw->CheckCompleteness() && read->GetSamples() == 0 && draw->GetSamples() > 0 &&
                g_GLESFuncs.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
                g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     }
 
-    static Bool IsSingleAspectSelfBlit(const MG_Pipe::MGPFramebufferState* read,
-                                       const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask) {
-        if (!g_GLESCapabilities.MaliGNoErrorContextVerified || !read || !draw || !read->Complete || !draw->Complete ||
-            read->IsDefault || draw->IsDefault || read->Samples != 0 || draw->Samples != 0) {
+    static Bool IsSingleAspectSelfBlit(const MG_State::GLState::FramebufferObject* read,
+                                       const MG_State::GLState::FramebufferObject* draw, GLbitfield mask) {
+        if (!g_GLESCapabilities.MaliGNoErrorContextVerified || !read || !draw || !read->CheckCompleteness() ||
+            !draw->CheckCompleteness() || read->IsDefaultFramebuffer() || draw->IsDefaultFramebuffer() ||
+            read->GetSamples() != 0 || draw->GetSamples() != 0) {
             return false;
         }
-        const auto sameImage = [](const MG_Pipe::MGPSurface& a, const MG_Pipe::MGPSurface& b) {
-            return a.Kind == b.Kind && !MG_Pipe::MGPipeHandleIsNull(a.Res) && a.Res == b.Res && a.Level == b.Level &&
-                   a.Layer == b.Layer && a.UploadTarget == b.UploadTarget && !a.Layered && !b.Layered && !a.NumViews &&
-                   !b.NumViews;
+        const auto sameImage = [](const FramebufferImpl::FramebufferAttachmentObject& a,
+                                  const FramebufferImpl::FramebufferAttachmentObject& b) {
+            if (a.IsRenderbuffer()) return a.GetRenderbuffer() == b.GetRenderbuffer();
+            return a.IsTexture() && a.GetTexture() == b.GetTexture() && a.GetTextureLevel() == b.GetTextureLevel() &&
+                   a.GetTextureLayer() == b.GetTextureLayer() &&
+                   a.GetTextureUploadTarget() == b.GetTextureUploadTarget() && !a.IsLayered() && !b.IsLayered() &&
+                   !a.IsMultiview() && !b.IsMultiview();
         };
         switch (mask) {
         case GL_DEPTH_BUFFER_BIT:
-            return sameImage(read->Depth, draw->Depth);
+            return sameImage(read->GetAttachment(FramebufferAttachmentType::Depth),
+                             draw->GetAttachment(FramebufferAttachmentType::Depth));
         case GL_STENCIL_BUFFER_BIT:
-            return sameImage(read->Stencil, draw->Stencil);
+            return sameImage(read->GetAttachment(FramebufferAttachmentType::Stencil),
+                             draw->GetAttachment(FramebufferAttachmentType::Stencil));
         case GL_COLOR_BUFFER_BIT:
-            for (const auto point : draw->DrawBuffers) {
-                if (point >= 0 && static_cast<SizeT>(point) < std::size(draw->Color) &&
-                    sameImage(read->ReadSurface, draw->Color[point])) {
+            if (read->GetReadBuffer() == FramebufferAttachmentType::None) return false;
+            for (const auto point : draw->GetDrawBuffers()) {
+                if (point != FramebufferAttachmentType::None &&
+                    sameImage(read->GetAttachment(read->GetReadBuffer()), draw->GetAttachment(point)))
                     return true;
-                }
             }
             return false;
         default:
@@ -990,8 +918,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     static void IssueBlitWithResolveFallback(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
                                              GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter,
-                                             const MG_Pipe::MGPFramebufferState* read,
-                                             const MG_Pipe::MGPFramebufferState* draw) {
+                                             const MG_State::GLState::FramebufferObject* read,
+                                             const MG_State::GLState::FramebufferObject* draw) {
         if (IsSingleAspectSelfBlit(read, draw, mask) && DriverBlitAspectsSharingAnImage(mask) == mask) {
             if (!BlitWithinOneImage(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter)) {
                 MGLOG_E_ONCE("BlitFramebuffer: a blit within one image could not be staged through a scratch copy");
@@ -1071,54 +999,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DrainBlitErrors();
     }
 
-    // ---- P5e (fb, CONTRACT-P5E.md §5.4): the same aspect plan, from the two RECORDS ---------
-    //
-    // The blit was the last entry point in this family that still reached into two frontend
-    // FramebufferObjects on every call - GetDrawBuffers, GetReadBuffer, GetAttachment and then
-    // six texture properties per aspect - and it did it on BOTH arms, the named one reaching
-    // the objects through the twin table's state note. Every one of those questions is a field
-    // of MGPFramebufferState:
-    //
-    //   GetDrawBuffers()            -> DrawBuffers[8]      (attachment index, -1 = None)
-    //   GetReadBuffer()             -> ReadSurface matched against Color[] (the same match
-    //                                  SyncReadBufferToBackend makes; ReadSurface is resolved
-    //                                  from THIS framebuffer's own read buffer under every
-    //                                  Target, Named included)
-    //   GetAttachment(point)        -> PushedSurfaceForAttachment
-    //   IsTexture / IsLayered       -> Kind / Layered
-    //   GetTextureLevel / Layer     -> Level / Layer
-    //   GetFormat                   -> InternalFormat (the attachment's, which is the texture's)
-    //   GetSamples                  -> record.Samples
-    //
-    // SAMPLES COMES OFF THE RECORD RATHER THAN OFF EACH TEXTURE, and that is a deliberate
-    // narrowing: the frontend form asked each endpoint texture, the record states it per
-    // FRAMEBUFFER. A framebuffer whose attachments disagree about sample count is incomplete,
-    // so the two cannot differ where this substitution is allowed to fire; and the test the
-    // answer feeds ("either end is multisample -> leave it to the driver") is conservative in
-    // the direction that hands the call back.
-    static FramebufferAttachmentType PushedReadBufferPoint(const MG_Pipe::MGPFramebufferState& record) {
-        if (!record.ReadSurface.HasAttachment()) return FramebufferAttachmentType::None;
-        for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
-            const auto& color = record.Color[i];
-            if (color.SameObject(record.ReadSurface) && color.Layered == record.ReadSurface.Layered &&
-                color.Level == record.ReadSurface.Level && color.NumViews == record.ReadSurface.NumViews &&
-                color.Layer == record.ReadSurface.Layer && color.UploadTarget == record.ReadSurface.UploadTarget) {
-                return static_cast<FramebufferAttachmentType>(static_cast<Int>(FramebufferAttachmentType::Color0) +
-                                                              static_cast<Int>(i));
-            }
-        }
-        return FramebufferAttachmentType::None;
-    }
-
-    static GLbitfield BlitLayeredDestinationAspects(const MG_Pipe::MGPFramebufferState& readRecord,
-                                                    const MG_Pipe::MGPFramebufferState& drawRecord, GLint srcX0,
+    static GLbitfield BlitLayeredDestinationAspects(const MG_State::GLState::FramebufferObject& readRecord,
+                                                    const MG_State::GLState::FramebufferObject& drawRecord, GLint srcX0,
                                                     GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0,
                                                     GLint dstX1, GLint dstY1, GLbitfield mask) {
         if (mask == 0) return 0;
         if (!g_GLESFuncs.glCopyImageSubData) return 0;
         if (!MG_Util::SelfTest::BlitIgnoresDestinationArrayLayer(g_GLESFuncs)) return 0;
         // The default framebuffer has no layers to get wrong.
-        if (readRecord.IsDefault != 0 || drawRecord.IsDefault != 0) return 0;
+        if (readRecord.IsDefaultFramebuffer() || drawRecord.IsDefaultFramebuffer()) return 0;
 
         const Int width = srcX1 - srcX0;
         const Int height = srcY1 - srcY0;
@@ -1139,17 +1028,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // -1 is the record's spelling of GL_NONE and is not "no such attachment".
         Int enabledDrawBuffers = 0;
         FramebufferAttachmentType colorDestination = FramebufferAttachmentType::None;
-        for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
-            const Int8 index = drawRecord.DrawBuffers[i];
-            if (index < 0) continue;
-            ++enabledDrawBuffers;
-            if (enabledDrawBuffers == 1) {
-                colorDestination = static_cast<FramebufferAttachmentType>(
-                    static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(index));
-            }
+        for (const auto point : drawRecord.GetDrawBuffers()) {
+            if (point == FramebufferAttachmentType::None) continue;
+            if (++enabledDrawBuffers == 1) colorDestination = point;
         }
         const AspectPlan plans[] = {
-            {GL_COLOR_BUFFER_BIT, PushedReadBufferPoint(readRecord), colorDestination},
+            {GL_COLOR_BUFFER_BIT, readRecord.GetReadBuffer(), colorDestination},
             {GL_DEPTH_BUFFER_BIT, FramebufferAttachmentType::Depth, FramebufferAttachmentType::Depth},
             {GL_STENCIL_BUFFER_BIT, FramebufferAttachmentType::Stencil, FramebufferAttachmentType::Stencil},
         };
@@ -1162,43 +1046,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 plan.source == FramebufferAttachmentType::None || plan.destination == FramebufferAttachmentType::None) {
                 continue;
             }
-            const MG_Pipe::MGPSurface* const sourceSurface =
-                FramebufferImpl::PushedSurfaceForAttachment(readRecord, plan.source);
-            const MG_Pipe::MGPSurface* const destinationSurface =
-                FramebufferImpl::PushedSurfaceForAttachment(drawRecord, plan.destination);
-            if (sourceSurface == nullptr || destinationSurface == nullptr) continue;
-            // Renderbuffers have no layers, so a destination that is one cannot be hitting this.
-            if (sourceSurface->Kind != MG_Pipe::kMGPipeSurfaceKindTexture ||
-                destinationSurface->Kind != MG_Pipe::kMGPipeSurfaceKindTexture) {
+            const auto& sourceSurface = readRecord.GetAttachment(plan.source);
+            const auto& destinationSurface = drawRecord.GetAttachment(plan.destination);
+            const auto& sourceTexture = sourceSurface.GetTexture();
+            const auto& destinationTexture = destinationSurface.GetTexture();
+            if (!sourceTexture || !destinationTexture || destinationSurface.GetTextureLayer() == 0 ||
+                sourceSurface.IsLayered() || destinationSurface.IsLayered())
                 continue;
-            }
-            if (!sourceSurface->Texture || !destinationSurface->Texture) {
+            if (sourceTexture->GetFormat() != destinationTexture->GetFormat() || sourceTexture->GetSamples() != 0 ||
+                destinationTexture->GetSamples() != 0)
                 continue;
-            }
-            // Layer 0 is the case the driver gets right, and a LAYERED attachment
-            // (glFramebufferTexture with no layer) blits its layer 0 by spec - neither is this
-            // defect.
-            if (destinationSurface->Layer == 0) continue;
-            if (destinationSurface->Layered != 0 || sourceSurface->Layered != 0) continue;
-
-            // glCopyImageSubData moves texel blocks: same format both ends, or it is a different
-            // operation. Multisample endpoints would additionally have to agree on sample count,
-            // which is a resolve the driver still owns.
-            if (sourceSurface->InternalFormat != destinationSurface->InternalFormat) continue;
-            if (readRecord.Samples > 0 || drawRecord.Samples > 0) continue;
-            // Copying an image region onto itself is undefined for glCopyImageSubData, and a blit
-            // whose source and destination overlap is undefined for GL too - so this is not a
-            // shape to substitute FOR, it is one to leave exactly as the application wrote it.
-            if (sourceSurface->SameObject(*destinationSurface) && sourceSurface->Level == destinationSurface->Level &&
-                sourceSurface->Layer == destinationSurface->Layer) {
+            if (sourceTexture == destinationTexture &&
+                sourceSurface.GetTextureLevel() == destinationSurface.GetTextureLevel() &&
+                sourceSurface.GetTextureLayer() == destinationSurface.GetTextureLayer())
                 continue;
-            }
 
             // A combined depth-stencil texture is ONE image to glCopyImageSubData: it carries both
             // aspects across whether or not the mask asked for both. Taking only GL_DEPTH_BUFFER_BIT
             // on a DEPTH24_STENCIL8 destination would overwrite a stencil the application asked to
             // keep, so the copy is only allowed when the mask covers everything the format holds.
-            const auto format = static_cast<TextureInternalFormat>(destinationSurface->InternalFormat);
+            const auto format = destinationTexture->GetFormat();
             const Bool hasDepth = MG_Util::IsDepthFormatInternalFormat(format);
             const Bool hasStencil = MG_Util::IsStencilFormatInternalFormat(format);
             if (hasDepth && (mask & GL_DEPTH_BUFFER_BIT) == 0) continue;
@@ -1220,25 +1087,25 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 continue;
             }
 
-            auto& backendSource = TextureImpl::SyncTexture(*sourceSurface->Texture);
+            auto& backendSource = TextureImpl::SyncTexture(*sourceTexture);
             if (!backendSource) continue;
             const GLuint sourceName = backendSource->GetBackendTextureId();
             // BY VALUE past this point, for the reason the copy-image endpoint builder gives:
             // the second sync can grow the registry and relocate the first result.
-            auto& backendDestinationSlot = TextureImpl::SyncTexture(*destinationSurface->Texture);
+            auto& backendDestinationSlot = TextureImpl::SyncTexture(*destinationTexture);
             if (!backendDestinationSlot) continue;
             const GLuint destinationName = backendDestinationSlot->GetBackendTextureId();
             if (sourceName == 0 || destinationName == 0) continue;
-            const GLenum sourceTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(
-                static_cast<TextureTarget>(sourceSurface->TextureTarget));
-            const GLenum destinationTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(
-                static_cast<TextureTarget>(destinationSurface->TextureTarget));
+            const GLenum sourceTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(sourceTexture->GetTarget());
+            const GLenum destinationTarget =
+                TextureImpl::ConvertTextureTargetToBackendGLEnum(destinationTexture->GetTarget());
 
             ClearGLErrors();
-            g_GLESFuncs.glCopyImageSubData(sourceName, sourceTarget, static_cast<GLint>(sourceSurface->Level), srcX0,
-                                           srcY0, static_cast<GLint>(sourceSurface->Layer), destinationName,
-                                           destinationTarget, static_cast<GLint>(destinationSurface->Level), dstX0,
-                                           dstY0, static_cast<GLint>(destinationSurface->Layer), width, height, 1);
+            g_GLESFuncs.glCopyImageSubData(
+                sourceName, sourceTarget, static_cast<GLint>(sourceSurface.GetTextureLevel()), srcX0, srcY0,
+                static_cast<GLint>(sourceSurface.GetTextureLayer()), destinationName, destinationTarget,
+                static_cast<GLint>(destinationSurface.GetTextureLevel()), dstX0, dstY0,
+                static_cast<GLint>(destinationSurface.GetTextureLayer()), width, height, 1);
             if (const GLenum error = g_GLESFuncs.glGetError(); error != GL_NO_ERROR) {
                 // The driver blit still runs for this aspect - onto the wrong layer, but the
                 // substitute has to leave the call no worse off than it found it.
@@ -1252,19 +1119,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return handled & mask;
     }
 
-    // The two endpoint records of a blit, or nulls. `fbo` null-or-default means "the record of
-    // whatever is bound to that target", which is what the bound arm asks; a named blit passes
-    // the handles its record carried.
-    static const MG_Pipe::MGPFramebufferState* BlitEndpointRecord(MG_Pipe::MGPipeHandle fbo,
-                                                                  FramebufferTarget boundTarget) {
-        const auto& st = MG_Pipe::MGPipeApplier();
-        if (MG_Pipe::MGPipeHandleIsNull(fbo)) {
-            return boundTarget == FramebufferTarget::Read ? st.ReadFramebuffer() : st.DrawFramebuffer();
-        }
-        return st.FramebufferRecordFor(fbo);
-    }
-
-    void BlitNamedFramebuffer(MG_Pipe::MGPipeHandle readFbo, MG_Pipe::MGPipeHandle drawFbo, GLint srcX0, GLint srcY0,
+    void BlitNamedFramebuffer(const MG_State::GLState::FramebufferObject& readFbo,
+                              const MG_State::GLState::FramebufferObject& drawFbo, GLint srcX0, GLint srcY0,
                               GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                               GLbitfield mask, GLenum filter) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
@@ -1274,20 +1130,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         TextureImpl::SyncNeccessaryTextures();
         RenderStateImpl::SyncRenderState();
 
-        SyncAndBindFramebufferByHandle(readFbo, FramebufferTarget::Read, /*forceSync=*/true);
-        SyncAndBindFramebufferByHandle(drawFbo, FramebufferTarget::Draw, /*forceSync=*/true);
-        MGLOG_D("ES BlitNamedFramebuffer({%u,%u} -> {%u,%u}, %d, %d, %d, %d, %d, %d, %d, %d, 0x%x, %s)", readFbo.Slot,
-                readFbo.Gen, drawFbo.Slot, drawFbo.Gen, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask,
-                MG_Util::ConvertGLEnumToString(filter).c_str());
-        // P5e (fb, §5.4): only the probed defect makes this do anything, and it now
-        // asks the two RECORDS. The state-note detour this used to take - the twin
-        // table handing back the frontend object it was synced from, plus
-        // pDefaultFramebufferInfo->defaultFBO for a default endpoint - is gone with the
-        // note itself; a named framebuffer always has a record (a Named record precedes
-        // every DSA site, ID-19), so the "missing object skips the workaround" case is
-        // now a missing record and means the same thing.
-        const auto* readRecord = BlitEndpointRecord(readFbo, FramebufferTarget::Read);
-        const auto* drawRecord = BlitEndpointRecord(drawFbo, FramebufferTarget::Draw);
+        FramebufferImpl::SyncAndBindFramebuffer(&drawFbo, FramebufferTarget::Draw);
+        FramebufferImpl::SyncAndBindFramebuffer(&readFbo, FramebufferTarget::Read);
+        const auto* readRecord = &readFbo;
+        const auto* drawRecord = &drawFbo;
         if (readRecord != nullptr && drawRecord != nullptr) {
             mask &= ~BlitLayeredDestinationAspects(*readRecord, *drawRecord, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,
                                                    dstX1, dstY1, mask);
@@ -1333,14 +1179,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 dstX1, dstY1, mask, MG_Util::ConvertGLEnumToString(filter).c_str());
         // A no-op on every driver that honors a non-zero destination array layer, which is all
         // of them but the probed one. Whatever it performs itself is taken out of the mask.
-        // P5e (fb, §5.4): the bound arm's two binding-slot reads were the last GetBoundObject
-        // pair on this path; under a transport the two bound RECORDS answer instead
-        // (FramebufferRecordFor(st.BoundFramebuffer[t]), through BlitEndpointRecord's null
-        // case). SyncCurrentFBO ran a few lines up and refuses if either is missing, so a null
-        // here means the blit is against the default framebuffer's record, which the overload
-        // declines on IsDefault.
-        const auto* readRecord = BlitEndpointRecord(MG_Pipe::kMGPipeNullHandle, FramebufferTarget::Read);
-        const auto* drawRecord = BlitEndpointRecord(MG_Pipe::kMGPipeNullHandle, FramebufferTarget::Draw);
+        const auto* readRecord = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Read);
+        const auto* drawRecord = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw);
         if (readRecord != nullptr && drawRecord != nullptr) {
             mask &= ~BlitLayeredDestinationAspects(*readRecord, *drawRecord, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,
                                                    dstX1, dstY1, mask);

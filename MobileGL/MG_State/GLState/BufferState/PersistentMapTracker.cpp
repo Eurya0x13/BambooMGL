@@ -7,16 +7,12 @@
 // End of Source File Header
 
 #include "PersistentMapTracker.h"
-#include <MG_Pipe/PipeSessionFail.h>
-#include <MG_Pipe/PipeClientSeam.h>
 
-#include <MG_Pipe/MGPipeTypes.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/TextureState/TextureObjectBuffer.h>
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
 #include <MG_Util/Debug/Log.h>
-#include <MG_Backend/MGPipe/PipeInputs.h>
 
 #include <xxhash.h>
 
@@ -42,7 +38,7 @@
 #define MGL_TRACKER_MPROTECT_ARM 0
 #endif
 
-namespace MobileGL::MG_Record {
+namespace MobileGL::MG_State::GLState {
 
     using MG_State::GLState::BufferObject;
 
@@ -239,8 +235,7 @@ namespace MobileGL::MG_Record {
             // the slack is deliberate, because this formats inside a signal handler where an
             // overrun would be the second bug in the same crash.
             char line[384];
-            SizeT at =
-                AppendText(line, 0, "MGPipe: persistent-map tracker DECLINED a SEGV_ACCERR as foreign - si_addr=");
+            SizeT at = AppendText(line, 0, "Persistent-map tracker DECLINED a SEGV_ACCERR as foreign - si_addr=");
             at = AppendHex(line, at, address);
             at = AppendText(line, at, " nearest-tracked=[");
             at = AppendHex(line, at, nearestBase);
@@ -427,7 +422,7 @@ namespace MobileGL::MG_Record {
             static const Bool answer = [] {
                 const long kernelPage = sysconf(_SC_PAGESIZE);
                 if (kernelPage == static_cast<long>(kPageBytes)) return true;
-                MGLOG_W("MGPipe: persistent-map mprotect tracking unavailable (kernel page %ld "
+                MGLOG_W("Persistent-map mprotect tracking unavailable (kernel page %ld "
                         "is not the tracker's %zu); persistent write maps fall back to the hash scan",
                         kernelPage, kPageBytes);
                 return false;
@@ -436,9 +431,9 @@ namespace MobileGL::MG_Record {
         }
 
         void InstallWriteFaultHandler() {
-            // The operator's switch first (Config.h RecordArmTable::PersistentMprotect): off, the
+            // The operator's switch first (Config.h PersistentMapSettings::PersistentMprotect): off, the
             // handler is never installed, so nothing of this process's SIGSEGV is ever touched.
-            if (MG_Config::RecordArm.PersistentMprotect == 0) return;
+            if (MG_Config::PersistentMaps.PersistentMprotect == 0) return;
             if (!KernelPageIsTheTrackerPage()) return;
             Bool expected = false;
             if (!g_segvInstalled.compare_exchange_strong(expected, true)) return;
@@ -447,7 +442,7 @@ namespace MobileGL::MG_Record {
             sigemptyset(&action.sa_mask);
             action.sa_flags = SA_SIGINFO;
             if (sigaction(SIGSEGV, &action, &g_prevSegvAction) != 0) {
-                MGLOG_W("MGPipe: persistent-map mprotect tracking unavailable (sigaction "
+                MGLOG_W("Persistent-map mprotect tracking unavailable (sigaction "
                         "failed); persistent write maps fall back to the hash scan");
                 g_prevSegvAction = {};
                 g_segvInstalled.store(false);
@@ -460,7 +455,7 @@ namespace MobileGL::MG_Record {
         // The arm takes a NEW map only while the handler is in and the switch allows it; a map it
         // already holds keeps its slot until it is untracked.
         Bool MprotectArmLive() {
-            return MG_Config::RecordArm.PersistentMprotect != 0 && g_segvInstalled.load();
+            return MG_Config::PersistentMaps.PersistentMprotect != 0 && g_segvInstalled.load();
         }
 
         void UntrackWriteMap(Uint64 lifetimeId);
@@ -547,7 +542,7 @@ namespace MobileGL::MG_Record {
             }
             const SizeT pageCount = (end - base) >> kPageShift;
             if (pageCount > kMaxTrackedPages) {
-                MGLOG_W("MGPipe: persistent write map of %zu pages exceeds the mprotect "
+                MGLOG_W("Persistent write map of %zu pages exceeds the mprotect "
                         "tracker's %zu-page capacity; this buffer falls back to the hash scan",
                         pageCount, kMaxTrackedPages);
                 return false;
@@ -635,7 +630,7 @@ namespace MobileGL::MG_Record {
                 // application will be handed, its tag, the extent that pointer owns, the span
                 // this table published, and which alignment arm produced it.
                 const uintptr_t tagged = reinterpret_cast<uintptr_t>(shadow);
-                MGLOG_I_ONCE("MGPipe: persistent-map tracker armed (first map): lifetime=%llu "
+                MGLOG_I_ONCE("Persistent-map tracker armed (first map): lifetime=%llu "
                              "allocator=MapAlignedAllocator shadow=0x%llx tag=0x%02llx extent=%zu "
                              "range=[%zu,%zu) tracked=[0x%llx,0x%llx) pages=%zu align=%s "
                              "handed-out-writable=yes (pages arm at the first push, never here)",
@@ -645,7 +640,7 @@ namespace MobileGL::MG_Record {
                              outward ? "outward" : "inward");
                 return true;
             }
-            MGLOG_W("MGPipe: the mprotect tracker is full (%zu live persistent write maps); "
+            MGLOG_W("The mprotect tracker is full (%zu live persistent write maps); "
                     "this buffer falls back to the hash scan",
                     kMaxTrackedMaps);
             return false;
@@ -724,12 +719,6 @@ namespace MobileGL::MG_Record {
         return *instance;
     }
 
-    Bool PersistentMapTracker::PushIsArmed() {
-        // P13 W4a: the record arm's buffer reads never ask the frontend object to sync a map, so
-        // the client pushes the mapped span wherever that arm runs - monolith's included.
-        return MG_Config::DataArmIsRecord();
-    }
-
     // SyncPersistentMappedRange's early-out chain (BufferObject.cpp:341-353), in its order,
     // read as a membership test. Every line here has a line there; if one of them moves, the
     // unit case that drives both against each other is what says so.
@@ -771,7 +760,7 @@ namespace MobileGL::MG_Record {
         // A buffer mapped on a LOST context (a thread still on one, or a session that is lost)
         // never becomes a member: the push before every verb would carry its bytes to whichever
         // session is current, and a fresh one never created the buffer.
-        if (IsLivePersistentMap(buffer) && !MG_Pipe::MGPipeClientDeviceLost()) {
+        if (IsLivePersistentMap(buffer)) {
             const auto range = buffer.GetMappedRange();
             // The mprotect arm registers beside the hash arm: tracked buffers are pushed
             // from the fault bitmap, everything else keeps the content scan. A failed
@@ -875,7 +864,6 @@ namespace MobileGL::MG_Record {
     }
 
     void PersistentMapTracker::PushBlocksFor(BufferObject& buffer) {
-        if (!PushIsArmed()) return;
         PushBlocksForChecked(buffer);
     }
 
@@ -1026,7 +1014,7 @@ namespace MobileGL::MG_Record {
         // in both directions.
         BlockHashState* state = nullptr;
         const Uint8* shadow = nullptr;
-        if (MG_Config::RecordArm.PersistentHashSuppress != 0) {
+        if (MG_Config::PersistentMaps.PersistentHashSuppress != 0) {
             shadow = buffer.MappedData();
             if (shadow != nullptr) {
                 state = &m_blockHashes[buffer.GetLifetimeId()];
@@ -1056,7 +1044,6 @@ namespace MobileGL::MG_Record {
     }
 
     void PersistentMapTracker::PushAllMembers() {
-        if (!PushIsArmed()) return;
         if (m_livePersistentMaps.empty()) return;
         // Copied out first: PushBlocksFor can erase its own entry (a member that stopped
         // being one), and ska::flat_hash_map invalidates on erase.
@@ -1070,7 +1057,6 @@ namespace MobileGL::MG_Record {
     }
 
     void PersistentMapTracker::PushDrawConsumers() {
-        if (!PushIsArmed()) return;
         if (m_livePersistentMaps.empty()) return;
         // THE EPOCH SKIP, AND WHAT IT RESTS ON. A page of a tracked map is marked by
         // exactly two events - the handler answering a write fault, and TrackWriteMap
@@ -1159,7 +1145,7 @@ namespace MobileGL::MG_Record {
         // edges: nothing but a binding can say whether this draw reads them.
         if (const auto& ctx = MG_State::pGLContext) {
             if (const auto& vao = ctx->GetBoundVertexArray()) {
-                for (Uint i = 0; i < MG_Pipe::kMGPipeMaxVertexAttribs; ++i) {
+                for (Uint i = 0; i < MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS; ++i) {
                     const auto& attrib = vao->GetAttribute(i);
                     if (attrib.Enabled && attrib.Buffer != nullptr) {
                         consume(attrib.Buffer.get());
@@ -1221,8 +1207,8 @@ namespace MobileGL::MG_Record {
         }
     }
 
-    void PushPersistentMapsBeforeVerb() {
+    void FlushPersistentMappedWrites() {
         PersistentMapTracker::Instance().PushAllMembers();
     }
 
-} // namespace MobileGL::MG_Record
+} // namespace MobileGL::MG_State::GLState

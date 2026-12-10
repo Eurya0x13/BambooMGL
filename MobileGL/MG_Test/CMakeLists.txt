@@ -98,9 +98,6 @@ add_subdirectory(Texture)
 add_subdirectory(VertexArray)
 add_subdirectory(Program)
 add_subdirectory(Query)
-# The MGPipe catalog arithmetic: no GL context and no driver, just the .def, the seven
-# generated files and the payload layouts.
-add_subdirectory(Pipe)
 # The P0.5 interface-purity gate: a python walk of #include lines, so it registers with no
 # MobileGL build, no GL context and no submodules (scripts/check_include_closure.py).
 add_subdirectory(Purity)

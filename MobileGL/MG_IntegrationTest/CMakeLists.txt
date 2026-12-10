@@ -43,11 +43,8 @@ add_executable(MobileGLIntegrationTest
     Main.cpp
     Harness/HeadlessGL.cpp
     Harness/BackendCapsPeek.cpp
-    Harness/PipeSlotPeek.cpp
-    Harness/PipeApplyPeek.cpp
+    Harness/NativeTexturePeek.cpp
     Harness/IntegerAttributeTypePeek.cpp
-    Harness/P4aSeamPeek.cpp
-    Harness/P4aFinalFixPeek.cpp
     Harness/PersistentMapPeek.cpp
 
     # ---- P3b/P4b wave 2-D package D2 (own block; D1 edits this file elsewhere) --------------
@@ -165,7 +162,6 @@ add_executable(MobileGLIntegrationTest
     Scenarios/DualSourceBlendScenario.cpp
 
     Scenarios/HandleRecycleScenario.cpp
-    Scenarios/CsoContentAddressingScenario.cpp
     Scenarios/TextureParamsWithoutASamplerViewScenario.cpp
     # P13 W3b: the GL-level successor of the borrowed-slot unit-memo probe.
     Scenarios/DsaUpdateKeepsTheBoundUnitScenario.cpp
@@ -371,197 +367,7 @@ endfunction()
 
 # --- capability markers: what this tree implements, answered at configure time ----------
 #
-# Some scenarios assert on a mechanism a backend may not implement (a {slot, gen} key, a consumer
-# of MOBILEGL_PIPE_HANDLE_ABA_CONTROL, a counter's emitter). The probes below add an MGITEST_*
-# marker to MGL_ITEST_CAPABILITY_ENV for each one found; a scenario without its marker skips and
-# names what is missing, instead of being unregistered or passing vacuously. Every verdict is
-# printed at configure time, so a probe that wrongly answers "no" is visible.
-set(MGL_ITEST_CAPABILITY_ENV "")
-
-# Whether the library under test compiled the push arm. Passed in rather than inferred, because
-# the two CSO counters and the cso[] bracket of the stats line are #if MOBILEGL_PIPE_PUSH: in a
-# pull build there is no CSO to mint and no channel to read, so the control has nothing to say -
-# and "nothing to say" must be a SKIP that names the reason, not an assertion failure about a
-# missing bracket.
-#
-# The lanes themselves are registered in BOTH builds even so. `ctest -L integration-gpu` has to
-# be name-for-name identical between the pull build and the push build (P2 gate G2), and a lane
-# that exists in only one of them breaks that comparison for every future package - a much worse
-# outcome than four entries that skip. P13 W3b: every build pushes, so the marker is unconditional.
-list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_PUSH_BUILD=1")
-
-# mgl_itest_probe_for_symbol: outVar is the first source under `directory` with a line matching
-# symbolRegex, or "" when none has one. Markers probe content, never a file name: the owning code
-# picks its own file layout, and a file probe would answer "no" forever after a move, leaving its
-# arm skipping for a reason that is no longer true. The glob is CONFIGURE_DEPENDS (adding or
-# removing a file reconfigures) and every file found joins CMAKE_CONFIGURE_DEPENDS (editing one
-# reconfigures).
-function(mgl_itest_probe_for_symbol outVar directory symbolRegex)
-    file(GLOB_RECURSE mglItestProbeSources CONFIGURE_DEPENDS
-        "${directory}/*.h" "${directory}/*.hpp" "${directory}/*.cpp" "${directory}/*.c")
-    set(mglItestProbeHit "")
-    foreach(mglItestProbeSource IN LISTS mglItestProbeSources)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mglItestProbeSource}")
-        file(STRINGS "${mglItestProbeSource}" mglItestProbeLines REGEX "${symbolRegex}")
-        if (mglItestProbeLines AND NOT mglItestProbeHit)
-            set(mglItestProbeHit "${mglItestProbeSource}")
-        endif()
-    endforeach()
-    set(${outVar} "${mglItestProbeHit}" PARENT_SCOPE)
-endfunction()
-
-# mgl_itest_probe_for_two_symbols: the same probe over a conjunction. outVar is
-# "<file matching A> + <file matching B>" when both regexes match somewhere under the directory,
-# not necessarily in one file, and "" otherwise. It decides whether the ABA knob steers a
-# backend's object keys: reading Features.PipeHandleAbaControl alone is not enough (a backend may
-# consume it for other keys only), and requiring one file to hold both would tie the answer to
-# file layout and leave the controls unarmed without notice; a false positive shows up as a red
-# lane. Staleness is handled as in mgl_itest_probe_for_symbol.
-function(mgl_itest_probe_for_two_symbols outVar directory symbolRegexA symbolRegexB)
-    file(GLOB_RECURSE mglItestProbeSources CONFIGURE_DEPENDS
-        "${directory}/*.h" "${directory}/*.hpp" "${directory}/*.cpp" "${directory}/*.c")
-    set(mglItestProbeHitA "")
-    set(mglItestProbeHitB "")
-    foreach(mglItestProbeSource IN LISTS mglItestProbeSources)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mglItestProbeSource}")
-        if (NOT mglItestProbeHitA)
-            file(STRINGS "${mglItestProbeSource}" mglItestProbeLinesA REGEX "${symbolRegexA}")
-            if (mglItestProbeLinesA)
-                set(mglItestProbeHitA "${mglItestProbeSource}")
-            endif()
-        endif()
-        if (NOT mglItestProbeHitB)
-            file(STRINGS "${mglItestProbeSource}" mglItestProbeLinesB REGEX "${symbolRegexB}")
-            if (mglItestProbeLinesB)
-                set(mglItestProbeHitB "${mglItestProbeSource}")
-            endif()
-        endif()
-    endforeach()
-    if (mglItestProbeHitA AND mglItestProbeHitB)
-        set(${outVar} "${mglItestProbeHitA} + ${mglItestProbeHitB}" PARENT_SCOPE)
-    else()
-        set(${outVar} "" PARENT_SCOPE)
-    endif()
-endfunction()
-
-# DirectGLES' Track H arm, probed by the subsystem bit it is gated on rather than by
-# SlotTables.h existing: the bit is declared in the contract (kMGPipeSubsystemEsprytSlots, MG_Pipe/MGPipe.h) and the
-# backend has to name it to honor MOBILEGL_PIPE_PUSH's default mask, whatever files package C
-# spreads the slot tables across.
-mgl_itest_probe_for_symbol(MGL_ITEST_ESPRYT_SLOTS
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Backend/DirectGLES" "kMGPipeSubsystemEsprytSlots")
-if (MGL_ITEST_ESPRYT_SLOTS)
-    message(STATUS "Integration tests: DirectGLES is keyed on {slot, gen} (${MGL_ITEST_ESPRYT_SLOTS})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_HANDLE_REKEY_DirectGLES=1")
-else()
-    message(STATUS "Integration tests: no DirectGLES source names kMGPipeSubsystemEsprytSlots - "
-                   "HandleRecycle.Handles will SKIP on it")
-endif()
-
-# The CSO counters' EMITTER. The tracker package may implement the tracker and the cache
-# header-only - today it does (MG_Impl/Pipe/{Tracker,CsoCache}.h, no Tracker.cpp) - so what is
-# looked for is what the control actually reads: a source emitting the two counters.
-mgl_itest_probe_for_symbol(MGL_ITEST_CSO_EMITTER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Impl/Pipe" "RenderStateCso(Mints|Binds)")
-if (MGL_ITEST_CSO_EMITTER)
-    message(STATUS "Integration tests: the CSO counters have an emitter (${MGL_ITEST_CSO_EMITTER})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_TRACKER_PRESENT=1")
-else()
-    message(STATUS "Integration tests: no MG_Impl/Pipe source emits RenderStateCsoMints/Binds - "
-                   "CsoContentAddressing will SKIP")
-endif()
-
-# P3a's buffer question, and it is NOT the two above. Bits 5/6 re-keyed each backend's
-# VERTEX-INPUT memos; a BUFFER only travels as a handle once the resource_* family does
-# still reached from the frontend BufferObject. HandleRecycle's buffer case therefore has
-# a marker of its own: reading the P2 one would arm its Handles arm on a tree where
-# nothing about a buffer is keyed on a handle.
-#
-# Probed by MGPipeResourceOps - the op table PipeApply.h declares and a backend registers -
-# over each backend's whole directory, for the reason the block above gives: the owning
-# package picks its own file layout, and a filename probe would answer "no" forever the
-# moment it moved the code.
-mgl_itest_probe_for_symbol(MGL_ITEST_RESOURCE_OPS
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Backend/DirectGLES" "MGPipeResourceOps")
-if (MGL_ITEST_RESOURCE_OPS)
-    message(STATUS "Integration tests: DirectGLES registers a resource op table "
-                   "(${MGL_ITEST_RESOURCE_OPS})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV
-        "MGITEST_HANDLE_REKEY_RESOURCES_DirectGLES=1")
-else()
-    message(STATUS "Integration tests: no DirectGLES source names "
-                   "MGPipeResourceOps - HandleRecycle.Handles' buffer case will SKIP on it")
-endif()
-
-# Verify that the direct buffer mapping path supplies the counter used by the GPU tests.
-mgl_itest_probe_for_symbol(MGL_ITEST_RESOURCE_EMITTER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_State/GLState/BufferState" "MapPersistentRoundtrips")
-if (MGL_ITEST_RESOURCE_EMITTER)
-    list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_RESOURCE_EMITTER_PRESENT=1")
-endif()
-
-# P4a's THIRD re-key question, per backend, and it is not either of the two above. Bits 5/6
-# re-keyed each backend's VERTEX-INPUT memos and bit 7/8 the BUFFER's; P4a re-keys six OBJECT
-# classes - texture, renderbuffer, framebuffer, sampler CSO, sampler view, shader CSO - behind
-# four new subsystem bits, and a backend has to NAME one of those constants to honor
-# MOBILEGL_PIPE_PUSH's default mask. A P4a case that read either older marker would arm its
-# Handles arm on a tree where nothing about a texture is keyed on a handle: green for a re-key
-# that does not exist. Probed by the constants rather than by a file, for the reason the block
-# above gives - packages D and E choose their own file layout.
-mgl_itest_probe_for_symbol(MGL_ITEST_OBJECT_REKEY
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Backend/DirectGLES"
-    "kMGPipeSubsystem(Framebuffer|TextureResources|Samplers|Programs)")
-if (MGL_ITEST_OBJECT_REKEY)
-    message(STATUS "Integration tests: DirectGLES is keyed on {slot, gen} for "
-                   "P4a's object families (${MGL_ITEST_OBJECT_REKEY})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV
-        "MGITEST_HANDLE_REKEY_OBJECTS_DirectGLES=1")
-else()
-    message(STATUS "Integration tests: no DirectGLES source names "
-                   "kMGPipeSubsystem{Framebuffer,TextureResources,Samplers,Programs} - "
-                   "HandleRecycle's six P4a cases will SKIP their Handles arm on it")
-endif()
-
-# ...and whether the ABA knob reaches those kinds THERE. A conjunction over the WHOLE
-# backend directory, for the reason mgl_itest_probe_for_two_symbols states: reading the
-# knob is not the same as steering P4a's keys with it, so the weaker single-regex evidence
-# would turn six always-on entries into a permanent red - but requiring one FILE to carry
-# both halves would let a backend satisfy the question and miss the probe, and the six
-# controls would then keep asserting the correct pixels with nothing recording that the
-# flip was forgotten (F-M5).
-mgl_itest_probe_for_two_symbols(MGL_ITEST_OBJECT_ABA
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Backend/DirectGLES"
-    "PipeHandleAbaControl"
-    "kMGPipeSubsystem(Framebuffer|TextureResources|Samplers|Programs)")
-if (MGL_ITEST_OBJECT_ABA)
-    message(STATUS "Integration tests: MOBILEGL_PIPE_HANDLE_ABA_CONTROL steers "
-                   "DirectGLES's P4a object keys (${MGL_ITEST_OBJECT_ABA})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV
-        "MGITEST_HANDLE_ABA_OBJECTS_DirectGLES=1")
-else()
-    message(STATUS "Integration tests: MobileGL/MG_Backend/DirectGLES does not "
-                   "both read Features.PipeHandleAbaControl and name a P4a subsystem bit "
-                   "somewhere under it - HandleRecycle's six P4a cases will assert the "
-                   "CORRECT pixels on the AbaControl arm and say that it is not a control "
-                   "for them yet")
-endif()
-
-# The client-side emitter of P4a's four suppressor-visible emission counters, which is what
-# ObjectSubsystemControl reads. Same shape and same reason as the CSO and map-persistent
-# emitter probes above: the emitters are minted in MG_Impl/Pipe (packages B and C), header-only
-# by design (D-P), so the question is "does any source there emit it", not "does a named file
-# exist". Until one does, every counter in the emit[] bracket is structurally zero in BOTH arms
-# of the A/B and an assertion about their difference would be a statement about nothing.
-mgl_itest_probe_for_symbol(MGL_ITEST_OBJECT_EMITTER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_Impl/Pipe" "FramebufferEmissions")
-if (MGL_ITEST_OBJECT_EMITTER)
-    message(STATUS "Integration tests: P4a's object emissions have an emitter "
-                   "(${MGL_ITEST_OBJECT_EMITTER})")
-    list(APPEND MGL_ITEST_CAPABILITY_ENV "MGITEST_PIPE_OBJECT_EMITTER_PRESENT=1")
-else()
-    message(STATUS "Integration tests: no MG_Impl/Pipe source emits FramebufferEmissions - "
-                   "ObjectSubsystemControl's emission case will SKIP")
-endif()
+target_compile_definitions(MobileGLIntegrationTest PRIVATE MGITEST_PERSISTENT_MAP_TRACKER=1)
 
 mgl_itest_join_environment(MGL_ITEST_GLES_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" ${MGL_ITEST_COMMON_ENV})
@@ -619,22 +425,15 @@ include(GoogleTest)
 # masks, pointer-key ABA, direct persistent adoption or synchronous stats slots.
 # Keep ordinary pixel/byte cases (including the other arena/regrow cases) on the
 # caller's transport. A separate label makes every exception inspectable.
-set(MGL_ITEST_MONOLITH_MECHANISM_FILTER
-    "HandleRecycleScenario.*:CsoContentAddressingScenario.*:ObjectSubsystemControlScenario.*:StorageBufferRegrowScenario.NStorageDefinitionsCostNMapPersistentRoundtripsNotOnePerDraw:LargeArenaAdoptionScenario.AnAdoptionCostsExactlyOneMapPersistentRoundtrip")
-# P3b/P4b wave 2-D package D2: TextureViewAliasScenario joins this list rather than the ambient
-# one for the same reason TextureViewScenario is in it - every case it carries constructs a
-# glTextureView, which DirectGLES withholds unless MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1
-# (ConfigLoader.cpp:213). In the ambient entry it would green-skip on every run and the gate
-# would be a name in a list.
 set(MGL_ITEST_GLES_VIEW_FILTER
-    "TextureViewScenario.*:TextureViewAliasScenario.*:InvalidImageUnitScenario.ALevelPastATextureViewsWindowReadsZero")
+    "TextureViewScenario.*:TextureViewAliasScenario.*:TextureUploadShapeScenario.*:InvalidImageUnitScenario.ALevelPastATextureViewsWindowReadsZero")
 # Cases that require a particular transport or direct access to native GLES.
 # Run them through their explicit registrations instead of discovery on every backend.
 set(MGL_ITEST_EXPLICIT_LANE_FILTER
     "PackedMipCopyTexScenario.*")
 
 # entries, which the integration job's inproc leg runs on the transport it exports.
-mgl_itest_lane("DirectGLES." "-${MGL_ITEST_MONOLITH_MECHANISM_FILTER}:${MGL_ITEST_GLES_VIEW_FILTER}:${MGL_ITEST_EXPLICIT_LANE_FILTER}"
+mgl_itest_lane("DirectGLES." "-${MGL_ITEST_GLES_VIEW_FILTER}:${MGL_ITEST_EXPLICIT_LANE_FILTER}"
     TEST_LIST MGL_AMBIENT_TESTS_GLES ENV "${MGL_ITEST_GLES_ENVIRONMENT}")
 
 # ScenarioIsolationScenario's two cases in ONE process: the first leaves a deleted program current
@@ -648,8 +447,6 @@ add_test(NAME "DirectGLES.ScenarioIsolationScenario.CasesInOneProcess"
 set_tests_properties("DirectGLES.ScenarioIsolationScenario.CasesInOneProcess" PROPERTIES
     LABELS integration-gpu TIMEOUT ${MGL_ITEST_TIMEOUT} ENVIRONMENT "${mglItestIsolationEnv}")
 
-mgl_itest_lane("DirectGLES." "${MGL_ITEST_MONOLITH_MECHANISM_FILTER}"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_ENVIRONMENT}")
 
 # This is Espryt's existing feature opt-in, independent of transport. Exercise
 # the actual view implementation instead of inheriting its default-off skip.
@@ -770,200 +567,5 @@ mgl_itest_lane("DirectGLES.WidenedPacked16." "CopyImagePacked16Scenario.*"
 mgl_itest_lane("DirectGLES.PointSizeDemotion." "PointSizeDemotionScenario.*"
     LOCK point-size-demotion-gles.log ENV "${MGL_ITEST_GLES_POINT_SIZE_DEMOTION_ENVIRONMENT}")
 
-# --no-tests=error` fails when the option is lost.
-# --- handle ABA: one always-on monolith HandleRecycle.Handles lane per backend -------------
-# MGITEST_HANDLE_ARM selects the arm (the scenario skips in the ambient entries). The lanes run
-# the default subsystem mask, so they measure the {slot, gen} key that ships.
-set(MGL_ITEST_HANDLES_ARM_KNOBS "")
-
-mgl_itest_join_environment(MGL_ITEST_GLES_HANDLE_HANDLES_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_HANDLE_ARM=handles" ${MGL_ITEST_HANDLES_ARM_KNOBS}
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-# P13 W6: the AbaControlHandles lane pinned the frontend arm (its knob defeats the identity half
-# applier's {slot, gen}, which the knob does not reach. Removed (docs/ci/ci-cleanup-log.md).
-mgl_itest_lane("DirectGLES.HandleRecycle.Handles." "HandleRecycleScenario.*"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_HANDLE_HANDLES_ENVIRONMENT}")
-# --- CSO content-addressing negative control ----------------------------------------------
-# The On and Off masks differ only in bit 63 of MOBILEGL_PIPE_PUSH
-# (kMGPipeBehaviorNoCsoContentAddressing); the rest of each mask is the default 0x3fff, because
-# subsystem bits 0-13 are fixed on. The cases read the csom / csob counters from the library log,
-# so each lane has a private log path (ARCHITECTURE.md §16.1). MOBILEGL_PIPE_STATS_PERIOD=1 writes
-# one summary line per eglSwapBuffers, so two swaps bracket exactly the workload.
-mgl_itest_join_environment(MGL_ITEST_GLES_CSO_ON_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_CSO_LANE=content-addressed"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/cso-content-addressed-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_CSO_OFF_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_CSO_LANE=no-content-addressing"
-    "MOBILEGL_PIPE_PUSH=0x8000000000003fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/cso-no-content-addressing-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.CsoContentAddressing.On." "CsoContentAddressingScenario.*"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_CSO_ON_ENVIRONMENT}")
-mgl_itest_lane("DirectGLES.CsoContentAddressing.Off." "CsoContentAddressingScenario.*"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_CSO_OFF_ENVIRONMENT}")
-
-# P13 W3b (ID-P13-3): THE NAMED-REFUSAL CONTROLS that replace the Off / Refused A/B lanes. Subsystem
-# bits 0-13 are fixed on: their pre-handle arms are gone, so a mask that clears one has nothing to
-# run and ConfigLoader refuses it at startup with Fatal{PipeSubsystemsFixedOn}. Each control runs
-# the scenario its lane used to run, with the lane's own environment and mask, and passes only if
-# the process went red AND its log names that refusal with that mask - a loader failure, a missing
-# GPU or any other red is not this control's red (Harness/RefusedMaskControl.cmake).
-function(mgl_itest_add_refused_mask_control name mask gtestFilter environment)
-    string(MAKE_C_IDENTIFIER "${name}" mglRefusedLog)
-    set(mglRefusedLog "${CMAKE_CURRENT_BINARY_DIR}/refused-${mglRefusedLog}.log")
-    add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
-        "-DEXE=$<TARGET_FILE:MobileGLIntegrationTest>" "-DFILTER=${gtestFilter}"
-        "-DMASK=${mask}" "-DLOG=${mglRefusedLog}"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/Harness/RefusedMaskControl.cmake")
-    # The lane's environment (joined with escaped separators for gtest_discover_tests), as a plain
-    # list, with its log path pointed at a file this control alone reads.
-    string(REPLACE "\\;" ";" environment "${environment}")
-    string(REGEX REPLACE "MOBILEGL_LOG_FILE_PATH=[^;]*" "MOBILEGL_LOG_FILE_PATH=${mglRefusedLog}"
-           environment "${environment}")
-    if (NOT environment MATCHES "MOBILEGL_LOG_FILE_PATH=")
-        set(environment "${environment};MOBILEGL_LOG_FILE_PATH=${mglRefusedLog}")
-    endif()
-    # Without it an unusable harness SKIPS and exits 0, which would read as "the mask ran green";
-    # with it the refusal's abort is a red the script can then attribute by the log.
-    set(environment "${environment};MOBILEGL_ITEST_REQUIRE_GPU=1")
-    set_tests_properties("${name}" PROPERTIES
-        LABELS "integration-gpu;integration-monolith-control"
-        TIMEOUT ${MGL_ITEST_TIMEOUT}
-        RESOURCE_LOCK "refused-${name}.log"
-        ENVIRONMENT "${environment}")
-endfunction()
-
-# G10's two counting entries, one per scenario that has a claim about the counter:
-# StorageBufferRegrow asserts N definitions cost N round trips (never one per draw), and
-# LargeArenaAdoption asserts one adoption costs exactly one. Each names a single case in its
-# TEST_FILTER, for the private-log reason above.
-mgl_itest_join_environment(MGL_ITEST_GLES_MPR_REGROW_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_MPR_LANE=storage-buffer-regrow"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/mpr-storage-buffer-regrow-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_MPR_ARENA_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_MPR_LANE=large-arena-adoption"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/mpr-large-arena-adoption-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.MapPersistentRoundtrips." "StorageBufferRegrowScenario.NStorageDefinitionsCostNMapPersistentRoundtripsNotOnePerDraw"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_MPR_REGROW_ENVIRONMENT}")
-mgl_itest_lane("DirectGLES.MapPersistentRoundtrips." "LargeArenaAdoptionScenario.AnAdoptionCostsExactlyOneMapPersistentRoundtrip"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_MPR_ARENA_ENVIRONMENT}")
-
-# LargeArenaAdoption's three behavioral cases under BOTH arms of the same A/B. This file is where
-# an adopted store's whole life is exercised - the NULL-data definition that adopts it, an
-# in-flight SubData, a readback and a GPU write - so if the handle path and the legacy
-# BufferBackendOps path disagree about any of it, one of these two lanes goes red and names which.
-# No log path: none of these three cases reads one, and giving them one would only add a file for
-# four processes to truncate. The fourth case skips in both lanes for exactly that reason, saying
-# so.
-#
-# P11 A2: both lanes pin monolith, so both DECLARE the adopted arm (MGITEST_PERSISTENT_MAP_ARM) and
-# LargeArenaAdoptionScenario.TheArenaLandsInTheTierItsLaneDeclares asserts the 24 MiB arena really
-# adopted on the handle arm (Ops_H_MapPersistentTracked) and on the legacy one. Red once with
-# MOBILEGL_DISABLE_LARGE_BUFFER_ADOPTION=1 in the job environment (CONTRACT-P11 §2).
-mgl_itest_join_environment(MGL_ITEST_GLES_ARENA_SUBSYSTEM_ON_ENVIRONMENT
-    "MGITEST_PERSISTENT_MAP_ARM=adopted"
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_PIPE_PUSH=0x3fff"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_ARENA_SUBSYSTEM_OFF_ENVIRONMENT
-    "MGITEST_PERSISTENT_MAP_ARM=adopted"
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_PIPE_PUSH=0x7f"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-# registered only off monolith, VkBufferManager.cpp RegisterWireResourceOps).
-
-mgl_itest_lane("DirectGLES.ResourceSubsystemOn." "LargeArenaAdoptionScenario.*"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_ARENA_SUBSYSTEM_ON_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ResourceSubsystemOff" "0x7f" "LargeArenaAdoptionScenario.*"
-    "${MGL_ITEST_GLES_ARENA_SUBSYSTEM_OFF_ENVIRONMENT}")
-
-# --- Object subsystem control, its refused masks and the no-consumer check -----------------
-# The On lane runs the default mask. 0x1ff, 0x9ff (samplers without texture resources) and 0x5ff
-# (texture resources without samplers) clear fixed-on subsystem bits, so they are refused-mask
-# assert that MGPipeApplierState::RefusedNoConsumer never moves: a count there means the client
-# emitted an object record no backend consumes, and an accepted one would clear dirty flags that
-# nothing uploads. The DirectGLES lane keeps the check from passing on a tree that emits nothing.
-# Each log-reading lane has a private log path and one case (ARCHITECTURE.md §16.1).
-mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_ON_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=on"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-on-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_OFF_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=off"
-    "MOBILEGL_PIPE_PUSH=0x1ff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-off-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_OBJECT_SUBSYSTEM_CONSUMER_ENVIRONMENT
-
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_OBJECT_SUBSYSTEM_LANE=consumer"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/object-subsystem-consumer-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.ObjectSubsystemControl.On." "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_ON_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.ObjectSubsystemControlOff" "0x1ff" "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
-    "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_OFF_ENVIRONMENT}")
-string(REPLACE "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_PUSH=0x3bff"
-    MGL_ITEST_GLES_FRAMEBUFFER_WITHOUT_RENDERBUFFERS_ENVIRONMENT "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_ON_ENVIRONMENT}")
-mgl_itest_add_refused_mask_control("DirectGLES.SubsystemMaskRefusal.FramebufferWithoutRenderbuffers" "0x3bff"
-    "ObjectSubsystemControlScenario.FramebufferRecordsPreserveTheSampledPixels"
-    "${MGL_ITEST_GLES_FRAMEBUFFER_WITHOUT_RENDERBUFFERS_ENVIRONMENT}")
-mgl_itest_lane("DirectGLES.ObjectSubsystemControl.Consumer." "ObjectSubsystemControlScenario.TheAppliersNoConsumerBeltNeverFiresBehindTheClientsGate"
-    LABELS "integration-gpu\;integration-monolith-control" ENV "${MGL_ITEST_GLES_OBJECT_SUBSYSTEM_CONSUMER_ENVIRONMENT}")
-
-# --- Texture upload shape gate (ARCHITECTURE.md §6) ----------------------------------------
-# SSIM cannot tell one union box from many rects, so TextureUploadShapeScenario checks the
-# server's tex[emit= box= rect= jobs=] and the client's emit[ctu=] against a measured gold row.
-# One texture in the counted window is written through a glTextureView, so
-# MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1 is required; without it the case skips rather than run a
-# smaller workload against the same gold row. Private log path and single-case filter:
-# ARCHITECTURE.md §16.1.
-mgl_itest_join_environment(MGL_ITEST_GLES_TEXTURE_UPLOAD_SHAPE_ENVIRONMENT
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_TEXTURE_UPLOAD_SHAPE_LANE=1"
-    "MOBILEGL_PIPE_PUSH=0x3fff" "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/texture-upload-shape-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.TextureUploadShape." "TextureUploadShapeScenario.DirectUploadsPreserveTheExpectedShape"
-    LOCK texture-upload-shape-DirectGLES.log ENV "${MGL_ITEST_GLES_TEXTURE_UPLOAD_SHAPE_ENVIRONMENT}")
-
-# Package b1's client-side persistent-map tracker, which is what Harness/PersistentMapPeek.cpp
-# asks the membership question of (b1-v1.md 4.1 item 2). Every library builds it since P13 W5 (the
-# tracker is record core, MG_Record); the content probe stays so a tree without it skips by name.
-mgl_itest_probe_for_symbol(MGL_ITEST_PERSISTENT_MAP_TRACKER
-    "${MGL_ITEST_ROOT}/MobileGL/MG_State/GLState/BufferState" "IsLivePersistentMap")
-if (MGL_ITEST_PERSISTENT_MAP_TRACKER)
-    message(STATUS "Integration tests: package b1's persistent-map tracker is present "
-                   "(${MGL_ITEST_PERSISTENT_MAP_TRACKER}) - PersistentCoherentMapScenario's "
-                   "membership assertion is live")
-    target_compile_definitions(MobileGLIntegrationTest PRIVATE -DMGITEST_PERSISTENT_MAP_TRACKER=1)
-else()
-    message(STATUS "Integration tests: no source under MobileGL/MG_State/GLState/BufferState names "
-                   "IsLivePersistentMap - package b1's tracker has not landed, so "
-                   "PersistentCoherentMapScenario's membership assertion SKIPS")
-endif()
-
-mgl_itest_join_environment(MGL_ITEST_GLES_PMAP_ARM_ENVIRONMENT
-    "MOBILEGL_BACKEND_TYPE=DirectGLES" "MGITEST_PMAP_LANE=1"
-    "MOBILEGL_PIPE_STATS=1" "MOBILEGL_PIPE_STATS_PERIOD=1"
-    "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/persistent-map-arm-DirectGLES.log"
-    ${MGL_ITEST_CAPABILITY_ENV} ${MGL_ITEST_COMMON_ENV})
-
-mgl_itest_lane("DirectGLES.PersistentMapArm." "PersistentCoherentMapScenario.TheMapLandsInTheArmItsLaneDeclares"
-    LOCK persistent-map-arm-DirectGLES.log ENV "${MGL_ITEST_GLES_PMAP_ARM_ENVIRONMENT}")
+mgl_itest_lane("DirectGLES.AdoptedArena." "LargeArenaAdoptionScenario.TheArenaLandsInTheTierItsLaneDeclares"
+    ENV "${MGL_ITEST_GLES_ENVIRONMENT}\;MGITEST_PERSISTENT_MAP_ARM=adopted")

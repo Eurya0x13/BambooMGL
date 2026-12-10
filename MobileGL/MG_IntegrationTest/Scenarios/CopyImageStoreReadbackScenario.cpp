@@ -44,7 +44,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -223,9 +223,9 @@ namespace MGITest {
             // Under the knob the Espryt server must have answered from its store at least once;
             // otherwise the entry proves nothing about that route. On monolith's record arm (P13
             // W4b) that server code runs in this process and logs into the whole lane log.
-            void ExpectStoreReadNamedSince(const PipeStatsWindow::LogMark& mark) {
+            void ExpectStoreReadNamedSince(const LibraryLog::LogMark& mark) {
                 if (!m_forced || !m_espryt) return;
-                const std::string log = PipeStatsWindow::ReadLaneLogSince(mark);
+                const std::string log = LibraryLog::ReadLaneLogSince(mark);
                 EXPECT_NE(log.find(kStoreReadMarker), std::string::npos)
                     << kRefuseExtentKnob << " is set but the server log carries no '" << kStoreReadMarker
                     << "' line: the knob did not reach the server, or no read took the store route";
@@ -252,7 +252,7 @@ namespace MGITest {
         // The control: an uploaded level reads back as uploaded.
         TEST_F(CopyImageStoreReadbackScenario, AnUploadedLevelReadsBackExactly) {
             if (!Ready()) return;
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             for (const CopyFormat& format : kFormats) {
                 const auto texels = MakeTexels(format, m_width, m_height, 11);
                 const GLuint texture = MakeTexture(format, texels, /*immutable=*/false);
@@ -267,7 +267,7 @@ namespace MGITest {
         // read has to see it - whatever answers the read.
         TEST_F(CopyImageStoreReadbackScenario, ACopiedWindowReadsBackOverTheUpload) {
             if (!Ready()) return;
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             for (const CopyFormat& format : kFormats) {
                 const auto sourceTexels = MakeTexels(format, m_width, m_height, 23);
                 const auto destinationTexels = MakeTexels(format, m_width, m_height, 37);
@@ -288,7 +288,7 @@ namespace MGITest {
         // The same into immutable storage (glTexStorage2D, then the whole level uploaded).
         TEST_F(CopyImageStoreReadbackScenario, ACopiedWindowReadsBackFromAnImmutableLevel) {
             if (!Ready()) return;
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             for (const CopyFormat& format : kFormats) {
                 const auto sourceTexels = MakeTexels(format, m_width, m_height, 41);
                 const auto destinationTexels = MakeTexels(format, m_width, m_height, 43);
@@ -310,7 +310,7 @@ namespace MGITest {
         // would lose it again.
         TEST_F(CopyImageStoreReadbackScenario, APartialUploadAfterTheCopyKeepsTheCopiedWindow) {
             if (!Ready()) return;
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             for (const CopyFormat& format : kFormats) {
                 const auto sourceTexels = MakeTexels(format, m_width, m_height, 53);
                 const auto destinationTexels = MakeTexels(format, m_width, m_height, 59);

@@ -57,7 +57,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -73,7 +73,7 @@ namespace MGITest {
 
         constexpr int kEdge = 16;
         constexpr const char* kForceCpuMipmap = "MGITEST_ESPRYT_FORCE_CPU_MIPMAP";
-        constexpr const char* kCpuMipmapMarker = "generate-mipmap-server-cpu";
+        constexpr const char* kCpuMipmapMarker = "GenerateMipmap CPU fallback";
         // P8-SE: E's server-read knob; the entries set it to kEdge x kEdge, the base level's extent.
         constexpr const char* kStoreDeclinedMarker = "generate-mipmap-store-declined";
         constexpr const char* kStoreFilteredMarker = "filtering the staged store's copy";
@@ -278,7 +278,7 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             }
 
             void Generate() {
-                m_mark = PipeStatsWindow::MarkLaneLog();
+                m_mark = LibraryLog::MarkLaneLog();
                 glBindTexture(GL_TEXTURE_2D, m_texture);
                 glGenerateMipmap(GL_TEXTURE_2D);
                 ASSERT_EQ(FirstGLError(), 0u) << "glGenerateMipmap";
@@ -293,7 +293,7 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             // whole lane log is where its line lands.
             void ExpectCpuArmNamed() {
                 if (!m_forcedCpu || !m_espryt) return;
-                const std::string log = PipeStatsWindow::ReadLaneLogSince(m_mark);
+                const std::string log = LibraryLog::ReadLaneLogSince(m_mark);
                 EXPECT_NE(log.find(kCpuMipmapMarker), std::string::npos)
                     << kForceCpuMipmap << " is set but the server log after glGenerateMipmap carries no '"
                     << kCpuMipmapMarker << "' line: the knob did not reach the server, or the three-channel "
@@ -425,7 +425,7 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             GLuint m_fbo = 0;
             GLuint m_texture = 0;
             ColorFbo m_target{};
-            PipeStatsWindow::LogMark m_mark{};
+            LibraryLog::LogMark m_mark{};
         };
 
     } // namespace

@@ -247,10 +247,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glTexSubImage2D(GL_TEXTURE_2D, image.level, image.x, image.y, image.width, image.height,
                                         image.format.externalFormat, image.format.pixelType, pixels);
             if (rowLength != image.width) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-            if (MG_Util::PipeStats::Enabled()) {
-                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageTexture,
-                                             static_cast<SizeT>(image.width) * image.height * image.format.texelBytes);
-            }
         }
 
         Bool PackedTextureUploader::UploadClient(const Image& image, const void* pixels, SizeT stride) {

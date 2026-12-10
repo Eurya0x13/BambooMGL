@@ -1636,11 +1636,6 @@ namespace MobileGL::MG_Util::BackendLoader {
         glesFuncs.glGetIntegerv(GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS, &maxCombinedShaderStorageBlocks);
         glesFuncs.glGetIntegerv(GL_MAX_COMPUTE_UNIFORM_BLOCKS, &maxComputeUniformBlocks);
         glesFuncs.glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &maxComputeWorkGroupInvocations);
-        // The per-axis pair beside it, through the indexed query. ES 3.1 core like the
-        // invocations limit, so it sits inside the same bracketed run: a 3.0 context rejects
-        // it, the drain below swallows the error and the locals keep the GL 4.3 minimums.
-        // These are the six backend-owned indexed answers that cross the MGPipe boundary in
-        // MGPCaps (DynamicBackendParameters::MaxComputeWorkGroupCount/Size).
         if (glesFuncs.glGetIntegeri_v) {
             for (GLuint axis = 0; axis < 3; ++axis) {
                 glesFuncs.glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, axis, &maxComputeWorkGroupCount[axis]);

@@ -15,7 +15,6 @@
 #include <Config.h>
 
 #include <atomic>
-#include <MG_Pipe/PipeMutation.h>
 
 namespace MobileGL::MG_State {
     namespace {
@@ -279,10 +278,6 @@ namespace MobileGL::MG_State {
                 current.intValue[component] = static_cast<Int32>(value[component]);
                 current.uintValue[component] = static_cast<Uint32>(value[component]);
             }
-            // The two views above are CONVERSIONS, not bit copies, so which one was written
-            // is part of the value; set_vertex_attrib_defaults carries it.
-            m_currentVertexAttributeClasses[index] = kVertexAttribValueClassFloat;
-            MGP_NOTE_AGGREGATE(VertexAttribDefault);
         }
 
         void GLContext::SetCurrentVertexAttributeInt(Uint index, const Array<Int32, 4>& value) {
@@ -297,8 +292,6 @@ namespace MobileGL::MG_State {
                 current.floatValue[component] = static_cast<Float>(value[component]);
                 current.uintValue[component] = static_cast<Uint32>(value[component]);
             }
-            m_currentVertexAttributeClasses[index] = kVertexAttribValueClassInt;
-            MGP_NOTE_AGGREGATE(VertexAttribDefault);
         }
 
         void GLContext::SetCurrentVertexAttributeUint(Uint index, const Array<Uint32, 4>& value) {
@@ -313,8 +306,6 @@ namespace MobileGL::MG_State {
                 current.floatValue[component] = static_cast<Float>(value[component]);
                 current.intValue[component] = static_cast<Int32>(value[component]);
             }
-            m_currentVertexAttributeClasses[index] = kVertexAttribValueClassUint;
-            MGP_NOTE_AGGREGATE(VertexAttribDefault);
         }
 
         const CurrentVertexAttributeValue& GLContext::GetCurrentVertexAttribute(Uint index) const {
@@ -1435,7 +1426,6 @@ namespace MobileGL::MG_State {
             // the bound transform-feedback object swaps the whole set in): it moves the generation
             // like the other three, so bit 17 cannot miss a swap whose two objects happen to carry
             // the same capture-span generation.
-            NoteBufferBindPointChanged(BufferTarget::TransformFeedback);
             const auto& object = m_transformFeedbackObjects[m_boundTransformFeedback];
             for (Uint i = 0; i < MAX_TRANSFORM_FEEDBACK_BUFFERS; ++i) {
                 auto& point = m_bufferState.GetBindingPoint(BufferTarget::TransformFeedback, i);
@@ -1638,7 +1628,6 @@ namespace MobileGL::MG_State {
                 // while the non-DSA one was not. The saved-bindings arm below writes no binding
                 // POINT at all (it writes the named object's own table) and deliberately bumps
                 // nothing.
-                NoteBufferBindPointChanged(BufferTarget::TransformFeedback);
                 auto& point = m_bufferState.GetBindingPoint(BufferTarget::TransformFeedback, bufferIndex);
                 point.Bind(buffer);
                 if (buffer && hasExplicitRange) {

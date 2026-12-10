@@ -126,12 +126,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // times; rasterizer discard means there are no fragments to gate at all, so replaying
         // would be pure cost with nothing to show for it. Both fall back to a single pass with an
         // open gate, i.e. to the pre-emulation behavior, rather than to wrong data.
-        if (MG_Pipe::gPipeInputs->IsTransformFeedbackActive() ||
-            MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::RasterizerDiscard)) {
+        if (MG_State::pGLContext->IsTransformFeedbackActive() ||
+            MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::RasterizerDiscard)) {
             return 1;
         }
 
-        const auto& parameters = MG_Pipe::gPipeInputs->GetRenderStateParameters();
+        const auto& parameters = MG_State::pGLContext->GetRenderStateParameters();
         Int surfaceWidth = 0;
         Int surfaceHeight = 0;
         if (!QueryCurrentSurfaceSize(surfaceWidth, surfaceHeight)) {
@@ -426,7 +426,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // color must go through glClearBufferfv, which GLES does not clamp.
         GLbitfield remainingMask = mask;
         if ((mask & GL_COLOR_BUFFER_BIT) != 0) {
-            const FloatVec4& cc = MG_Pipe::gPipeInputs->GetRenderStateParameters().ClearColor;
+            const FloatVec4& cc = MG_State::pGLContext->GetRenderStateParameters().ClearColor;
             const Bool outOfRange = cc.x() < 0.f || cc.x() > 1.f || cc.y() < 0.f || cc.y() > 1.f || cc.z() < 0.f ||
                                     cc.z() > 1.f || cc.w() < 0.f || cc.w() > 1.f;
             // A widened attachment's stored alpha has to end up 1.0, and glClear applies ONE
@@ -488,15 +488,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         const GLenum rbErr = g_GLESFuncs.glGetError();
                         int feDb0 = -1, feDb1 = -1;
                         Uint feIdx = 0, feVer = 0;
-                        // P5e (fb): DEBUG-ONLY, and still a BARRIER_PULLED read. A diagnostic
-                        // is not a reason to touch the binding slot on an apply thread, so
-                        // under a transport the same four numbers come off the draw record -
-                        // the external index has no record counterpart and stays 0, which reads
-                        // as "the record did not say".
-                        if (const auto* rec = BoundFramebufferRecord(FramebufferTarget::Draw)) {
-                            feVer = static_cast<Uint>(rec->ContentHash);
-                            feDb0 = (int)rec->DrawBuffers[0];
-                            feDb1 = (int)rec->DrawBuffers[1];
+                        if (const auto* framebuffer = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw)) {
+                            feIdx = framebuffer->GetExternalIndex();
+                            feVer = static_cast<Uint>(framebuffer->GetObjectVersion());
+                            feDb0 = static_cast<Int>(framebuffer->GetDrawBuffers()[0]);
+                            feDb1 = static_cast<Int>(framebuffer->GetDrawBuffers()[1]);
                         }
                         MGLOG_D("CLEARV fbo=%d clrErr=0x%x rbErr=0x%x cc.x=%g cleared=%d firstDb=0x%x prevReadBuf=0x%x "
                                 "feFbo=%u feVer=%u feDb=[%d,%d] stored=(%g,%g,%g,%g)",
@@ -650,25 +646,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_restartIndices.capacity = capacity;
             if (data != nullptr && bytes != 0) {
                 g_GLESFuncs.glBufferSubData(BufferImpl::TempBufferTarget, 0, static_cast<GLsizeiptr>(bytes), data);
-                if (MG_Util::PipeStats::Enabled()) {
-                    // Rewritten index list staged on the draw path: in a split build these
-                    // bytes are the index-mirror-versus-ship decision of section 8.
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageIndexClient,
-                                                 static_cast<Uint64>(bytes));
-                }
             }
             return true;
         }
     } // namespace
 
     RestartSubstitutionKind ResolveRestartSubstitution(GLenum indexType) {
-        if (!MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
-            MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
+        if (!MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
+            MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
             return RestartSubstitutionKind::None;
         }
         const Uint32 fixedMax = MG_Util::FixedRestartIndexForGLType(indexType);
         if (fixedMax == 0) return RestartSubstitutionKind::None;
-        const Uint32 restartIndex = MG_Pipe::gPipeInputs->GetPrimitiveRestartIndex();
+        const Uint32 restartIndex = MG_State::pGLContext->GetPrimitiveRestartIndex();
         if (restartIndex == fixedMax) return RestartSubstitutionKind::None;
         // Strictly greater, never truncated. GL 4.6 core 10.3.6 compares the fetched index
         // zero-extended against the full 32-bit state, so an index this type cannot hold matches
@@ -707,7 +697,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         const SizeT sourceIndexSize = MG_Util::GetGLTypeSize(indexType);
         const Uint32 fixedMax = MG_Util::FixedRestartIndexForGLType(indexType);
-        const Uint32 applicationRestartIndex = MG_Pipe::gPipeInputs->GetPrimitiveRestartIndex();
+        const Uint32 applicationRestartIndex = MG_State::pGLContext->GetPrimitiveRestartIndex();
 
         const Uint8* source = nullptr;
         SizeT indexCount = 0;
@@ -818,11 +808,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-        if (count > 0 && TryPrepareIndexedDraw()) {
-            TextureImpl::NoteDrawTextureReads();
-            g_GLESFuncs.glDrawElements(mode, count, type, indices);
-            return;
-        }
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
@@ -844,13 +829,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex) {
-        if (count > 0 && TryPrepareIndexedDraw()) {
-            SetCurrentBaseVertex(basevertex);
-            TextureImpl::NoteDrawTextureReads();
-            g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, basevertex);
-            SetCurrentBaseVertex(0);
-            return;
-        }
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif

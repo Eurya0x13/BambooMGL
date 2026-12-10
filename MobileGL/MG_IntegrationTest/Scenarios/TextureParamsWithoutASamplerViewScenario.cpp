@@ -59,7 +59,7 @@
 //
 // THE WHITE-BOX HALF, and what it adds to the four cases below. Each case, at the point where its
 // texture is reachable ONLY its own way and BEFORE the observing sample, takes three readings
-// through MG_IntegrationTest/Harness/PipeApplyPeek.h and asserts all three:
+// through MG_IntegrationTest/Harness/NativeTexturePeek.h and asserts all three:
 //
 //   (a) the APPLIER holds a set_texture_params record for this texture, at a non-zero ParamsSerial,
 //       carrying the field the case moved;
@@ -138,7 +138,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeApplyPeek.h"
+#include "../Harness/NativeTexturePeek.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -401,8 +401,6 @@ void main() {
         // B -> ZERO and A untouched at its GL default. Written once here because both the
         // applier record and the driver read-back are compared against it.
         constexpr GLint kRedIntoGreenSwizzle[4] = {GL_ZERO, GL_ONE, GL_ZERO, GL_ALPHA};
-        // A texture whose aspect mode was never touched, i.e. the GL initial value - which is
-        // also what a zeroed MGPTextureParams::DepthStencilMode decodes to (MGPipeTypes.h).
         constexpr GLint kUntouchedDepthStencilMode = GL_DEPTH_COMPONENT;
         // ...and the identity swizzle, for the case whose subject is the aspect mode: the moved
         // half is asserted, and the untouched half is carried so a failure prints both.

@@ -562,18 +562,6 @@ void main() { g_data[gl_LocalInvocationIndex] = 1u; }
             (void)FirstGLError();
         }
 
-        // THE SIX COMPUTE LIMITS THAT OUTLIVE THE GETTER. GL_MAX_COMPUTE_WORK_GROUP_COUNT and
-        // GL_MAX_COMPUTE_WORK_GROUP_SIZE, three axes each, are the only indexed pnames the
-        // DEVICE answers rather than the frontend (glGetIntegeri_v on Espryt, VkPhysicalDevice-
-        // Limits on Magma), and therefore the only ones that have to cross the MGPipe boundary
-        // once GetIntegeri_v is retired (plan B section 4.4.6 / P0.5). They ride in MGPCaps by
-        // inclusion, as DynamicBackendParameters::MaxComputeWorkGroupCount/Size, filled by both
-        // backends at capability init. This case pins that the caps copy and the live getter
-        // answer are one number - the getter floors the backend's raw answer at the GL 4.3
-        // minimum, so the comparison is against the floored caps value - and pins the
-        // GL-visible half on every lane: answerability, the floors, vector/indexed agreement
-        // and the index bound. On a lane where the caps block is out of reach (Android links
-        // the shipping .so) only the GL-visible half runs.
         TEST_F(AdvertisedLimitsScenario, ComputeWorkGroupLimitsAreTheCapsBlocksAnswer) {
             struct Axis {
                 GLenum pname;

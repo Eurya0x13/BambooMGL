@@ -118,9 +118,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     }
 
-    // P5e (tx2): the inverse of MG_Pipe::MGPipeResourceTargetForTextureTarget, for the two
-    // descriptor reads this file makes (Managers.cpp has the same inverse beside the storage
-    // sync; it is file-local there, and a header for eleven cases would be the wrong trade).
     using MG_Impl::GLImpl::ComputeMipmapGenerationRange;
     using MG_Impl::GLImpl::MipmapGenerationRange;
     using MG_State::GLState::ITextureObject;
@@ -156,7 +153,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         MGLOG_E_ONCE("%s failed: %s. target=%s, format=%s", operation, MG_Util::ConvertGLEnumToString(err).c_str(),
                      MG_Util::ConvertGLEnumToString(target).c_str(),
                      MG_Util::ConvertTextureInternalFormatToString(format).c_str());
-        MG_Pipe::gPipeInputs->RecordError(
+        MG_State::pGLContext->RecordError(
             ConvertGLESErrorToErrorCode(err),
             MakeUnique<GenericErrorInfo>("DirectGLES", operation, MG_Util::ConvertGLEnumToString(err)));
         return false;
@@ -175,74 +172,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
         ScopedFramebufferBinding m_binding;
     };
 
-    class ScopedDetachedTextureFramebufferAttachments {
+    class ScopedDetachedFramebufferTexture {
     public:
-        explicit ScopedDetachedTextureFramebufferAttachments(ITextureObject& texture) : m_texture(&texture) {
-            const auto& st = MG_Pipe::MGPipeApplier();
-
-            FramebufferImpl::g_backendFramebufferObjects.ForEachLive(
-                [&](MG_Pipe::MGPipeHandle fbo, const SharedPtr<FramebufferImpl::BackendFramebufferObject>& backendFBO) {
-                    if (!backendFBO) return;
-                    const auto* record = st.FramebufferRecordFor(fbo);
-                    if (record == nullptr || record->IsDefault != 0) return;
-                    const auto firstAttachment = m_detachedAttachments.size();
-
-                    const auto detachPoint = [&](const MG_Pipe::MGPSurface& surface,
-                                                 FramebufferAttachmentType frontendType) {
-                        if (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture) return;
-                        if (surface.Texture != m_texture) {
-                            return;
-                        }
-                        GLenum backendAttachment = GL_NONE;
-                        if (frontendType >= FramebufferAttachmentType::Color0 &&
-                            frontendType <= FramebufferAttachmentType::Color31) {
-                            backendAttachment = backendFBO->GetBackendAttachmentType(frontendType);
-                        } else {
-                            backendAttachment = MG_Util::ConvertFramebufferAttachmentTypeToGLEnum(frontendType);
-                        }
-                        if (backendAttachment == GL_NONE || backendAttachment == GL_UNKNOWN_MGL) return;
-
-                        const GLuint backendFBOId = backendFBO->GetBackendFramebufferId();
-                        if (backendFBOId == 0) return;
-                        FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, backendFBOId);
-                        g_GLESFuncs.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, backendAttachment, GL_RENDERBUFFER,
-                                                              0);
-                        m_detachedAttachments.push_back({backendFBOId, backendAttachment, surface});
-                    };
-
-                    for (SizeT i = 0; i < 8; ++i) {
-                        detachPoint(record->Color[i], static_cast<FramebufferAttachmentType>(
-                                                          static_cast<SizeT>(FramebufferAttachmentType::Color0) + i));
-                    }
-                    detachPoint(record->Depth, FramebufferAttachmentType::Depth);
-                    detachPoint(record->Stencil, FramebufferAttachmentType::Stencil);
-                    if (m_detachedAttachments.size() != firstAttachment) backendFBO->InvalidateSyncedState();
-                });
+        explicit ScopedDetachedFramebufferTexture(GLuint name) {
+            FramebufferImpl::ForEachFramebufferTwin([&](FramebufferImpl::BackendFramebufferObject& framebuffer) {
+                if (framebuffer.DetachTexture(name)) m_detached.push_back(&framebuffer);
+            });
         }
 
-        ~ScopedDetachedTextureFramebufferAttachments() {
-            if (m_detachedAttachments.empty()) return;
-            if (auto* texture = TextureImpl::FindTextureTwin(m_texture)) {
-                for (const auto& attachment : m_detachedAttachments) {
-                    FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, attachment.framebuffer);
-                    FramebufferImpl::AttachTextureSurface(GL_DRAW_FRAMEBUFFER, attachment.attachment,
-                                                          attachment.surface, *texture);
-                }
+        ~ScopedDetachedFramebufferTexture() {
+            for (auto* framebuffer : m_detached)
+                framebuffer->SyncToBackend(FramebufferTarget::Draw);
+            if (const auto* twin =
+                    FramebufferImpl::FindFramebufferTwin(FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw))) {
+                twin->ApplyDrawFormatMasks();
             }
-            FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         }
 
     private:
-        struct DetachedAttachment {
-            GLuint framebuffer = 0;
-            GLenum attachment = GL_NONE;
-            MG_Pipe::MGPSurface surface{};
-        };
-
-        // Declared first so its restore runs after the reattach loop in the dtor.
-        ScopedFramebufferBinding m_binding{/*saveRead=*/true, /*saveDraw=*/true};
-        MG_State::GLState::ITextureObject* m_texture = nullptr;
-        Vector<DetachedAttachment> m_detachedAttachments;
+        ScopedFramebufferBinding m_restore{/*saveRead=*/false, /*saveDraw=*/true};
+        Vector<FramebufferImpl::BackendFramebufferObject*> m_detached;
     };
 
     // Binds the scratch blit READ/DRAW framebuffers with scissor forced off (blits
@@ -759,7 +708,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Memcpy(&rgb[i], staged + i * componentBytes, sizeof(Float));
             }
         }
-        MGLOG_W_ONCE("MGPipe: generate-mipmap-server-cpu: texture %u level %u could not be read back from "
+        MGLOG_W_ONCE("GenerateMipmap CPU fallback: texture %u level %u could not be read back from "
                      "the driver; filtering its frontend shadow instead",
                      texture.GetExternalIndex(), level);
         return true;
@@ -786,13 +735,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         TextureImpl::GenerateTextureFormatInfo(format, &esInternal, &esFormat, &esType, textureTarget);
         const Bool fourChannel = esInternal == GL_RGBA16F || esInternal == GL_RGBA32F;
         if (faces.empty() || (!fourChannel && esInternal != GL_RGB16F && esInternal != GL_RGB32F)) {
-            MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture %u: target %s stored as %s has "
+            MGLOG_E_ONCE("GenerateMipmap CPU fallback declines texture %u: target %s stored as %s has "
                          "no server CPU arm (%s); levels %u..%u are left as they are",
                          texture.GetExternalIndex(), MG_Util::ConvertTextureTargetToString(textureTarget).c_str(),
                          MG_Util::ConvertGLEnumToString(esInternal).c_str(), why, window.Base + 1, window.End - 1);
             return;
         }
-        MGLOG_I_ONCE("MGPipe: generate-mipmap-server-cpu: %s levels filtered on the server's CPU from its own "
+        MGLOG_I_ONCE("GenerateMipmap CPU fallback: %s levels filtered on the server's CPU from its own "
                      "level (%s)",
                      MG_Util::ConvertTextureInternalFormatToString(format).c_str(), why);
 
@@ -804,7 +753,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const char* declined = nullptr;
             if (!ReadThreeChannelFloatLevel(texture, backendTexture, textureTarget, face, window.Base, extent,
                                             driverWrittenBefore, level, declined)) {
-                MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu declines texture %u: base level %u could not "
+                MGLOG_E_ONCE("GenerateMipmap CPU fallback declines texture %u: base level %u could not "
                              "be read back from the driver and the staged store cannot stand for it (%s); levels "
                              "%u..%u are left as they are - DECLINED (generate-mipmap-store-declined)",
                              texture.GetExternalIndex(), window.Base, declined != nullptr ? declined : "?",
@@ -858,7 +807,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     TextureImpl::g_boundTexturesCache[TextureImpl::TempTextureUnit][static_cast<SizeT>(textureTarget)];
                 g_GLESFuncs.glBindTexture(bindTarget, cachedBound ? cachedBound->GetBackendTextureId() : 0);
                 if (err != GL_NO_ERROR) {
-                    MGLOG_E_ONCE("MGPipe: generate-mipmap-server-cpu: uploading level %u of texture %u "
+                    MGLOG_E_ONCE("GenerateMipmap CPU fallback: uploading level %u of texture %u "
                                  "failed: %s",
                                  dst, texture.GetExternalIndex(), MG_Util::ConvertGLEnumToString(err).c_str());
                     return;
@@ -918,9 +867,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // names it now.
             backendTexture->Bind(backendTarget, TextureImpl::TempTextureUnit);
             // ANGLE and some other drivers may validate the currently bound FBO while generating mipmaps, so the
-            // source texture is detached from every framebuffer that attaches it - by handle,
-            // over the applier's own framebuffer records.
-            ScopedDetachedTextureFramebufferAttachments detachedAttachments(texture);
+            // source texture is temporarily detached from application framebuffers.
+            const ScopedDetachedFramebufferTexture detached(backendTexture->GetBackendTextureId());
             ScopedCompleteFramebufferBinding completeFramebuffer;
             ClearGLErrors();
             g_GLESFuncs.glGenerateMipmap(backendTarget);
@@ -1027,14 +975,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
     static Bool MakeGLESCopyImageEndpoint(const CopyImageEndpoint& endpoint, GLenum appTarget, GLint x, GLint y,
                                           GLint z, GLESCopyImageEndpoint& out) {
         if (endpoint.IsRenderbuffer()) {
-            if (!PipeRenderbufferRecordForHandle(endpoint.RenderbufferHandle)) return false;
-            auto* slot =
-                RenderbufferImpl::g_backendRenderbufferObjects.GetOrCreateByHandle(endpoint.RenderbufferHandle);
-            if (!slot) return false;
-            if (!*slot) *slot = MakeShared<RenderbufferImpl::BackendRenderbufferObject>();
-            out.renderbuffer = *slot;
-            out.renderbuffer->SyncToBackendByHandle(endpoint.RenderbufferHandle);
-            if (!out.renderbuffer) return false;
+            auto& twin = RenderbufferImpl::EnsureRenderbufferTwin(*endpoint.Renderbuffer);
+            twin.SyncToBackend(*endpoint.Renderbuffer);
+            out.renderbuffer = endpoint.Renderbuffer->BackendRenderbuffer();
             out.target = GL_RENDERBUFFER;
             out.x = x;
             out.y = y;

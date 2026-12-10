@@ -259,11 +259,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const Bool extentChanged = !resource.storageInitialized || resource.storageSize != size;
                 BindBufferId(TempBufferTarget, resource.id);
                 g_GLESFuncs.glBufferData(TempBufferTarget, (GLsizeiptr)size, initialData, usage);
-                if (MG_Util::PipeStats::Enabled() && initialData != nullptr) {
-                    // An ORPHANING respecify passes NULL and moves nothing, which is exactly
-                    // why the test is on initialData rather than on size.
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer, static_cast<Uint64>(size));
-                }
                 {
                     const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                     resource.storageSize = size;
@@ -382,12 +377,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const SizeT start = std::min(range.start, end);
                 const SizeT size = end - start;
                 if (size == 0) continue;
-                if (MG_Util::PipeStats::Enabled()) {
-                    // Counted once per queued range, before the three delivery shapes
-                    // below diverge: all three move exactly these bytes, and it is the
-                    // byte count - not the shape - that sizes SEG_STAGE.
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer, static_cast<Uint64>(size));
-                }
                 // The invalidating map's fast path is SHAPE-dependent on this Mali
                 // driver: a whole-buffer invalidation renames the store outright,
                 // and a large range gets fresh pages - but a small unaligned range
@@ -443,34 +432,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         namespace {
-            // THE TWO-ARM SHAPE, AND BOTH ARMS ARE HASHED FROM HERE ON (ID-15, which
-            // supersedes ID-13's "FlushPendingRangesNow is defined exactly once, outside any
-            // `#if`").
-            //
-            // This file has TWO three-tier drains, and exactly one of them is compiled into any
-            // given build: `FlushPendingRangesFrom` above, inside `#if MOBILEGL_PIPE_PUSH`, is
-            // what a PUSH build runs - both of its call sites, the legacy one and
-            // Ops_H_Readback, reach it - and `FlushPendingRangesNow` inside the `#else` below,
-            // byte-identical to 5cb826b0, is what a PULL build runs. A push build compiles no
-            // FlushPendingRangesNow at all.
-            //
-            // NO FORWARDER HERE, which is what forced the two-arm shape: G5's extractor is
-            // preprocessor-blind, so a `FlushPendingRangesNow` that forwarded onto the ladder
-            // above would leave TWO definitions of that one name in the file and the gate would
-            // exit 2 - a gate that cannot run - rather than compare anything. (The handle arm
-            // cannot call FlushPendingRangesNow itself either: its signature takes a
-            // BufferObject&, and having no frontend object to offer is the whole point of the
-            // conversion.)
-            //
-            // WHAT ID-15 ADDS. The shape above is sound, but a gate keyed on the NAME
-            // `FlushPendingRangesNow` alone would from here on protect only the text the
-            // shipping build never compiles: a tier-threshold or map-access-bit edit made in
-            // FlushPendingRangesFrom - the ladder that actually runs, and the one MC 26.3's p99
-            // depends on - would satisfy both G1 (the pull text did not move) and G5 (the pull
-            // name still hashes the same). So scripts/p3a_untouched_regions.sh hashes BOTH
-            // names: eleven functions, the pull ladder compared against the P3a base ref and
-            // this one against a sha pinned at 3e298c9a. Neither ladder may drift, and neither
-            // may drift AWAY FROM THE OTHER without the gate saying so.
 
             // P15: the small-store write rename (WholeStoreRenameApplies, Managers.h), applied to the
             // queue BEFORE the drain takes it. The ladder above is pinned and is not touched: it is
@@ -534,9 +495,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (write.offset >= limit) continue;
                 const SizeT size = std::min(write.bytes.size(), limit - write.offset);
                 if (size == 0) continue;
-                if (MG_Util::PipeStats::Enabled()) {
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer, static_cast<Uint64>(size));
-                }
                 SizeT ringOffset = 0;
                 if (ringUsable && size <= kUploadRingMaxBytes && RingAllocate(UploadRing(), size, ringOffset)) {
                     Memcpy(UploadRing().store.mappedPtr + ringOffset, write.bytes.data(), size);
@@ -828,15 +786,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         // The local framebuffer and renderbuffer state publisher still uses this
         // registration to detect the DirectGLES consumer.
-        static const MG_Pipe::MGPipeResourceOps kLocalResourceConsumer{};
 
         void RegisterBufferBackendOps() {
-            MG_Pipe::MGPipeSetResourceOps(&kLocalResourceConsumer);
             MG_State::GLState::SetBufferBackendOps(&kBufferOps);
         }
 
         void UnregisterBufferBackendOps() {
-            if (MG_Pipe::MGPipeGetResourceOps() == &kLocalResourceConsumer) MG_Pipe::MGPipeSetResourceOps(nullptr);
             MG_State::GLState::SetBufferBackendOps(nullptr);
             BumpBufferMutationEpoch();
         }
@@ -942,8 +897,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (resource.id) {
                     BindBufferId(TempBufferTarget, resource.id);
                     g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), bytes);
-                    if (MG_Util::PipeStats::Enabled())
-                        MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageBuffer, size);
                     resource.storageSize = size;
                     resource.storageInitialized = true;
                     resource.pendingRespecify = false;

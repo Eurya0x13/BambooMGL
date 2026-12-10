@@ -738,9 +738,10 @@ void main() {
                 glEnable(GL_DITHER);
                 glClear(GL_COLOR_BUFFER_BIT);
                 glReadBuffer(GL_NONE);
-                // The application read buffer is applied lazily. Set the native
-                // selection on the read FBO before testing its restoration.
-                GLES::g_GLESFuncs.glReadBuffer(GL_NONE);
+                // Materialize the native READ binding before testing scratch restoration.
+                constexpr auto readTarget = MobileGL::FramebufferTarget::Read;
+                GLES::FramebufferImpl::SyncAndBindFramebuffer(GLES::FramebufferImpl::BoundFramebuffer(readTarget),
+                                                              readTarget);
                 const GLint initialDraw = DriverInteger(GL_DRAW_FRAMEBUFFER_BINDING);
                 const GLint initialRead = DriverInteger(GL_READ_FRAMEBUFFER_BINDING);
                 ASSERT_NE(initialDraw, initialRead);

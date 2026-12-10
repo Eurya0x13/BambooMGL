@@ -57,13 +57,6 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
 
         class ClientVertexArrayScenario : public ScenarioTest {};
 
-        // THE WHOLE POINT IS THE ABSENCE OF A BUFFER. glBindBuffer(GL_ARRAY_BUFFER, 0) before
-        // glVertexAttribPointer makes the last argument a HOST POINTER rather than an offset,
-        // which is the one vertex source EmitVertexBuffers publishes as Res ==
-        // kMGPipeNullHandle - "not a hole: it is exactly how the server learns this attribute
-        //
-        // A VAO is still bound, because ES core requires one and because the server's upload
-        // hangs off the VAO's twin.
         struct ClientArrayQuad {
             GLuint vao = 0;
             const float* vertices = nullptr;

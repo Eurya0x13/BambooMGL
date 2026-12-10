@@ -1484,7 +1484,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         //
         // The dirty bits this feeds are 15/16/17 (Tracker.h); before P5e they shuttered on the
         // buffer CONTENT aggregate, which no bind has ever moved.
-        MG_State::pGLContext->NoteBufferBindPointChanged(bufferTarget);
 
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, pointIndex);
         SharedPtr<MG_State::GLState::BufferObject> bufferObject;
@@ -1612,7 +1611,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         // placement, same reason. A glBindBufferRange moves the point's EXTENT as well as what
         // is bound to it, and the record carries the resolved Offset/Size, so a range change
         // with no object change still has to reach the emitter.
-        MG_State::pGLContext->NoteBufferBindPointChanged(bufferTarget);
 
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, index);
         SharedPtr<MG_State::GLState::BufferObject> bufferObject;

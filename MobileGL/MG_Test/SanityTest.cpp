@@ -26,7 +26,6 @@
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/FramebufferState/FramebufferObject.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
-#include <MG_Test/ScopedPipeVerb.h>
 // tracker for a buffer's handle instead of minting one by hand.
 #include <MG_Util/Math/HalfFloat.h>
 #include <MG_Util/ShaderTranspiler/ShaderCompiler.h>
@@ -37,12 +36,9 @@
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/Types.h>
 #include <Config.h>
-#include <MG_Pipe/MGPipe.h>
-#include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_State/GLState/ProgramState/ProgramObject.h>
 #include <MG_State/GLState/RenderbufferState/RenderbufferObject.h>
 #include <MG_State/GLState/SamplerState/SamplerObject.h>
-#include <MG_State/GLState/StateObjectDeathNotice.h>
 #include <MG_State/GLState/TextureState/TextureObject2D.h>
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
 #include <csignal>
@@ -55,55 +51,7 @@
 #include <unistd.h>
 #endif
 
-// PipeApply.h does not guard itself (its push-only property comes from the root
-// CMakeLists), so it is included from inside this arm and nowhere else.
-#include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
-
-namespace {
-    // Which arm of the twin table this binary runs on.
-    //
-    // SanityTest never calls MG_ConfigLoader::Init, so MG_Config::Features keeps its static
-    // defaults - and Features.PipePush's static default is 0 ("pull everything", Config.h),
-    // which is the value a PULL build ships. Without this the D13 "must not break" cases
-    // (the scratch-FBO scrub, the three context-generation guards on the texture /
-    // framebuffer / renderbuffer twins, the sampled-set staleness walk and the whole-registry
-    // ScopedDirectGLESTextureBindings fixture) exercised the legacy UnorderedMap arm in EVERY
-    // build directory - so a push build's 82 sanity cases said nothing about the code this
-    // package actually changed.
-    //
-    // P13 W3b: bits 0-13 are fixed on (ConfigLoader refuses any other mask), so the default is
-    // kMGPipeSubsystemsMigratedAtP5e. Before that it was kMGPipeSubsystemsMigratedAtP2, and the
-    // text below is the history of why it is set here at all.
-    //
-    // The default here is therefore ConfigLoader's own push-build default
-    // (kMGPipeSubsystemsMigratedAtP2, ConfigLoader.cpp), i.e. this binary runs the arm that
-    // SHIPS in the build it was compiled for: legacy in build-linux (where the handle arm is
-    // not compiled at all and every DirectGLESSlotTable case skips), handles in build-push and
-    // build-verify. MOBILEGL_PIPE_PUSH in the environment overrides it with the same
-    // decimal/0x contract ConfigLoader.cpp:172-192 gives it, so `MOBILEGL_PIPE_PUSH=0
-    // ctest -R Sanity` is the legacy-arm run of the same binary and the A/B is one env var.
-    //
-    // It runs as a gtest Environment rather than a static initializer on purpose:
-    // MG_Config::Features has a String member, so it is dynamically initialized, and writing
-    // to it from another TU's static initializer would be an initialization-order race.
-    // SetUp() runs inside RUN_ALL_TESTS, long after every static initializer, and before the
-    // first test - hence before anything can latch EsprytSlotTablesEnabled().
-    class EsprytSlotArmEnvironment final : public ::testing::Environment {
-    public:
-        void SetUp() override {
-            MobileGL::Uint64 bits = MobileGL::MG_Pipe::kMGPipeSubsystemsMigratedAtP5e;
-            const char* knob = std::getenv("MOBILEGL_PIPE_PUSH");
-            if (knob != nullptr && *knob != '\0') {
-                bits = std::strtoull(knob, nullptr, 0);
-            }
-            MobileGL::MG_Config::Features.PipePush = bits;
-        }
-    };
-
-    const ::testing::Environment* g_esprytSlotArmEnvironment =
-        ::testing::AddGlobalTestEnvironment(new EsprytSlotArmEnvironment());
-} // namespace
 
 namespace {
     class DynamicParameterBackend final : public MobileGL::MG_Backend::BackendObject {
@@ -2110,6 +2058,9 @@ namespace {
     }
     void TW_BindSampler(GLuint, GLuint) {}
     void TW_BindRenderbuffer(GLenum, GLuint) {}
+    void TW_FramebufferRenderbuffer(GLenum, GLenum, GLenum, GLuint) {
+        SG_Log("FramebufferRenderbuffer:");
+    }
 
     // Installs a table that can create and destroy all three twin kinds, and unwinds it (plus the
     // recording pointer) even when an assertion aborts the test body.
@@ -2120,6 +2071,8 @@ namespace {
             functions.glGenFramebuffers = TW_GenFramebuffers;
             functions.glDeleteFramebuffers = TW_DeleteFramebuffers;
             functions.glBindFramebuffer = TW_BindFramebuffer;
+            functions.glFramebufferRenderbuffer = TW_FramebufferRenderbuffer;
+            functions.glDrawBuffers = SG_DrawBuffers;
             functions.glGenRenderbuffers = TW_GenRenderbuffers;
             functions.glDeleteRenderbuffers = TW_DeleteRenderbuffers;
             functions.glBindRenderbuffer = TW_BindRenderbuffer;
@@ -2151,10 +2104,12 @@ namespace {
 TEST(DirectGLESBackendFramebuffer, DestructorDeletesIdAndScrubsBindingShadow) {
     using namespace MobileGL::MG_Backend::DirectGLES;
     ScopedBackendTwinMocks mocks;
+    ScopedCurrentNativeContext native;
 
+    MobileGL::MG_State::GLState::FramebufferObject framebuffer(1);
     GLuint id = 0;
     {
-        auto backendFBO = MobileGL::MakeShared<FramebufferImpl::BackendFramebufferObject>();
+        auto backendFBO = MobileGL::MakeShared<FramebufferImpl::BackendFramebufferObject>(framebuffer);
         id = backendFBO->GetBackendFramebufferId();
         ASSERT_NE(id, 0u);
         backendFBO->Bind(MobileGL::FramebufferTarget::Draw);
@@ -2169,19 +2124,61 @@ TEST(DirectGLESBackendFramebuffer, DestructorDeletesIdAndScrubsBindingShadow) {
     auto& boundSerial = t_nativeContextThread.BoundSerial;
     const auto previousSerial = boundSerial;
     boundSerial = 1;
-    auto oldFBO = MobileGL::MakeShared<FramebufferImpl::BackendFramebufferObject>();
+    auto oldFBO = MobileGL::MakeShared<FramebufferImpl::BackendFramebufferObject>(framebuffer);
     const auto reusedId = oldFBO->GetBackendFramebufferId();
     boundSerial = 2;
     FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, reusedId);
     oldFBO.reset();
     EXPECT_EQ(mocks.sinks.framebuffers.size(), 1u);
     EXPECT_EQ(FramebufferImpl::CurrentFramebufferBinding(MobileGL::FramebufferTarget::Read), reusedId);
+    FramebufferImpl::OnNativeContextDestroyed(1);
     boundSerial = previousSerial;
+}
+
+TEST(DirectGLESBackendFramebuffer, CleanSyncLeavesTheCurrentBindingAlone) {
+    using namespace MobileGL;
+    using namespace MG_State::GLState;
+    using namespace MG_Backend::DirectGLES;
+    ScopedBackendTwinMocks mocks;
+    ScopedCurrentNativeContext native;
+    const GLint previousMaxAttachments = g_GLESCapabilities.MaxColorAttachments;
+    g_GLESCapabilities.MaxColorAttachments = 2;
+    MG_State::pGLContext = MakeShared<GLContext>();
+
+    FramebufferObject first(1), second(2);
+    auto& firstTwin = FramebufferImpl::EnsureFramebufferTwin(first);
+    auto& secondTwin = FramebufferImpl::EnsureFramebufferTwin(second);
+    const auto rbo = MakeShared<RenderbufferObject>(1);
+    first.AttachRenderbuffer(FramebufferAttachmentType::Color0, rbo);
+    firstTwin.SyncToBackend(FramebufferTarget::Draw);
+    EXPECT_EQ(mocks.log.Count("BindFramebuffer:"), 1u);
+    EXPECT_EQ(mocks.log.Count("FramebufferRenderbuffer:"), 1u);
+
+    firstTwin.SyncToBackend(FramebufferTarget::Draw);
+    EXPECT_EQ(mocks.log.Count("BindFramebuffer:"), 1u);
+    secondTwin.Bind(FramebufferTarget::Draw);
+    firstTwin.SyncToBackend(FramebufferTarget::Draw);
+    EXPECT_EQ(mocks.log.Count("BindFramebuffer:"), 2u);
+    EXPECT_EQ(FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw),
+              secondTwin.GetBackendFramebufferId());
+
+    first.Detach(FramebufferAttachmentType::Color0);
+    first.SetDrawBuffer(0, FramebufferAttachmentType::None);
+    firstTwin.SyncToBackend(FramebufferTarget::Draw);
+    EXPECT_EQ(mocks.log.Count("BindFramebuffer:"), 3u);
+    EXPECT_EQ(mocks.log.Count("FramebufferRenderbuffer:"), 2u);
+    EXPECT_EQ(mocks.log.Count("DrawBuffers:"), 1u);
+    firstTwin.SyncToBackend(FramebufferTarget::Draw);
+    EXPECT_EQ(mocks.log.Count("BindFramebuffer:"), 3u);
+
+    MG_State::pGLContext.reset();
+    g_GLESCapabilities.MaxColorAttachments = previousMaxAttachments;
 }
 
 TEST(DirectGLESBackendRenderbuffer, DestructorDeletesId) {
     using namespace MobileGL::MG_Backend::DirectGLES;
     ScopedBackendTwinMocks mocks;
+    ScopedCurrentNativeContext native;
 
     GLuint id = 0;
     {
@@ -2205,6 +2202,7 @@ TEST(DirectGLESBackendSampler, DestructorDeletesIdAndScrubsUnitCache) {
     using namespace MobileGL::MG_Backend::DirectGLES;
     ScopedCurrentNativeContext current;
     ScopedBackendTwinMocks mocks;
+    ScopedCurrentNativeContext native;
 
     GLuint id = 0;
     {
@@ -2391,25 +2389,6 @@ namespace {
     }
 } // namespace
 
-// P5e (tx2), CONTRACT-P5E §4.3: THE HANDLE ARM'S SIBLING OF UnitMemoRefusesToDriveATwinFromAnotherTexture,
-// WITH ABA AS THE HAZARD INSTEAD OF A SILENT SLOT SWAP. (P13 W3b retired that case: it ran only at
-// the P2 mask, whose legacy unit arm is gone now that subsystem bits 0-13 are fixed on.)
-//
-// That case pinned what the BORROWED-SLOT work list needs: a pointer compare per entry,
-// because its key is derived state and a slot swap that never reached the key would drive
-// texture A's twin from texture B. The by-handle work list carries no such pointer and no
-// PairingsIntact, and this is the argument for why it does not have to:
-//
-//   a handle is {slot, gen}. A slot recycled to a NEW object arrives as {s, g+1}, and
-//   GetOrCreateByHandle RESETS the entry on a forward generation (SlotTables.h) - so the
-//   successor gets a fresh twin with a fresh driver texture, and the predecessor's handle
-//   stops resolving. There is no window in which one handle names two objects, which is
-//   exactly the window the pointer compare above exists to close.
-//
-// THE RED: drop the forward-Gen reset (make GetOrCreate return the live entry for any
-// generation) and `reMinted` below is the SAME twin as `first` - the successor inherits its
-// predecessor's driver texture and its predecessor's synced serials, so the first draw that
-// samples it reads the dead object's pixels and the clean gate says there is nothing to do.
 TEST(DirectGLESBackendTexture, ReusingANameDoesNotReuseTheNativeTwin) {
     using namespace MobileGL;
     using namespace MobileGL::MG_Backend::DirectGLES;
@@ -2479,675 +2458,6 @@ TEST(GetterSanity, CombinedUniformComponentsSaturateInsteadOfOverflowing) {
     MG_State::pGLContext.reset();
 }
 
-namespace {
-    // A stand-in frontend object for the twin table. It carries the one thing the table asks of a
-    // state object - GetLifetimeId() - so these cases can pin the identity contract without a
-    // GLContext, a driver or a backend twin that would want ES entry points.
-    struct FakeStateObject {
-        explicit FakeStateObject(MobileGL::Uint64 lifetimeId) : m_lifetimeId(lifetimeId) {}
-        MobileGL::Uint64 GetLifetimeId() const { return m_lifetimeId; }
-
-    private:
-        MobileGL::Uint64 m_lifetimeId;
-    };
-
-    struct FakeBackendObject {
-        int marker = 0;
-    };
-
-    // Kinds Query and Fence are unused by every shipping path, so these cases cannot disturb
-    // the slot space any real twin table allocates out of.
-    //
-    // TWO of them, because MGPipeSlots() is a process-global singleton and three of the cases
-    // below read its per-kind LiveCount / HighWater. The two-holder case is the one that can
-    // perturb another, so it gets a kind of its own rather than a promise about gtest's
-    // registration order: --gtest_shuffle, --gtest_filter and a future case are all free to
-    // reorder them, and a shared kind would make that a flake.
-    using FakeSlotTable = MobileGL::MG_Backend::DirectGLES::BackendSlotTable<FakeStateObject, FakeBackendObject,
-                                                                             MobileGL::MG_Pipe::MGPipeKind::Query>;
-    using FakeSharedKindSlotTable =
-        MobileGL::MG_Backend::DirectGLES::BackendSlotTable<FakeStateObject, FakeBackendObject,
-                                                           MobileGL::MG_Pipe::MGPipeKind::Fence>;
-    // A log file path no other process and no other case can be writing to: the pid keeps two
-    // SanityTest processes on one host apart, the counter keeps two cases in one process apart.
-    std::filesystem::path UniqueScratchLogPath(const char* stem) {
-        static int counter = 0;
-#if defined(_WIN32)
-        const long pid = static_cast<long>(_getpid());
-#else
-        const long pid = static_cast<long>(::getpid());
-#endif
-        const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-        return std::filesystem::temp_directory_path() /
-               (std::string(stem) + "-" + std::to_string(pid) + "-" + std::to_string(++counter) + "-" +
-                std::to_string(ticks) + ".log");
-    }
-
-    // Points MobileGL's file log at `path` for the life of the guard and puts back whatever the
-    // operator had - the previous MOBILEGL_LOG_FILE_PATH, or none - on EVERY exit path,
-    // including a failed ASSERT. The log is closed on both sides of the switch, because Log.cpp
-    // reads the variable only when it opens the file.
-    struct ScopedLogFileRedirect {
-        explicit ScopedLogFileRedirect(const std::filesystem::path& path) : m_path(path) {
-            if (const char* previous = std::getenv("MOBILEGL_LOG_FILE_PATH")) {
-                m_hadPrevious = true;
-                m_previous = previous;
-            }
-            std::filesystem::remove(m_path);
-            MobileGL::MG_Util::Debug::Close();
-            SetEnvVar("MOBILEGL_LOG_FILE_PATH", m_path.string().c_str());
-        }
-        ~ScopedLogFileRedirect() {
-            MobileGL::MG_Util::Debug::Close();
-            if (m_hadPrevious) {
-                SetEnvVar("MOBILEGL_LOG_FILE_PATH", m_previous.c_str());
-            } else {
-                UnsetEnvVar("MOBILEGL_LOG_FILE_PATH");
-            }
-            std::error_code ignored;
-            std::filesystem::remove(m_path, ignored);
-        }
-        ScopedLogFileRedirect(const ScopedLogFileRedirect&) = delete;
-        ScopedLogFileRedirect& operator=(const ScopedLogFileRedirect&) = delete;
-
-        // Everything written so far. Closes the log first so the last line is on disk.
-        //
-        // P6: BOTH ROLES, because "everything written" now spans two files - the sink writes one
-        // per role - and a caller of a general "give me the log" helper cannot know which role
-        // wrote the line it wants. In a pull build there is no split and m_path is the file.
-        std::string Contents() const {
-            MobileGL::MG_Util::Debug::Close();
-            std::ifstream logFile(m_path);
-            if (!logFile.good()) return {};
-            return std::string(std::istreambuf_iterator<char>(logFile), std::istreambuf_iterator<char>());
-        }
-
-    private:
-        std::filesystem::path m_path;
-        bool m_hadPrevious = false;
-        std::string m_previous;
-    };
-
-} // namespace
-
-namespace {
-    // The CLIENT's half of every case below, played by the case itself: the handle a record would
-    // carry, minted in the client's allocator. Since P13 the table never mints (it has no entry that
-    // could); it only receives handles, exactly as here.
-    MobileGL::MG_Pipe::MGPipeHandle MintFor(MobileGL::MG_Pipe::MGPipeKind kind, MobileGL::Uint64 lifetimeId) {
-        return MobileGL::MG_Pipe::MGPipeSlots().Acquire(kind, lifetimeId);
-    }
-} // namespace
-
-// The property the whole slice exists for. The pre-P2 registry keyed twins on the frontend heap
-// ADDRESS and defended the recycle with a weak_ptr; here the key is {slot, gen}, so a successor
-// landing on a slot its predecessor owned is a DIFFERENT handle, it is handed an EMPTY twin, and
-// the predecessor's handle resolves to nothing rather than to the successor's twin.
-TEST(DirectGLESSlotTable, ARecycledSlotIsANewHandleAndTheStaleOneResolvesToNothing) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle firstHandle = MintFor(kKind, 0xA1u);
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(firstHandle));
-    table.GetOrCreate(firstHandle) = MakeShared<FakeBackendObject>();
-    (*table.FindByHandle(firstHandle))->marker = 1;
-    EXPECT_EQ(table.LiveCount(), 1u);
-
-    // The object dies: the twin is released by its handle (the death notice's release), then the
-    // client returns the slot - which is the only moment Gen can move, on the next handout.
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(firstHandle));
-    MG_Pipe::MGPipeSlots().Free(kKind, firstHandle);
-    EXPECT_EQ(table.LiveCount(), 0u);
-    EXPECT_EQ(table.FindByHandle(firstHandle), nullptr) << "a handle whose object is gone still resolved to a twin";
-
-    const MG_Pipe::MGPipeHandle secondHandle = MintFor(kKind, 0xA2u);
-    EXPECT_EQ(secondHandle.Slot, firstHandle.Slot) << "the free list did not hand the slot back";
-    EXPECT_NE(secondHandle.Gen, firstHandle.Gen) << "the generation did not move on slot reuse";
-    EXPECT_EQ(table.GetOrCreate(secondHandle), nullptr)
-        << "the successor at a recycled slot inherited its predecessor's twin";
-    table.GetOrCreate(secondHandle) = MakeShared<FakeBackendObject>();
-    (*table.FindByHandle(secondHandle))->marker = 2;
-
-    // The stale handle must not resolve to its successor's twin. This is the ABA the address key
-    // could only paper over.
-    EXPECT_EQ(table.FindByHandle(firstHandle), nullptr);
-    ASSERT_NE(table.FindByHandle(secondHandle), nullptr);
-    EXPECT_EQ((*table.FindByHandle(secondHandle))->marker, 2);
-
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(secondHandle));
-    MG_Pipe::MGPipeSlots().Free(kKind, secondHandle);
-}
-
-// Gen moves on reuse and ONLY on reuse: a live entry that is resolved again - by GetOrCreate or by
-// FindByHandle, any number of times - keeps the one twin it was built with (MGPipeHandles.h).
-TEST(DirectGLESSlotTable, RepeatedLookupsOfALiveObjectKeepOneHandle) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0xB1u);
-    // A handle no record has resolved yet has no twin; asking is a miss, not a mint.
-    EXPECT_EQ(table.FindByHandle(handle), nullptr);
-    EXPECT_EQ(table.LiveCount(), 0u);
-    table.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    const FakeBackendObject* const twin = table.FindByHandle(handle)->get();
-
-    for (int i = 0; i < 8; ++i) {
-        EXPECT_EQ(table.GetOrCreate(handle).get(), twin) << "the twin was re-made on lookup " << i;
-        ASSERT_NE(table.FindByHandle(handle), nullptr);
-        EXPECT_EQ(table.FindByHandle(handle)->get(), twin);
-    }
-    EXPECT_EQ(table.LiveCount(), 1u);
-
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(handle));
-    MG_Pipe::MGPipeSlots().Free(kKind, handle);
-}
-
-// The lookup does not mutate the table: a returned pointer is an array element, so it survives any
-// later lookup - including one for a handle whose twin is gone - and only a release takes an entry.
-TEST(DirectGLESSlotTable, FindNeverMutatesTheTable) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle kept = MintFor(kKind, 0xC1u);
-    const MG_Pipe::MGPipeHandle doomed = MintFor(kKind, 0xC2u);
-    table.GetOrCreate(kept) = MakeShared<FakeBackendObject>();
-    table.GetOrCreate(doomed) = MakeShared<FakeBackendObject>();
-
-    auto* keptSlot = table.FindByHandle(kept);
-    ASSERT_NE(keptSlot, nullptr);
-    const FakeBackendObject* keptTwin = keptSlot->get();
-
-    // Lookups of the other entry, of a stale generation of it and of the null handle change
-    // nothing.
-    (void)table.FindByHandle(doomed);
-    (void)table.FindByHandle(MG_Pipe::MGPipeHandle{doomed.Slot, doomed.Gen + 1u});
-    (void)table.FindByHandle(MG_Pipe::kMGPipeNullHandle);
-    EXPECT_EQ(table.FindByHandle(kept), keptSlot);
-    EXPECT_EQ(table.LiveCount(), 2u) << "a lookup reclaimed a slot; only a release may do that";
-    EXPECT_EQ(keptSlot->get(), keptTwin);
-
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(doomed));
-    MG_Pipe::MGPipeSlots().Free(kKind, doomed);
-    EXPECT_EQ(table.LiveCount(), 1u);
-    EXPECT_EQ(table.FindByHandle(kept)->get(), keptTwin);
-
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(kept));
-    MG_Pipe::MGPipeSlots().Free(kKind, kept);
-}
-
-// ScopedDirectGLESTextureBindings saves a whole twin table by value, resets it with `= {}` and
-// restores it. The slot table has to keep that shape or the fixture stops isolating anything -
-// and the saved copy is a HOLDER for as long as it exists, so a release while it is held reaches
-// it too (the round-4 review's minor 2, in the fixture's own shape).
-TEST(DirectGLESSlotTable, AWholeTableSavesResetsAndRestores) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    const Uint32 holdersBefore = FakeSlotTable::HolderCount();
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0xD1u);
-    table.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    (*table.FindByHandle(handle))->marker = 7;
-
-    const FakeSlotTable saved = table;
-    EXPECT_EQ(FakeSlotTable::HolderCount(), holdersBefore + 2u) << "the by-value copy did not register as a holder";
-    table = {};
-    EXPECT_EQ(FakeSlotTable::HolderCount(), holdersBefore + 2u)
-        << "the reset changed the holder count - a temporary's registration leaked or the "
-           "table's own was lost";
-    EXPECT_EQ(table.FindByHandle(handle), nullptr) << "the reset left the twin reachable";
-
-    table = saved;
-    ASSERT_NE(table.FindByHandle(handle), nullptr);
-    EXPECT_EQ((*table.FindByHandle(handle))->marker, 7);
-
-    // The object dies while BOTH the working table and the saved copy hold its twin. One
-    // release, and neither may keep a live entry.
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(handle));
-    MG_Pipe::MGPipeSlots().Free(kKind, handle);
-    EXPECT_EQ(table.FindByHandle(handle), nullptr);
-    EXPECT_EQ(table.LiveCount(), 0u);
-    EXPECT_EQ(saved.LiveCount(), 0u)
-        << "the saved copy kept the dead object's twin - the release reached one holder only";
-}
-
-// One handle, two holders of the kind: the shared handle addresses each table's OWN twin, and
-// neither table's twin is the other's.
-TEST(DirectGLESSlotTable, TwoTablesOfTheSameKindShareOneSlotAndKeepTheirOwnTwin) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Fence;
-    auto& slots = MG_Pipe::MGPipeSlots();
-    const Uint32 liveBefore = slots.LiveCount(kKind);
-
-    FakeSharedKindSlotTable a;
-    FakeSharedKindSlotTable b;
-    const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0xE1u);
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(handle));
-    a.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    (*a.FindByHandle(handle))->marker = 1;
-    b.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    (*b.FindByHandle(handle))->marker = 2;
-
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore + 1u)
-        << "twinning one handle in two tables consumed more than the client's one slot";
-    ASSERT_NE(a.FindByHandle(handle), nullptr);
-    ASSERT_NE(b.FindByHandle(handle), nullptr);
-    EXPECT_EQ((*a.FindByHandle(handle))->marker, 1);
-    EXPECT_EQ((*b.FindByHandle(handle))->marker, 2);
-
-    // TWO HOLDERS OF ONE SLOT is a real configuration (the ScopedDirectGLESTextureBindings fixture
-    // holds a second live table of kind Texture for the length of a test);
-    // OneDeathNoticeDropsTheTwinInEveryHolderOfTheKind below is the case for its death.
-    EXPECT_TRUE(FakeSharedKindSlotTable::ReleaseTwinByHandle(handle));
-    slots.Free(kKind, handle);
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore) << "the shared slot outlived both holders";
-}
-
-// The round-4 review's minor 2, closed: one release, EVERY holder. Three holders here - two
-// independent tables and a by-value copy, which is exactly what the fixture makes - and a fourth
-// that never twinned the handle and must be untouched.
-TEST(DirectGLESSlotTable, OneDeathNoticeDropsTheTwinInEveryHolderOfTheKind) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Fence;
-    auto& slots = MG_Pipe::MGPipeSlots();
-    const Uint32 liveBefore = slots.LiveCount(kKind);
-    const Uint32 holdersBefore = FakeSharedKindSlotTable::HolderCount();
-
-    FakeSharedKindSlotTable a;
-    FakeSharedKindSlotTable b;
-    FakeSharedKindSlotTable bystander;
-    const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0xE2u);
-    const MG_Pipe::MGPipeHandle uninvolved = MintFor(kKind, 0xE3u);
-
-    a.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    b.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    bystander.GetOrCreate(uninvolved) = MakeShared<FakeBackendObject>();
-    const FakeSharedKindSlotTable copyOfA = a; // the fixture's saved registry
-    EXPECT_EQ(FakeSharedKindSlotTable::HolderCount(), holdersBefore + 4u);
-
-    // Observers on the twins, so "dropped" means destroyed and not merely unreachable.
-    const std::weak_ptr<FakeBackendObject> twinA = *a.FindByHandle(handle);
-    const std::weak_ptr<FakeBackendObject> twinB = *b.FindByHandle(handle);
-
-    // ONE release.
-    EXPECT_TRUE(FakeSharedKindSlotTable::ReleaseTwinByHandle(handle));
-
-    EXPECT_EQ(a.FindByHandle(handle), nullptr) << "holder a kept the twin";
-    EXPECT_EQ(b.FindByHandle(handle), nullptr) << "holder b kept the twin";
-    EXPECT_EQ(copyOfA.LiveCount(), 0u) << "the by-value copy kept the twin";
-    EXPECT_EQ(a.LiveCount(), 0u);
-    EXPECT_EQ(b.LiveCount(), 0u);
-    EXPECT_TRUE(twinA.expired()) << "a's twin is unreachable but still allocated";
-    EXPECT_TRUE(twinB.expired()) << "b's twin is unreachable but still allocated";
-    EXPECT_FALSE(FakeSharedKindSlotTable::ReleaseTwinByHandle(handle))
-        << "a second release for the same handle found a twin to drop";
-
-    // The holder that never twinned the handle is exactly as it was.
-    EXPECT_EQ(bystander.LiveCount(), 1u);
-    ASSERT_NE(bystander.FindByHandle(uninvolved), nullptr);
-
-    slots.Free(kKind, handle);
-    EXPECT_TRUE(FakeSharedKindSlotTable::ReleaseTwinByHandle(uninvolved));
-    slots.Free(kKind, uninvolved);
-    EXPECT_EQ(bystander.LiveCount(), 0u);
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore);
-}
-
-// The sweep and both of its drivers are RETIRED, and this is
-// the property that replaces them: an announced death releases the twin before the next creation
-// asks for a slot, so NOTHING accumulates under object churn.
-TEST(DirectGLESSlotTable, AnnouncedDeathKeepsObjectChurnFromAccumulatingWithoutASweep) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    auto& slots = MG_Pipe::MGPipeSlots();
-    constexpr Uint32 kChurn = 256u;
-    const Uint32 highWaterBefore = slots.HighWater(kKind);
-    const Uint32 liveBefore = slots.LiveCount(kKind);
-
-    FakeSlotTable table;
-    Uint32 peakLive = 0;
-    for (Uint32 i = 0; i < kChurn; ++i) {
-        const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0xF0000000ull + i);
-        table.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-        peakLive = std::max(peakLive, table.LiveCount());
-        // What a real object's death delivers (Espryt's notice consumer releases by the handle
-        // the notice carries; the client frees after it). That the six real classes do raise it
-        // is EveryReKeyedObjectClassAnnouncesItsOwnDeath below.
-        EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(handle));
-        slots.Free(kKind, handle);
-    }
-
-    EXPECT_EQ(peakLive, 1u) << peakLive << " twins were live at once with " << kChurn
-                            << " objects churned and every death announced - the release stopped dropping the twin";
-    EXPECT_EQ(table.LiveCount(), 0u);
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore) << "the churn leaked slots";
-    // 2 and not 1: on a cold allocator the high-water mark counts the RESERVED slot 0
-    // (kMGPipeFirstAllocatableSlot is 1) as well as the one slot this loop recycles.
-    EXPECT_LE(slots.HighWater(kKind) - highWaterBefore, 2u)
-        << "the slot space grew with the churn instead of being recycled";
-}
-
-// P2 step e2, the backend half. A sweep is a stand-in for a death notice; this is the release the
-// notice drives. It is idempotent, and it is GENERATION-EXACT: a late release for a dead handle
-// must not drop the twin of the slot's next owner.
-TEST(DirectGLESSlotTable, AnAnnouncedDeathReturnsTheSlotWithoutASweep) {
-    using namespace MobileGL;
-    constexpr MG_Pipe::MGPipeKind kKind = MG_Pipe::MGPipeKind::Query;
-
-    auto& slots = MG_Pipe::MGPipeSlots();
-    const Uint32 liveBefore = slots.LiveCount(kKind);
-
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle handle = MintFor(kKind, 0x1E2A0001ull);
-    table.GetOrCreate(handle) = MakeShared<FakeBackendObject>();
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore + 1u);
-
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(handle));
-    EXPECT_EQ(table.LiveCount(), 0u) << "the twin survived its own release";
-    EXPECT_EQ(table.FindByHandle(handle), nullptr);
-    // Idempotent: a repeated release finds nothing and says so.
-    EXPECT_FALSE(FakeSlotTable::ReleaseTwinByHandle(handle));
-    slots.Free(kKind, handle);
-    EXPECT_EQ(slots.LiveCount(kKind), liveBefore) << "the slot was not returned to the allocator";
-
-    // The successor at the recycled slot, and then a LATE release naming the dead generation.
-    const MG_Pipe::MGPipeHandle successor = MintFor(kKind, 0x1E2A0002ull);
-    ASSERT_EQ(successor.Slot, handle.Slot);
-    table.GetOrCreate(successor) = MakeShared<FakeBackendObject>();
-    EXPECT_FALSE(FakeSlotTable::ReleaseTwinByHandle(handle))
-        << "a release for a dead generation dropped the slot's next owner's twin";
-    EXPECT_NE(table.FindByHandle(successor), nullptr);
-    EXPECT_TRUE(FakeSlotTable::ReleaseTwinByHandle(successor));
-    slots.Free(kKind, successor);
-}
-
-// The firing side of e2, on ALL SIX re-keyed object classes - the round-3 review's MAJOR 3.
-// Until this round only ProgramObject and RenderbufferObject raised the notice and the other
-// four discovered their death in a sweep; the sweep is now retired, so a class that stopped
-// announcing would leak its twin and the driver storage that twin owns for the life of the
-// process. The notice has to arrive when the LAST SharedPtr drops - not when glDelete* marks
-// the name, because a still-bound object goes on living - so the objects are simply dropped.
-TEST(DirectGLESSlotTable, EveryReKeyedObjectClassAnnouncesItsOwnDeath) {
-    using namespace MobileGL;
-
-    static Vector<std::pair<MG_Pipe::MGPipeKind, Uint64>> notices;
-    notices.clear();
-    const MG_State::GLState::StateObjectDeathOps recording = {
-        .OnDestroyed = [](MG_Pipe::MGPipeKind kind, Uint64 lifetimeId,
-                          MG_Pipe::MGPipeHandle) { notices.emplace_back(kind, lifetimeId); },
-    };
-    const MG_State::GLState::StateObjectDeathOps* previous = MG_State::GLState::GetStateObjectDeathOps();
-    MG_State::GLState::SetStateObjectDeathOps(&recording);
-
-    Vector<std::pair<MG_Pipe::MGPipeKind, Uint64>> expected;
-    {
-        auto renderbuffer = MakeShared<MG_State::GLState::RenderbufferObject>(0u);
-        auto texture = MakeShared<MG_State::GLState::TextureObject2D>(0u);
-        auto framebuffer = MakeShared<MG_State::GLState::FramebufferObject>(1u);
-        auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
-
-        expected.emplace_back(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId());
-        expected.emplace_back(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
-
-        EXPECT_TRUE(notices.empty()) << "a live object announced its own death";
-    }
-
-    MG_State::GLState::SetStateObjectDeathOps(previous);
-
-    for (const auto& want : expected) {
-        EXPECT_NE(std::find(notices.begin(), notices.end(), want), notices.end())
-            << "kind " << static_cast<Uint32>(want.first) << " lifetime id " << want.second
-            << " was destroyed without announcing it, so its twin would wait for a sweep that "
-               "this arm no longer runs";
-    }
-}
-
-// ... and that the backend actually installs a consumer for it, rather than the two halves
-// each being fine on their own. Registered from ResolveEsprytSlotTablesArm(), i.e. exactly
-// when the arm that can answer a notice is the arm that runs.
-TEST(DirectGLESSlotTable, TheHandleArmInstallsTheDeathNoticeConsumer) {
-    using namespace MobileGL;
-
-    if (!MG_Backend::DirectGLES::EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the legacy arm keys on the frontend address and cannot answer a notice";
-    }
-    ASSERT_NE(MG_State::GLState::GetStateObjectDeathOps(), nullptr)
-        << "the handle arm runs but nothing consumes a death notice, so every twin still waits "
-           "for a garbage sweep";
-    EXPECT_NE(MG_State::GLState::GetStateObjectDeathOps()->OnDestroyed, nullptr);
-}
-
-// The gate on MAJOR 1 of the round-2 review: this binary's OTHER 82 cases - among them every
-// D13 "must not break" item - are only evidence about this package if they run on the arm this
-// package wrote. Before EsprytSlotArmEnvironment existed they did not, in any build directory
-// the P2 brief defines, and nothing said so; a gdb breakpoint on MGPipeSlotAllocator::Acquire
-// was the only way to find out. This case is that breakpoint, made falsifiable: delete the
-// environment and it goes red, and it goes red naming the arm rather than the symptom.
-TEST(DirectGLESSlotTable, TheTwinRegistryCasesInThisBinaryRunOnTheHandleArm) {
-    const char* knob = std::getenv("MOBILEGL_PIPE_PUSH");
-    if (knob != nullptr && *knob != '\0') {
-        GTEST_SKIP() << "the operator pinned the arm with MOBILEGL_PIPE_PUSH=" << knob;
-    }
-    EXPECT_TRUE(MobileGL::MG_Backend::DirectGLES::EsprytSlotTablesEnabled())
-        << "a push build of SanityTest resolved the LEGACY twin registry, so every case in this "
-           "binary that builds a twin - the scratch-FBO scrub, the three context-generation "
-           "guards, the sampled-set staleness walk, ScopedDirectGLESTextureBindings - is "
-           "exercising code this package did not change";
-    EXPECT_NE(MobileGL::MG_Config::Features.PipePush & MobileGL::MG_Pipe::kMGPipeSubsystemEsprytSlots, 0ull);
-}
-
-namespace {
-    // One kind's worth of the walk the re-key exists for - acquire, look up by object, look up
-    // by handle, delete, re-acquire - driven through the REAL registry global that every
-    // shipping path uses, and therefore through StateBackendObjectRegistry's arm dispatch.
-    //
-    // That "through the real registry" is the whole point of this helper. The eleven
-    // DirectGLESSlotTable cases above drive BackendSlotTable directly on the throwaway kinds
-    // Query and Fence, so they would pass unchanged had the six registries never been re-keyed;
-    // and of the D13 "must not break" cases only the sampled-set staleness walk makes a twin at
-    // all, all four of them of kind Texture. Five of the six re-keyed kinds therefore had no
-    // case that could go red for the switch-over. This is that case.
-    //
-    // No backend twin is constructed: every one of the six twin classes generates a driver id
-    // in its constructor, and none of that is what was re-keyed. What is asserted instead is
-    // that GetOrCreate, Find(object) and FindByHandle(handle) all name the SAME twin storage,
-    // that the handle is a real {slot, gen} rather than the null handle the legacy arm answers,
-    // and that a successor object landing on the freed slot gets a different Gen while the
-    // predecessor's handle resolves to nothing.
-    template <typename Registry, typename MakeObject>
-    void ExpectTheHandleArmDrivesThisKind(const char* kindName, MobileGL::MG_Pipe::MGPipeKind kind, Registry& registry,
-                                          MakeObject make) {
-        using namespace MobileGL;
-
-        auto first = make();
-        ASSERT_NE(first, nullptr) << kindName;
-        // The client's mint (the record would carry this handle), then the backend's adoption.
-        const Uint64 firstLifetimeId = first->GetLifetimeId();
-        const MG_Pipe::MGPipeHandle firstHandle = MG_Pipe::MGPipeSlots().Acquire(kind, firstLifetimeId);
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(firstHandle)) << kindName;
-        auto* const firstTwin = registry.GetOrCreateByHandle(firstHandle);
-        ASSERT_NE(firstTwin, nullptr) << kindName
-                                      << ": the real registry refused a handle the client minted, so this kind is "
-                                         "not running on the {slot, gen} arm at all";
-        ASSERT_NE(MG_State::GLState::GetStateObjectDeathOps(), nullptr)
-            << kindName << ": no death-notice consumer is installed";
-        EXPECT_EQ(registry.FindByHandle(firstHandle), firstTwin)
-            << kindName << ": the handle does not address the twin GetOrCreateByHandle handed back";
-
-        // The frontend object dies. NOTHING below sweeps - the destructor's own notice (which
-        // carries the handle) releases the twin and the client frees the slot after it, which is
-        // what makes this the e2/e3 pair end to end.
-        first.reset();
-        EXPECT_EQ(registry.FindByHandle(firstHandle), nullptr)
-            << kindName << ": the twin outlived the announced death of its object";
-        EXPECT_TRUE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(kind, firstLifetimeId)))
-            << kindName << ": the slot was still held after its object announced its death";
-
-        auto second = make();
-        ASSERT_NE(second, nullptr) << kindName;
-        const MG_Pipe::MGPipeHandle secondHandle = MG_Pipe::MGPipeSlots().Acquire(kind, second->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(secondHandle)) << kindName;
-        EXPECT_EQ(secondHandle.Slot, firstHandle.Slot)
-            << kindName
-            << ": the freed slot was not handed back, so this walk did not exercise "
-               "the recycle it exists to test";
-        EXPECT_NE(secondHandle.Gen, firstHandle.Gen)
-            << kindName
-            << ": Gen did not move on slot reuse - the predecessor's handle would "
-               "resolve to the successor's twin";
-        auto* const secondTwin = registry.GetOrCreateByHandle(secondHandle);
-        ASSERT_NE(secondTwin, nullptr) << kindName;
-        EXPECT_EQ(registry.FindByHandle(firstHandle), nullptr) << kindName << ": the STALE handle resolved to a twin";
-        EXPECT_EQ(registry.FindByHandle(secondHandle), secondTwin) << kindName;
-
-        second.reset();
-        EXPECT_EQ(registry.FindByHandle(secondHandle), nullptr) << kindName;
-    }
-} // namespace
-
-// The gate on MAJOR 2 of the round-3 review: every kind this package re-keyed, exercised
-// through the registry the shipping code calls, on the arm this package wrote.
-TEST(DirectGLESSlotTable, EverySwitchedOverKindResolvesItsTwinThroughTheHandleArm) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
-
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the legacy arm keys twins on the frontend heap address and answers the "
-                        "null handle, so there is no {slot, gen} walk to drive";
-    }
-
-    ExpectTheHandleArmDrivesThisKind("Framebuffer", MG_Pipe::MGPipeKind::Framebuffer,
-                                     FramebufferImpl::g_backendFramebufferObjects,
-                                     [] { return MakeShared<FramebufferObject>(1u); });
-    ExpectTheHandleArmDrivesThisKind("Renderbuffer", MG_Pipe::MGPipeKind::Renderbuffer,
-                                     RenderbufferImpl::g_backendRenderbufferObjects,
-                                     [] { return MakeShared<RenderbufferObject>(0u); });
-}
-
-// P4a (ID-8): the backend death notice is the REDUNDANT SECOND PATH for every kind the client
-// mints, and it must be IDEMPOTENT - the client's own helper emits the wire delete, raises this
-// notice and frees the slot, in that order, so whichever of the two frees first wins and the
-// other must find nothing and do nothing.
-//
-// Driven through the REAL consumer the backend installed rather than through a recording stub:
-// what is under test is Espryt's OnFrontendStateObjectDestroyed arm, including the SamplerViewCso
-// arm P4a adds, and a stub would prove only that the test can call itself.
-TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
-
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the legacy arm keys twins on the frontend heap address and cannot answer "
-                        "a death notice at all";
-    }
-
-    const MG_State::GLState::StateObjectDeathOps* ops = MG_State::GLState::GetStateObjectDeathOps();
-    ASSERT_NE(ops, nullptr) << "the backend installed no death-notice consumer";
-    ASSERT_NE(ops->OnDestroyed, nullptr);
-
-    // The sampler view first, because it is the arm P4a adds and the only kind whose notice
-    // names a lifetime id belonging to ANOTHER object (the texture the view was minted off).
-    struct KindCase {
-        const char* name;
-        MG_Pipe::MGPipeKind kind;
-        Uint64 lifetimeId;
-        // m-9: the handle the object held before it died, so the ABA leg below can prove the
-        // slot came back AT A MOVED GENERATION. ID-8's third case ("a notice for a slot
-        // re-minted at a new generation") was covered for SamplerViewCso only; a double free
-        // skips a generation, and nothing here would have caught that for the other five.
-        MG_Pipe::MGPipeHandle handle;
-    };
-    Vector<KindCase> cases;
-    {
-        auto texture = MakeShared<TextureObject2D>(0u);
-        auto renderbuffer = MakeShared<RenderbufferObject>(0u);
-        auto framebuffer = MakeShared<FramebufferObject>(1u);
-        auto sampler = MakeShared<SamplerObject>(0u);
-
-        // The client's mint, then the backend's adoption by that handle.
-        const auto handleFor = [](MG_Pipe::MGPipeKind kind, Uint64 lifetimeId) {
-            return MG_Pipe::MGPipeSlots().Acquire(kind, lifetimeId);
-        };
-        (void)RenderbufferImpl::g_backendRenderbufferObjects.GetOrCreateByHandle(
-            handleFor(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId()));
-        (void)FramebufferImpl::g_backendFramebufferObjects.GetOrCreateByHandle(
-            handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId()));
-        cases.push_back({"Renderbuffer", MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId(),
-                         handleFor(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId())});
-        cases.push_back({"Framebuffer", MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId(),
-                         handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId())});
-
-        for (const auto& one : cases) {
-            EXPECT_FALSE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(one.kind, one.lifetimeId)))
-                << one.name << ": nothing was twinned, so this walk proves nothing";
-        }
-        // The real destructors run here and raise the first notice.
-    }
-
-    for (const auto& one : cases) {
-        EXPECT_TRUE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(one.kind, one.lifetimeId)))
-            << one.name << ": the object's own death did not return its slot";
-        // Second and third deliveries of the dead handle: nothing to release, no abort.
-        ops->OnDestroyed(one.kind, one.lifetimeId, one.handle);
-        ops->OnDestroyed(one.kind, one.lifetimeId, one.handle);
-        EXPECT_TRUE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(one.kind, one.lifetimeId)))
-            << one.name << ": a redundant notice resurrected a mapping";
-
-        // m-9, THE ABA LEG: the slot really came back, and its generation MOVED. Two redundant
-        // notices plus the object's own death are three chances to free one slot twice, and a
-        // double free is invisible in every assertion above - it shows up here, as a successor
-        // handed the same {slot, gen} the dead object held, which is precisely the handle a
-        // surviving memo would still be naming.
-        auto successor = MakeShared<TextureObject2D>(0u);
-        const MG_Pipe::MGPipeHandle reused = MG_Pipe::MGPipeSlots().Acquire(one.kind, successor->GetLifetimeId());
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(reused)) << one.name;
-        if (reused.Slot == one.handle.Slot) {
-            EXPECT_NE(reused.Gen, one.handle.Gen) << one.name
-                                                  << ": the slot came back at the SAME generation, so a memo holding "
-                                                     "the dead object's handle would resolve to its successor's twin";
-        }
-        MG_Pipe::MGPipeSlots().Free(one.kind, reused);
-    }
-}
-
-// The two-holder fix, end to end through the REAL framebuffer registry and the REAL destructor:
-// a by-value copy of FramebufferImpl::g_backendFramebufferObjects - which is precisely what
-// can make while one framebuffer is live. Both holders must
-// drop the twin on the same notice the registry global does, with no sweep and no second call.
-TEST(DirectGLESSlotTable, ASavedCopyOfARealRegistryDropsTheTwinOnTheSameNotice) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
-
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the legacy arm keys twins on the frontend heap address and cannot "
-                        "answer a death notice";
-    }
-
-    auto& registry = FramebufferImpl::g_backendFramebufferObjects;
-    auto framebuffer = MakeShared<FramebufferObject>(1u);
-    const MG_Pipe::MGPipeHandle handle =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(handle));
-    ASSERT_NE(registry.GetOrCreateByHandle(handle), nullptr);
-
-    // The fixture's shape: copy the registry while the twin is live.
-    auto saved = registry;
-    ASSERT_NE(saved.FindByHandle(handle), nullptr) << "the copy did not carry the live entry";
-
-    // The real destructor raises the real notice; nothing else runs.
-    framebuffer.reset();
-    EXPECT_EQ(registry.FindByHandle(handle), nullptr) << "the registry global kept the twin";
-    EXPECT_EQ(saved.FindByHandle(handle), nullptr)
-        << "the saved copy kept the dead framebuffer's twin - the dispatcher told one holder only";
-}
-
 TEST(DirectGLESBufferDrawProbe, CpuReadsRejectStaleMappedBacking) {
     using namespace MobileGL;
     using namespace MobileGL::MG_Backend::DirectGLES::BufferImpl;
@@ -3180,104 +2490,3 @@ TEST(DirectGLESBufferDrawProbe, CpuReadsRejectStaleMappedBacking) {
     ASSERT_NE(bytes, nullptr);
     EXPECT_EQ(*bytes, shadowByte);
 }
-
-// R-8's NEGATIVE CONTROL, at the level of the probe above rather than at the level of the
-// accessor. `CapsMirrorTest.AMaskWithoutAFamilyRefusesItAndNamesIt` already pins that
-// `ServerConsumes` counts and names a refusal; what it cannot pin is that the LIVENESS GATE
-// the probe above depends on actually asks it. This case is the pair: the op table is
-// registered - so the pre-R-8 read (`MGPipeGetResourceOps() != nullptr`) would answer
-// "enabled" - and the caps mask is EMPTY, so the only honest answer is "no consumer".
-//
-// AND THE REFUSAL IS COUNTED, NOT INFERRED. "No record appeared" is satisfied by a client that
-// never ran at all: a typo in the fixture, a subsystem bit left clear, a BufferObject that
-// threw. Asking `ConsumerRefusals()` for a DELTA and `LastRefusedSubsystem()` for the family's
-// own bit is a statement that the gate was reached, asked the mirror, and was told no - which
-// is the fact R-8 exists to establish. Put `MGPipeGetResourceOps() != nullptr` back into
-// MGPipeResourceSubsystemEnabled() and this goes red on the record, not on the counter.
-
-
-// P3a REWORK M-1's gate (contract-review M2). The minting overload's symmetric `!=` is safe
-// because its handle comes out of the allocator and can never be behind the entry; the HANDLE
-// overload's input ARRIVES in a payload, so a generation BEHIND the live entry's is reachable -
-// and adopting it destroyed the incumbent's twin (a driver id, a persistent map, a pooled
-// store, dropped by a defaulted destructor that deletes nothing) and stamped the slot back to
-// the dead generation, after which the incumbent's own FindByHandle refused it.
-TEST(DirectGLESSlotTable, AGenerationBehindTheLiveTwinIsRefusedRatherThanAdopted) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-
-    FakeSlotTable table;
-    const MG_Pipe::MGPipeHandle current{7u, 2u};
-    const MG_Pipe::MGPipeHandle stale{7u, 1u};
-
-    auto& incumbent = table.GetOrCreate(current);
-    incumbent = MakeShared<FakeBackendObject>();
-    incumbent->marker = 0xC0FFEE;
-    const FakeBackendObject* const raw = incumbent.get();
-
-    auto& answer = table.GetOrCreate(stale);
-    EXPECT_EQ(answer, nullptr) << "a backwards generation was handed a twin rather than refused; FindByHandle refuses "
-                                  "the same input, so the two entry points disagreed";
-
-    auto* const still = table.FindByHandle(current);
-    ASSERT_NE(still, nullptr) << "the live twin's entry was retired by a handle from its past";
-    EXPECT_EQ(still->get(), raw)
-        << "the incumbent's twin was destroyed by a stale handle - the driver storage it owned "
-           "went with it, and the incumbent would silently be handed a fresh empty twin";
-    EXPECT_EQ((*still)->marker, 0xC0FFEE);
-
-    // Forward is still a recycle, which is the direction the comment always covered.
-    const MG_Pipe::MGPipeHandle successor{7u, 3u};
-    auto& next = table.GetOrCreate(successor);
-    EXPECT_EQ(next, nullptr) << "a successor at a recycled slot inherited its predecessor's twin";
-    EXPECT_EQ(table.FindByHandle(current), nullptr) << "the predecessor's handle still resolves";
-
-    // And a slot past the table's bound is refused rather than resized to.
-    auto& absurd = table.GetOrCreate(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u});
-    EXPECT_EQ(absurd, nullptr) << "an unbounded client slot decided a vector resize";
-    EXPECT_EQ(table.FindByHandle(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u}), nullptr);
-}
-
-// ==========================================================================================
-// P5e (vi), CONTRACT-P5E §5.1: THE DRAW'S BUFFERS COME FROM THE RECORD, NOT FROM THE VAO.
-// ==========================================================================================
-//
-// The two cases below are BRIEF-P5E's red-onces (2) and (3) for this package, and they are
-// built the way ID-102 says a red-once has to be: the thing under test is THE PRODUCTION
-// DECISION ITSELF (BufferImpl::ResolveDrawVertexBuffersFromRecord and
-// ResolveDrawIndexBufferFromRecord, which are the only enumeration
-// SyncNeccessaryBuffers' record arm has), not a copy of it written here. Both take the applier
-// state and NOTHING ELSE, so the only way to revert §5.1's substitution is to put a frontend
-// read back inside one of them - and then these go red naming the field.
-//
-// THE SETUP IS THE DIVERGENCE ITSELF: the frontend VAO is pointed at a buffer the RECORD does
-// not name. That state is unreachable in one process today (the client re-emits at every
-// validate point, so the two always agree); under run-ahead it is the ordinary state of the
-// world, because the client has moved on by the time the record is applied. Producing it here
-// by hand is the only way to ask "which one did you read" at all.
-//
-// WHAT IS NOT HERE, and deliberately: the ensure, the memo and the clean probe. They need an ES
-// context and a driver, and DirectGLES.Split.* is where they are exercised
-// (ClientVertexArrayScenario, TriangleScenario, IndexedDrawFamilyScenario and the rest of the
-// lane draw through exactly this arm).
-
-
-// Red-once (3), the index half. The claim has TWO parts and the second is what this package
-// added: the handle comes from st.IndexBuffer.Res, and IndexBufferSerial comes with it - the
-// legacy and push-monolith arms re-read the VAO's element slot on every indexed draw and so see
-// a rebind for free, while this arm reads nothing and needs the serial in the key
-// (ResolvedDrawBuffers::iboSerial). A rebind of the SAME buffer still moves the serial, which is
-// exactly the case an identity-only compare would call a hit.
-
-
-// P12 (on-screen server window): A SERVER SESSION ENDS IN A PROCESS THAT OUTLIVES IT.
-//
-// The in-process display server (the display Activity's process) runs its sessions one after
-// another in ONE process, and each new client mints its handles from the same {slot, gen} space
-// again. The twin tables are process globals, so the twins the previous session built - naming ids
-// of the context its backend destroyed - answered for the next session's objects: on the device
-// the second on-screen OpenRA replay linked no program (ssim 0.00004) and the third crashed inside
-// Adreno's glDrawElements; on llvmpipe the second replay failed the same way. The server backend's
-// destruction under a transport - the end of a session - now drops every twin (without a driver
-// call), and monolith keeps its twins. Red once: remove the DropEveryTwinForEndedServerSession
-// call from ~BackendObject_DirectGLES and the first half of this case fails at every kind.

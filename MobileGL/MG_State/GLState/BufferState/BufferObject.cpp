@@ -14,13 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <MG_Pipe/PipeMutation.h>
 // The client role's persistent-map tracker (P13 W5: the record arm's, so beside this file).
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_Util/Debug/Log.h>
 
 #include <cstdlib>
-#include <MG_Util/Metrics/PipeStats.h>
 
 namespace MobileGL::MG_State::GLState {
     namespace {
@@ -87,7 +85,7 @@ namespace MobileGL::MG_State::GLState {
         // tracker is a leaked singleton whose entries are raw pointers, and an entry that
         // outlives its object is the one failure this set must not have. Forget is a no-op
         // for a buffer that was never a member.
-        MG_Record::PersistentMapTracker::Instance().Forget(*this);
+        MG_State::GLState::PersistentMapTracker::Instance().Forget(*this);
         {
             const std::lock_guard<std::recursive_mutex> lock(g_persistentReadMapsMutex);
             g_livePersistentReadMaps.erase(m_lifetimeId);
@@ -97,13 +95,11 @@ namespace MobileGL::MG_State::GLState {
 
     void BufferObject::NotifyRespecify() {
         ++m_changeSerial;
-        MGP_NOTE_AGGREGATE(BufferChange);
         if (g_bufferOps && g_bufferOps->Respecify) g_bufferOps->Respecify(*this);
     }
 
     void BufferObject::NotifySubData(SizeT offset, SizeT size) {
         ++m_changeSerial;
-        MGP_NOTE_AGGREGATE(BufferChange);
         if (size == 0) return;
         m_hasDefinedContent = true;
         if (g_bufferOps && g_bufferOps->SubData) g_bufferOps->SubData(*this, offset, size);
@@ -111,7 +107,6 @@ namespace MobileGL::MG_State::GLState {
 
     void BufferObject::NotifyFlushMappedRange(Range1D range, Flags<BufferMappingAccessBit> appAccess) {
         ++m_changeSerial;
-        MGP_NOTE_AGGREGATE(BufferChange);
         if (range.start >= range.end) return;
         m_hasDefinedContent = true;
         if (g_bufferOps && g_bufferOps->FlushRange) g_bufferOps->FlushRange(*this, range, appAccess);
@@ -124,7 +119,6 @@ namespace MobileGL::MG_State::GLState {
             // undefined store to "has content" - that would cost the next orphaning
             // respecification a full-size upload of bytes the application never wrote.
             ++m_changeSerial;
-            MGP_NOTE_AGGREGATE(BufferChange);
             return;
         }
         m_hasDefinedContent = true;
@@ -132,7 +126,6 @@ namespace MobileGL::MG_State::GLState {
             // The write already landed in coherent GPU memory; the backend has no separate
             // copy to sync. Only bump the serial so cached transient slices invalidate.
             ++m_changeSerial;
-            MGP_NOTE_AGGREGATE(BufferChange);
             return;
         }
         NotifySubData(offset, size);
@@ -153,14 +146,12 @@ namespace MobileGL::MG_State::GLState {
     Bool BufferObject::TryAdoptResidentStorage(Bool trackedMap) {
         if (m_size == 0 || !g_bufferOps || !g_bufferOps->MapPersistent) return false;
         SharedPtr<std::atomic<Bool>> lifetime;
-        if (MG_Util::PipeStats::Enabled())
-            MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::MapPersistentRoundtrips, 1);
         void* base = g_bufferOps->MapPersistent(*this, lifetime);
         if (!base || !lifetime) return false;
         std::erase_if(g_residentMappings, [](const auto& mapping) { return mapping.expired(); });
         g_residentMappings.push_back(lifetime);
         // Unprotect the shadow before adoption frees its pages.
-        if (trackedMap) MG_Record::PersistentMapTracker::Instance().Forget(*this);
+        if (trackedMap) MG_State::GLState::PersistentMapTracker::Instance().Forget(*this);
         m_resource.AdoptPersistentMap(base, std::move(lifetime));
         return true;
     }
@@ -373,31 +364,17 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void BufferObject::SyncPersistentMappedRange() {
-        MG_Record::PersistentMapTracker::Instance().PushBlocksFor(*this);
+        MG_State::GLState::PersistentMapTracker::Instance().PushBlocksFor(*this);
     }
 
     void BufferObject::PushMappedSpanBlock(SizeT offset, SizeT size) {
         if (size == 0) return;
         NotifySubData(offset, size);
-        if (MG_Util::PipeStats::Enabled()) {
-            // THE persistent-map-push SITE: the bytes an application wrote through a map with
-            // no API call, which a split build therefore has to ship.
-            //
-            // THESE BYTES ARE ALSO COUNTED AS stage-buffer, and that overlap is stated in the
-            // inventory rather than avoided. At tier T2 a pushed block IS an ordinary
-            // resource_subdata, so it reaches Ops_H_SubData, is queued into pendingRanges and
-            // is staged like any other write. Subtracting it at the staging site would make
-            // stage-buffer under-report what the BACKEND actually moves, which is the question
-            // that class exists to answer; the two counters are different questions about the
-            // same bytes and PipeStats.cpp:33-35 now says so.
-            MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush, static_cast<Uint64>(size));
-        }
     }
 
     void BufferObject::NotePersistentMapStateChanged() {
         NotePersistentReadMapStateChanged();
-        if (MG_Record::PersistentMapTracker::PushIsArmed())
-            MG_Record::PersistentMapTracker::Instance().NoteMapStateChanged(*this);
+        MG_State::GLState::PersistentMapTracker::Instance().NoteMapStateChanged(*this);
         const Bool live = m_isMapped && (m_mappingAccess & BufferMappingAccessBit::Write) &&
                           !m_resource.IsGpuResident() && !HasLostMapping();
         if (live == m_hasLiveHostWrites) return;
@@ -412,7 +389,6 @@ namespace MobileGL::MG_State::GLState {
                         data.size, m_size);
         Memcpy(m_resource.Bytes() + atOffset, data.data, data.size);
         ++m_changeSerial;
-        MGP_NOTE_AGGREGATE(BufferChange);
         // A whole-store writeback clears the pending mark when it covers the latest GPU write.
         // A delayed capture may have produced bytes before a later dispatch marked this buffer
         // again, so only a newer producedAtSeq can retire the mark. Zero denotes a synchronous
@@ -528,7 +504,6 @@ namespace MobileGL::MG_State::GLState {
         if (bytes.size > 0 && g_bufferOps && g_bufferOps->ResidentSubData &&
             g_bufferOps->ResidentSubData(*this, offset, bytes)) {
             ++m_changeSerial;
-            MGP_NOTE_AGGREGATE(BufferChange);
             MarkGpuWritten();
             return;
         }

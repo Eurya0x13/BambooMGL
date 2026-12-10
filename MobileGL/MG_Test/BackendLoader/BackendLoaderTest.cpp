@@ -1625,11 +1625,6 @@ TEST(LocatedIoBlockProbe, ReportsTheDefectOnlyWhenTheUnlocatedControlCarriesTheP
     EXPECT_EQ(g_fake.ioBlockDraws, 0u) << "an entry-point-gated probe must not draw at all";
 }
 
-// The six per-axis compute limits are the backend-owned answers that cross the MGPipe boundary
-// inside MGPCaps (DynamicBackendParameters::MaxComputeWorkGroupCount/Size), so the loader has
-// to take EACH axis from glGetIntegeri_v rather than leave an initializer - or one axis's
-// answer - in the other slots. The integration side (AdvertisedLimitsScenario) pins the copy
-// against the live getter on both backends; this pins the driver-to-caps step on its own.
 TEST(ComputeWorkGroupCapabilities, TakesEveryAxisFromTheIndexedQuery) {
     const auto funcs = MakeFakeGLESFunctions();
     ResetFakeDriver();

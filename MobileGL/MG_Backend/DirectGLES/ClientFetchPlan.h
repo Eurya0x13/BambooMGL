@@ -1,19 +1,20 @@
-// MobileGL - MobileGL/MG_Impl/Pipe/ClientFetchPlan.h
+// BambooMGL - MobileGL/MG_Backend/DirectGLES/ClientFetchPlan.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 #pragma once
 
-#include <MG_Pipe/MGPipeTypes.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <algorithm>
 #include <cstring>
 #include <limits>
 
-namespace MobileGL::MG_Pipe {
+namespace BambooMGL_Backend::DirectGLES {
+    using namespace MobileGL;
 
-    struct MGPipeClientIndirect {
+    struct ClientIndirect {
         Uint64 Offset = 0;
         Uint64 ParameterOffset = 0;
         Uint32 Stride = 0;
@@ -22,7 +23,7 @@ namespace MobileGL::MG_Pipe {
     };
 
     // Borrow the application's draw argument arrays for the duration of the call.
-    struct MGPipeClientDrawInputs {
+    struct ClientDrawInputs {
         const GLint* Firsts = nullptr;
         const GLsizei* Counts = nullptr;
         const void* const* Indices = nullptr;
@@ -35,14 +36,14 @@ namespace MobileGL::MG_Pipe {
         Bool StageSingleIndexArray = false;
         Bool PrimitiveRestart = false;
         Uint32 RestartIndex = 0;
-        const MGPipeClientIndirect* Indirect = nullptr;
+        const ClientIndirect* Indirect = nullptr;
         Bool WantVertices = false;
     };
 
     // Where a byte request is aimed. Both kinds are buffers a GL context names; they are
     // distinguished because the two roles resolve them from different places and a reader
     // that answered one for the other would size an upload off the wrong bytes.
-    enum class MGPipeClientBufferKind : Uint8 {
+    enum class ClientBufferKind : Uint8 {
         Element,         // the bound GL_ELEMENT_ARRAY_BUFFER, for the index stream
         IndirectCommand, // the bound GL_DRAW_INDIRECT_BUFFER, for the command block
         IndirectCount,   // the bound GL_PARAMETER_BUFFER, for an *IndirectCount form's count
@@ -50,10 +51,10 @@ namespace MobileGL::MG_Pipe {
 
     // Reads `size` bytes at `offset` of the named buffer on the CPU. False when the bytes do
     // not exist on this side, which is a refusal rather than a guess.
-    using MGPipeClientBufferReader = Bool (*)(void* user, MGPipeClientBufferKind kind, Uint64 offset, SizeT size,
-                                              void* destination);
+    using ClientBufferReader = Bool (*)(void* user, ClientBufferKind kind, Uint64 offset, SizeT size,
+                                        void* destination);
 
-    struct MGPipeClientFetch {
+    struct ClientFetch {
         Uint64 Start = 0; // First vertex for arrays, byte offset for indexed draws.
         Uint32 Count = 0;
         Int32 BaseVertex = 0;
@@ -66,21 +67,21 @@ namespace MobileGL::MG_Pipe {
     // the monolith arm's frontend object are both read this way. Reconciles a pending GPU write
     // first, because a shader-written index or command block is exactly the case this plan
     // exists to handle.
-    inline Bool MGPipeReadBufferShadow(const SharedPtr<MG_State::GLState::BufferObject>& buffer, Uint64 offset,
-                                       SizeT size, void* destination) {
+    inline Bool ReadBufferShadow(const SharedPtr<MG_State::GLState::BufferObject>& buffer, Uint64 offset, SizeT size,
+                                 void* destination) {
         if (!buffer || offset > buffer->GetSize() || size > buffer->GetSize() - offset) return false;
         if (!buffer->SyncGpuWrites()) return false;
         buffer->DownloadSubData(destination, static_cast<SizeT>(offset), size);
         return true;
     }
 
-    class MGPipeClientFetchPlan {
+    class ClientFetchPlan {
     public:
         // False when the draw's fetched elements cannot be determined - an index or command
         // block this side cannot read, an index stream that leaves the client array, an index
         // that runs below the base vertex. A caller must then refuse the draw rather than
         // snapshot a guess: the elements it would leave out are the ones the draw reads.
-        Bool Build(const MGPipeClientDrawInputs& inputs, MGPipeClientBufferReader reader, void* user) {
+        Bool Build(const ClientDrawInputs& inputs, ClientBufferReader reader, void* user) {
             m_inputs = inputs;
             m_fetches.clear();
             m_vertices.clear();
@@ -122,7 +123,7 @@ namespace MobileGL::MG_Pipe {
             return m_inputs.Indirect ? m_fetches.size() : static_cast<SizeT>(m_inputs.DrawCount);
         }
 
-        MGPipeClientFetch Fetch(SizeT draw) const {
+        ClientFetch Fetch(SizeT draw) const {
             if (m_inputs.Indirect) return m_fetches[draw];
             return {
                 m_inputs.Firsts                ? static_cast<Uint64>(m_inputs.Firsts[draw])
@@ -136,13 +137,13 @@ namespace MobileGL::MG_Pipe {
             };
         }
 
-        Bool ReadIndirectFetches(const MGPipeClientDrawInputs& inputs, MGPipeClientBufferReader reader, void* user) {
-            const MGPipeClientIndirect& indirect = *inputs.Indirect;
+        Bool ReadIndirectFetches(const ClientDrawInputs& inputs, ClientBufferReader reader, void* user) {
+            const ClientIndirect& indirect = *inputs.Indirect;
             Uint32 count = indirect.DrawCount;
             if (indirect.HasParameterBuffer) {
                 Uint32 actual = 0;
-                if (reader == nullptr || !reader(user, MGPipeClientBufferKind::IndirectCount, indirect.ParameterOffset,
-                                                 sizeof(actual), &actual)) {
+                if (reader == nullptr ||
+                    !reader(user, ClientBufferKind::IndirectCount, indirect.ParameterOffset, sizeof(actual), &actual)) {
                     return false;
                 }
                 count = std::min(count, actual);
@@ -154,7 +155,7 @@ namespace MobileGL::MG_Pipe {
                 const Uint64 displacement = static_cast<Uint64>(i) * stride;
                 if (displacement > std::numeric_limits<Uint64>::max() - indirect.Offset) return false;
                 Uint32 words[5]{};
-                if (reader == nullptr || !reader(user, MGPipeClientBufferKind::IndirectCommand,
+                if (reader == nullptr || !reader(user, ClientBufferKind::IndirectCommand,
                                                  indirect.Offset + displacement, commandBytes, words)) {
                     return false;
                 }
@@ -169,7 +170,7 @@ namespace MobileGL::MG_Pipe {
         // The index stream's own answer. Arrays are contiguous by construction; an indexed
         // draw has to read the indices to learn which vertices it names, which is the whole
         // reason a GPU-written element buffer makes this a readback rather than arithmetic.
-        Bool ReadVertices(const MGPipeClientDrawInputs& inputs, MGPipeClientBufferReader reader, void* user) {
+        Bool ReadVertices(const ClientDrawInputs& inputs, ClientBufferReader reader, void* user) {
             for (SizeT draw = 0; draw < FetchCount(); ++draw) {
                 const auto fetch = Fetch(draw);
                 if (!fetch.Count || !fetch.Instances) continue;
@@ -191,7 +192,7 @@ namespace MobileGL::MG_Pipe {
                 } else {
                     indexBytes.resize(static_cast<SizeT>(size));
                     if (reader == nullptr ||
-                        !reader(user, MGPipeClientBufferKind::Element, offset, indexBytes.size(), indexBytes.data())) {
+                        !reader(user, ClientBufferKind::Element, offset, indexBytes.size(), indexBytes.data())) {
                         return false;
                     }
                     data = indexBytes.data();
@@ -212,8 +213,8 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-        MGPipeClientDrawInputs m_inputs{};
-        Vector<MGPipeClientFetch> m_fetches;
+        ClientDrawInputs m_inputs{};
+        Vector<ClientFetch> m_fetches;
         Vector<Uint64> m_vertices;
     };
-} // namespace MobileGL::MG_Pipe
+} // namespace BambooMGL_Backend::DirectGLES

@@ -6,46 +6,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// THE BLOCK-GRANULARITY PERSISTENT-MAP PUSH (P5 R-6, CONTRACT-P5.md section 3, table 2's
-// second set). Owner: package b1.
-//
-// WHY THIS EXISTS AT ALL. A coherent persistent map is the one buffer shape with no per-write
-// API call: the application memcpys through the pointer and neither a serial, an epoch nor a
-// record moves. In monolith that is free, because the pointer IS the backend's GPU storage -
-// MEASUREMENTS.md §1.4 prices the adoption at p99 163 -> 21 ms and ~400 MB saved, and
-// ARCHITECTURE.md §12 requires it to hold unmoved for the whole monolith track. Across a
-// process boundary the adopted address is meaningless, so P5 runs at tier T2 (emulate): the
-// client keeps the shadow, MGPipeApplyMapPersistent declines, and the bytes the application
-// wrote with no call have to be SHIPPED. `persistent-map-push` (PipeStats `pmap`) is exactly
-// those bytes, and it is structurally zero while adoption survives - which is why forcing T2
-// and wiring the counter are one deliverable and not two.
-//
-// THE SET. `m_livePersistentMaps` is SyncPersistentMappedRange's own early-out chain
-// (BufferObject.cpp:341-353) read as a membership test - mapped, NOT GPU-resident, Persistent,
-// Write, NOT FlushExplicit, non-empty mapped range - and nothing else. Reading it as a
-// predicate rather than re-deriving one is deliberate: the day that chain grows a sixth
-// early-out, a re-derived predicate silently keeps pushing a buffer the monolith path stopped
-// pushing, and the two arms diverge with no test able to say so. IsLivePersistentMap() is the
-// single spelling; BufferObject::SyncPersistentMappedRange is held to it by a unit case.
-//
-// THE GRANULARITY. 64 KiB blocks (BlockBytes()), keyed {MGPipeHandle, blockIndex} - the key
-// is implicit, because a block ships as an ORDINARY resource_subdata record whose destination
-// range is [blockIndex * blockBytes, + blockBytes). NO NEW RECORD KIND: the existing record is
-// already chunked by MGPipeForEachSubDataRecordRange and already acceptance-gated, and a second
-// way to say "these bytes go there" is a second way to get it wrong.
-//
-// Only changed blocks ship. At each validate point a member pushes just the blocks written
-// since its last push. A map the mprotect write-fault tracker holds (MOBILEGL_PIPE_PERSISTENT_MPROTECT;
-// Linux and Android) has its pages protected read-only after each push, and a write fault marks
-// its page dirty; any other map compares each block's hash with the one the last push saw
-// (MOBILEGL_IPC_PERSISTENT_HASH_SUPPRESS; 0 restores the whole-span push). ARCHITECTURE.md §12
-// describes this dirty-page tracking and hash suppression.
-//
-// ORDERING IS THE CORRECTNESS PROPERTY, NOT THE GRANULARITY. In monolith the push is a memcpy
-// on the same thread as the draw that follows it, so the bytes the application wrote before
-// the draw are the bytes the draw sees. Under split both travel SEG_CMD in order, so the ring
-// preserves it - PROVIDED the push is emitted AT the validate point and not lazily. A push
-// deferred past its own draw record is the C-1 regression re-committed at the transport layer.
 
 #pragma once
 #include <Includes.h>
@@ -59,7 +19,7 @@ namespace MobileGL::MG_State::GLState {
     class BufferObject;
 } // namespace MobileGL::MG_State::GLState
 
-namespace MobileGL::MG_Record {
+namespace MobileGL::MG_State::GLState {
 
     // The mprotect tracker's per-map slot, declared at namespace scope rather than in the
     // .cpp's anonymous namespace so PersistentMapTracker's membership map can CACHE a
@@ -102,7 +62,6 @@ namespace MobileGL::MG_Record {
         static constexpr Uint64 BlockBytes() { return 64ull * 1024ull; }
         // Transport != Monolith. The whole module is inert on the monolith path: an extra
         // resource_subdata record there would be new behavior, which D-J forbids.
-        static Bool PushIsArmed();
 
         // r1 (P5-close codex finding 1, ID-52): true on the SERVER role's thread - the apply thread
         // of a running ServerLoop, which under inproc lives in this very process. This module is
@@ -258,6 +217,6 @@ namespace MobileGL::MG_Record {
     // into PushBlocksFor through BufferObject::SyncPersistentMappedRange, so the push already
     // happens at every point monolith pushes at. They retire into THIS call at P8, when the
     // draw-path binding walks move to the client.
-    void PushPersistentMapsBeforeVerb();
+    void FlushPersistentMappedWrites();
 
-} // namespace MobileGL::MG_Record
+} // namespace MobileGL::MG_State::GLState

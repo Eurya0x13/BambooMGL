@@ -98,11 +98,6 @@ namespace MobileGL {
                 // (EGL_OPENGL_API with no context current).
                 EGLenum GetCurrentContextClientAPI() const;
 
-                // P14 S1. The wire identity of a context, and of the context the CALLING THREAD
-                // has current (0 when it has none - the release edge's value, and the value a
-                // session that never crossed a bind_context answers with). Read by MG_Impl's two
-                // producers: EGLImpl's CreateContext/DestroyContext control frames and PipeFill's
-                // bind_context emission at the make-current edge.
                 Uint64 GetContextClientToken(EGLContextHandle context) const;
                 Uint64 GetContextShareGroupToken(EGLContextHandle context) const;
                 Uint64 CurrentContextClientToken() const;

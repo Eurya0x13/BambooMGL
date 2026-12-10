@@ -8,9 +8,9 @@
 // End of Source File Header
 
 #include "VertexArrayObject.h"
+#include <MG_State/GLState/Core.h>
 
 #include <atomic>
-#include <MG_Pipe/PipeMutation.h>
 
 namespace MobileGL::MG_State::GLState {
     // Starts at 1 so a zero-initialized memo slot can never carry a live object's id.
@@ -313,7 +313,6 @@ namespace MobileGL::MG_State::GLState {
         ++m_attributeVersions[index].FormatVersion;
         ++m_configVersion;
         ++m_elementsVersion;
-        MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 
     void VertexArrayObject::BumpAttributeBufferVersion(Uint index, Bool presenceChanged) {
@@ -324,7 +323,6 @@ namespace MobileGL::MG_State::GLState {
         // The record zeroes an attribute's offset when it has no buffer, so presence is part
         // of what it says; which buffer is not.
         if (presenceChanged) ++m_elementsVersion;
-        MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 
     void VertexArrayObject::BumpAttributeSwitchVersion(Uint index) {
@@ -333,7 +331,6 @@ namespace MobileGL::MG_State::GLState {
         ++m_attributeVersions[index].SwitchVersion;
         ++m_configVersion;
         ++m_elementsVersion;
-        MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 
     const VertexAttributeVersion& VertexArrayObject::GetAttributeVersion(Uint index) const {

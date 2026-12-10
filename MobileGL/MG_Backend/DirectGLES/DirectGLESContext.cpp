@@ -13,18 +13,6 @@
 #include <system_error>
 
 namespace MobileGL::MG_Backend::DirectGLES {
-    namespace PrgramImpl {
-        // The identity+version key above is only monotonic WITHIN one GLContext: a
-        // library teardown + re-init frees every FramebufferObject and restarts the
-        // draw slot's counter at zero, so a recycled FBO address with coinciding
-        // fresh versions would false-hit. Cleared at the same boundaries as the
-        // structurally identical SyncCurrentFBO trio (InvalidateFramebufferBindingCache).
-        void InvalidateBroadcastMemo() {
-            g_broadcastMemoValid = false;
-            g_broadcastMemoHandleValid = false;
-        }
-    } // namespace PrgramImpl
-
     static void ReleasePackedWordScratchTexture() {
         // The ES context (and the name with it) is gone; deleting here would target a recycled
         // name in the successor context.
@@ -346,14 +334,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // resizing depth/stencil without color would report the default framebuffer incomplete.
     static void PublishDefaultFramebufferDepthStencilFormat() {
         auto& defaultFBOInfo = MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo;
-        // P8-SE: THE PLACEHOLDER IS ONLY THE MONOLITH ARM'S TARGET. With a transport the answer is
-        // posted (OnSurfaceChanged, below) and the client writes its own placeholder; a spawn or tcp
-        // server process has no frontend at all, so pDefaultFramebufferInfo is null there. Gating on
-        // it returned before the post, the client kept Init.cpp's GL_DEPTH32F_STENCIL8 guess for a
-        // D24S8 pbuffer, and a blit into a buffer allocated from that guess lost depth and stencil
-        // Inproc only passed because client and server share the process.
         if (!g_GLESFuncs.glGetFramebufferAttachmentParameteriv) return;
-        if (!defaultFBOInfo && MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged == nullptr) return;
+        if (!defaultFBOInfo) return;
 
         // GL_DEPTH / GL_STENCIL are the default framebuffer's spellings; a user framebuffer
         // would need GL_DEPTH_ATTACHMENT / GL_STENCIL_ATTACHMENT and answers GL_INVALID_ENUM
@@ -381,7 +363,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDrawFramebuffer));
         }
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
 
         // A driver that refuses the query leaves both at 0. Fall back to what the EGL config
         // was chosen with, which is what the surface actually has. P14 S4: the config belongs to the
@@ -433,29 +414,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             stencilFormat = TextureInternalFormat::StencilIndex8;
         }
 
-        // Null in a spawn / tcp server (above); only the monolith arm below writes through them.
-        auto* depthTexture = defaultFBOInfo ? defaultFBOInfo->depthAttachment.get() : nullptr;
-        auto* stencilTexture = defaultFBOInfo ? defaultFBOInfo->stencilAttachment.get() : nullptr;
-        if (MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged != nullptr) {
-            // P5c ev (CONTRACT-P5C §4.2): with an active transport the attachments are CLIENT
-            // memory and this thread may not write them - the backend fills MGPSurfaceInfo
-            // and posts, and the client applies it to its own pDefaultFramebufferInfo on the
-            // GL thread. FORMAT ONLY, exactly as the monolith arm below: Width/Height stay 0,
-            // which is the consumer's cue to leave the placeholder extent untouched. The
-            // callback's presence IS the transport probe - the server session installs it at
-            // Accept, and under monolith nobody ever does.
-            MG_Pipe::MGPSurfaceInfo info{};
-            info.InternalFormat = static_cast<Uint32>(depthFormat);
-            info.IsDefault = 1;
-            MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged(&info);
-        } else {
-            if (depthTexture) depthTexture->SetInternalFormat(depthFormat);
-            if (stencilTexture) stencilTexture->SetInternalFormat(stencilFormat);
-        }
-        MGLOG_D("DirectGLES: default framebuffer depth=%d stencil=%d float=%d; published attachment "
-                "formats depth=%d stencil=%d",
-                depthBits, stencilBits, floatDepth ? 1 : 0, static_cast<int>(depthFormat),
-                static_cast<int>(stencilFormat));
+        if (const auto& depthTexture = defaultFBOInfo->depthAttachment) depthTexture->SetInternalFormat(depthFormat);
+        if (const auto& stencilTexture = defaultFBOInfo->stencilAttachment)
+            stencilTexture->SetInternalFormat(stencilFormat);
     }
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -672,22 +633,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // deliberate trade: an EGLSurface's config must be compatible with the context's, so re-choosing
     // would mean recreating the context - exactly the teardown this slice deletes. A driver that
     // refuses the resulting eglCreate*Surface refuses it by name, which is the honest failure.
-    // P14 S4. THE BRING-UP DIAGNOSIS, in one place because BOTH surface paths owe it (it used to be
-    // the first statement of InitDisplayAndContext, which both went through). Extracted rather than
-    // duplicated when that function was replaced by the per-tuple EnsureNativeContext.
-    //
-    // Diagnose, and deliberately NOT resolve: resolving raises
-    // Fatal{PipeLegacyMemosDisabled}, and this function runs inside eglMakeCurrent, which
-    // the integration harness pre-flights in a FORKED CHILD
-    // (MG_IntegrationTest/Harness/HeadlessGL.cpp). A child that dies on a signal is reported
-    // to the parent as "no usable GPU/display/ICD" and every scenario in the lane is
-    // SKIPPED - so the stop became a green lane that ran nothing, on exactly the two env
-    // vars the D14/D18 A/B is driven with (ARCHITECTURE.md §13.2). The stop now belongs to the first
-    // twin lookup, which happens in a scenario body where a crash IS a test failure.
-    static void DiagnoseEsprytSlotArmAtBringUp() {
-        DiagnoseEsprytSlotArm();
-    }
-
     namespace {
         constexpr EGLint kEglContextOpenGLNoError = 0x31B3;
         constexpr GLint kGlContextNoErrorBit = 0x00000008;
@@ -948,6 +893,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             t_nativeContextThread.BoundSerial = 0;
         }
         VertexArrayImpl::OnNativeContextDestroyed(tuple->Serial);
+        FramebufferImpl::OnNativeContextDestroyed(tuple->Serial);
         if (tuple->PackedPages) {
             TextureImpl::RetirePackedStagingPages(*tuple);
             const Uint64 bound = CurrentNativeContextSerial();
@@ -976,6 +922,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             NoteDisplayTerminated();
             g_Display = EGL_NO_DISPLAY;
         }
+    }
+
+    void NativeObjectNamespace::RetireRenderbuffer(GLuint name) {
+        std::lock_guard lock(m_mutex);
+        m_renderbufferDeletes.push_back(name);
+    }
+
+    void NativeObjectNamespace::DrainRenderbufferDeletes() {
+        std::lock_guard lock(m_mutex);
+        if (m_renderbufferDeletes.empty()) return;
+        g_GLESFuncs.glDeleteRenderbuffers(m_renderbufferDeletes.size(), m_renderbufferDeletes.data());
+        m_renderbufferDeletes.clear();
     }
 
     // P14 S4. THE NATIVE HALF OF A CONTEXT SWITCH. See DirectGLES.h; in one line, `bind_context`
@@ -1394,7 +1352,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool InitWindowSurface(NativeWindowType window, EGLSurface* unbound) {
         if (!window) return false;
 
-        DiagnoseEsprytSlotArmAtBringUp();
 
         NativeContextTuple& tuple = ActiveNativeContext();
         if (!EnsureNativeContext(tuple, EGL_WINDOW_BIT, window)) return false;
@@ -1433,7 +1390,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool InitPbufferSurface(EGLint width, EGLint height, EGLSurface* unbound) {
         if (width <= 0 || height <= 0) return false;
 
-        DiagnoseEsprytSlotArmAtBringUp();
 
         NativeContextTuple& tuple = ActiveNativeContext();
         if (!EnsureNativeContext(tuple, EGL_PBUFFER_BIT, static_cast<NativeWindowType>(0))) return false;
@@ -1503,15 +1459,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // after a MakeCurrent is cheaper than trusting a possibly-reset context.
         PrgramImpl::g_lastUsedBackendProgramId = 0;
         PrgramImpl::g_currentDrawBackendProgram = nullptr;
-        // The GLContext becoming current may be a fresh one whose slot versions
-        // restarted at zero; the broadcast memo's key is only monotonic within one.
-        PrgramImpl::InvalidateBroadcastMemo();
         BufferImpl::InvalidateArrayBufferBindingCache();
         BufferImpl::InvalidateIndexedBufferBindingCache();
         BufferImpl::InvalidatePixelBufferBindingCaches();
         BufferImpl::InvalidateTransformFeedbackBindingShadows();
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         VertexArrayImpl::InvalidateVAOBindingCache();
         PixelStoreImpl::InvalidatePackStateCache();
         // The render-state shadow belongs in this list for the same reason as the ones above:
@@ -1550,6 +1502,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         t_nativeContextThread.BoundSerial = tuple.Serial;
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
+            tuple.Objects->DrainRenderbufferDeletes();
             tuple.Objects->DrainPackedTextureDeletes();
         }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
@@ -1557,6 +1510,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // destroyed (e.g. a probe context); re-register now that GL is usable.
         BufferImpl::RegisterBufferBackendOps();
         InvalidateNativeBindingShadows();
+        FramebufferImpl::DrainRetiredFramebuffers();
         TextureImpl::ReclaimPackedDrawFramebuffers();
         // eglSwapInterval requires a current context; a request made while none was
         // current (and dropped by the driver) is retried here.
@@ -1578,6 +1532,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const auto& tuple = ActiveNativeContext();
         if (tuple.Context == t_native.boundContext && tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
+            tuple.Objects->DrainRenderbufferDeletes();
             tuple.Objects->DrainPackedTextureDeletes();
         }
         InvalidateNativeBindingShadows();
@@ -1662,10 +1617,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         ScratchFBOImpl::OnBackendContextDestroyed();
         ReleasePackedWordScratchTexture();
         FramebufferImpl::InvalidateFramebufferBindingCache();
-        FramebufferImpl::InvalidateFramebufferHandleArmMemos();
         VertexArrayImpl::InvalidateVAOBindingCache();
         PixelStoreImpl::InvalidatePackStateCache();
-        PrgramImpl::InvalidateBroadcastMemo();
         // Texture ids belong to the dying context; wrappers destroyed later must
         // not glDeleteTextures a recycled name in a successor context.
         ++g_backendContextGeneration;
@@ -1697,6 +1650,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (tuple->SessionKey != sessionKey || tuple->Context == EGL_NO_CONTEXT) continue;
                 TextureImpl::RetirePackedStagingPages(*tuple);
                 VertexArrayImpl::OnNativeContextDestroyed(tuple->Serial);
+                FramebufferImpl::OnNativeContextDestroyed(tuple->Serial);
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
                 tuple->Objects.reset();

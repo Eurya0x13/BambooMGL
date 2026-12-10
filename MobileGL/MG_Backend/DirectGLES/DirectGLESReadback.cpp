@@ -10,32 +10,8 @@
 #include "ManagersInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
-    // A readback on the server writes REPLY SCRATCH, so it has no pack buffer - and this
-    // function is how every pack-PBO lookup in this file says so under a transport.
-    //
-    // THE REASON IS NOT "THE CLIENT REFUSES PACK_BUFFER BEFORE EMISSION", which is what this
-    // comment used to claim and is not true of the tree (P3b/P4b espryt D1 slice 4). The client
-    // SERVICES the pack PBO itself, AFTER the reply lands: EmitTables.cpp uploads the reply's
-    // tight rows into the bound buffer with pbo->UploadSubData, one row at a time at the stride
-    // the application's GL_PACK_* state implies, so padding and untouched bytes survive. A
-    // refusal would have been visible as a GL error; what actually happens is an ordinary
-    // buffer upload the client performs on its own side.
-    //
-    // The server's half is ID-49's: read with NEUTRAL pack state into a tight w*h*bpp reply.
-    // Which is exactly why the server must see NO pack buffer here - not because the client
-    // forbade one, but because the client kept it.
-    static const SharedPtr<MG_State::GLState::BufferObject>& SplitReadbackPackBuffer() {
-        static const SharedPtr<MG_State::GLState::BufferObject> none;
-        return none;
-    }
-
-    // The frontend's current PACK parameters, for readbacks the ES driver serves
-    // directly with the client's layout.
-    static PixelStoreImpl::PackState PackStateFromContext() {
-        const auto packParams = MG_Pipe::gPipeInputs->GetPixelStoreParameters(false);
-        return {static_cast<GLint>(packParams.Alignment), static_cast<GLint>(packParams.RowLength),
-                static_cast<GLint>(packParams.SkipRows), static_cast<GLint>(packParams.SkipPixels)};
-    }
+    // The command wrapper applies the desktop pack layout after the tight driver read.
+    constexpr PixelStoreParameters kTightPack{.Alignment = 1};
 
     static SizeT AlignPixelRow(SizeT rowBytes, Int alignment) {
         const SizeT resolvedAlignment = static_cast<SizeT>(std::max(alignment, 1));
@@ -51,33 +27,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
     template <typename FillRow>
     static Bool StoreReadbackRowsToClient(GLsizei width, GLsizei height, SizeT dstPixelBytes, void* pixels,
                                           const char* what, FillRow&& fillRow) {
-        const auto packParams = MG_Pipe::gPipeInputs->GetPixelStoreParameters(false);
+        const auto& packParams = kTightPack;
         const SizeT rowPixels = static_cast<SizeT>(packParams.RowLength > 0 ? packParams.RowLength : width);
         const SizeT dstRowStride = AlignPixelRow(rowPixels * dstPixelBytes, packParams.Alignment);
         const SizeT dstOffset = static_cast<SizeT>(std::max(packParams.SkipRows, 0)) * dstRowStride +
                                 static_cast<SizeT>(std::max(packParams.SkipPixels, 0)) * dstPixelBytes;
         const SizeT rowBytes = static_cast<SizeT>(width) * dstPixelBytes;
-        const SizeT packedSize = dstOffset + static_cast<SizeT>(height - 1) * dstRowStride + rowBytes;
-        const auto& pixelPackBufferObject = SplitReadbackPackBuffer();
-        const SizeT pboOffset = reinterpret_cast<SizeT>(pixels);
-        if (pixelPackBufferObject && pboOffset + packedSize > pixelPackBufferObject->GetSize()) {
-            MGLOG_E_ONCE("ReadPixels: %s readback PBO is too small", what);
-            return false;
-        }
         Vector<Uint8> rowBuf(rowBytes);
         for (GLsizei row = 0; row < height; ++row) {
             fillRow(row, rowBuf.data());
             const SizeT rowOffset = dstOffset + static_cast<SizeT>(row) * dstRowStride;
-            if (pixelPackBufferObject) {
-                pixelPackBufferObject->WritebackFromBackend({rowBuf.data(), rowBytes}, pboOffset + rowOffset);
-            } else if (pixels != nullptr) {
-                Memcpy(static_cast<Uint8*>(pixels) + rowOffset, rowBuf.data(), rowBytes);
-            }
-        }
-        if (pixelPackBufferObject) {
-            // WritebackFromBackend bumps change serials with no backend op; re-open the
-            // buffer draw-clean memos (once for the whole row loop).
-            BufferImpl::BumpBufferMutationEpoch();
+            if (pixels) Memcpy(static_cast<Uint8*>(pixels) + rowOffset, rowBuf.data(), rowBytes);
         }
         return true;
     }
@@ -1074,8 +1034,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (width <= 0 || height <= 0) {
             return true;
         }
-        const auto& pixelPackBufferObject = SplitReadbackPackBuffer();
-        if (!pixelPackBufferObject && pixels == nullptr) {
+        if (pixels == nullptr) {
             return true;
         }
 
@@ -1276,7 +1235,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         if (!ClientReadback::StoreWideRowsToClient(wide.data(), wideType, width, height, /*sliceCount=*/1, mapping,
-                                                   type, pixels, honorPackImageParams)) {
+                                                   type, pixels, honorPackImageParams, kTightPack)) {
             return false;
         }
 
@@ -1869,12 +1828,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (declined != nullptr) {
-            MGLOG_E_ONCE("MGPipe: texture %u level %d: the driver refused the readback and the frontend shadow "
+            MGLOG_E_ONCE("Texture %u level %d: the driver refused the readback and the frontend shadow "
                          "cannot answer it (%s) - DECLINED (texture-readback-store-declined)",
                          texture.GetExternalIndex(), level, declined);
             return false;
         }
-        MGLOG_W_ONCE("MGPipe: texture %u level %d: the driver refused the readback (internal format %u); "
+        MGLOG_W_ONCE("Texture %u level %d: the driver refused the readback (internal format %u); "
                      "answered from the frontend shadow (texture-readback-from-store)",
                      texture.GetExternalIndex(), level, static_cast<unsigned>(logicalFormat));
         bytes = Move(out);
@@ -1981,7 +1940,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BindCurrentFBO(FramebufferTarget::Read);
 
         MGLOG_D("ReadPixels: Applying the PACK pixel-store scope");
-        ScopedPackState packParamsScope(PackStateFromContext());
+        ScopedPackState packParamsScope({1, 0, 0, 0});
 
         GLenum fbStatus = g_GLESFuncs.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
         MGLOG_D("ReadPixels: GL_READ_FRAMEBUFFER status = %s", MG_Util::ConvertGLEnumToString(fbStatus).c_str());
@@ -1995,16 +1954,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // and legacy GL_RED reads) goes through the wide-format conversion, which picks a wide type
         // the driver accepts for the current attachment. GL_PACK_SWAP_BYTES has no ES equivalent, so
         // it always takes the conversion path (which swaps on the CPU).
-        const Bool packSwapBytes = MG_Pipe::gPipeInputs->GetPixelStoreParameters(false).SwapBytes;
         // The read buffer is what glReadPixels reads, so the frontend's READ binding is exactly
         // the right thing to ask here.
         const Bool forceOpaqueAlpha = FramebufferImpl::IsAlphaWidenedFallbackReadAttachment();
         // An attachment widened from three channels to stay color-renderable also has to leave
         // the fast pair: only the conversion path knows to answer its alpha with the 1.0 the
         // application's format implies instead of whatever the draw wrote into the added channel.
-        const Bool nativeFastPair = !packSwapBytes && !forceOpaqueAlpha &&
-                                    ((format == GL_RGBA && type == GL_UNSIGNED_BYTE) ||
-                                     (format == GL_RGBA_INTEGER && (type == GL_UNSIGNED_INT || type == GL_INT)));
+        const Bool nativeFastPair =
+            !forceOpaqueAlpha && ((format == GL_RGBA && type == GL_UNSIGNED_BYTE) ||
+                                  (format == GL_RGBA_INTEGER && (type == GL_UNSIGNED_INT || type == GL_INT)));
         if (convertible && !nativeFastPair) {
             if (ReadPixelsViaFormatConversion(x, y, width, height, format, type, pixels,
                                               /*honorPackImageParams=*/false, /*applyFixedPointReadClamp=*/true,
@@ -2039,17 +1997,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return;
         }
 
-        // Handle PBO. The pack binding is scoped: it returns to the resting 0 state
-        // on every exit path, so a later readback can never land in a stale PBO
-        // (the driver-level binding used to stay on the user PBO after this call,
-        // capturing subsequent client-memory readbacks into it).
-        auto& pixelPackBufferObject = SplitReadbackPackBuffer();
-        Bool usePBO = false;
-        GLuint packBufferId = 0;
-        // P13: SplitReadbackPackBuffer() is always null - a pack buffer reaches the readback
-        // by handle on the verb path - so this entry never packs into a buffer.
-        MGLOG_D("ReadPixels: Not using PBO");
-        ScopedPixelPackBuffer packBufferBinding(packBufferId);
+        ScopedPixelPackBuffer packBufferBinding(0);
 
         MGLOG_D("ReadPixels: glReadPixels()");
         DrainESErrors();
@@ -2077,23 +2025,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                          MG_Util::ConvertGLEnumToString(format).c_str(), MG_Util::ConvertGLEnumToString(type).c_str(),
                          MG_Util::ConvertGLEnumToString(nativeReadError).c_str());
             return;
-        }
-        if (usePBO) {
-            // pull back to client memory if PBO is used
-            MGLOG_D("ReadPixels: PBO used, mapping buffer to client memory");
-            GLvoid* pboMappedPtr = g_GLESFuncs.glMapBufferRange(
-                GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)pixelPackBufferObject->GetSize(), GL_MAP_READ_BIT);
-            if (pboMappedPtr) {
-                MGLOG_D("ReadPixels: Copying data from PBO to client memory");
-                SizeT size = pixelPackBufferObject->GetSize();
-                pixelPackBufferObject->WritebackFromBackend({pboMappedPtr, size}, 0);
-                // Serial bumped with no backend op; re-open the buffer draw-clean memos.
-                BufferImpl::BumpBufferMutationEpoch();
-                MGLOG_D("ReadPixels: Unmapping PBO");
-                g_GLESFuncs.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-            } else {
-                MGLOG_E_ONCE("ReadPixels: glMapBufferRange returned nullptr");
-            }
         }
         MGLOG_D("ReadPixels: finished");
     }

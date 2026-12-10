@@ -11,7 +11,6 @@
 #if !defined(__ANDROID__)
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_State/GLState/Core.h>
-#include <MG_Util/Metrics/PipeStats.h>
 #include <Config.h>
 #define MGITEST_PERSISTENT_MAP_PEEK_LIVE 1
 #endif
@@ -28,12 +27,6 @@
 #endif
 
 namespace MGITest {
-
-    bool PeekSeparateClientMapStats(unsigned long long* acquisitions, unsigned long long* pushedBytes) {
-        (void)acquisitions;
-        (void)pushedBytes;
-        return false;
-    }
 
     bool PersistentMapPeekAvailable() {
 #if defined(MGITEST_PERSISTENT_MAP_PEEK_LIVE)
@@ -86,7 +79,7 @@ namespace MGITest {
         if (outLive == nullptr) return false;
         MobileGL::MG_State::GLState::BufferObject* buffer = FrontendBuffer(bufferName);
         if (buffer == nullptr) return false;
-        *outLive = static_cast<bool>(MobileGL::MG_Record::PersistentMapTracker::IsLivePersistentMap(*buffer));
+        *outLive = static_cast<bool>(MobileGL::MG_State::GLState::PersistentMapTracker::IsLivePersistentMap(*buffer));
         return true;
 #else
         (void)bufferName;
@@ -99,7 +92,7 @@ namespace MGITest {
 #if defined(MGITEST_PERSISTENT_MAP_TRACKER_LIVE)
         MobileGL::MG_State::GLState::BufferObject* buffer = FrontendBuffer(bufferName);
         if (buffer == nullptr) return false;
-        MobileGL::MG_Record::PersistentMapTracker::Instance().Forget(*buffer);
+        MobileGL::MG_State::GLState::PersistentMapTracker::Instance().Forget(*buffer);
         return true;
 #else
         (void)bufferName;

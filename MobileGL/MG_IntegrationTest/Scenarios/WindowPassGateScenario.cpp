@@ -31,7 +31,7 @@
 #include <string>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -155,7 +155,7 @@ void main() { o_color = texture(uTex, vUv); }
                 if (!Ready()) return;
                 // Before the case draws anything, so the arming line can only be this case's; ctest
                 // gives every case a process of its own and the renderer latches the line once.
-                m_logBefore = PipeStatsWindow::MarkLaneLog();
+                m_logBefore = LibraryLog::MarkLaneLog();
                 m_width = Gl().Width();
                 m_height = Gl().Height();
                 std::string error;
@@ -235,10 +235,10 @@ void main() { o_color = texture(uTex, vUv); }
             void ExpectTheWindowPassWasGatedAlone() {
                 const bool armed = std::getenv("MGITEST_WINDOW_PASS_GATE_LANE") != nullptr &&
                                    Gl().BackendName() == std::string("DirectVulkan") &&
-                                   !PipeStatsWindow::LibraryLogPath().empty();
+                                   !LibraryLog::LibraryLogPath().empty();
                 RecordProperty("arming_checked", armed ? "yes" : "no");
                 if (!armed) return;
-                const std::string appended = PipeStatsWindow::ReadLaneLogSince(m_logBefore);
+                const std::string appended = LibraryLog::ReadLaneLogSince(m_logBefore);
                 EXPECT_NE(appended.find("off-screen work goes to the queue ahead of its window pass"),
                           std::string::npos)
                     << "this case recorded off-screen work ahead of every window pass, but DirectVulkan never "
@@ -248,7 +248,7 @@ void main() { o_color = texture(uTex, vUv); }
                     << appended;
             }
 
-            PipeStatsWindow::LogMark m_logBefore{};
+            LibraryLog::LogMark m_logBefore{};
             int m_width = 0;
             int m_height = 0;
             unsigned int m_colorProgram = 0;

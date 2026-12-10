@@ -496,6 +496,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             String unspellableUniform;
             String unspellableFormat;
             Uint unspellableCount = 0;
+            UnorderedMap<String, Uint> unboundFormats;
             const auto recordUnspellableFormat = [&](const String& uniformName, String formatSpelling) {
                 if (unspellableCount == 0) {
                     unspellableUniform = uniformName;
@@ -508,7 +509,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (Uint loc = 0; loc <= maxUniformLoc; ++loc) {
                 const auto& name = src.GetUniformName(loc);
                 if (name.empty()) continue;
-                if (!IsImageUniformType(src.GetUniformType(loc))) continue;
+                const auto uniformType = src.GetUniformType(loc);
+                if (!IsImageUniformType(uniformType)) continue;
                 const auto& type = src.GetUniformTypeFacts(loc);
                 if (type.hasFormat) {
                     // Declared, and therefore never overridden by the BAKE - but a non-core
@@ -546,7 +548,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 inputs.units.push_back(unit);
                 inputs.signature = MixImageUnitFormat(inputs.signature, unit, boundFormat);
 
-                if (boundFormat == 0) continue;
+                const String baseName = ImageUniformBaseName(name);
+                if (boundFormat == 0) {
+                    const Uint format = uniformType >= GL_UNSIGNED_INT_IMAGE_1D ? GL_RGBA32UI
+                                        : uniformType >= GL_INT_IMAGE_1D        ? GL_RGBA32I
+                                                                                : GL_RGBA8;
+                    unboundFormats.emplace(baseName, format);
+                    continue;
+                }
+                unboundFormats[baseName] = GL_NONE;
                 if (!MG_Util::ShaderTranspiler::ShaderCompiler::GLInternalFormatIsCoreEsslImageFormat(boundFormat)) {
                     // The same three-way split the DECLARED branch above makes, and it has to be
                     // the same one: a format-less image is baked with the bound format, so from
@@ -587,7 +597,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         inputs.needsExtendedImageFormats = true;
                     }
                 }
-                const String baseName = ImageUniformBaseName(name);
                 const auto existing = inputs.glFormatByUniformName.find(baseName);
                 if (existing == inputs.glFormatByUniformName.end()) {
                     inputs.glFormatByUniformName.emplace(baseName, boundFormat);
@@ -601,6 +610,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // while an iterator into it is live.
                     existing->second = 0;
                 }
+            }
+            // An image array has one declaration. Only use the fallback if none of its units has
+            // an actual binding. Rebinding any of them changes the signature above.
+            for (const auto& [name, format] : unboundFormats) {
+                if (format != GL_NONE) inputs.glFormatByUniformName.emplace(name, format);
             }
             for (const auto& entry : inputs.glFormatByUniformName) {
                 if (entry.second == 0) inputs.conflictedNames.push_back(entry.first);
@@ -1048,9 +1062,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // so SPIRV-Cross prints a qualifier. AFTER the 1D-array lowering above, which
             // also rewrites image types, so this one is looking at the final shapes.
             //
-            // Gated on the module actually declaring one: the map is empty for every program
-            // whose images all declare formats, and the cheap probe keeps a program that has
-            // an unbound format-less image from paying an optimizer round trip per stage.
+            // An unbound image gets a qualifier for its numeric type until its unit is bound.
+            // The probe limits the rewrite to modules that declare a format-less image.
             Vector<unsigned int> imageFormatSpirv;
             if (!imageFormatBake.glFormatByUniformName.empty() &&
                 MG_Util::ShaderTranspiler::ShaderCompiler::DeclaresFormatlessStorageImage(*effectiveSpirv) &&
@@ -1333,18 +1346,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // patch size - so a program built for one value is stale for another. Recorded here
             // and compared on the draw path (SyncCurrentProgram), the same shape as the
             // storage-block and image-format signatures next to it.
-            const Uint patchVertices = MG_Pipe::gPipeInputs->IsLive() ? MG_Pipe::gPipeInputs->GetPatchVertices() : 3u;
+            const Uint patchVertices = MG_State::pGLContext ? MG_State::pGLContext->GetPatchVertices() : 3u;
             m_passthroughTessControlPatchVertices = static_cast<Int>(patchVertices);
             // PATCH_DEFAULT_{OUTER,INNER}_LEVEL are the same kind of dynamic state and are baked
             // into the same stage (ES has no such state and no entry point to forward them to), so
             // they are recorded and compared alongside the patch size - the two move together, as
             // BuildPassthroughTessControlEssl's contract says.
-            m_passthroughTessControlOuterLevel = MG_Pipe::gPipeInputs->IsLive()
-                                                     ? MG_Pipe::gPipeInputs->GetPatchDefaultOuterLevel()
+            m_passthroughTessControlOuterLevel = MG_State::pGLContext
+                                                     ? MG_State::pGLContext->GetPatchDefaultOuterLevel()
                                                      : FloatVec4(1.0f, 1.0f, 1.0f, 1.0f);
-            m_passthroughTessControlInnerLevel = MG_Pipe::gPipeInputs->IsLive()
-                                                     ? MG_Pipe::gPipeInputs->GetPatchDefaultInnerLevel()
-                                                     : FloatVec2(1.0f, 1.0f);
+            m_passthroughTessControlInnerLevel =
+                MG_State::pGLContext ? MG_State::pGLContext->GetPatchDefaultInnerLevel() : FloatVec2(1.0f, 1.0f);
 
             if (tessEvalShaderIndex < 0 || static_cast<SizeT>(tessEvalShaderIndex) >= shaderSpirvs.size()) {
                 MGLOG_E("Program %u has a tessellation evaluation stage with no control stage, but no "

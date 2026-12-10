@@ -10,7 +10,6 @@
 #include <Includes.h>
 #include "MG_State/GLState/TextureState/TextureEnum.h"
 #include <MG_Util/Damage/Damage.h>
-#include <MG_Pipe/MGPipeHandles.h>
 
 namespace MobileGL::MG_State::GLState {
     class FramebufferObject;
@@ -27,14 +26,11 @@ namespace MobileGL::MG_Backend {
     struct CopyImageEndpoint {
         SharedPtr<MG_State::GLState::ITextureObject> Texture;
         SharedPtr<MG_State::GLState::RenderbufferObject> Renderbuffer;
-        MG_Pipe::MGPipeHandle RenderbufferHandle = MG_Pipe::kMGPipeNullHandle;
 
         Bool IsRenderbuffer() const {
-            if (!MG_Pipe::MGPipeHandleIsNull(RenderbufferHandle)) return true;
             return Renderbuffer != nullptr;
         }
         Bool Exists() const {
-            if (!MG_Pipe::MGPipeHandleIsNull(RenderbufferHandle)) return true;
             return Texture != nullptr || Renderbuffer != nullptr;
         }
     };

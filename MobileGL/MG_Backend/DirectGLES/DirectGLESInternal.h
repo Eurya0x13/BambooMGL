@@ -21,14 +21,6 @@
 #include <MG_Util/Classifiers/TextureEnumClassifier.h>
 #include <MG_Util/Metrics/TextureMetrics.h>
 #include <MG_State/GLState/Core.h>
-#include <MG_Backend/MGPipe/PipeInputs.h>
-// P3a: the applier's vertex-input records the re-keyed draw-buffer memo is validated against.
-#include <MG_Pipe/PipeApply.h>
-// P5c ev: the surface-changed event's producer callback, installed by the server session.
-#include <MG_Pipe/MGPipeCallbacks.h>
-// P5c (tx): §1's server-side per-level extent derivation, for GenerateMipmap's shape reads.
-// The record arm's deaths and latches (MGPipeRecordFail / MGPipeRecordLatch), in every build.
-#include <MG_Pipe/PipeSessionFail.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
@@ -44,7 +36,6 @@
 #include <MG_Util/Converters/MGToGL/RenderStateEnumConverter.h>
 #include <MG_Util/Math/HalfFloat.h>
 #include <MG_Util/Metrics/BufferMetrics.h>
-#include <MG_Util/Metrics/PipeStats.h>
 #include <MG_Util/Texture/PixelStoreProcessor.h>
 #include <Config.h>
 #include <atomic>
@@ -70,47 +61,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // This package landed BEFORE D and so carried its own bit tests, plus a copy of D-K2's
     // dependency directions, so that a half-running mask was refused in the meantime too.
     // Package D has landed, so every consult below calls D's PUBLIC WRAPPERS instead -
-    // FramebufferSubsystemEnabled() / TextureResourceSubsystemEnabled() /
-    // SamplerSubsystemEnabled() (Managers.h, beside the
-    // Resolve<Family>SubsystemArm() resolvers; the WRAPPER holds the `static const` latch, so
-    // the resolver is never the thing to call) - which additionally LOG each dependency
-    // refusal naming both bits and reach Fatal{PipeLegacyMemosDisabled} under
-    // MOBILEGL_PIPE_LEGACY_MEMOS=0, neither of which a copy here could do.
-    //
-    // NOTHING HERE RESTATES A DEPENDENCY DIRECTION any more - D-K2's fourth row (bit 10
-    // requires bit 11, ID-15) included. It is in ResolveTextureResourceSubsystemArm, which is
-    // its owner, and two writers of one diagnostic is how the two drift.
-
-    // THE ONE PLACE THIS FILE ASKS THE APPLIER "which framebuffer record describes this
-    // binding". Six reads used to spell `MGPipeApplier().DrawFramebuffer` / `.ReadFramebuffer`
-    // inline; they go through here instead, for exactly one reason.
-    //
-    // ID-19 turns the applier's framebuffer state into a PER-OBJECT table keyed by the
-    // framebuffer handle, with `BoundFramebuffer[Draw|Read]` holding the bound handles, so that
-    // the DSA entry points (BlitNamedFramebuffer, the four ClearNamedFramebuffer*) can be
-    // handed a record for a framebuffer that is bound to neither binding. Wire v3 keeps
-    // `DrawFramebuffer` / `ReadFramebuffer` as ACCESSORS OF THOSE NAMES resolving through the
-    // bound handle, precisely so this package keeps its shape. If they land as member functions
-    // rather than as members, this one function grows a pair of parentheses and nothing else in
-    // this file moves; if the accessor can answer "no record for the bound handle", that answer
-    // arrives here as a null Fbo, which is already what every caller treats as a decline.
-    //
-    // WIRE v3 LANDED BOTH HALVES OF THAT PREDICTION: they are member FUNCTIONS and they return
-    // a NULLABLE POINTER, so the four call sites gained a null check each and nothing else in
-    // this file moved. Null is a real answer with exactly three causes (PipeApply.h): nothing
-    // is bound to that binding, no record has been written at the bound handle's slot, or the
-    // slot's generation has moved on under the handle - the third counted AND logged by the
-    // applier itself in StaleFramebufferRecordLookups. All three already arrived here as a
-    // null Fbo and were already a decline; the callers test the pointer instead.
-    static const MG_Pipe::MGPFramebufferState* BoundFramebufferRecord(FramebufferTarget target) {
-        const auto& st = MG_Pipe::MGPipeApplier();
-        return target == FramebufferTarget::Draw ? st.DrawFramebuffer() : st.ReadFramebuffer();
-    }
-
-    [[noreturn]] static void RefuseFramebufferBindingSlotRead() {
-        MG_Pipe::MGPipeInputPoisonFatalForVerb(MG_Pipe::MGPipeInputField::GetFramebufferBindingSlot,
-                                               MG_Pipe::gPipeInputs->CurrentVerb());
-    }
 
     SamplerImpl::BackendSamplerObject* GetRawDepthFetchSampler();
 
@@ -270,54 +220,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
-        // P4a e1 (D-C2, D-B3). The framebuffer family's handle arm.
-        //
-        // THE FOUR-PART MEMO BECOMES TWO VALUES, and the halves are not symmetric.
-        // g_fboSyncedSlotVersions / ObjectVersions / Objects are three answers to one question
-        // - "has the state the client would describe moved?" - asked of the frontend from the
-        // backend. The applier answers it with one number: FramebufferSerial is bumped by the
-        // applier before the backend is told anything, on every set_framebuffer_state it
-        // accepts, and a record the client's ContentHash suppressor withheld provably describes
-        // state that did not move. So one Uint64 compare replaces the three.
-        //
-        // The FOURTH stays, and must: g_attachmentBackendIdGeneration answers "did *I* re-mint
-        // a driver texture id", which no client-side version can answer, and dropping it is the
-        // shape of bug commit d7655247 fixed on the buffer side (D-B3, D-O). The ES context
-        // generation joins it for the same reason the legacy arm's other memos carry it - the
-        // driver FBO names die with the context.
-        // Kept PER TARGET, like the arrays it replaces, and for the one reason that survives
-        // the collapse: ForceBindCurrentFBO syncs a single target and has to be able to say so.
-        // What collapses is the three-value "has the state moved" question into one serial.
-        struct SyncedFramebufferSerialMemo {
-            Uint64 serial = 0; // the FramebufferSerial this target was last synced at
-            Uint64 backendIdGeneration = 0;
-            Uint contextGeneration = 0;
-            Bool valid = false;
-        };
-
-        extern Array<SyncedFramebufferSerialMemo, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedSerials;
-
-        extern Bool g_fboRecordsTrusted;
-
-        // A9 (the review's MAJOR-4, and it is PACKAGE D's fix, not this file's): every call
-        // site of this function in DirectGLES.cpp is paired with
-        // FramebufferImpl::InvalidateFramebufferBindingCache() - all six, verified - but that
-        // function lives in Managers.cpp (D's file for the whole phase) and has three further
-        // callers this package cannot reach: MG_Test/SanityTest.cpp's ScopedStateGuardMocks::
-        // ResetShadows and ScopedBackendTwinMocks' ctor and dtor. Those three clear the
-        // pre-handle trio and leave g_fboSyncedSerials and g_fboRecordsTrusted stale across a
-        // GLES function-table swap - harmless while every arm declines, but on the integrated
-        // tree with bit 9 set a fixture can be entered with the records trusted and a memo
-        // claiming a target is synced, so BindCurrentFBO would bind from a record while the
-        // mock table is installed. THE FIX IS TO CALL THIS FROM INSIDE
-        // InvalidateFramebufferBindingCache so no caller can forget; it is one line in D's
-        // file and it is on D's rework list.
-        static void InvalidateFramebufferHandleArmMemos() {
-            for (auto& memo : g_fboSyncedSerials)
-                memo.valid = false;
-            g_fboRecordsTrusted = false;
-        }
-
         void SyncCurrentFBO();
     } // namespace FramebufferImpl
 
@@ -337,9 +239,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     namespace PrgramImpl {
         extern thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram;
 
-        extern Bool g_broadcastMemoValid;
 
-        extern Bool g_broadcastMemoHandleValid;
 
         BackendProgramObjectImpl* SyncCurrentProgram(MG_State::GLState::ProgramObject* program, Bool forDraw,
                                                      const IntegerAttributePlan* plan = nullptr);
@@ -357,7 +257,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              const MG_State::GLState::ProgramObject* program);
 
     void PrepareForDraw(DrawSyncFlags syncBit);
-    Bool TryPrepareIndexedDraw();
 
     Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);
 
@@ -479,8 +378,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // restore. Drop the flag so it is not misattributed to the emulation's own work.
             DrainBlitErrors();
 
-            if (MG_Pipe::gPipeInputs->IsTransformFeedbackActive() &&
-                !MG_Pipe::gPipeInputs->IsTransformFeedbackPaused() && g_GLESFuncs.glPauseTransformFeedback) {
+            if (MG_State::pGLContext->IsTransformFeedbackActive() &&
+                !MG_State::pGLContext->IsTransformFeedbackPaused() && g_GLESFuncs.glPauseTransformFeedback) {
                 g_GLESFuncs.glPauseTransformFeedback();
                 m_pausedTransformFeedback = true;
                 DrainBlitErrors();
@@ -816,6 +715,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Uint64 Serial;
         void RetireFence(GLsync fence);
         void DrainFenceDeletes();
+        void RetireRenderbuffer(GLuint name);
+        void DrainRenderbufferDeletes();
         void RetirePackedTextures(Vector<GLuint>&& textures);
         void DrainPackedTextureDeletes();
         TextureImpl::PackedUploadBufferPool& GetPackedUploadBufferPool();
@@ -824,6 +725,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         std::mutex m_mutex;
         std::atomic<Bool> m_hasFenceDeletes{false};
         Vector<GLsync> m_fenceDeletes;
+        Vector<GLuint> m_renderbufferDeletes;
         std::atomic<Bool> m_hasPackedTextureDeletes{false};
         Vector<GLuint> m_packedTextureDeletes;
         std::once_flag m_packedUploadBufferPoolOnce;

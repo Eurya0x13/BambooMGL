@@ -1,5 +1,6 @@
-// MobileGL - MobileGL/MG_Pipe/MGPipeValueTypes.h
+// BambooMGL - MobileGL/MG_State/GLState/StateValues.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -7,22 +8,8 @@
 // End of Source File Header
 
 #pragma once
-#ifndef MOBILEGL_MG_PIPE_VALUE_TYPES_H // belt and braces: this file is reachable both as
-#define MOBILEGL_MG_PIPE_VALUE_TYPES_H // <MG_Pipe/...> and <...> (CMakeLists.txt:531,535)
 #include <Includes.h>
-#include <MG_Util/Math/VectorTypes.h> // includes only <Includes.h> + <cstring>
-#include <cstddef>                    // offsetof
-#include <type_traits>
-
-// The value types MG_Pipe payloads embed (plan B section 6.3; ARCHITECTURE.md section on
-// the value header): the render-state, pixel-store, sampler and vertex-attribute value
-// structs and the enums they are made of. They lived in MG_State::GLState until P0.5;
-// the MG_State headers that used to define them now include this file, so every existing
-// spelling (namespace and name) compiles unchanged.
-//
-// PURITY: nothing from MG_State, MG_Impl, MG_Backend or MG_Remote -
-// scripts/check_include_closure.py probe "value-header" (ROADMAP P0.5; ARCHITECTURE.md
-// section 10.3 gate A). Adding one turns CI red. MG_Pipe never includes MG_State back.
+#include <MG_Util/Math/VectorTypes.h>
 
 namespace MobileGL {
     // GL_MAX_DRAW_BUFFERS as MobileGL advertises it. FramebufferObject::MAX_DRAW_BUFFERS is
@@ -628,55 +615,4 @@ namespace MobileGL {
         };
     } // namespace MG_State::GLState
 
-    // ---- P3a: the WIRE forms of the two views above (ARCHITECTURE.md section on vertex
-    // elements; brief D-G2). Neither VertexAttribute nor VertexBufferBindingPoint can travel
-    // as itself: both hold a SharedPtr<BufferObject>, and a payload never contains a pointer.
-    // They live here rather than in MGPipeTypes.h so the structs they mirror are one screen
-    // away and a member added above has its wire twin in view; MGPipeTypes.h includes this
-    // header, so MG_Pipe sees them unqualified like every other value type.
-    //
-    // Both ride the create_vertex_elements BLOB, in ascending index order, attributes first:
-    // each count <= VertexArrayObject::MAX_VERTEX_ATTRIBS (32). The applier refuses a record
-    // whose declared counts do not match the blob's declared size.
-
-    // The resolved flat attribute view. Buffer identity does NOT travel here - it travels in
-    // set_vertex_buffers, which is what keeps this record stable while buffers change under
-    // it. Stride is the RESOLVED distance and a surviving 0 can only have come from the
-    // binding model (see VertexAttribute::Stride above); collapsing it back into the element
-    // size is what made KHR-GL43.vertex_attrib_binding.basic-input-case7/8 read past the
-    // buffer. Divisor is deliberately ABSENT: it is resolved per binding point and travels in
-    // LegacyStride / LegacyPointer are likewise absent - they are the glGetVertexAttrib*
-    // query answers and stay client-side, because nothing but the query path reads them.
-    // The ARB_vertex_attrib_binding view. Buffer identity is again in set_vertex_buffers.
-    //
-    // WHY IT TRAVELS AT ALL, since no backend has ever read a binding point (the frontend
-    // resolves them eagerly into the flat view above, and grep finds zero backend reads of
-    // VertexBufferBindingPoint / GetAttributeBindingIndex / GetAttributeRelativeOffset): the
-    // record DECLARES BindingPointCount, PipeFields.def names it, and a record whose declared
-    // counts do not describe its own blob is a shape the applier's bounds gate would have to
-    // police forever. Carrying both views keeps the record self-describing, and the cost is
-    // paid once per configuration change rather than per draw - the blob rides only on
-    // create_vertex_elements.
-    // ---- trip wires (P0.5). Sizes are what every ABI MobileGL ships on produces: every
-    // member is a fixed-width scalar, an enum of one, or an array of those - no pointer, no
-    // SizeT - except the vertex types, which carry SharedPtr<BufferObject> by design and are
-    // therefore not trivially copyable (MGPipeTypes.h carries them as a blob).
-    static_assert(std::is_trivially_copyable_v<PixelStoreParameters> && sizeof(PixelStoreParameters) == 28);
-    static_assert(std::is_trivially_copyable_v<PerBufferBlendState> && sizeof(PerBufferBlendState) == 28);
-    static_assert(std::is_trivially_copyable_v<StencilFaceState> && sizeof(StencilFaceState) == 28);
-    static_assert(std::is_trivially_copyable_v<RenderStateParameters>);
-    static_assert(std::is_standard_layout_v<RenderStateParameters>); // offsetof legality
-    static_assert(sizeof(RenderStateParameters) == 1168,
-                  "RenderStateParameters changed size; the Espryt spans depend on it");
-    static_assert(offsetof(RenderStateParameters, BlendStates) < offsetof(RenderStateParameters, LogicOp));
-    static_assert(std::tuple_size_v<decltype(RenderStateParameters::BlendStates)> == kMGMaxDrawBuffers);
-    static_assert(std::is_trivially_copyable_v<SamplerParameters> && sizeof(SamplerParameters) == 100);
-    static_assert(std::is_trivially_copyable_v<MG_State::GLState::VertexAttributeVersion> &&
-                  sizeof(MG_State::GLState::VertexAttributeVersion) == 6);
-    // The two P3a wire views. Unlike the structs they mirror these ARE flat PODs with
-    // explicit padding, so the trip wire is the same one every MGPipe payload carries: the
-    // blob they ride in is memcpy'd, and a field silently changing width is a protocol break
-    // no test would otherwise see. (MGP_ASSERT_POD is MGPipeTypes.h's and that header
-    // includes this one, so the assertions are spelled out here instead.)
 } // namespace MobileGL
-#endif // MOBILEGL_MG_PIPE_VALUE_TYPES_H

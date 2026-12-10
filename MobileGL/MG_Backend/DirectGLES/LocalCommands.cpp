@@ -8,14 +8,12 @@
 // End of Source File Header
 
 #include "LocalCommands.h"
+#include <MG_Backend/IndexedDrawBatch.h>
 
 #include "DirectGLESInternal.h"
 #include <MG_Impl/GLImpl/Texture/MipmapGenerationPlan.h>
-#include <MG_Impl/Pipe/FramebufferEmit.h>
-#include <MG_Impl/Pipe/OwnedDrawInputs.h>
-#include <MG_Pipe/PipeSessionFail.h>
-#include <MG_Impl/Pipe/PipeFill.h>
-#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
+#include "OwnedDrawInputs.h"
+#include "GpuWriteSet.h"
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
@@ -28,13 +26,11 @@
 
 namespace BambooMGL_Backend::DirectGLES {
     using namespace MobileGL;
-    using namespace MobileGL::MG_Pipe;
     namespace Native = MobileGL::MG_Backend::DirectGLES;
 
     namespace {
         void BeforeReadOnlyCommand() {
-            MG_Record::PushPersistentMapsBeforeVerb();
-            MGPipeDrainDeferredDestroys();
+            MG_State::GLState::FlushPersistentMappedWrites();
         }
 
         constexpr Uint8 IndexSize(GLenum type) {
@@ -58,12 +54,11 @@ namespace BambooMGL_Backend::DirectGLES {
         }
 
         void BeforeDraw() {
-            MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
-            MGPipeDrainDeferredDestroys();
+            MG_State::GLState::PersistentMapTracker::Instance().PushDrawConsumers();
         }
 
         template <typename Issue>
-        void WithClientDrawInputs(const char* caller, MGPipeClientDrawInputs& inputs, Issue&& issue) {
+        void WithClientDrawInputs(const char* caller, ClientDrawInputs& inputs, Issue&& issue) {
             auto& context = *MG_State::pGLContext;
             const auto& vao = context.GetBoundVertexArray();
             const Bool hasClientVertices = vao && vao->UsesClientAttributes();
@@ -78,7 +73,7 @@ namespace BambooMGL_Backend::DirectGLES {
             const auto previousBase = std::exchange(Native::VertexArrayImpl::drawBaseInstance, inputs.BaseInstance);
             // Resolve earlier GPU writes before marking this draw's potential writes.
             if (hasClientVertices || clientIndexBytes) {
-                MGPipeOwnedDrawInputs owned(context);
+                OwnedDrawInputs owned(context);
                 if (!owned.Prepare(inputs, hasClientVertices, clientIndices, clientIndexBytes)) {
                     DrawInputError(caller);
                     Native::VertexArrayImpl::drawBaseInstance = previousBase;
@@ -89,14 +84,14 @@ namespace BambooMGL_Backend::DirectGLES {
                 const auto* oldVertices = std::exchange(vertices, hasClientVertices ? &owned.VertexBuffers() : nullptr);
                 auto* oldElements = std::exchange(elements, owned.IndexBuffer());
                 issue(clientIndexBytes != 0);
-                MG_Record::MarkGpuWritesForDraw();
+                MarkGpuWritesForDraw();
                 vertices = oldVertices;
                 elements = oldElements;
                 Native::VertexArrayImpl::drawBaseInstance = previousBase;
                 return;
             }
             issue(false);
-            MG_Record::MarkGpuWritesForDraw();
+            MarkGpuWritesForDraw();
             Native::VertexArrayImpl::drawBaseInstance = previousBase;
         }
 
@@ -104,7 +99,7 @@ namespace BambooMGL_Backend::DirectGLES {
         void DrawArraysWithInputs(const char* caller, const GLint* first, const GLsizei* count, GLsizei draws,
                                   GLsizei instances, GLuint baseInstance, Issue&& issue) {
             BeforeDraw();
-            MGPipeClientDrawInputs inputs{};
+            ClientDrawInputs inputs{};
             inputs.Firsts = first;
             inputs.Counts = count;
             inputs.DrawCount = draws;
@@ -121,11 +116,11 @@ namespace BambooMGL_Backend::DirectGLES {
             if (vao && vao->GetIndexBufferBindingSlot().GetBoundObject() && !vao->UsesClientAttributes()) {
                 const auto previousBase = std::exchange(Native::VertexArrayImpl::drawBaseInstance, baseInstance);
                 issue(indices);
-                MG_Record::MarkGpuWritesForDraw();
+                MarkGpuWritesForDraw();
                 Native::VertexArrayImpl::drawBaseInstance = previousBase;
                 return;
             }
-            MGPipeClientDrawInputs inputs{};
+            ClientDrawInputs inputs{};
             inputs.IndexSize = IndexSize(type);
             inputs.Counts = &count;
             inputs.Indices = &indices;
@@ -141,9 +136,9 @@ namespace BambooMGL_Backend::DirectGLES {
         void DrawIndirectWithInputs(const char* caller, GLenum type, const void* indirect, GLsizei drawcount,
                                     GLsizei stride, GLintptr parameterOffset, Bool counted, Issue&& issue) {
             BeforeDraw();
-            const MGPipeClientIndirect commands{reinterpret_cast<SizeT>(indirect), static_cast<Uint64>(parameterOffset),
-                                                static_cast<Uint32>(stride), static_cast<Uint32>(drawcount), counted};
-            MGPipeClientDrawInputs inputs{};
+            const ClientIndirect commands{reinterpret_cast<SizeT>(indirect), static_cast<Uint64>(parameterOffset),
+                                          static_cast<Uint32>(stride), static_cast<Uint32>(drawcount), counted};
+            ClientDrawInputs inputs{};
             inputs.IndexSize = IndexSize(type);
             inputs.Indirect = &commands;
             WithClientDrawInputs(caller, inputs, [&](Bool) { issue(); });
@@ -153,7 +148,7 @@ namespace BambooMGL_Backend::DirectGLES {
                               GLsizei drawcount, const GLint* basevertex) {
             if (drawcount <= 0 || !count || !indices) return;
             BeforeDraw();
-            MGPipeClientDrawInputs inputs{};
+            ClientDrawInputs inputs{};
             inputs.IndexSize = IndexSize(type);
             inputs.Counts = count;
             inputs.Indices = indices;
@@ -170,11 +165,13 @@ namespace BambooMGL_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+        IndexedDrawBatch::indexedDraw.canRememberBindings = IndexedDrawBatch::enabled;
         DrawIndexedWithInputs(__func__, type, count, indices, 0, 1, 0,
                               [&](const void* offset) { Native::DrawElements(mode, count, type, offset); });
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
+        IndexedDrawBatch::indexedDraw.canRememberBindings = IndexedDrawBatch::enabled;
         DrawIndexedWithInputs(__func__, type, count, indices, basevertex, 1, 0, [&](const void* offset) {
             if (basevertex == 0)
                 Native::DrawElements(mode, count, type, offset);
@@ -356,27 +353,11 @@ namespace BambooMGL_Backend::DirectGLES {
         template <typename Clear>
         void ClearNamed(const Framebuffer& fbo, Clear&& clear) {
             BeforeReadOnlyCommand();
-            auto& state = MGPipeApplier();
-            const auto handle = MGPipeFramebufferEmitter::HandleFor(fbo);
-            if (!MGPipeHandleIsNull(handle) && !state.FramebufferRecordFor(handle)) {
-                MGLOG_E_ONCE("Named clear skipped: framebuffer state has not been published");
-                return;
-            }
-            const auto previous = std::exchange(state.BoundFramebuffer[0], handle);
+            const Native::ScopedFramebufferBinding restore(/*saveRead=*/true, /*saveDraw=*/true);
+            auto& named = Native::FramebufferImpl::g_namedDrawFramebuffer;
+            const auto* previous = std::exchange(named, &fbo);
             clear();
-            state.BoundFramebuffer[0] = previous;
-        }
-
-        MGPipeHandle PublishedHandle(MGPipeKind kind, Uint64 lifetime) {
-            return MGPipeSlots().FindByLifetimeId(kind, lifetime);
-        }
-
-        MG_Backend::CopyImageEndpoint PrepareEndpoint(const MG_Backend::CopyImageEndpoint& image) {
-            auto endpoint = image;
-            if (image.Renderbuffer)
-                endpoint.RenderbufferHandle =
-                    PublishedHandle(MGPipeKind::Renderbuffer, image.Renderbuffer->GetLifetimeId());
-            return endpoint;
+            named = previous;
         }
 
         void GenerateMipmapFor(Texture& texture) {
@@ -450,11 +431,9 @@ namespace BambooMGL_Backend::DirectGLES {
                               const SharedPtr<MG_State::GLState::FramebufferObject>& draw, GLint srcX0, GLint srcY0,
                               GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                               GLbitfield mask, GLenum filter) {
-        MGPipeValidateForVerb(MGPipeVerb::BlitNamedFramebuffer);
         BeforeReadOnlyCommand();
-        Native::BlitNamedFramebuffer(MGPipeFramebufferEmitter::HandleFor(*read),
-                                     MGPipeFramebufferEmitter::HandleFor(*draw), srcX0, srcY0, srcX1, srcY1, dstX0,
-                                     dstY0, dstX1, dstY1, mask, filter);
+        Native::BlitNamedFramebuffer(*read, *draw, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask,
+                                     filter);
     }
 
     void GenerateMipmap(GLenum target) {
@@ -488,8 +467,8 @@ namespace BambooMGL_Backend::DirectGLES {
                           GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight,
                           GLsizei srcDepth) {
         BeforeReadOnlyCommand();
-        const auto source = PrepareEndpoint(src);
-        const auto destination = PrepareEndpoint(dst);
+        const auto source = src;
+        const auto destination = dst;
         Native::CopyImageSubData(source, srcTarget, srcLevel, srcX, srcY, srcZ, destination, dstTarget, dstLevel, dstX,
                                  dstY, dstZ, srcWidth, srcHeight, srcDepth);
     }
@@ -506,53 +485,37 @@ namespace BambooMGL_Backend::DirectGLES {
     }
 
     void DispatchCompute(GLuint numGroupsX, GLuint numGroupsY, GLuint numGroupsZ) {
-        MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
+        MG_State::GLState::PersistentMapTracker::Instance().PushDrawConsumers();
         Native::DispatchCompute(numGroupsX, numGroupsY, numGroupsZ);
-        MG_Record::MarkGpuWritesForDispatch();
+        MarkGpuWritesForDispatch();
     }
 
     void DispatchComputeIndirect(GLintptr indirect) {
-        MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
+        MG_State::GLState::PersistentMapTracker::Instance().PushDrawConsumers();
         Native::DispatchComputeIndirect(indirect);
-        MG_Record::MarkGpuWritesForDispatch();
+        MarkGpuWritesForDispatch();
     }
 
     void BeginTransformFeedback(GLenum primitiveMode) {
         BeforeReadOnlyCommand();
-        auto& state = MGPipeApplier();
-        auto& context = *MG_State::pGLContext;
-        state.BoundStreamOutputLifetimeId = context.GetBoundTransformFeedbackLifetimeId();
-        state.StreamOutputSpans.insert(state.BoundStreamOutputLifetimeId);
         Native::XfbImpl::BeginTransformFeedback(primitiveMode);
     }
 
     void EndTransformFeedback() {
         BeforeReadOnlyCommand();
         Native::XfbImpl::EndTransformFeedback();
-        auto& state = MGPipeApplier();
-        state.StreamOutputSpans.erase(state.BoundStreamOutputLifetimeId);
+        MarkEndTransformFeedbackCaptureTargets();
     }
 
     void BindTransformFeedback(GLuint name) {
         BeforeReadOnlyCommand();
-        MGPipeApplier().BoundStreamOutputLifetimeId = MG_State::pGLContext->GetBoundTransformFeedbackLifetimeId();
         Native::XfbImpl::BindTransformFeedback(name);
     }
 
     void DeleteTransformFeedback(GLuint name) {
         BeforeReadOnlyCommand();
-        const auto& context = *MG_State::pGLContext;
-        auto& state = MGPipeApplier();
-        const auto lifetime = context.GetTransformFeedbackLifetimeId(name);
-        if (lifetime) {
-            state.StreamOutputSpans.erase(lifetime);
-            if (state.BoundStreamOutputLifetimeId == lifetime) state.BoundStreamOutputLifetimeId = 0;
-        }
-        state.VerbDeleteStreamOutputLifetimeId = lifetime;
         Native::XfbImpl::DeleteTransformFeedback(name);
-        state.VerbDeleteStreamOutputLifetimeId = 0;
-        if (context.GetBoundTransformFeedbackName() == name) {
-            state.BoundStreamOutputLifetimeId = context.GetTransformFeedbackLifetimeId(0);
+        if (MG_State::pGLContext->GetBoundTransformFeedbackName() == name) {
             Native::XfbImpl::BindTransformFeedback(0);
         }
     }
@@ -630,19 +593,6 @@ namespace BambooMGL_Backend::DirectGLES {
         const SharedPtr<Buffer>& PackBuffer() {
             return MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelPack).GetBoundObject();
         }
-
-        // Driver reads use neutral pack state. Apply the desktop pack layout here, where
-        // an application pointer and a pixel-pack buffer offset are unambiguous.
-        class NeutralPackScope {
-        public:
-            NeutralPackScope() : m_saved{gPipeInputs->GetPixelStoreParameters(false)} {
-                MGPipeApplySetPixelPackState(MGPipeNeutralReadPixelsPack());
-            }
-            ~NeutralPackScope() { MGPipeApplySetPixelPackState(m_saved); }
-
-        private:
-            MGPPixelPackState m_saved;
-        };
 
         class ReadbackDestination {
         public:
@@ -734,12 +684,10 @@ namespace BambooMGL_Backend::DirectGLES {
                     output = scratch.data();
                 }
                 {
-                    const NeutralPackScope neutral;
                     Native::ReadPixels(OffsetReadOrigin(x, col), OffsetReadOrigin(y, row),
                                        static_cast<GLsizei>(bandColumns), static_cast<GLsizei>(bandRows), format, type,
                                        output);
                 }
-                if (MGPipeRecordLatched()) return;
                 ApplyReadbackByteSwap(output, bandBytes, type, pack);
                 if (!direct && !WritePacked(destination, {rowBytes, layout.RowStride, 0, offset}, bandRows, 1, output))
                     return;
@@ -777,7 +725,7 @@ namespace BambooMGL_Backend::DirectGLES {
         Vector<Uint8> bytes;
         if (!Native::ReadTextureImageTight(*texture, glTarget, level, size, format, type, bytes) ||
             bytes.size() != layout.Tight) {
-            MGPipeRecordLatch(MGFatalFamily::ReplyError, "Texture readback failed to produce the requested level.");
+            MGLOG_E_ONCE("Texture readback failed to produce the requested level.");
             return;
         }
         ApplyReadbackByteSwap(bytes.data(), layout.Tight, type, pack);

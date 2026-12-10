@@ -354,11 +354,6 @@ jobs:
           path: /tmp/core.*
           if-no-files-found: ignore
 
-  # THE THIRD CI MODE (ARCHITECTURE.md 13.2-(2)): the same library, built with the PipeInputs
-  # comparator compiled in, running the integration suite and a trace subset with two state models
-  # in one address space. It is a second build rather than a flag on the first because
-  # compare-at-read hook do not exist in the shipped library, and are never meant to.
-
   include-graph-check:
     name: Include-closure purity gate
     runs-on: ubuntu-26.04
@@ -382,13 +377,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang-20 libx11-dev
 
       - name: Include-closure check and self-test
-        # --expect-probes 4 (contract-v2.md 7.6; P13 W5 adds record-core): an exit code cannot tell five probes from none,
-        # so a --probe typo or a manifest edit that selected nothing would run zero probes and
-        # exit 0 - the second half of the finding that added the flag. The count is the length of
-        # scripts/check_include_closure.py's PROBES list and changing one means changing the other.
-        #
-        # Use the compiler selected for this runner's installed toolchain.
-        run: python3 scripts/check_include_closure.py --mode both --compiler "${MOBILEGL_CI_CXX}" --self-test --require-all --expect-probes 4
+        run: python3 scripts/check_include_closure.py --mode both --compiler "${MOBILEGL_CI_CXX}" --self-test --require-all --expect-probes 3
 
   benchmark:
     runs-on: ubuntu-26.04
@@ -888,12 +877,8 @@ jobs:
           done < "${RUNNER_TEMP}/rendered-artifacts.txt"
           echo "Deleted ${deleted} rendered shard result artifact(s)."
 
-  # The trace half of the third CI mode. Same replay, same goldens, but the library underneath is
-  # frontend state is checked against a snapshot taken at the verb boundary. Eight cases rather
-  # is budgeted at 5-10x, and the full sweep is a phase-exit / workflow_dispatch run.
-
-  pipe-gates:
-    name: MGPipe generators and hygiene gates
+  hygiene-gates:
+    name: Source hygiene
     runs-on: ubuntu-26.04
     # Deliberately independent of build-linux: these are source-level gates, they take
     # seconds, and a broken build must not hide a drifted interface.
@@ -902,10 +887,6 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
 
-      # The seven generators all read MG_Pipe/*.def, so regenerating and diffing is what
-      # PipeInputs field ids, the read-inventory coverage and the render-state member list
-      # from drifting apart from the catalog. The generated files are committed
-      # deliberately: the build must not depend on python.
       - name: Configure runner environment
         uses: ./.github/actions/setup-test-runner
 
@@ -916,40 +897,6 @@ jobs:
           cmakeVersion: 3.31.10
       - name: Test CTest runtime metadata preparation
         run: python3 scripts/ci/test_prepare_test_runtime.py
-
-      - name: Regenerate the MGPipe interface (G1-G7)
-        run: |
-          python3 scripts/gen_pipe.py
-          git diff --exit-code -- MobileGL/MG_Pipe/generated
-
-      # The generators' own negative controls: canned inputs that MUST trip each structural check
-      # (a field list that does not cover its struct's members, a verb set that is not the function
-      # table's). Regenerating and diffing above cannot see a check that silently stopped
-      # checking - a broken gate and a clean tree produce the same green.
-      - name: MGPipe generator self-test
-        run: python3 scripts/gen_pipe.py --self-test
-
-      # The same shape for Espryt's re-keyed memos (P3b/P4b, PLAN-PH-P34B-P7.md 1.2). P4a/P5f
-      # moved the resolved-binding, sampler-pass, image-sweep, twin-registry, unit-sampler and
-      # twin-lookup memos onto {slot, gen} handles and applier serials; the legacy pointer-keyed
-      # arms stayed because they are the PULL build's only arms and G1 pins that build's .text.
-      # Nothing checked that a NEW frontend-pointer key could not appear outside them.
-      #
-      # P13 W3b: NO EXEMPTED ARM ANY MORE. The legacy pointer-keyed arms (MOBILEGL_PIPE_LEGACY_MEMOS)
-      # the library FCL embeds, so they get the same rule: no frontend-pointer key in any memo
-      # family, in any build.
-      #
-      # --self-test runs the negative controls and then the real scan in one invocation, as its
-      # sibling does; the scan also asserts that every memo family's anchor still matches and
-      # that every allow-list entry still suppresses something.
-      - name: Espryt memo-key purity check
-        run: python3 scripts/ci/espryt_memo_purity.py --self-test
-
-      # P13 W3b: the pull build's switches stay retired - a preprocessor conditional on
-      # MOBILEGL_PIPE_PUSH / MOBILEGL_PIPE_LEGACY_MEMOS, or an MGB_CTX spelling, coming back is a
-      # red here. --self-test plants each shape first and requires the gate to catch it.
-      - name: Retired pull-build switches stay retired (P13)
-        run: python3 scripts/ci/retired_switches.py --self-test
 
       # The same question for the symbol tool the P1 gate is written in terms of.
       - name: Symbol report self-test
@@ -971,31 +918,8 @@ jobs:
           fi
           echo "no fprintf(stderr/stdout / printf( / puts( / std::cout|cerr under MobileGL/MG_Backend or MobileGL/MG_State"
 
-      # Dirty-surface completeness (ARCHITECTURE.md §5.2.1). --check fails in both directions: a
-      # mutator the scanner finds with no row in MG_Pipe/DirtySurface.def, and a row naming a
-      # mutator the scan no longer finds. --self-test feeds canned negative controls and fails if
-      # one does not trip, so a check that stopped checking cannot stay green. The scanner matches
-      - name: Dirty-surface mapping complete (G9)
+      - name: Trace and runner tool smoke tests
         run: |
-          python3 scripts/gen_pipe_dirty_surface.py --check
-          python3 scripts/gen_pipe_dirty_surface.py --self-test
-
-      # PipeFieldOwnership.inc is written by gen_pipe_field_ownership.py, not gen_pipe.py, so the
-      # gen_pipe.py regenerate-and-diff step above does not cover it. The build's static_assert
-      # catches only an unclassified row; --check also catches a changed class. No branch guard:
-      # every branch needs the committed table to follow from the .def files. Each --self-test
-      # control asserts its own message, and a harness control checks that one control's exit is
-      # never credited to another.
-      - name: Field-ownership table complete (R-7.1)
-        run: |
-          python3 scripts/gen_pipe_field_ownership.py --check
-          python3 scripts/gen_pipe_field_ownership.py --self-test
-
-      # Negative controls must themselves be able to go red (ARCHITECTURE.md §13.2). The Python
-      # feeds run_trace_case.cmake canned logs. No branch guard; no build, GPU or device.
-      - name: Control and trace-tool smoke tests (R-16)
-        run: |
-          python3 scripts/ci/tcp_lane_tools_test.py
           python3 tools/trace_replay/test_compare_actuals.py
           bash scripts/ci/test_set_swap_space.sh
 

@@ -49,7 +49,7 @@
 #include <string>
 #include <vector>
 
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
 
@@ -351,9 +351,7 @@ void main()
             // configured. MOBILEGL_LOG_FILE_PATH is read at log-init, before anything this
             // fixture can reach, so the ctest entry sets it and this only reads it back.
             static std::filesystem::path LibraryLogPath() {
-                // P6: the path is a BASE NAME and the library writes one log per role; PipeStatsWindow
-                // derives the suffix, so the rule lives in one place.
-                return std::filesystem::path(MGITest::PipeStatsWindow::LibraryLogPath());
+                return std::filesystem::path(MGITest::LibraryLog::LibraryLogPath());
             }
 
             // How many bytes the library log already holds. Everything this fixture asserts on
@@ -363,17 +361,15 @@ void main()
             // ONE MARK PER ROLE. The library writes a log per role, so "how long is the log
             // right now" is two numbers; a single scalar applied to the concatenation would slide
             // by whatever the other role wrote in between and start the read mid-line.
-            static MGITest::PipeStatsWindow::LogMark LibraryLogMark() {
-                return MGITest::PipeStatsWindow::MarkLaneLog();
-            }
+            static MGITest::LibraryLog::LogMark LibraryLogMark() { return MGITest::LibraryLog::MarkLaneLog(); }
 
             // BOTH ROLES. The arming diagnostics this case looks for are emitted by the
             // BACKEND, and under inproc the backend runs on the apply thread - the server role -
             // so the line lands in the server's log. Reading only the client's found nothing and
             // reported the emulation unarmed, which accused the product of a defect the reader
             // had invented.
-            static std::string LibraryLogSince(const MGITest::PipeStatsWindow::LogMark& mark) {
-                return MGITest::PipeStatsWindow::ReadLaneLogSince(mark);
+            static std::string LibraryLogSince(const MGITest::LibraryLog::LogMark& mark) {
+                return MGITest::LibraryLog::ReadLaneLogSince(mark);
             }
 
             static GLenum FirstGLError() {
@@ -489,7 +485,7 @@ void main()
             // Taken BEFORE the program is built, so the line this looks for can only be one
             // this process wrote. The latch means it is emitted at the FIRST stage of the
             // FIRST affected program, which is inside the build below.
-            const MGITest::PipeStatsWindow::LogMark before = LibraryLogMark();
+            const MGITest::LibraryLog::LogMark before = LibraryLogMark();
 
             const GLuint program = BuildPipeline(kDistinctTessEvalSource, kDistinctGeometrySource);
             if (program == 0) {

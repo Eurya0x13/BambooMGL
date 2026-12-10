@@ -15,7 +15,6 @@
 #include "Init.h"
 #include <Config.h>
 #include <MG_State/GLState/Core.h>
-#include <MG_Pipe/PipeApply.h>
 
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/GetProcAddress.h>
@@ -1765,17 +1764,13 @@ namespace {
     // puts both back afterwards.
     struct ScopedBackendOps {
         explicit ScopedBackendOps(const BufferBackendOps* ops) {
-            m_savedPush = MG_Config::Features.PipePush;
-            MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemResources;
             m_savedResourceOps = GetBufferBackendOps();
             SetBufferBackendOps(ops);
         }
         ~ScopedBackendOps() {
             SetBufferBackendOps(m_savedResourceOps);
-            MG_Config::Features.PipePush = m_savedPush;
         }
         const BufferBackendOps* m_savedResourceOps = nullptr;
-        Uint64 m_savedPush = 0;
     };
 } // namespace
 

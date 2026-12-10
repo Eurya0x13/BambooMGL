@@ -7,7 +7,7 @@
 // End of Source File Header
 
 #include "ClientReadback.h"
-#include <MG_Backend/MGPipe/PipeInputs.h>
+#include <MG_State/GLState/StateValues.h>
 #include <MG_Util/Math/HalfFloat.h>
 #include <MG_Util/Math/SmallFloat.h>
 
@@ -408,10 +408,10 @@ namespace MobileGL::MG_Backend {
         //   + k*imageStride + j*rowStride, with imageStride = max(IMAGE_HEIGHT, sliceHeight)*rowStride.
         template <typename FillRow>
         static Bool StoreClientRows(SizeT dstPixelBytes, SizeT swapGroupSize, GLsizei width, GLsizei sliceHeight,
-                                    GLsizei sliceCount, void* pixels, Bool applyPackImageParams, FillRow&& fillRow) {
+                                    GLsizei sliceCount, void* pixels, Bool applyPackImageParams,
+                                    const PixelStoreParameters& packParams, FillRow&& fillRow) {
             // Destination layout is computed from the client-side PACK parameters; only the actual pixel
             // rows are written so skip regions of the destination stay untouched.
-            const auto packParams = MG_Pipe::gPipeInputs->GetPixelStoreParameters(false);
             const SizeT rowPixels = static_cast<SizeT>(packParams.RowLength > 0 ? packParams.RowLength : width);
             const SizeT dstRowStride = AlignReadbackRow(rowPixels * dstPixelBytes, packParams.Alignment);
             const SizeT imageRows = applyPackImageParams && packParams.ImageHeight > 0
@@ -451,7 +451,7 @@ namespace MobileGL::MG_Backend {
         // 4 components x GetReadbackComponentSize(wideType) bytes each.
         Bool StoreWideRowsToClient(const Uint8* wide, GLenum wideType, GLsizei width, GLsizei sliceHeight,
                                    GLsizei sliceCount, const ReadbackChannelMapping& mapping, GLenum type, void* pixels,
-                                   Bool applyPackImageParams) {
+                                   Bool applyPackImageParams, const PixelStoreParameters& packParams) {
             const SizeT dstPixelBytes = GetReadbackDstPixelSize(mapping, type);
             if (dstPixelBytes == 0) {
                 return false;
@@ -462,7 +462,7 @@ namespace MobileGL::MG_Backend {
             const SizeT srcPixelBytes = 4 * GetReadbackComponentSize(wideType);
 
             return StoreClientRows(
-                dstPixelBytes, swapGroupSize, width, sliceHeight, sliceCount, pixels, applyPackImageParams,
+                dstPixelBytes, swapGroupSize, width, sliceHeight, sliceCount, pixels, applyPackImageParams, packParams,
                 [&](GLsizei slice, GLsizei row, Uint8* dstRow) {
                     const SizeT flatRow =
                         static_cast<SizeT>(slice) * static_cast<SizeT>(sliceHeight) + static_cast<SizeT>(row);
@@ -472,7 +472,8 @@ namespace MobileGL::MG_Backend {
         }
 
         Bool StorePackedWordsToClient(const Uint8* srcWords, GLsizei width, GLsizei sliceHeight, GLsizei sliceCount,
-                                      GLenum type, void* pixels, Bool applyPackImageParams) {
+                                      GLenum type, void* pixels, Bool applyPackImageParams,
+                                      const PixelStoreParameters& packParams) {
             PackedReadbackLayout packedLayout{};
             if (!GetPackedReadbackLayout(type, packedLayout) || packedLayout.byteSize != 4) {
                 return false;
@@ -480,7 +481,7 @@ namespace MobileGL::MG_Backend {
             const SizeT srcRowBytes = static_cast<SizeT>(width) * 4;
 
             return StoreClientRows(4, packedLayout.byteSize, width, sliceHeight, sliceCount, pixels,
-                                   applyPackImageParams, [&](GLsizei slice, GLsizei row, Uint8* dstRow) {
+                                   applyPackImageParams, packParams, [&](GLsizei slice, GLsizei row, Uint8* dstRow) {
                                        const SizeT flatRow =
                                            static_cast<SizeT>(slice) * static_cast<SizeT>(sliceHeight) +
                                            static_cast<SizeT>(row);

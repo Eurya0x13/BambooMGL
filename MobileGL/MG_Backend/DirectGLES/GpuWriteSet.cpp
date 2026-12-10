@@ -1,36 +1,39 @@
-// MobileGL - MobileGL/MG_Impl/Pipe/Verb/GpuWriteSet.cpp
+// BambooMGL - MobileGL/MG_Backend/DirectGLES/GpuWriteSet.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-
 #include "GpuWriteSet.h"
 
-#include <MG_Pipe/PipeMutation.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/TextureState/TextureObjectBuffer.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
 
-namespace MobileGL::MG_Record {
+namespace BambooMGL_Backend::DirectGLES {
+    using namespace MobileGL;
 
     using MG_State::GLState::BufferObject;
     using MG_State::GLState::ImageTextureBinding;
     using MobileGL::BufferTarget;
 
     namespace {
+        void MarkBuffer(const SharedPtr<BufferObject>& buffer) {
+            if (buffer) buffer->MarkGpuWritten();
+        }
+
         // Per-row tallies. Diagnostics, and the only thing a unit case can assert on: an
         // over-approximating set has no observable difference when a row fires too OFTEN, so
         // "did this row fire at all, for this buffer" has to be readable directly.
-        Array<Uint64, static_cast<SizeT>(GpuWriteProducer::Count)> g_producerMarks{};
 
         // The transform-feedback rows, shared by the draw walk (row 3) and by
         // glEndTransformFeedback (row 5). Both mark the SAME set - the capture targets of the
         // capture program - and the split exists only so the two can be counted apart.
-        void MarkTransformFeedbackTargets(MG_State::GLState::GLContext* context, GpuWriteProducer producer) {
+        void MarkTransformFeedbackTargets(MG_State::GLState::GLContext* context) {
             if (!context) return;
             if (!context->IsTransformFeedbackActive()) return;
             const auto& program = context->GetTransformFeedbackProgram();
@@ -42,7 +45,7 @@ namespace MobileGL::MG_Record {
             for (SizeT i = 0; i < count; ++i) {
                 const auto& point =
                     context->GetBufferBindingPoint(BufferTarget::TransformFeedback, static_cast<Uint>(i));
-                MarkBufferForProducer(point.GetBoundObject(), producer);
+                MarkBuffer(point.GetBoundObject());
             }
         }
 
@@ -54,7 +57,7 @@ namespace MobileGL::MG_Record {
             const SizeT points = context->GetTouchedBufferBindingPointCount(BufferTarget::ShaderStorage);
             for (SizeT i = 0; i < points; ++i) {
                 const auto& point = context->GetBufferBindingPoint(BufferTarget::ShaderStorage, static_cast<Uint>(i));
-                MarkBufferForProducer(point.GetBoundObject(), GpuWriteProducer::ShaderStorageBinding);
+                MarkBuffer(point.GetBoundObject());
             }
         }
 
@@ -70,7 +73,7 @@ namespace MobileGL::MG_Record {
             const SizeT points = context->GetTouchedBufferBindingPointCount(BufferTarget::AtomicCounter);
             for (SizeT i = 0; i < points; ++i) {
                 const auto& point = context->GetBufferBindingPoint(BufferTarget::AtomicCounter, static_cast<Uint>(i));
-                MarkBufferForProducer(point.GetBoundObject(), GpuWriteProducer::AtomicCounterBinding);
+                MarkBuffer(point.GetBoundObject());
             }
         }
 
@@ -85,78 +88,31 @@ namespace MobileGL::MG_Record {
             for (Int unit = 0; unit <= highest && unit < MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS;
                  ++unit) {
                 const auto& binding = context->GetImageTextureBinding(unit);
-                if (!ImageUnitIsAWritableBufferTexture(binding)) continue;
+                if (!binding.Texture || binding.Access == GL_READ_ONLY ||
+                    binding.Texture->GetStorageType() != TextureStorageType::Buffer)
+                    continue;
                 auto* textureBuffer = static_cast<MG_State::GLState::TextureObjectBuffer*>(binding.Texture.get());
-                MarkBufferForProducer(textureBuffer->GetBufferBindingSlot().GetBoundObject(),
-                                      GpuWriteProducer::WritableImageBufferTexture);
+                MarkBuffer(textureBuffer->GetBufferBindingSlot().GetBoundObject());
             }
         }
     } // namespace
 
-    Bool GpuWriteSetIsClientSide() {
-        // P13 W4a: wherever the backend reads records - every wire, and monolith's record arm -
-        // the client owns the conservative set; the backend marks only its own twins.
-        return MG_Config::DataArmIsRecord();
-    }
-
-    Bool ImageUnitIsAWritableBufferTexture(const ImageTextureBinding& binding) {
-        // Verbatim from the backend's former IsWritableImageBufferTexture. All three
-        // terms are client state; none of them is a driver question.
-        return binding.Texture != nullptr && binding.Access != GL_READ_ONLY &&
-               binding.Texture->GetStorageType() == TextureStorageType::Buffer;
-    }
-
-    void MarkBufferForProducer(const SharedPtr<BufferObject>& buffer, GpuWriteProducer producer) {
-        if (!GpuWriteSetIsClientSide()) return;
-        if (buffer == nullptr) return;
-        if (producer >= GpuWriteProducer::Count) return;
-        buffer->MarkGpuWritten();
-        ++g_producerMarks[static_cast<SizeT>(producer)];
-    }
-
     void MarkGpuWritesForDraw() {
-        if (!GpuWriteSetIsClientSide()) return;
-        // One read of the thread-local context for the four walks.
-        MG_State::GLState::GLContext* const context = MG_State::pGLContext.get();
+        auto* context = MG_State::pGLContext.get();
         MarkShaderStorageBindings(context);
         MarkAtomicCounterBindings(context);
         MarkWritableImageBufferTextures(context);
-        MarkTransformFeedbackTargets(context, GpuWriteProducer::TransformFeedbackCapture);
+        MarkTransformFeedbackTargets(context);
     }
 
     void MarkGpuWritesForDispatch() {
-        if (!GpuWriteSetIsClientSide()) return;
-        MG_State::GLState::GLContext* const context = MG_State::pGLContext.get();
+        auto* context = MG_State::pGLContext.get();
         MarkShaderStorageBindings(context);
         MarkAtomicCounterBindings(context);
         MarkWritableImageBufferTextures(context);
     }
 
-    void MarkReadPixelsPackBuffer() {
-        if (!GpuWriteSetIsClientSide()) return;
-        auto& context = MG_State::pGLContext;
-        if (!context) return;
-        MarkBufferForProducer(context->GetBufferBindingSlot(BufferTarget::PixelPack).GetBoundObject(),
-                              GpuWriteProducer::ReadPixelsPackBuffer);
-    }
-
     void MarkEndTransformFeedbackCaptureTargets() {
-        if (!GpuWriteSetIsClientSide()) return;
-        MarkTransformFeedbackTargets(MG_State::pGLContext.get(), GpuWriteProducer::EndTransformFeedbackCapture);
+        MarkTransformFeedbackTargets(MG_State::pGLContext.get());
     }
-
-    Uint64 ProducerMarkCount(GpuWriteProducer producer) {
-        if (producer >= GpuWriteProducer::Count) return 0;
-        return g_producerMarks[static_cast<SizeT>(producer)];
-    }
-
-    void ResetProducerMarkCountsForTest() {
-        g_producerMarks.fill(0);
-    }
-
-    Bool BufferWritebackIsReachable(const BufferObject& buffer) {
-        if (buffer.GetSize() == 0) return false;
-        return MG_State::GLState::GetBufferBackendOps() != nullptr;
-    }
-
-} // namespace MobileGL::MG_Record
+} // namespace BambooMGL_Backend::DirectGLES

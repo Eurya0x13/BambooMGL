@@ -18,11 +18,11 @@ and P7 have to be able to sever. So the arbiter here is the preprocessor's own
 
     probe            header                                        forbidden in its closure
     ---------------- --------------------------------------------- -------------------------------
-    value-header     MG_Pipe/MGPipeValueTypes.h                    MG_State/ MG_Impl/ MG_Backend/ MG_Remote/
+    value-header     MG_State/GLState/StateValues.h              GL object state, MG_Impl, MG_Backend
     artifacts-header MG_State/.../ProgramState/ProgramArtifacts.h  ShaderObject.h, ShaderTranspiler/,
                                                                    Config.h, MG_Backend/, BufferState/,
                                                                    ProgramState/Shader*  (+ <= 2 `glslang::`)
-    record-core      MG_Backend/DirectGLES/LocalCommands.h (+ the record core) MG_Remote/ 3rdparty/flatbuffers/
+    local-commands  MG_Backend/DirectGLES/LocalCommands.h         MG_Remote/ 3rdparty/flatbuffers/
 
 The forbidden sets deliberately say nothing about glslang, spirv-cross or vulkan:
 MobileGL/Includes.h pulls all three unconditionally (:53,:56,:59,:80-84,:130) and both
@@ -53,7 +53,7 @@ four probes from none. The campaign gate spells `--compiler clang++`: there is n
 
     python3 scripts/check_include_closure.py --mode text --self-test
     python3 scripts/check_include_closure.py --mode both --compiler clang++ --self-test
-    python3 scripts/check_include_closure.py --mode both --self-test --require-all --expect-probes 5
+    python3 scripts/check_include_closure.py --mode both --self-test --require-all --expect-probes 3
 """
 
 import argparse
@@ -80,18 +80,18 @@ PREFIX = "include-closure: "
 PROBES = [
     {
         "Name": "value-header",
-        "Header": "MobileGL/MG_Pipe/MGPipeValueTypes.h",
-        "Tu": "#include <MG_Pipe/MGPipeValueTypes.h>\n",
+        "Header": "MobileGL/MG_State/GLState/StateValues.h",
+        "Tu": "#include <MG_State/GLState/StateValues.h>\n",
         "Forbidden": [
             "MobileGL/MG_State/",
             "MobileGL/MG_Impl/",
             "MobileGL/MG_Backend/",
             "MobileGL/MG_Remote/",
         ],
-        "Allow": [],
+        "Allow": [{"Path": "MobileGL/MG_State/GLState/StateValues.h",
+                   "Reason": "The probe header itself is part of the state layer."}],
         "TextLimits": {},
-        "Why": "MG_Pipe is below MG_State (ARCHITECTURE.md §16): the value types P1 hands "
-               "the backend must not drag the frontend state tree back in.",
+        "Why": "GL state value types must remain independent of stateful objects.",
     },
     {
         "Name": "artifacts-header",
@@ -114,34 +114,11 @@ PROBES = [
                "depend on the compiler front end that produced them.",
     },
     {
-        "Name": "mutation-header",
-        "Header": "MobileGL/MG_Pipe/PipeMutation.h",
-        "Tu": "#include <MG_Pipe/PipeMutation.h>\n",
-        "Forbidden": [
-            "MobileGL/MG_Impl/",
-            "MobileGL/MG_State/GLState/Core.h",
-            "MobileGL/MG_Remote/",
-        ],
-        "Allow": [],
-        "TextLimits": {},
-        "Why": "P1 finding F2 put MGP_NOTE_MUTATION in frontend mutators, so MG_State now "
-               "includes this header (TextureState.h, SamplerObject.h). It may only DECLARE "
-               "the notice: reaching MG_Impl would pull the fill implementation into the "
-               "state machine that calls it, and reaching GLState/Core.h would close the "
-               "cycle back onto the context. The MGPipeTypes -> BackendObject -> TextureEnum "
-               "reach it inherits from MGPipe.h is D1's known exception, which is why gate A "
-               "asserts MGPipeValueTypes.h rather than MGPipeTypes.h.",
-    },
-    {
-        "Name": "record-core",
+        "Name": "local-commands",
         "Header": "MobileGL/MG_Backend/DirectGLES/LocalCommands.h",
         "Tu": "#include <MG_Backend/DirectGLES/LocalCommands.h>\n"
-              "#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>\n"
-              "#include <MG_Backend/Record/StagedTextureStore.h>\n"
-              "#include <MG_State/GLState/BufferState/PersistentMapTracker.h>\n"
-              "#include <MG_Pipe/PipeSessionFail.h>\n"
-              "#include <MG_Pipe/PipeClientSeam.h>\n"
-              "#include <MG_Pipe/PipeFatalFamily.h>\n",
+              "#include <MG_Backend/DirectGLES/GpuWriteSet.h>\n"
+              "#include <MG_State/GLState/BufferState/PersistentMapTracker.h>\n",
         "Forbidden": [
             "MobileGL/MG_Remote/",
             "3rdparty/flatbuffers/",
@@ -467,7 +444,7 @@ def run_self_contained_check(probe, context):
 # self-test: the always-on proof that the gate is capable of failing
 # --------------------------------------------------------------------------------------
 
-PARSER_CANNED_GXX = """. MobileGL/MG_Pipe/MGPipeHandles.h
+PARSER_CANNED_GXX = """. MobileGL/MG_State/GLState/StateValues.h
 .. MobileGL/Includes.h
 ... MobileGL/MG_State/GLState/TextureState/../SamplerState/SamplerObject.h
 Multiple include guards may be useful for:
@@ -503,7 +480,7 @@ def negative_controls():
     controls = [
         {
             "Name": "control-1 (independent of P0.5)",
-            "Tu": "#include <MG_Pipe/MGPipeHandles.h>\n"
+            "Tu": "#include <MG_State/GLState/StateValues.h>\n"
                   "#include <MG_State/GLState/RenderState/RenderState.h>\n",
             "Forbidden": PROBES[0]["Forbidden"],
             "ExpectDepth1": "MobileGL/MG_State/GLState/RenderState/RenderState.h",

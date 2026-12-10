@@ -14,7 +14,6 @@
 #include "Validators.h"
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Impl/GLImpl/Texture/Validators.h>
-#include <MG_Impl/Pipe/FramebufferEmit.h>
 #include <MG_State/GLState/ErrorState/Error.h>
 #include <MG_State/GLState/ProgramState/ProgramObject.h>
 #include <MG_Util/Converters/GLToMG/FramebufferEnumConverter.h>
@@ -145,7 +144,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (AttachMultiview(__func__, framebufferObject, attachment, texture, level, baseViewIndex, numViews)) {
             // A DSA mutator has no validate point, so the record goes out now (see
             // PipePublishFramebufferByName in GL_Framebuffer.cpp).
-            MG_Pipe::MGPipeFramebufferEmitterInstance().EmitFramebufferByName(*framebufferObject);
         }
     }
 

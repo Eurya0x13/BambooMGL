@@ -8,7 +8,7 @@
 
 #pragma once
 #include <Includes.h>
-#include <MG_Pipe/MGPipeValueTypes.h>
+#include <MG_State/GLState/StateValues.h>
 
 namespace MobileGL {
     namespace MG_State {

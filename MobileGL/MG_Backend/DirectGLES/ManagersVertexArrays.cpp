@@ -546,10 +546,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 BufferImpl::BindBufferId(GL_ARRAY_BUFFER, convertedBufferId);
                 g_GLESFuncs.glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(convertedBytes), convertedData,
                                          GL_STREAM_DRAW);
-                if (MG_Util::PipeStats::Enabled()) {
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageVertexClient,
-                                                 static_cast<Uint64>(convertedBytes));
-                }
                 stream.valid = true;
                 stream.sourceLifetime = buffer.GetLifetimeId();
                 stream.sourceChangeSerial = sourceSerial;

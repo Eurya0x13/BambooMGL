@@ -10,39 +10,6 @@
 #include "DirectGLESInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
-    // Cached addresses of the frontend's framebuffer binding slots. The frontend
-    // getter linear-scans its slot array per call and the draw path asks for these
-    // slots several times per draw (FBO sync, FBO texture-attachment sync, the
-    // draw-buffer broadcast memo, the draw-time bind). The slots are by-value
-    // members of the GLContext, so their addresses are a pure function of the
-    // context's address: the cache is keyed on the raw context pointer, and a
-    // recreated context landing on the SAME address has its slots at the same
-    // addresses again - the cached pointers cannot go stale. Invalidation is
-    // exactly the pointer compare below.
-    using FbBindingSlot =
-        std::remove_reference_t<decltype(MG_Pipe::gPipeInputs->GetFramebufferBindingSlot(FramebufferTarget::Draw))>;
-    // P2 step e4. On the {slot, gen} arm this is an ORDINARY read of pushed state and the cache
-    // above is not consulted, which closes the P1 accessor bypass: the cached raw pointer ran
-    // the checked accessor once per context change and then handed out the pointee forever, so
-    // at all five call sites the per-verb poison stamp (MGP_INPUT_CHECK) and the verify
-    // read-hook (MGP_INPUT_VERIFY_READ) were skipped. A verb that legitimately never fills
-    // GetFramebufferBindingSlot could not be caught here, and a verify build compared the field
-    // only where the slow accessor was used.
-    //
-    // The cache stays on the LEGACY arm, gated on the same subsystem bit as the rest of this
-    // slice, so that MOBILEGL_PIPE_PUSH=0 keeps being the faithful all-subsystems-pull control
-    // ConfigLoader.cpp documents - "reproduces P1's behavior exactly" has to include this
-    // path, or the integrator's A/B measures e4 on both arms and attributes it to neither. In
-    // the pull build gPipeInputs is the live GLContext, there is no poison to bypass and the
-    // frontend getter still linear-scans, so the cache is exactly the code it was.
-    static inline FbBindingSlot& GetFramebufferBindingSlotChecked(FramebufferTarget target) {
-        if (EsprytSlotTablesEnabled()) {
-            return MG_Pipe::gPipeInputs->GetFramebufferBindingSlot(target);
-        }
-        // No legacy arm compiled: EsprytSlotTablesEnabled() is unconditionally true above.
-        return MG_Pipe::gPipeInputs->GetFramebufferBindingSlot(target);
-    }
-
     static Bool IsDualSourceBlendFactor(BlendFactor v) {
         switch (v) {
         case BlendFactor::Src1Color:
@@ -56,271 +23,25 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     namespace FramebufferImpl {
-        Array<SyncedFramebufferSerialMemo, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedSerials{};
-
-        // Whether the last SyncCurrentFBO found the two records describing the two bindings.
-        // BindCurrentFBO's handle arm reads it instead of re-asking, because the whole value
-        // of that arm is that it does NOT read the binding slot - and because every entry
-        // point that binds runs the sync first, immediately before (PrepareForDraw, Clear, the
-        // blits, the DSA clears, the readbacks). It starts false and every decline clears it,
-        // so a bind that somehow arrives without a preceding sync takes the pre-handle arm
-        // rather than trusting a record nothing checked.
-        Bool g_fboRecordsTrusted = false;
-
-        static void StampSyncedFramebufferSerial(FramebufferTarget target, Uint64 serial) {
-            auto& memo = g_fboSyncedSerials[SizeT(target)];
-            memo.serial = serial;
-            memo.backendIdGeneration = g_attachmentBackendIdGeneration;
-            memo.contextGeneration = g_backendContextGeneration;
-            memo.valid = true;
-        }
-
-        // The seam check, and it is the reason this arm can be trusted at all on a tree where
-        // the client half is mid-landing. The record says which framebuffer each binding
-        // holds; the binding slot says the same thing. If they disagree, the record is stale
-        // or mis-keyed and driving the driver from it would sync - or skip - the wrong
-        // framebuffer, which is the one failure this path could produce that no pixel test on
-        // this tree could see. Disagreement DECLINES the whole arm rather than fixing up one
-        // target, because the two records are emitted together and one of them being wrong
-        // says nothing good about the other.
-        //
-        // The default framebuffer is compared through IsDefault rather than through Fbo,
-        // because the reserved handle {0,1} is not the handle the twin table minted for the
-        // default FramebufferObject; comparing it against HandleOf would fail for the one case
-        // the reserved handle exists to make easy. This is the identity comparison D-C1
-        // retires, kept here ONLY as a consistency check and only until package D's twin API
-        // takes the record instead of the object - at which point there is no second answer
-        // left to disagree with.
-        //
-        // P5e (fb, CONTRACT-P5E.md §5.4): MONOLITH-ONLY. The sentence above ends "...and only
-        // until package D's twin API takes the record instead of the object - at which point
-        // there is no second answer left to disagree with". That point is this package: the
-        // twin's sync takes the handle, the record was resolved from the applier's OWN bound
-        // handle, and the only thing this could still consult is the binding slot - a
-        // BARRIER_PULLED row an apply thread may not read. So under a transport the check does
-        // not run at all, rather than running on a value it is not allowed to have.
-        static Bool FramebufferRecordMatchesBinding(FramebufferTarget target,
-                                                    const MG_Pipe::MGPFramebufferState& record) {
-            return true;
-        }
-
-        static Bool SyncedFramebufferSerialIsCurrent(FramebufferTarget target, Uint64 serial) {
-            const auto& memo = g_fboSyncedSerials[SizeT(target)];
-            return memo.valid && memo.serial == serial && memo.backendIdGeneration == g_attachmentBackendIdGeneration &&
-                   memo.contextGeneration == g_backendContextGeneration;
-        }
-
-        // The handle arm of SyncCurrentFBO. Returns false when it declined - which is not a
-        // failure and is the only honest answer while no client has emitted yet.
-        //
-        // NO LIVE RECORD IS A MISS, NEVER A HIT, and it is the same rule the vertex-input arm
-        // states at SyncVaoAttributeBuffersByHandle. What is NOT the test, and this is a trap
-        // worth naming: FramebufferSerial is not "has the client ever described a framebuffer".
-        // MGPipeApplierReset ADVANCES every P4a working-state serial unconditionally
-        // (PipeApply.cpp), because a cleared window is itself a change a twin has to hear
-        // about - so the serial is non-zero after the first make-current even though no
-        // set_framebuffer_state has ever been applied, and gating on it would take this arm
-        // with two empty records and leave every framebuffer unsynced. The record's own Fbo
-        // handle is the test, and BOTH bindings have to be described before this arm can run
-        // at all, because it answers for both in one pass: an emitter walks {Draw, Read} and a
-        // Target = Both record writes both, so a half-described applier is the transitional
-        // state of a tree whose client half has not landed yet, and that state belongs to the
-        // pre-handle arm.
-        static Bool SyncCurrentFBOByRecord() {
-            g_fboRecordsTrusted = false;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const MG_Pipe::MGPFramebufferState* const drawRecord = BoundFramebufferRecord(FramebufferTarget::Draw);
-            const MG_Pipe::MGPFramebufferState* const readRecord = BoundFramebufferRecord(FramebufferTarget::Read);
-            const Bool drawUnrecorded = drawRecord == nullptr || MG_Pipe::MGPipeHandleIsNull(drawRecord->Fbo);
-            const Bool readUnrecorded = readRecord == nullptr || MG_Pipe::MGPipeHandleIsNull(readRecord->Fbo);
-            // P4a decline-site F2: S - BOTH CASES ARE LOUD, the half-described one since v2
-            //   (ID-19) and the NEITHER-DESCRIBED one from this verification round.
-            //
-            //   EXACTLY ONE recorded: an emitter walks {Draw, Read} together and a Target = Both
-            //   record writes both, so no correct emitter can produce it. It is the shape a
-            //   PARTIALLY LANDED emitter produces and it is invisible in a pixel test because
-            //   the arm just declines.
-            //
-            //   NEITHER recorded WAS the transitional state of a tree whose client half had not
-            //   landed - on this branch, before B and C were integrated, every draw was that,
-            //   which is why v2 left it silent. Package B now emits set_framebuffer_state for
-            //   every bound framebuffer and this function only runs with bit 9 (and therefore
-            //   10, 11 and 7) set, so reaching a draw with NEITHER binding described means the
-            //   record for the bound framebuffer never arrived, or arrived at a slot whose
-            //   generation has already moved - the applier counts that second cause separately
-            //   in StaleFramebufferRecordLookups, so the two are told apart without a third
-            //   message. Both are seam defects and both now say so, in the words section 8's
-            //   one grep looks for.
-            if (drawUnrecorded || readUnrecorded) {
-                if (drawUnrecorded != readUnrecorded) {
-                    const MG_Pipe::MGPFramebufferState& described = *(drawUnrecorded ? readRecord : drawRecord);
-                    MGLOG_E_ONCE("A framebuffer record does not describe the binding it names: the %s "
-                                 "binding has no record while %s names {slot %u, gen %u} - a "
-                                 "half-described applier; running the pre-handle framebuffer sync.",
-                                 drawUnrecorded ? "DRAW" : "READ", drawUnrecorded ? "READ" : "DRAW",
-                                 static_cast<unsigned>(described.Fbo.Slot), static_cast<unsigned>(described.Fbo.Gen));
-                } else {
-                    MGLOG_E_ONCE(
-                        "A framebuffer record does not describe the binding it names: NEITHER "
-                        "the DRAW nor the READ binding has one while the framebuffer "
-                        "subsystem bit is set (bound handles {slot %u, gen %u} / "
-                        "{slot %u, gen %u}, %llu stale-generation lookup(s) so far); "
-                        "running the pre-handle framebuffer sync.",
-                        static_cast<unsigned>(st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Draw)].Slot),
-                        static_cast<unsigned>(st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Draw)].Gen),
-                        static_cast<unsigned>(st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Read)].Slot),
-                        static_cast<unsigned>(st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Read)].Gen),
-                        static_cast<unsigned long long>(st.StaleFramebufferRecordLookups));
-                }
-                return false;
-            }
-            // P4a decline-site F3: S - the framebuffer seam, already loud; the round keeps this
-            //   wording VERBATIM because it is the stem the other two seams now share.
-            if (!FramebufferRecordMatchesBinding(FramebufferTarget::Draw, *drawRecord) ||
-                !FramebufferRecordMatchesBinding(FramebufferTarget::Read, *readRecord)) {
-                MGLOG_E_ONCE("A framebuffer record does not describe the binding it names; "
-                             "running the pre-handle framebuffer sync.");
-                return false;
-            }
-            g_fboRecordsTrusted = true;
-
-            const FramebufferTarget fboTargets[] = {FramebufferTarget::Draw, FramebufferTarget::Read};
-            for (auto& target : fboTargets) {
-                if (SyncedFramebufferSerialIsCurrent(target, st.FramebufferSerial)) continue;
-
-                // Not a third accessor call: these are the two pointers F2 proved non-null a
-                // few lines up, so nothing here dereferences an unchecked result.
-                const MG_Pipe::MGPFramebufferState& record =
-                    target == FramebufferTarget::Draw ? *drawRecord : *readRecord;
-                if (record.IsDefault != 0) {
-                    // The default framebuffer, said by the record rather than by comparing the
-                    // bound object against pDefaultFramebufferInfo->defaultFBO - which is one
-                    // of the four identity comparisons the reserved handle {0,1} exists to
-                    // retire (MGPipeHandles.h). Nothing to sync except the widened-attachment
-                    // masks, which only SyncToBackend ever writes and would otherwise still
-                    // describe the user FBO that was draw-bound before. The window surface is a
-                    // real RGBA buffer, so nothing here is ever widened.
-                    if (target == FramebufferTarget::Draw) {
-                        g_alphaWidenedDrawBufferMask = 0;
-                        g_integerColorDrawBufferMask = 0;
-                    }
-                    StampSyncedFramebufferSerial(target, st.FramebufferSerial);
-                    continue;
-                }
-
-                // MONOLITH GLUE, and named as such: on the monolith arm the twin's SyncToBackend
-                // still reads the frontend object, and the bound object is still this call's
-                // ARGUMENT. The IDENTITY is already the handle - GetOrCreateByHandle(record.Fbo) -
-                // so a recycled FBO cannot be mistaken for its predecessor here.
-                //
-                // A1, TAKEN AT THE VERIFICATION ROUND AGAINST WHAT D ACTUALLY BUILT. The twin
-                // is resolved BY HANDLE ONLY: `BackendPtr* GetOrCreateByHandle(MGPipeHandle)`
-                // (Managers.h ~453) returns a POINTER rather than the reference
-                // GetOrCreate(StatePtr) returns, deliberately, because it has three ways to
-                // decline - the legacy arm, a slot past the table's sanity bound, and a
-                // generation BEHIND the live entry's - and every one of them has to be visible
-                // here rather than answered with a parked twin.
-                //
-                // P5e (fb, CONTRACT-P5E.md §5.4): AND ON THE RECORD ARM THE OBJECT IS GONE TOO.
-                // `SyncToBackendByHandle(record.Fbo, target)` takes the record's own handle, so
-                // there is no binding slot to read, no object to hand over, and no state note
-                // to leave behind - NoteStateForHandle was the server's last cross-record hold
-                // on a frontend framebuffer, and the named blit that needed it now reads the
-                // record too. What is left frontend under a transport is nothing at all.
-                //
-                // THE POINTER-INVALIDATION CONTRACT (Managers.h ~381-385): a handle-arm result
-                // is a stable array element that only a table-GROWING GetOrCreate can move.
-                // GetOrCreateByHandle is exactly such a call, so its result is used and dropped
-                // inside this iteration and never held across another registry call.
-                auto* const twinSlot = g_backendFramebufferObjects.GetOrCreateByHandle(record.Fbo);
-                // A1's third decline. Bit 9 implies bit 10 implies bit 7, so the slot tables are
-                // armed whenever this function runs and the legacy-arm cause cannot fire here;
-                // what is left is a slot past the sanity bound or a generation behind the live
-                // entry's, and both are seam defects - a handle the emitter minted for a
-                // recycled slot and never described, or one it had already retired. The whole
-                // arm declines rather than this one target, for F4's reason.
-                if (twinSlot == nullptr) {
-                    MGLOG_E_ONCE("A framebuffer record does not describe the binding it names: the "
-                                 "%s record's handle {slot %u, gen %u} is refused by the twin slot "
-                                 "table (live generation %u); running the pre-handle framebuffer "
-                                 "sync.",
-                                 target == FramebufferTarget::Read ? "READ" : "DRAW",
-                                 static_cast<unsigned>(record.Fbo.Slot), static_cast<unsigned>(record.Fbo.Gen),
-                                 static_cast<unsigned>(g_backendFramebufferObjects.LiveGenAt(record.Fbo.Slot)));
-                    g_fboRecordsTrusted = false;
-                    return false;
-                }
-                auto& backendObj = *twinSlot;
-                if (!backendObj) {
-                    backendObj = MakeShared<BackendFramebufferObject>();
-                }
-
-                // THE "SAME FBO AS DRAW" SKIP IS A FIELD, not a pointer comparison against the
-                // object the previous iteration happened to sync. Target = Both is the client
-                // saying one object is bound to both bindings, so the attachment and
-                // draw-buffer work the DRAW pass already did is not repeated - and the read
-                // buffer, which is READ-target-specific and is what that skip used to drop, is
-                // applied unconditionally on this path.
-                //
-                // ID-27 (wire review v2, MAJOR-1): THE QUESTION IS ASKED OF THE BOUND HANDLES,
-                // NOT OF THE RECORD'S STORED TARGET, and it is no longer possible to ask it any
-                // other way in this file. `MGPFramebufferState::Target` is the target of the
-                // LAST EMISSION that wrote the record, and since ID-19(c) that emission may be
-                // a `Named` one from any of B's sixteen DSA sites - so a framebuffer really
-                // bound to both bindings can carry `Target == Named` and a framebuffer bound to
-                // neither can carry `Target == Both` left over from when it was. The skip's
-                // real question is "is one object bound to both bindings", and the applier
-                // answers it directly: BoundFramebuffer[Draw] == BoundFramebuffer[Read]. Both
-                // are non-null here (F2 rejected a null on either), and a handle compares by
-                // {slot, gen}, so a recycled slot is not its predecessor.
-                //
-                // MINOR-1's correction is RETIRED by P5e: the read buffer is no longer applied
-                // "FROM THE FRONTEND OBJECT" on this arm - ApplyReadBufferFromRecord resolves it
-                // out of MGPFramebufferState::ReadSurface, which was already the record's
-                // answer, and the by-handle entry is what reaches it here.
-                const auto& boundHandles = st.BoundFramebuffer;
-                const Bool sameObjectOnBothBindings = target == FramebufferTarget::Read &&
-                                                      boundHandles[SizeT(MG_Pipe::MGPipeFramebufferTarget::Draw)] ==
-                                                          boundHandles[SizeT(MG_Pipe::MGPipeFramebufferTarget::Read)];
-
-                if (sameObjectOnBothBindings) {
-                    backendObj->SyncReadBufferToBackendByHandle(record.Fbo);
-                } else {
-                    backendObj->SyncToBackendByHandle(record.Fbo, target);
-                }
-                StampSyncedFramebufferSerial(target, st.FramebufferSerial);
-                continue;
-            }
-
-            return true;
-        }
-
         void SyncCurrentFBO() {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-
-            // The handle arm first, and it declines rather than half-running: with no record
-            // yet it hands the walk straight back to the pre-handle arm below, unchanged.
-            // P4a decline-site F1: M - the mask says this family is not switched on, and it
-            //   IS D's FramebufferSubsystemEnabled() now. Silent, confirmed at the
-            //   verification round.
-            if (SyncCurrentFBOByRecord()) return;
-            // P5e (fb, CONTRACT-P5E.md §5.4): AND UNDER A TRANSPORT THE DECLINE IS THE END OF
-            // IT. The fallback below reads GetFramebufferBindingSlot, a BARRIER_PULLED row; the
-            // value it would read belongs to a client this apply is no longer synchronous with,
-            // so "run the pre-handle sync" stops being a safe default and becomes a wrong
-            // picture taken from torn state. Every cause of the decline is already named by the
-            // MGLOG_E_ONCE that produced it (F2's half-described / neither-described applier,
-            // F4's unbound binding, A1's refused handle); this turns that log into the abort the
-            // contract asks for, with the verb in the message so the strict lane's marker table
-            // points at the site.
-            RefuseFramebufferBindingSlotRead();
+            const auto* draw = BoundFramebuffer(FramebufferTarget::Draw);
+            const auto* read = BoundFramebuffer(FramebufferTarget::Read);
+            if (draw && !draw->IsDefaultFramebuffer()) {
+                EnsureFramebufferTwin(*draw).SyncToBackend(FramebufferTarget::Draw);
+            } else {
+                PrgramImpl::g_snormFallbackClampOutputMask = 0;
+                PrgramImpl::g_unormFallbackClampOutputMask = 0;
+                g_alphaWidenedDrawBufferMask = 0;
+                g_integerColorDrawBufferMask = 0;
+            }
+            if (read && !read->IsDefaultFramebuffer()) {
+                EnsureFramebufferTwin(*read).SyncToBackend(FramebufferTarget::Read);
+            }
         }
     } // namespace FramebufferImpl
 
     namespace RenderStateImpl {
-        static Uint16 g_syncedRenderStateVersion = 0;
+        static Uint g_syncedRenderStateVersion = 0;
         static Bool g_hasSyncedRenderState = false;
         RenderStateParameters g_syncedRenderStateParameters;
         static IntVec4 g_syncedBackendViewport = IntVec4(-1, -1, -1, -1);
@@ -392,7 +113,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
-            Uint16 currentRenderStateVersion = MG_Pipe::gPipeInputs->GetRenderStateParametersVersion();
+            Uint currentRenderStateVersion = MG_State::pGLContext->GetRenderStateParametersVersion();
             const Bool forceFullPush = g_forceFullRenderStateResync;
             g_forceFullRenderStateResync = false;
             // The alpha discipline for widened color attachments (see the header comment on
@@ -405,22 +126,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 currentRenderStateVersion == g_syncedRenderStateVersion) {
                 // Gate 1 of section 2.3.1: the steady-state cost of this whole function is
                 // the one Uint16 read above plus this compare.
-                if (MG_Util::PipeStats::Enabled()) {
-                    MG_Util::PipeStats::CountGate(MG_Util::PipeStats::Gate::EsprytRenderState, /*hit=*/true);
-                    MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::AccessorCalls, 1);
-                }
                 return;
             }
-            if (MG_Util::PipeStats::Enabled()) {
-                MG_Util::PipeStats::CountGate(MG_Util::PipeStats::Gate::EsprytRenderState, /*hit=*/false);
-                // The version read above, the parameter-block fetch and the viewport fetch
-                // below - the three accessor calls this function makes unconditionally on a
-                // miss. The conditional sRGB capability read further down is deliberately
-                // NOT counted (see the inventory in PipeStats.cpp).
-                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::AccessorCalls, 3);
-            }
 
-            const auto& parameters = MG_Pipe::gPipeInputs->GetRenderStateParameters();
+            const auto& parameters = MG_State::pGLContext->GetRenderStateParameters();
 
             // The frontend has ONE version for the whole parameter block, so a per-draw blend
             // toggle used to re-diff all ~40 pieces of state field by field on every draw
@@ -449,7 +158,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 !g_hasSyncedRenderState || std::memcmp(currentBytes + kBlendSpanEnd, syncedBytes + kBlendSpanEnd,
                                                        sizeof(RenderStateParameters) - kBlendSpanEnd) != 0;
 
-            IntVec4 backendViewport = MG_Pipe::gPipeInputs->GetViewport();
+            IntVec4 backendViewport = MG_State::pGLContext->GetViewport();
             if (backendViewport.z() <= 0 || backendViewport.w() <= 0) {
                 Int surfaceWidth = 0;
                 Int surfaceHeight = 0;
@@ -531,7 +240,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
               // never turns it on, so the driver has to be told to write raw. Without this a render
               // into an sRGB color buffer comes back encoded once too often (the shader's own
               // decode on the next fetch then leaves the value one conversion short).
-                const Bool srgbWrites = MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::FramebufferSrgb);
+                const Bool srgbWrites = MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::FramebufferSrgb);
                 if (g_GLESCapabilities.SupportsSrgbWriteControl &&
                     (forceFullPush || srgbWrites != g_syncedSrgbFramebufferWrites)) {
                     srgbWrites ? g_GLESFuncs.glEnable(GL_FRAMEBUFFER_SRGB) : g_GLESFuncs.glDisable(GL_FRAMEBUFFER_SRGB);
@@ -1093,119 +802,25 @@ namespace MobileGL::MG_Backend::DirectGLES {
     namespace PrgramImpl {
         thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram = nullptr;
 
-        // Memo of the per-draw enabled-draw-buffers walk feeding g_fragColorBroadcastCount:
-        // the answer is a pure function of WHICH FBO is bound and its draw-buffer edits, so
-        // it is keyed exactly like SyncCurrentFBO's synced trio - object pointer (identity),
-        // slot version (a recycled heap address cannot re-match: every real rebind bumps
-        // it), and object version (every attachment/draw-buffer/read-buffer edit bumps it,
-        // the same documented invariant the FBO sync memo already leans on). A null FBO
-        // keys on (nullptr, slot version, 0).
-        static const MG_State::GLState::FramebufferObject* g_broadcastMemoFbo = nullptr;
-        static Uint16 g_broadcastMemoSlotVersion = 0;
-        static Uint16 g_broadcastMemoObjectVersion = 0;
-        Bool g_broadcastMemoValid = false;
-        static Uint g_broadcastMemoCount = 1;
-
-        // P4a e1 (D-C4). The handle arm's key is the framebuffer record's ContentHash, and it
-        // is a COMPLETE key for this answer rather than a cheaper approximation of the trio
-        // above: the hash is taken over every field the record carries - Fbo included, so a
-        // recycled framebuffer handle cannot be suppressed against its predecessor's record,
-        // and DrawBuffers[8] included, so an unchanged hash provably means the draw-buffer
-        // array did not move, which provably means the broadcast count did not move.
-        //
-        // The ORDERING that made this read come from the frontend is preserved and is what
-        // makes reading a record legal here: the client emits every set_* BEFORE the verb and
-        // the server specializes AT the verb, so by the time this runs the record already
-        // describes the framebuffer this draw will use - which is exactly the property the
-        // frontend read was buying (a program compiled against a stale count would otherwise
-        // not be relinked until the draw after the one that needed it).
-        //
-        // Separate statics rather than reusing the trio's: FramebufferSerial goes from 0 to
-        // non-zero exactly once in a process's life, so both arms can run in one run, and one
-        // set of fields carrying two key shapes is how a stale half is compared against a live
-        // one.
-        static Uint64 g_broadcastMemoContentHash = 0;
-        Bool g_broadcastMemoHandleValid = false;
-        static Uint g_broadcastMemoHandleCount = 1;
-
-        enum class BroadcastCountPolicy {
-            FrontendFallback,
-            RefuseFallback,
-            RecordOnly
-        };
-
-        static void ResolveFragColorBroadcastCount(BroadcastCountPolicy policy) {
-            Bool broadcastCountResolved = false;
-            // The trust latch is fresh here and costs nothing: PrepareForDraw runs
-            // SyncCurrentFBO immediately before this, so the records have just been
-            // checked against the two bindings.
-            if (FramebufferImpl::g_fboRecordsTrusted) {
-                const MG_Pipe::MGPFramebufferState* const recordPtr = BoundFramebufferRecord(FramebufferTarget::Draw);
-                // P4a decline-site F7: FLIPPED AT THE VERIFICATION ROUND from a silent
-                //   decline to an assertion, because it is unreachable and a silent decline
-                //   here is indistinguishable from a legitimate one. g_fboRecordsTrusted
-                //   implies a record with a non-null handle on BOTH targets:
-                //   SyncCurrentFBOByRecord sets the latch only after F2 has rejected a null
-                //   pointer or handle on either, and it runs immediately before this in
-                //   PrepareForDraw. Kept as a checked decline rather than deleted so a
-                //   release build cannot dereference null if that ordering ever changes.
-                MOBILEGL_ASSERT(recordPtr != nullptr && !MG_Pipe::MGPipeHandleIsNull(recordPtr->Fbo));
-                if (recordPtr != nullptr && !MG_Pipe::MGPipeHandleIsNull(recordPtr->Fbo)) {
-                    const MG_Pipe::MGPFramebufferState& record = *recordPtr;
-                    if (!g_broadcastMemoHandleValid || g_broadcastMemoContentHash != record.ContentHash) {
-                        Uint enabledDrawBuffers = 0;
-                        for (Uint i = 0; i < MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS; ++i) {
-                            // -1 is FramebufferAttachmentType::None on the wire; every
-                            // other value is an attachment index.
-                            if (record.DrawBuffers[i] >= 0) {
-                                enabledDrawBuffers = i + 1;
-                            }
-                        }
-                        g_broadcastMemoContentHash = record.ContentHash;
-                        g_broadcastMemoHandleCount = std::max<Uint>(enabledDrawBuffers, 1);
-                        g_broadcastMemoHandleValid = true;
-                    }
-                    g_fragColorBroadcastCount = g_broadcastMemoHandleCount;
-                    broadcastCountResolved = true;
+        static void ResolveFragColorBroadcastCount() {
+            const auto* draw = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw);
+            static Uint64 lifetime = 0;
+            static Uint64 version = 0;
+            static Uint count = 1;
+            if (!draw) {
+                g_fragColorBroadcastCount = 1;
+                return;
+            }
+            if (lifetime != draw->GetLifetimeId() || version != draw->GetObjectVersion()) {
+                const auto& buffers = draw->GetDrawBuffers();
+                count = 1;
+                for (Uint i = 0; i < buffers.size(); ++i) {
+                    if (buffers[i] != FramebufferAttachmentType::None) count = i + 1;
                 }
+                lifetime = draw->GetLifetimeId();
+                version = draw->GetObjectVersion();
             }
-            if (policy == BroadcastCountPolicy::RecordOnly) return;
-            if (policy == BroadcastCountPolicy::RefuseFallback && !broadcastCountResolved) {
-                // The record arm declined under a transport. g_fboRecordsTrusted is set by
-                // SyncCurrentFBOByRecord, which PrepareForDraw runs immediately before this,
-                // so reaching here means the framebuffer family's own records are missing or
-                // untrusted - and the frontend fallback below is exactly the read this phase
-                // exists to retire.
-                MGLOG_F("MGPipe: Fatal{UnmigratedPipeInput, "
-                        "\"GetFramebufferBindingSlot@SyncCurrentProgram\"} - the draw "
-                        "framebuffer's record did not answer the fragColor broadcast count on "
-                        "the handle arm, and the frontend binding slot is a row the client owns");
-                std::abort();
-            }
-            if (!broadcastCountResolved) {
-                const auto& drawSlot = GetFramebufferBindingSlotChecked(FramebufferTarget::Draw);
-                const auto& drawFBO = drawSlot.GetBoundObject();
-                const Uint16 slotVersion = drawSlot.GetVersion();
-                const Uint16 objectVersion = drawFBO ? drawFBO->GetObjectVersion() : 0;
-                if (!g_broadcastMemoValid || g_broadcastMemoFbo != drawFBO.get() ||
-                    g_broadcastMemoSlotVersion != slotVersion || g_broadcastMemoObjectVersion != objectVersion) {
-                    Uint enabledDrawBuffers = 0;
-                    if (drawFBO) {
-                        const auto& drawBuffers = drawFBO->GetDrawBuffers();
-                        for (Uint i = 0; i < MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS; ++i) {
-                            if (drawBuffers[i] != FramebufferAttachmentType::None) {
-                                enabledDrawBuffers = i + 1;
-                            }
-                        }
-                    }
-                    g_broadcastMemoFbo = drawFBO.get();
-                    g_broadcastMemoSlotVersion = slotVersion;
-                    g_broadcastMemoObjectVersion = objectVersion;
-                    g_broadcastMemoCount = std::max<Uint>(enabledDrawBuffers, 1);
-                    g_broadcastMemoValid = true;
-                }
-                g_fragColorBroadcastCount = g_broadcastMemoCount;
-            }
+            g_fragColorBroadcastCount = count;
         }
 
         BackendProgramObjectImpl* SyncCurrentProgram(MG_State::GLState::ProgramObject* program, Bool forDraw,
@@ -1219,8 +834,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_lastUsedBackendProgramId = 0;
                 return nullptr;
             }
-            ResolveFragColorBroadcastCount(forDraw ? BroadcastCountPolicy::RefuseFallback
-                                                   : BroadcastCountPolicy::RecordOnly);
+            if (forDraw) ResolveFragColorBroadcastCount();
 
             auto* twin = EnsureProgramTwin(*program);
             if (plan && plan->NeedsSeeds()) twin->NarrowIntegerSeeds().wanted = true;
@@ -1234,11 +848,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 !twin->ImageUnitFormatsStillMatch() ||
                 (twin->GetPassthroughTessControlPatchVertices() >= 0 &&
                  (twin->GetPassthroughTessControlPatchVertices() !=
-                      static_cast<Int>(MG_Pipe::gPipeInputs->GetPatchVertices()) ||
+                      static_cast<Int>(MG_State::pGLContext->GetPatchVertices()) ||
                   !BitwiseEqual(twin->GetPassthroughTessControlOuterLevel(),
-                                MG_Pipe::gPipeInputs->GetPatchDefaultOuterLevel()) ||
+                                MG_State::pGLContext->GetPatchDefaultOuterLevel()) ||
                   !BitwiseEqual(twin->GetPassthroughTessControlInnerLevel(),
-                                MG_Pipe::gPipeInputs->GetPatchDefaultInnerLevel())))) {
+                                MG_State::pGLContext->GetPatchDefaultInnerLevel())))) {
                 twin->Sync(*program);
             }
             g_currentDrawBackendProgram = twin;

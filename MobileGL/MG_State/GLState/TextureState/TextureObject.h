@@ -13,7 +13,6 @@
 #include "../SamplerState/SamplerObject.h"
 #include <Includes.h>
 #include <MG_Util/Math/VectorTypes.h>
-#include <MG_Pipe/PipeMutation.h>
 
 namespace MobileGL::MG_Backend::DirectGLES::TextureImpl {
     class BackendTextureObject;
@@ -208,15 +207,7 @@ namespace MobileGL::MG_State::GLState {
         // decides which ASPECT of a packed depth/stencil image a sampler reads, which DirectGLES
         // forwards as a texture parameter and DirectVulkan bakes into the sampled image view. A
         // silent write here would leave both backends showing the aspect they last built.
-        void SetDepthStencilTextureMode(GLenum mode) override {
-            if (m_depthStencilTextureMode == mode) return;
-            m_depthStencilTextureMode = mode;
-            ++m_textureParamsVersion;
-            MGP_NOTE_AGGREGATE(TextureParams);
-            // D-E3's whole point, at the one site that proves it: the depth-stencil mode of a
-            // texture that is ONLY the READ framebuffer's attachment reaches the driver, because
-            // set_texture_params is addressed by resource and is independent of every binding.
-        }
+        void SetDepthStencilTextureMode(GLenum mode) override;
         Bool GetAutoGenerateMipmap() const override { return m_autoGenerateMipmap; }
         void SetAutoGenerateMipmap(Bool enabled) override { m_autoGenerateMipmap = enabled; }
 
@@ -229,15 +220,6 @@ namespace MobileGL::MG_State::GLState {
         // otherwise invisible to such a memo (no bind moved).
         void BumpShapeVersion();
 
-        // ---- P4a's client emission points (brief D-D1, D-D3, D-E1, D-I1) ----
-        //
-        // NON-VIRTUAL AND PUSH-ONLY, both deliberately: a virtual would grow the vtable and a
-        // member would grow the object, and P4a's admitted-resize set is EMPTY - every edit
-        // that reaches the pull build is inside this guard, so the pull build's symbol set is
-        // byte-for-byte the one it had before the phase.
-        //
-        // DECLARED HERE AND DEFINED IN TextureObject.cpp, which calls the contract's own hooks
-        // in MG_Pipe/PipeMutation.h - the same door BufferObject.cpp uses, and no MG_State
 
         // members rather than free calls so the cube's, the view's and the buffer texture's
         // translation units keep calling an inherited helper.
@@ -249,20 +231,6 @@ namespace MobileGL::MG_State::GLState {
         // never an extra record.
         // Re-derives m_levelRange from the specified range; true when the effective range moved.
         Bool UpdateEffectiveLevelRange();
-        // The PER-LEVEL and the CHAIN-CUT forms of the same call (P4a final review C-1). The
-        // applier keeps a pending-upload set per (uploadTarget, level) and drops the entries
-        // against the storage a respecify REPLACES - and the descriptor cannot tell it which:
-        // AllocateStorage is per level and TruncateMipmapLevels removes a tail, while the
-        // descriptor carries the base extent and the level count only. So the storage entry
-        // points state the scope themselves; the whole-resource form above is for the calls
-        // that really redefine the whole store. A per-level form is NOT deduped on the
-        // descriptor: a non-base level redefined at a new size moves no descriptor field, and
-        // the applier's box against the old level has to go regardless.
-        // set_texture_params, from every mutator that bumps m_textureParamsVersion.
-        // The sub-data DRAIN LIST's append, on a level's first dirty mark. There is no clean
-        // arm: the contract's hook (MG_Pipe/PipeMutation.h) carries no `dirty` flag, and a
-        // level that goes clean is collected at the next drain, where !IsStorageDirty is the
-        // first test EmitOneLevel makes.
 
         const Uint m_externalIndex;
         const Uint64 m_lifetimeId;

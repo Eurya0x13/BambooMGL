@@ -32,7 +32,6 @@
 #include <MG_Impl/GLImpl/Sampler/Validators.h>
 #include <MG_Util/Math/FixedPointConversion.h>
 #include <MG_State/GLState/TextureState/TextureObjectBuffer.h>
-#include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/EGLImpl/EGLImpl.h>
 #include <algorithm>
@@ -43,7 +42,6 @@
 // the check they replaced.
 // P4a, ID-18 M2. The ONE door MG_State and MG_Impl have into the client's emitters; the three
 // call sites below are declarations only, exactly as the frontend's mutators are.
-#include <MG_Pipe/PipeMutation.h>
 
 namespace MobileGL::MG_Impl::GLImpl {
     static SharedPtr<MG_State::GLState::ITextureObject> nullTextureObject;
@@ -1058,7 +1056,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             Vector<Uint8> scratch(static_cast<SizeT>(width) * static_cast<SizeT>(height) * bytesPerTexel);
             {
                 ScopedNeutralPackState neutralPack;
-                MGP_FILL(ReadPixels);
                 MG_Backend::gBackendFunctionsTable.GL.ReadPixels(x, y, width, height, format, type, scratch.data());
             }
 
@@ -1328,27 +1325,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                     std::format("pname {} is not a valid texture parameter.", MG_Util::ConvertGLEnumToString(pname))));
             return;
         }
-        // P4a, ID-18 M2 - THE THIRTEENTH MGP_NOTE_AGGREGATE(TextureParams) SITE, and the one
-        // no publisher reached. Nine of the thirteen are TextureObject.cpp's own mutators and
-        // publish through TextureObjectBase::PipePublishParams; the tenth is
-        // SetDepthStencilTextureMode; two more move fields MGPTextureParams does not carry. The
-        // last is SamplerObject::BumpVersion, whose own comment calls it "the one choke point
-        // every setter reaches" - and MGPTextureParams takes MinLod, MaxLod and LodBias off that
-        // object, so every glTexParameter that writes GL_TEXTURE_MIN_LOD / MAX_LOD / LOD_BIAS
-        // landed on state nothing watched and the applier's record kept saying MinLod = 0.
-        // Wrong pixels, not a lost optimization.
-        //
-        // THE HOOK IS HERE RATHER THAN ON BumpVersion because MG_State/GLState/SamplerState is
-        // package C's after the tag; C.7 grants this file for exactly this class of path ("the
-        // grant is one call site per path"), and this switch IS the path - every arm of it
-        // either writes the built-in SamplerObject or writes a texture field that publishes for
-        // itself. Placed after the switch, so the error arms above return without emitting.
-        //
-        // IT IS ALSO ID-14's RE-EMIT HOOK. C's sampler CSO cache is content-addressed, so the
-        // handle MGPTextureParams::BuiltinSampler names MOVES WITH THE CONTENT; the emitter
-        // re-Acquires from the cache and releases the previous handle here. An over-call is
-        // free: the emitter's version-first skip reads GetTextureParamsVersion() AND
-        // SamplerObject::GetVersion() and returns without hashing anything when neither moved.
     }
 
     // The float twin of TextureParameterObject_State.
@@ -1441,27 +1417,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                     std::format("pname {} is not a valid texture parameter.", MG_Util::ConvertGLEnumToString(pname))));
             return;
         }
-        // P4a, ID-18 M2 - THE THIRTEENTH MGP_NOTE_AGGREGATE(TextureParams) SITE, and the one
-        // no publisher reached. Nine of the thirteen are TextureObject.cpp's own mutators and
-        // publish through TextureObjectBase::PipePublishParams; the tenth is
-        // SetDepthStencilTextureMode; two more move fields MGPTextureParams does not carry. The
-        // last is SamplerObject::BumpVersion, whose own comment calls it "the one choke point
-        // every setter reaches" - and MGPTextureParams takes MinLod, MaxLod and LodBias off that
-        // object, so every glTexParameter that writes GL_TEXTURE_MIN_LOD / MAX_LOD / LOD_BIAS
-        // landed on state nothing watched and the applier's record kept saying MinLod = 0.
-        // Wrong pixels, not a lost optimization.
-        //
-        // THE HOOK IS HERE RATHER THAN ON BumpVersion because MG_State/GLState/SamplerState is
-        // package C's after the tag; C.7 grants this file for exactly this class of path ("the
-        // grant is one call site per path"), and this switch IS the path - every arm of it
-        // either writes the built-in SamplerObject or writes a texture field that publishes for
-        // itself. Placed after the switch, so the error arms above return without emitting.
-        //
-        // IT IS ALSO ID-14's RE-EMIT HOOK. C's sampler CSO cache is content-addressed, so the
-        // handle MGPTextureParams::BuiltinSampler names MOVES WITH THE CONTENT; the emitter
-        // re-Acquires from the cache and releases the previous handle here. An over-call is
-        // free: the emitter's version-first skip reads GetTextureParamsVersion() AND
-        // SamplerObject::GetVersion() and returns without hashing anything when neither moved.
     }
 
     const SharedPtr<MG_State::GLState::ITextureObject>& GetTextureObjectByTarget(
@@ -1577,7 +1532,6 @@ namespace MobileGL::MG_Impl::GLImpl {
     // The backend half of mipmap generation for a validated texture whose chain is allocated. Both
     // forms name the texture itself, so no binding is read on the way to the backend.
     static void GenerateMipmap_Backend(const SharedPtr<MG_State::GLState::ITextureObject>& textureObject) {
-        MGP_FILL(GenerateTextureMipmap);
         MG_Backend::gBackendFunctionsTable.GL.GenerateTextureMipmap(
             textureObject, MG_Util::ConvertTextureTargetToGLEnum(textureObject->GetTarget()));
     }
@@ -3262,14 +3216,12 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void CopyTexSubImage2D_Backend(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
                                    GLsizei width, GLsizei height) {
-        MGP_FILL(CopyTexSubImage2D);
         MG_Backend::gBackendFunctionsTable.GL.CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
     }
 
     static void CopyTextureSubImage2D_Backend(const SharedPtr<MG_State::GLState::ITextureObject>& textureObject,
                                               GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
                                               GLsizei width, GLsizei height) {
-        MGP_FILL(CopyTextureSubImage2D);
         MG_Backend::gBackendFunctionsTable.GL.CopyTextureSubImage2D(
             textureObject, MG_Util::ConvertTextureTargetToGLEnum(textureObject->GetTarget()), level, xoffset, yoffset,
             x, y, width, height);
@@ -3287,7 +3239,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "Backend does not support image-to-image copies."));
             return;
         }
-        MGP_FILL(CopyImageSubData);
         copyImageSubData(src, srcTarget, srcLevel, srcX, srcY, srcZ, dst, dstTarget, dstLevel, dstX, dstY, dstZ,
                          srcWidth, srcHeight, srcDepth);
     }
@@ -3701,7 +3652,6 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void CopyTexImage2D_Backend(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
                                 GLsizei height, GLint border) {
-        MGP_FILL(CopyTexImage2D);
         MG_Backend::gBackendFunctionsTable.GL.CopyTexImage2D(target, level, internalformat, x, y, width, height,
                                                              border);
     }
@@ -4191,7 +4141,6 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void GetTexImage_Backend(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
-        MGP_FILL(GetTexImage);
         MG_Backend::gBackendFunctionsTable.GL.GetTexImage(target, level, format, type, pixels);
     }
 
@@ -5522,7 +5471,6 @@ namespace MobileGL::MG_Impl::GLImpl {
     static void GetTextureImageForUploadTarget(const SharedPtr<MG_State::GLState::ITextureObject>& textureObject,
                                                TextureUploadTarget uploadTarget, GLint level, GLenum format,
                                                GLenum type, GLsizei bufSize, void* pixels, const char* caller) {
-        MGP_FILL(GetTextureImage);
         MG_Backend::gBackendFunctionsTable.GL.GetTextureImage(textureObject, uploadTarget, level, format, type, bufSize,
                                                               pixels);
         return;
@@ -5833,7 +5781,6 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         // not move (G1).
         MG_State::pGLContext->NoteImageUnitTouched(static_cast<Int>(unit));
-        MGP_FILL(BindImageTexture);
         bindImageTexture(unit, texture, level, layered, layer, access, format);
     }
 

@@ -9,10 +9,8 @@
 #include "SamplerObject.h"
 
 #include <MG_State/GLState/Core.h>
-#include <MG_State/GLState/StateObjectDeathNotice.h>
 
 #include <atomic>
-#include <MG_Pipe/PipeMutation.h>
 
 namespace MobileGL {
     namespace MG_State {
@@ -38,7 +36,6 @@ namespace MobileGL {
                 if (pGLContext) pGLContext->BumpSamplingResolutionGeneration();
                 // Every sampler parameter is a texture PARAMETER as far as the dirty walk is
                 // concerned, and BumpVersion is the one choke point every setter reaches.
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             void SamplerObject::SetWrapS(SamplerWrapMode mode) {

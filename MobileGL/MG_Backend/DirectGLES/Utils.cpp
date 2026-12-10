@@ -17,7 +17,6 @@
 #include <Config.h>
 
 #include <MG_State/GLState/Core.h>
-#include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>

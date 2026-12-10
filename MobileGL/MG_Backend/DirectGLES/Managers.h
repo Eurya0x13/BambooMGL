@@ -18,21 +18,6 @@
 #include <MG_State/GLState/TextureState/TextureObject.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
-#include "SlotTables.h"
-// The client-memory fetch plan: which elements of an application-owned array a draw reads.
-// The monolith arm answers it here (SyncClientSideAttributesForDraw) and the wire arm asks
-// the same question of the same header (MG_Impl/Pipe/OwnedDrawInputs.h). UNGUARDED, because
-// the monolith arm is not a split-arm fallback: it is the arm the pull, verify and push
-// builds run, so the declaration below compiles in every flavor (see ClientFetchPlan.h).
-#include <MG_Impl/Pipe/ClientFetchPlan.h>
-// P3a: the vertex-input payload views the handle arm of the VAO twin consumes.
-#include <MG_Pipe/MGPipeTypes.h>
-// P4a: the RECORDS the five re-keyed twins read instead of the frontend object. The readers
-// below hand back pointers to them, and MGPipeResourceRecord::PendingUpload is a nested type,
-// so a forward declaration would not do. Push-only, like everything else P4a adds to this
-// header, so the pull build's include graph is unchanged (D-P).
-#include <MG_Pipe/PipeApply.h>
-#include <MG_Pipe/PipeSessionFail.h> // P13 W5: the slot tables' handle refusals, in every build
 #include "NarrowIntegerSeeds.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
@@ -227,6 +212,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // True when the current program actually reads gl_DrawID, i.e. when a batched
     // (single driver call) multi-draw tier would have to feed it one value for the whole
     // batch and would therefore be wrong.
+    Int TextureBackendSampleCount(const MG_State::GLState::ITextureObject* texture);
+
     Bool CurrentProgramReadsDrawID();
     // Same question for gl_BaseVertex: a batched multi-draw tier cannot give each sub-draw
     // its own base vertex through a uniform either.
@@ -294,343 +281,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         EndViewportRoutingPasses(passCount);
     }
-
-    // The backend twin table: BackendSlotTable buckets keyed on MGPipeHandle{Slot, Gen} (see
-    // SlotTables.h for what that buys). P13 deleted the legacy arm - an UnorderedMap keyed on
-    // the frontend heap ADDRESS with a garbage sweep as its only death signal - together with
-    // every frontend-keyed entry (GetOrCreate(object), Find(object), HandleOf, the per-handle
-    // state note, the lifetime-id death walk): a twin is resolved only by the handle a record
-    // carried.
-    //
-    // The kind is a template parameter ONLY in the push build. G1 requires the pull build's
-    // symbol set to be byte-for-byte the pre-P2 one, and a third template argument changes
-    // every instantiation's mangled name - so in the pull build the parameter, like the arm it
-    // selects, does not exist. The macro below spells that one difference; it is #undef'd
-    // straight after the class, and the twelve declaration and definition sites name the
-    // registry through the TwinRegistry alias instead, which swallows the kind in the pull
-    // build. (An alias template may have a parameter it does not use, and an alias emits no
-    // symbol of its own, so the pull build's mangled names are unchanged.)
-#define MGB_TWIN_KIND_PARAM , MG_Pipe::MGPipeKind kKind
-
-    template <typename StateObject, typename BackendObject MGB_TWIN_KIND_PARAM>
-    class StateBackendObjectRegistry {
-    public:
-        using BackendPtr = SharedPtr<BackendObject>;
-        using SlotTable = BackendSlotTable<StateObject, BackendObject, kKind>;
-        // P14 S6: the ONE bucket of this kind the calling thread is in. Every handle-keyed entry
-        // below resolves through it, so the six twin registries answer per {session, share
-        // group} without a single call site naming a bucket.
-        using SlotTables = SlotTableRegistry<StateObject, BackendObject, kKind>;
-        using TwinKey = DirectGLES::TwinKey;
-
-        // The twin at a handle, or null when the slot is free or its Gen has moved on. This is
-        // the lookup a backend memo that already holds a handle wants: no lifetime-id probe.
-        BackendPtr* FindByHandle(MG_Pipe::MGPipeHandle handle) {
-            if (EsprytSlotTablesEnabled()) {
-                return m_slotTables.FindByHandle(handle);
-            }
-            return nullptr;
-        }
-
-        // P4a (D-B1): resolve-or-create BY THE HANDLE THE CALL CARRIED. This is the shape P3a
-        // already runs for the buffer family through BackendBufferResourceTable, lifted onto
-        // the five registries that still mint their own handles off a frontend lifetime id -
-        // the debt SlotTables.h records against itself at the top of that file.
-        //
-        // POINTER, not the reference GetOrCreate(StatePtr) returns, and that is deliberate:
-        // this call has THREE ways to decline and every one of them has to be visible to the
-        // caller rather than answered with a parked twin.
-        //   * the legacy arm is running, so there is no slot table to index;
-        //   * the slot is past the table's sanity bound (a corrupt 32-bit slot must not decide
-        //     a vector resize);
-        //   * the generation is BEHIND the live entry's. SlotTables.h:301-321 is the whole
-        //     argument: forward is a recycle and resets the twin, BACKWARD is refused, because
-        //     adopting it would destroy the incumbent LIVE twin's driver ids and then stamp the
-        //     slot back to the dead object's generation - the shape commit d7655247 fixed.
-        // The refusal is SILENT here and gets its release-build voice at the per-kind resolver
-        // in Managers.cpp, exactly as GetOrCreateBufferResourceForHandle gives P3a's.
-        BackendPtr* GetOrCreateByHandle(MG_Pipe::MGPipeHandle handle) {
-            if (!EsprytSlotTablesEnabled()) return nullptr;
-            if (MG_Pipe::MGPipeHandleIsNull(handle)) return nullptr;
-            if (handle.Slot >= SlotTable::kMaxHandleSlot) {
-                MG_Pipe::MGPipeRecordFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                    MG_Pipe::MGFatalFamily::ProtocolCorruption,
-                    "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.HandleSlot\"} - "
-                    "GetOrCreateByHandle named slot %u, past this table's %u bound",
-                    handle.Slot, SlotTable::kMaxHandleSlot);
-            }
-            const Uint32 liveGen = m_slotTables.LiveGenAt(handle.Slot);
-            if (liveGen != 0 && liveGen > handle.Gen) {
-                MG_Pipe::MGPipeRecordFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                    MG_Pipe::MGFatalFamily::ProtocolCorruption,
-                    "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.Generation\"} - "
-                    "GetOrCreateByHandle named generation %u at slot %u, behind live generation %u",
-                    handle.Gen, handle.Slot, liveGen);
-            }
-            return &m_slotTables.GetOrCreate(handle);
-        }
-
-        // The generation of the LIVE entry at this slot, or 0. It exists so a caller can
-        // DIAGNOSE, in a release build where MOBILEGL_ASSERT is inert, the refusal above
-        // performs silently.
-        Uint32 LiveGenAt(Uint32 slot) const {
-            if (!EsprytSlotTablesEnabled()) return 0;
-            return m_slotTables.LiveGenAt(slot);
-        }
-
-        // NO ReleaseByHandle HERE THROUGH P5, AND THAT WAS A DECISION (review M-4). The death
-        // half of GetOrCreateByHandle existed only for a kind whose announcement is its own
-        // destroy CALL rather than the shared death notice - which was the BUFFER family
-        // (BackendBufferResourceTable::ReleaseByHandle, SlotTables.h, called from
-        // resource_destroy) and none of the five kinds this registry serves: every one of
-        // them died through DestroyByLifetimeId below, because P4a added no server-side
-        // destroy arm for a texture, a renderbuffer, a framebuffer, a sampler CSO or a shader
-        // CSO. P5c (ct) is the commit that gives the wrapper its caller: object_death carries
-        // the dead object's HANDLE on the wire (CONTRACT-P5C.md §5.2), and the static
-        // ReleaseByHandle below is what the sink's per-kind dispatch calls.
-
-        // P5c (ct), CONTRACT-P5C.md §5.2: the wrapper M-4 below deferred, given its caller by
-        // object_death. The record carried the handle, so the release is keyed by it and the
-        // client's allocator is never asked from this side (rule E); every holder of the kind
-        // lets go, exactly as DestroyByLifetimeId walks them. What this does NOT do is the
-        // allocator Free the notice arm performs - the slot's owner is the client, which
-        // already returned it after the record went out. STATIC for the same reason
-        // DestroyByLifetimeId is: a death is about an object, not a table instance.
-        static Bool ReleaseByHandle(MG_Pipe::MGPipeHandle handle) {
-            if (EsprytSlotTablesEnabled()) {
-                return SlotTable::ReleaseTwinByHandle(handle);
-            }
-            return false;
-        }
-
-        // P5e (id), CONTRACT-P5E §4.1: fn(MGPipeHandle, const BackendPtr& twin) over every live
-        // entry of the HANDLE ARM, and of that arm only.
-        //
-        // IT NO LONGER SERVES THE LEGACY ARM, and that is a narrowing rather than a loss. The
-        // legacy map is keyed by the raw frontend address and has no handle to hand over - a
-        // synthesised null one would be a lie the callee could not tell from a real answer -
-        // and its one caller (ScopedDetachedTextureFramebufferAttachments) has always had its
-        // own `#if MOBILEGL_PIPE_LEGACY_MEMOS` begin()/end() walk beside the call, because the
-        // legacy entry needs its stateRef.expired() test done by hand. So the arm check here
-        // was answering a question no caller asked, and leaving it would have meant inventing a
-        // second signature for a walk the P5e rule exists to delete.
-        template <typename Fn>
-        void ForEachLive(Fn&& fn) const {
-            if (EsprytSlotTablesEnabled()) {
-                m_slotTables.ForEachLive(fn);
-            }
-        }
-
-        // ---- P14 S6: the KEYED shape's own controls ----------------------------------------
-        //
-        // Everything above is the shape a CALL SITE sees, and it is deliberately the shape it
-        // saw before the rekey. These four are the shape only a caller that has to reason about
-        // buckets needs: the teardown of a session, a test asking whether two contexts landed in
-        // two namespaces, and a diagnostic.
-        //
-        // THE ONE BUCKET THIS THREAD RESOLVES TO. A by-value copy of it is exactly what a
-        // fixture's saved registry was, and it is what makes `= {}` and "put it back" both mean
-        // something under a key.
-        SlotTable& BucketForCallingThread() {
-            if (EsprytSlotTablesEnabled()) return m_slotTables.ForCallingThread();
-            // The legacy arm has no buckets; the empty table's Reset() is the only honest
-            // answer, and no shipping path asks (the arm is compiled out or the bit is clear).
-            return m_legacyEmptyTable;
-        }
-
-        Vector<SharedPtr<SlotTable>> BucketSnapshot() const {
-            if (EsprytSlotTablesEnabled()) return m_slotTables.Snapshot();
-            return {};
-        }
-        SizeT BucketCount() const { return EsprytSlotTablesEnabled() ? m_slotTables.BucketCount() : 0; }
-        // Drop one {session, share group}. Answers whether such a bucket existed.
-        Bool DropBucket(const TwinKey& key) { return EsprytSlotTablesEnabled() && m_slotTables.Drop(key); }
-        // Drop every bucket of one session - the difference between "this session's twins go"
-        // and "the process's do" - and answer how many groups that took with it.
-        Uint32 DropBucketsOfSession(Uint64 sessionKey) {
-            return EsprytSlotTablesEnabled() ? m_slotTables.DropSession(sessionKey) : 0;
-        }
-        // Empty every bucket. The teardown of a process-shaped world, where the key is {0, 0}.
-        void ResetBuckets() {
-            if (EsprytSlotTablesEnabled()) m_slotTables.Reset();
-        }
-        // Every bucket, walked with its key.
-        template <typename Fn>
-        void ForEachBucket(Fn&& fn) const {
-            if (EsprytSlotTablesEnabled()) m_slotTables.ForEachBucket(fn);
-        }
-
-    private:
-        // P14 S6: the ONE bucket per {session, share group}, hidden behind the same member names
-        // the single table had, so every handle-keyed call site above and every caller below is
-        // unchanged. See SlotTables.h's SlotTableRegistry for the resolution chain.
-        SlotTables m_slotTables;
-        // The legacy arm's stand-in for BucketForCallingThread(). Never read after a Reset and
-        // never populated: the two entries that could write it are the handle-keyed ones, which
-        // return early on that arm.
-        SlotTable m_legacyEmptyTable;
-    };
-
-#undef MGB_TWIN_KIND_PARAM
-
-    // One spelling for the twin registry at every declaration and definition site. In the push
-    // build the kind is the registry's third template argument; in the pull build the alias
-    // drops it, so the mangled name is the pre-P2 two-argument one.
-    template <typename StateObject, typename BackendObject, MG_Pipe::MGPipeKind kKind>
-    using TwinRegistry = StateBackendObjectRegistry<StateObject, BackendObject, kKind>;
-
-    // ---- P4a (D-K3): one arm resolver per family, beside BufferImpl's two ----
-    //
-    // Four bits and therefore four resolvers, for P3a's reason one level out: a framebuffer
-    // path that regressed, a texture path that regressed, a sampler path that regressed and a
-    // program path that regressed are four different findings, and clearing one must not
-    // disarm the other three.
-    //
-    // THE RESOLUTION IS LAZY, at the first use, and never at bring-up. Backend context creation
-    // runs inside eglMakeCurrent and the integration harness pre-flights exactly that sequence
-    // in a FORKED CHILD; a child that dies on a signal is reported as "no usable GPU" and every
-    // scenario in the lane is SKIPPED - the lane goes green having run nothing, on the very
-    // pair of env vars the A/B is driven with, which is what ARCHITECTURE.md §13.2 forbids. So a stop
-    // has to land in a test body, i.e. at the first lookup. That is what the inline latches
-    // below give: a guard-variable load and a perfectly-predicted branch per consult, and the
-    // arm dispatch folds into the caller (SlotTables.h's EsprytSlotTablesEnabled argument
-    // verbatim - every one of these is consulted on the per-draw path).
-    //
-    // ALL FOUR CAN REACH NoArm and all four STOP there rather than skipping green, because
-    // every one of the four legacy arms is compiled under MOBILEGL_PIPE_LEGACY_MEMOS:
-    //   framebuffer  - the four g_fboSynced* arrays and StampSyncedFBO;
-    //   texture      - the twin's m_prevTextureInfo / m_syncedContentVersion cheap-gate trio;
-    //   samplers     - UnitSamplerLookupMemo's WeakPtr arm and SamplerPassMemo's raw
-    //                  BackendSamplerObject* rows;
-    //   programs     - g_programTwinLookupMemo.
-    //
-    // THE DEPENDENCY ROWS ARE IN MG_Pipe/SubsystemDeps.def, ONCE (P3b/P4b R-5), and the four
-    // resolvers below READ them through MGPipeSubsystemDependenciesAreSet rather than carrying a
-    // copy: a dependency the table declares is diagnosed and REFUSED here rather than half-run,
-    // the bit-8-requires-bit-7 shape ResolveVertexInputSubsystemArm already ships.
-    //
-    // THIS COMMENT USED TO RESTATE THE ROWS AND WAS WRONG IN TWO WAYS THAT NOTHING COULD FAIL,
-    // in the header of the file that IMPLEMENTS the refusal. It said "THREE OF THEM CARRY A
-    // DEPENDENCY" when there are six rows (bits 8 and 13 were the two it did not know about),
-    // and it listed "10 without 11" among the mirror pairs that are FINE - when 10-without-11 is
-    // precisely D-K2's FOURTH row (ID-14/ID-15), refused twenty lines below by
-    // ResolveTextureResourceSubsystemArm and withheld by the client at PipeFill.cpp's own gate.
-    // MGPipe.h carried the identical pair of defects and lost them with the table; this copy was
-    // left behind because Managers.h belonged to a package in flight. The rows are not restated
-    // here again: the file that states them is the one the code reads.
-    //
-    // The mirror pairs that really ARE fine are stated in MGPipe.h beside the table, because an
-    // absence is not a row - and because that is the one place where saying it cannot drift away
-    // from the rows it is the complement of.
-    //
-    // ResolveFramebufferSubsystemArm additionally carries D-C3's bring-up refusal: the wire
-    // array is MGPFramebufferState::Color[8] and GetDynamicParameters().MaxColorAttachments is
-    // the driver's RAW ES cap, which is not clamped to 8 on this path. A driver reporting more
-    // would silently truncate the record, so the bit is refused with one MGLOG_E naming the cap
-    // and the legacy arm runs. Widening the payload is a wire change nobody has evidence for;
-    // truncating silently is the bug class this phase is closing.
-    Bool ResolveFramebufferSubsystemArm();
-    Bool ResolveTextureResourceSubsystemArm();
-    // P13 W6: every family runs the record arm - the frontend arms these resolvers used to choose
-    // between are gone, so no draw-path site asks them any more (the integration peeks still read
-    // the latches). The one refusal a running process can still meet - a driver whose color-
-    // attachment cap exceeds the wire's width - is checked once, at capability bring-up.
-    void ResolveRecordArmFamilies();
-
-    inline Bool FramebufferSubsystemEnabled() {
-        static const Bool enabled = ResolveFramebufferSubsystemArm();
-        return enabled;
-    }
-    // ---- P4a: what the twins read INSTEAD of the frontend object ----
-    //
-    // One reader per record kind, all const, all null-on-miss, and all bounds-checked against
-    // the applier's own dense table rather than against a constant: a slot at or above the
-    // table's size simply has no record, which is the same answer as "not live" and is not a
-    // protocol error on THIS side (the applier already refused and counted the call that would
-    // have created it - PipeApply.h's RefusedObjectCalls).
-    //
-    // A NULL ANSWER IS NOT A FALL-BACK TO THE FRONTEND. On a family's handle arm, quietly
-    // reaching into the frontend object again would hide a missing record behind a picture that
-    // still looks right, which is exactly what the subsystem A/B exists to expose
-    // (MarkBufferGpuWritten's note, P3a). Every caller below either declines the work with a
-    // named MGLOG_E_ONCE or runs its family's LEGACY arm, decided by the family latch and
-    // never per record.
-    //
-    // The returned pointer is into a Vector the applier may grow, so it is valid only until the
-    // next applier call - the same rule the legacy arm's map-into pointers carried, and every
-    // caller here reads what it needs and lets go.
-    const MG_Pipe::MGPipeResourceRecord* PipeRenderbufferRecordForHandle(MG_Pipe::MGPipeHandle res);
-    // P3b/P4b (wave 2-D, package D3): THE STORAGE RECORD BEHIND A TEXTURE RECORD - the record of
-    // the texture it views for a glTextureView, and itself for every other texture.
-    //
-    // WHY THERE IS A SECOND READER. A view owns no texels, and the client keeps ONE emission
-    // cursor per storage: an upload through a view's own name is remapped onto its storage owner
-
-    // HOP always reaches storage`), so every resource_subdata for either name is keyed on the
-    // OWNER and the applier moves the OWNER's Serial and PendingUploads alone
-    // (MG_Pipe/PipeApply.cpp, ApplyTextureUpload). A view therefore has a Serial that no upload
-    // ever moves, and the two STORAGE clauses of its draw-path clean gate have to be asked of
-    // this record instead of its own - which is what the monolith gate gets for free, because
-    // GetContentVersion() through a view is forwarded to the owner
-    // (MG_State/GLState/TextureState/TextureObjectView.cpp:100-102). CONTRACT-P5E.md §5.2 states
-    // the rule; without it a view that has been sampled once never sees another owner write.
-    //
-    // NULL IS "ASK AGAIN", NEVER "CLEAN". Every caller treats a null answer as a reason to RUN
-    // the sync, which is the direction that re-uploads rather than the direction that shows stale
-    // texels, and it raises nothing: a missing record is PipeTextureRecordForHandle's own
-    // null-on-miss answer one level up, not a protocol refusal.
-    //
-    // BOUNDED, THOUGH ONE HOP IS ALWAYS ENOUGH. glTextureView composes a view-of-a-view onto the
-    // ROOT at creation - the spec's additive min-level rule - and TextureObjectView's invariant
-    // is that its owner "is never a view itself", so Desc.ViewOf already names storage. The walk
-    // is written transitively anyway and gives up after a fixed number of hops, because THIS side
-    // may not depend on a client invariant to terminate: a chain the wire could make cyclic ends
-    // as a null answer rather than as a hang.
-    //
-    // DELETION ORDERING: THE LIVE/GEN TEST IS THE GUARANTEE, NOT THE EMIT ORDER. A view holds a
-    // strong SharedPtr to its storage owner (TextureObjectView::m_storageOwner) and the client
-    // emits resource_destroy from the DESTRUCTOR - "the last SharedPtr to this object dropping,
-    // not the glDelete* that only marks the name and leaves a still-bound object very much alive"
-    // (MG_State/GLState/TextureState/TextureObject.cpp:63). So the owner's storage cannot go away
-    // under a live view, whatever order the application deletes the two names in. But the two
-    // destroys are emitted back to back from one destructor chain, and when the view holds the
-    // owner's LAST reference the member is destroyed before the view's base destructor runs, so
-    // the wire carries resource_destroy(owner) and then resource_destroy(view): for one apply the
-    // view record is live with Desc.ViewOf naming a freed slot. No draw can land in between, and
-    // PipeTextureRecordForHandle tests Live and Gen, so that window answers null (= not clean)
-    // rather than a recycled stranger's record.
-
-    // P5e (fb): the texture's own TARGET, from its descriptor. The image-unit bind needs it
-    // (glBindImageTexture's layered/format rules are per target) and MGPImageView has no room
-    // for it - 24 bytes, no pad - so it is read off the resource record instead of being added
-    // to the wire. TextureTarget::Unknown when the handle names no live texture record, which
-    // every caller treats as "decline", never as a default.
-
-    // The sample count the backend really allocates for the multisample texture this handle
-    // names - the requested count clamped by ClampSamplesToBackendSupport, exactly as the
-    // storage allocation clamps it - or 0 when the handle names no live multisample texture.
-    // What a usampler2DMS fetch's runtime bound (ClampUnsignedMultisampleFetches) is set from.
-    Int TextureBackendSampleCount(const MG_State::GLState::ITextureObject* texture);
-
-    // The pending-upload entry the applier accumulated for this (uploadTarget, level) of this
-    // texture record, or null (D-D5). SERVER-SIDE STATE, and that is the whole point: the
-    // client clears its own dirty flags at EMISSION for the levels the applier accepted, while
-    // Espryt's upload loop has bail arms - an incomplete texture returns early, a multisample
-    // target refreshes and skips - that today leave the frontend flag set. A naive move of the
-    // clear to the client would lose exactly those texels. The set survives any number of
-    // bails; ConsumePipeTextureUpload below is called ONLY where the level actually uploaded.
-    //
-    // `uploadTarget` is static_cast<Uint16>(MobileGL::TextureUploadTarget) - the HALF, not the
-    // packed field. The stored key is MGPSubData::Target whole (low byte MGPipeResourceTarget,
-    // high byte TextureUploadTarget, ID-12) and both functions decode it with
-    // MGPipeSubDataUploadTargetOf; they are the only two places this package compares it.
-
-    // THE SERVER'S OWN RE-DIRTY, armed in the applier's set instead of in the frontend's model
-    // (esprytobj review M-1). `packedTarget` is a full MGPSubData::Target built with
-    // MGPipePackSubDataTarget, because the entry this writes has to be indistinguishable from
-    // one the client emitted. Whole-level, no regions, merged with any entry already there;
-    // false (and one named log line) when the applier's pending set is at its bound. The three
-    // server-side MarkStorageDirty sites are enumerated at the definition.
 
     namespace BufferImpl {
         const GLenum TempBufferTarget = GL_ARRAY_BUFFER;
@@ -1484,14 +1134,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // the border color lives (it is sampler state, GL 4.6 table 23.18, and P4a does
             // not duplicate it onto MGPTextureParams).
 
-            // ---- P4a's handle arm (D-B3). Three server-owned serials that REPLACE, on their
-            // own arm, the six frontend-version memos above; the legacy members still sit beside
-            // them, but the MOBILEGL_PIPE_LEGACY_MEMOS switch and the pre-handle arm it compiled
-            // are retired (ARCHITECTURE.md §9.6): clearing the family's bit is a named startup refusal.
-            //
-            // 0 is never a real serial - the applier's counters start at 1 and only ever
-            // advance, including across a make-current (PipeApply.cpp's three-way argument) -
-            // so a zeroed memo is a guaranteed miss and a fresh twin owes a full sync.
 
             // The resource record's Serial at the last completed mipmap sync. It replaces the
             // whole cheap-gate trio (m_syncedShapeContextId / m_syncedShapeGeneration /
@@ -1510,27 +1152,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // CSO's serial happens to match, which is a real sequence under content addressing
             // (two textures sharing one CSO, then one of them diverging).
 
-            // P5e (tx2), CONTRACT-P5E §4.1's `m_handle` (the m_pushedSyncHandle pattern the
-            // framebuffer twin already carries). THE HANDLE THIS TWIN WAS ADOPTED FOR.
-            //
-            // It is what replaces `g_backendTextureObjects.HandleOf(stateTextureObject.get())`
-            // in the three sync prologues: the by-handle entry point knows the handle before it
-            // knows anything else, so the prologues stop probing the client allocator to
-            // re-derive an answer the caller already had. It is ALSO the arm selector - a twin
-            // with a handle noted syncs from the record and tolerates a null frontend object,
-            // one without it is the monolith-glue half and reads the object as it always did.
-            //
-            // Stamped by SyncTextureToBackendByHandle and SyncMipmapsToBackendByHandle - the two
-            // entries that HAVE a handle - and never cleared afterwards:
-            // a slot recycled to {s, g+1} RESETS the twin (SlotTables.h's forward-Gen rule), so
-            // a stale handle cannot outlive the object it names.
-            MG_Pipe::MGPipeHandle m_pushedSyncHandle = MG_Pipe::kMGPipeNullHandle;
-
-        public:
-            void NotePushedSyncHandle(MG_Pipe::MGPipeHandle res) { m_pushedSyncHandle = res; }
-            MG_Pipe::MGPipeHandle PushedSyncHandle() const { return m_pushedSyncHandle; }
-
-        private:
         };
 
         void ActivateTextureUnit(Uint unit);
@@ -1627,176 +1248,78 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
+        using MG_State::GLState::FramebufferAttachmentObject;
+        using MG_State::GLState::FramebufferObject;
+
         class BackendFramebufferObject {
         public:
-            BackendFramebufferObject();
-            // Deletes the driver framebuffer and scrubs the binding shadow. Without it every
-            // frontend glDeleteFramebuffers leaked one ES framebuffer for the process lifetime;
-            // an app that creates a framebuffer per readback (GL CTS packed_pixels does ~3300
-            // per case) walked the driver into hundreds of megabytes of dead framebuffers and
-            // out of the resources a later attachment needs.
+            explicit BackendFramebufferObject(const FramebufferObject& framebuffer);
             ~BackendFramebufferObject();
             BackendFramebufferObject(const BackendFramebufferObject&) = delete;
             BackendFramebufferObject& operator=(const BackendFramebufferObject&) = delete;
-            // P5e SEAM (§5.4; declared by c0e, bodied by fb): the same
-            // sync keyed on the framebuffer HANDLE. The record's eleven surfaces ARE the point
-            // set - the emitter refuses a point at or above the wire width - so the attachment
-            // walk needs no frontend FramebufferObject and no m_pushedSyncHandle handshake: the
-            // handle is the argument. An OVERLOAD rather than a changed signature, so the
-            // monolith arm and the pull build see no token move.
-            void SyncToBackendByHandle(MG_Pipe::MGPipeHandle fbo, FramebufferTarget asTarget);
-            // P5e (fb, §5.4): the same read-buffer push keyed on the handle, for the one path
-            // that applies a read buffer without doing the rest of the sync - SyncCurrentFBO's
-            // "one object is bound to BOTH bindings" skip, where the DRAW pass already did the
-            // attachment work and only glReadBuffer is READ-target-specific.
-            void SyncReadBufferToBackendByHandle(MG_Pipe::MGPipeHandle fbo);
-            // P5c (hd, CONTRACT-P5C §3.2): the framebuffer handle the CURRENT sync is keyed on.
-            // A caller applying a record sets it before SyncToBackend / SyncReadBufferToBackend,
-            // which then read the applier's record for THAT handle instead of probing the
-            // client's slot allocator for the frontend object's lifetime id (T2). Read only
-            // with an active transport; monolith resolves through HandleOf as it always did.
-            MG_Pipe::MGPipeHandle m_pushedSyncHandle = MG_Pipe::kMGPipeNullHandle;
-            void InvalidateSyncedState();
+            Bool OwnsCurrentContext() const;
+            void SyncToBackend(FramebufferTarget target);
+            void ApplyDrawFormatMasks() const;
+            Bool ReadyForIndexedDraw() const;
+            Bool DetachTexture(GLuint name);
             Uint GetBackendFramebufferId() const { return m_backendFBOId; }
             void Bind(FramebufferTarget target) const;
-            //            FramebufferAttachmentType GetCompactedAttachmentTypeAtDrawBufferIndex(Int index);
             GLenum GetBackendAttachmentType(FramebufferAttachmentType frontendAtt) const;
 
         private:
+            struct NativeAttachment {
+                Uint64 Lifetime = 0;
+                GLuint Name = 0;
+                Int Level = 0;
+                Int Layer = 0;
+                Int Views = 0;
+                TextureUploadTarget UploadTarget = TextureUploadTarget::Unknown;
+                Bool Layered = false;
+                Bool Texture = false;
+                bool operator==(const NativeAttachment&) const = default;
+            };
+
+            static constexpr Uint ColorSlots = static_cast<Uint>(FramebufferAttachmentType::Color31) -
+                                               static_cast<Uint>(FramebufferAttachmentType::Color0) + 1;
+
+            Bool RecomputeBackendColorSlots(const FramebufferObject::FramebufferAttachmentArray& drawBuffers);
+            void SyncReadBuffer();
+            void SyncAttachments(FramebufferTarget target, Uint64 version, Uint64 sharedVersion);
+            void UpdateDrawFormatMasks();
+
+            const FramebufferObject& m_framebuffer;
             Uint m_backendFBOId = 0;
             Uint64 m_nativeContextSerial = 0;
-
-            /* this will save buffers in its original form,
-               reversion, absence or not consecutive are all allowed, as long as GL spec allows it
-               i.e. it could be like [COLOR_ATTACHMENT0, COLOR_ATTACHMENT5, NONE, COLOR_ATTACHMENT4]
-               Probably useful to re-link shader output according to this.
-               aka. realizing `glBindFragDataLocation`
-             */
-            FramebufferAttachmentType m_frontendDrawBuffers[MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS] = {
-                FramebufferAttachmentType::None};
-            /* this will save buffers in stricter ES rules
-               reversion, absence or not consecutive are not allowed, according to ES spec
-               i.e. it could be like [COLOR_ATTACHMENT0, COLOR_ATTACHMENT1, NONE, COLOR_ATTACHMENT3, ...]
-               this array could be provided as data directly to ES `glDrawBuffers` function
-             */
-            GLenum m_backendDrawBuffers[MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS] = {GL_NONE};
-
-            static constexpr Uint MAX_COLOR_ATTACHMENT_SLOTS = static_cast<Uint>(FramebufferAttachmentType::Color31) -
-                                                               static_cast<Uint>(FramebufferAttachmentType::Color0) + 1;
-            /* Where each frontend GL_COLOR_ATTACHMENTn image physically lives in the backend ES
-               framebuffer, as a GL_COLOR_ATTACHMENTm enum. ES only accepts glDrawBuffers bufs[s] ==
-               GL_COLOR_ATTACHMENTs, so a GL draw-buffer slot s naming attachment a forces a's image
-               under backend slot s. This table is the single owner of that decision and is kept a
-               PERMUTATION of the backend color slots: every other attachment keeps its identity
-               slot when that slot survived, and is parked on the lowest free slot when it did not.
-               Deriving the point per-query from the draw-buffer array instead handed the identity
-               point to any attachment that was not a draw buffer - i.e. exactly the point a
-               relocated draw buffer had just taken over. The permutation is only true of the
-               PHYSICAL framebuffer because the attachment loop detaches a point whose frontend
-               owner is empty; do not remove that detach. */
-            GLenum m_backendColorSlots[MAX_COLOR_ATTACHMENT_SLOTS] = {GL_NONE};
-            /* Rebuild m_backendColorSlots from the frontend draw-buffer array. Returns true when any
-               attachment moved, i.e. when the physical attachments and the memoised read buffer have
-               to be re-applied. */
-            Bool RecomputeBackendColorSlots(
-                const MG_State::GLState::FramebufferObject::FramebufferAttachmentArray& stateDrawBuffers);
-
-            FramebufferAttachmentType m_frontendReadBuffer = FramebufferAttachmentType::Color0;
+            Uint m_contextGeneration = 0;
+            FramebufferObject::FramebufferAttachmentArray m_frontendDrawBuffers{};
+            Array<GLenum, FramebufferObject::MAX_DRAW_BUFFERS> m_backendDrawBuffers{GL_COLOR_ATTACHMENT0};
+            GLenum m_backendColorSlots[ColorSlots]{};
             GLenum m_backendReadBuffer = GL_COLOR_ATTACHMENT0;
-
-            using FramebufferObject = MG_State::GLState::FramebufferObject;
-            FramebufferObject::FramebufferAttachmentVersionArray m_syncedFrontendAttachmentVersions = {0};
-            // g_attachmentBackendIdGeneration as of this twin's last attachment walk. A
-            // mismatch means some backend texture id was re-minted since, and any of this
-            // twin's attachment points may still hold the dead id even though the frontend
-            // attachment versions match - so the walk re-attaches everything first.
-            //
-            // SERVER-OWNED AND IT SURVIVES P4a (D-B3). It answers "did *I* re-mint a driver
-            // texture id", which no client-side version can answer; dropping it would
-            // reintroduce exactly the class of bug commit d7655247 fixed on the buffer side.
-            Uint64 m_syncedBackendIdGeneration = 0;
-            // P4a (D-C4): MGPFramebufferState::ContentHash as of this twin's last sync on the
-            // OBJECT arm (SyncToBackend), PER TARGET IT WAS SYNCED AS, and it is the second of
-            // the hash's two jobs - "the server's render-pass memo key, and the CLIENT's emission
-            // suppressor". It replaces m_syncedFrontendAttachmentVersions AS A KEY (the array
-            // stays: it is what the legacy arm compares, and re-arming it is what a miss here
-            // does). The handle arm reads neither slot of this one - it has its own key below.
-            //
-            // The hash covers every field the record carries - Fbo included, so a recycled
-            // framebuffer handle whose successor happens to carry an identical attachment set
-            // can never be suppressed against its predecessor, and DrawBuffers[8] included, so
-            // a suppressed record provably means the draw-buffer array did not move, which
-            // provably means the fragColor broadcast count did not move.
-            //
-            // PER TARGET rather than one, and it stays that way under ID-19's per-OBJECT record,
-            // but ONLY because the arm that reads it uses this memo as a re-arm TRIGGER and not as
-            // a claim: a miss re-arms every point, and a hit still leaves the per-point versions
-            // underneath to decide what the walk touches. The split there says how narrowly one
-            // target re-arms; it never means "the driver's attachments are this record". 0 is
-            // never a live hash (a computed 0 is remapped to 1 by the client's suppressor), so a
-            // zeroed memo is a guaranteed miss.
-            Array<Uint64, SizeT(FramebufferTarget::FramebufferTargetCount)> m_syncedRecordHashes = {0};
-            // Attachment state belongs to the driver FBO. Read and draw syncs update
-            // the same points and share the applied record hash.
-            Uint64 m_syncedAttachmentRecordHash = 0;
-            Array<std::optional<MG_Pipe::MGPSurface>, MAX_COLOR_ATTACHMENT_SLOTS + 2> m_physicalAttachments{};
-            // The ARB_framebuffer_no_attachments defaults (width, height, layers, samples,
-            // fixed sample locations) last pushed to the driver FBO with glFramebufferParameteri.
-            // Like the attachments they belong to the driver OBJECT, so one memo, not per target.
-            Array<Int, 5> m_syncedNoAttachmentDefaults = {0, 0, 0, 0, 0};
-            Bool m_syncedNoAttachmentDefaultsValid = false;
-            // P5e (fb): the read-buffer decision, taken from the record alone. Both
-            // SyncReadBufferToBackend overloads funnel through it, so the rule lives in one
-            // place and the object form is visibly the half that only finds the handle.
-            // glNameForDiag is 0 on the handle arm, which reads as "the record did not say".
-            void ApplyReadBufferFromRecord(const MG_Pipe::MGPFramebufferState& record, Uint glNameForDiag);
+            Array<std::optional<NativeAttachment>, ColorSlots + 2> m_physicalAttachments{};
+            Array<Int, 5> m_syncedDefaults{};
+            Uint64 m_syncedReadVersion = ~Uint64{0};
+            Uint64 m_drawVersion = ~Uint64{0};
+            Uint64 m_attachmentVersion = ~Uint64{0};
+            Uint64 m_sharedAttachmentVersion = ~Uint64{0};
+            Uint64 m_syncedBackendIdGeneration = ~Uint64{0};
+            Uint32 m_snormMask = 0;
+            Uint32 m_unormMask = 0;
+            Uint32 m_widenedAlphaMask = 0;
+            Uint32 m_integerMask = 0;
         };
 
-        extern TwinRegistry<MG_State::GLState::FramebufferObject, BackendFramebufferObject,
-                            MG_Pipe::MGPipeKind::Framebuffer>
-            g_backendFramebufferObjects;
+        BackendFramebufferObject* FindFramebufferTwin(const FramebufferObject* framebuffer);
+        BackendFramebufferObject& EnsureFramebufferTwin(const FramebufferObject& framebuffer);
+        const FramebufferObject* BoundFramebuffer(FramebufferTarget target);
+        extern thread_local const FramebufferObject* g_namedDrawFramebuffer;
+        void SyncAndBindFramebuffer(const FramebufferObject* framebuffer, FramebufferTarget target);
+        void ForEachFramebufferTwin(const std::function<void(BackendFramebufferObject&)>& callback);
+        void OnNativeContextDestroyed(Uint64 serial);
+        void DrainRetiredFramebuffers();
+        Bool AttachTextureSurface(GLenum target, GLenum attachment, const FramebufferAttachmentObject& surface,
+                                  TextureImpl::BackendTextureObject& texture);
+        SizeT ColorAttachmentCount();
 
-        // P4a (D-C2 as corrected by ID-19): the applier's record for THE FRAMEBUFFER OBJECT this
-        // handle names, or null.
-        //
-        // v1 asked the applier for its two BOUND-target working records and answered null unless
-        // one of them happened to name this twin - which meant every DSA entry point
-        // (BlitNamedFramebuffer, the four ClearNamedFramebuffer*) drove a framebuffer that is
-        // bound to neither target, found no record, declined, and then had the clear or blit
-        // issued against a driver FBO that never got its attachments. The record is now keyed by
-        // the framebuffer HANDLE (MGPipeApplierState::FramebufferRecords, wire v3), so a record
-        // that comes back is this framebuffer's by construction and it comes back whether the
-        // object is bound to Draw, to Read, to both or to neither. A null here means "no emission
-        // has ever described this framebuffer, or the handle's generation is stale" - both of
-        // them seam defects on an integrated tree, never a binding question.
-        //
-        // `fbo` is the handle the caller resolved for this twin; passing it in rather than
-        // resolving it here keeps the monolith-glue lookup at one site per sync.
-        const MG_Pipe::MGPFramebufferState* PushedFramebufferRecord(MG_Pipe::MGPipeHandle fbo);
-
-        // ---- P5e (fb, CONTRACT-P5E.md §5.4): the reverse index, texture -> framebuffers ------
-        //
-        // "Which framebuffers currently have this texture attached." The detach walk
-        // (ScopedDetachedTextureFramebufferAttachments) used to answer it by iterating every
-        // live twin and reading each one's FRONTEND attachment array, which is the last place
-        // the server held a frontend framebuffer across records - id re-typed ForEachLive and
-        // named this package as the one that replaces the read. The relation is maintained
-        // where the record is consumed (SyncToBackendByHandle's attachment walk), because the
-        // record's eleven surfaces already say it.
-        //
-        // The index answers about a TEXTURE SLOT and returns whole FRAMEBUFFER handles, so a
-        // recycled framebuffer slot never answers for its predecessor. See the definition for
-        // why nothing prunes a dead row.
-        // The record's surface for an attachment POINT, or null when this record does not
-        // describe that point at all (Color8..Color31, and the default framebuffer's FRONT/BACK
-        // tokens). MGPFramebufferState carries Color[8] + Depth + Stencil, which is every point
-        // a framebuffer can hold on the handle arm - D-C3 refuses bit 9 outright on a driver
-        // reporting more than 8 color attachments. P5e (fb) exports it: the twin's attachment
-        // walk, the named blit's aspect plan and the detach walk all ask the same question of
-        // the same record, and a second copy of the Color/Depth/Stencil dispatch beside each of
-        // them is how one of them ends up describing a point differently from the others.
-        const MG_Pipe::MGPSurface* PushedSurfaceForAttachment(const MG_Pipe::MGPFramebufferState& record,
-                                                              FramebufferAttachmentType point);
         // True when the read buffer names a fixed-point (norm/snorm) attachment that the
         // backend actually stores in a floating-point format. GL clamps a read from a
         // fixed-point color buffer to [0,1] (GL_CLAMP_READ_COLOR defaults to
@@ -1856,45 +1379,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return scratch;
         }
 
-        // What SyncCurrentFBO last pushed for each target, as a (binding, object, revision)
-        // triple; it re-syncs unless all three still match. Stamped by SyncCurrentFBO and
-        // ForceBindCurrentFBO, cleared by InvalidateFramebufferBindingCache. The three are
-        // only meaningful together - see SyncCurrentFBO.
-        //
-        // The binding slot's own version, which changes whenever a different object is bound
-        // to this target. Distinguishes a rebind from an in-place edit, and keeps the raw
-        // pointer below from matching an address the allocator recycled for a new FBO.
-        extern Array<Uint16, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedSlotVersions;
-        // Tracks the bound FBO's object version (bumped on any attachment/drawbuffer change)
-        // per target: re-attaching textures or changing draw buffers on an already-bound FBO
-        // must re-sync it even when the binding-slot version has not moved.
-        extern Array<Uint16, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedObjectVersions;
-        // Which object was synced. Raw and never dereferenced: only compared for identity.
-        extern Array<MG_State::GLState::FramebufferObject*, SizeT(FramebufferTarget::FramebufferTargetCount)>
-            g_fboSyncedObjects;
-
-        // Bumped whenever a live backend texture's driver id is re-minted while its
-        // frontend texture may still be attached to application FBOs
-        // (BackendTextureObject::RecreateBackendTexture - e.g. a respecify of a texture
-        // whose backend storage went immutable). The FBO twins' attachment memos key on
-        // FRONTEND attachment versions, which a backend-side re-mint does not move, so
-        // the driver FBO would keep the deleted texture name attached forever. The
-        // SyncCurrentFBO gate compares this generation (below) to re-enter the sync,
-        // and each twin re-arms its per-attachment memo on a mismatch (SyncToBackend).
-        //
-        // AND WHENEVER AN ATTACHABLE OBJECT'S DRIVER STORAGE IS REDEFINED IN PLACE (P4a fable
-        // seam F-3): a mutable texture regenerated on the same id, a renderbuffer re-storaged
-        // on the same id. The id did not move, but the four cross-object masks SyncToBackend
-        // computes from the attachment's format did, and nothing else the FBO memo reads sees
-        // a respecify of an attached object. So "did I change something under an attachment
-        // point that no frontend version can tell the framebuffer about" is what this counts,
-        // and the re-mint is one case of it. The in-place bumps are compiled under
-        // MOBILEGL_PIPE_PUSH: G1 keeps the pull library byte-identical to the P4a baseline,
-        // so the pull build keeps the pre-P4a hole until they land on dev on their own.
+        // A native texture can be recreated without changing which frontend object is attached.
         extern Uint64 g_attachmentBackendIdGeneration;
-        // What g_attachmentBackendIdGeneration was when SyncCurrentFBO last stamped each
-        // target; part of the synced tuple above.
-        extern Array<Uint64, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedBackendIdGenerations;
 
         // Driver-level READ/DRAW framebuffer-binding shadow. Every backend
         // glBindFramebuffer routes through BindFramebufferId so scoped helpers can
@@ -1905,27 +1391,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // GL_FRAMEBUFFER binds both targets.
         void BindFramebufferId(GLenum fbTarget, Uint id);
         Uint CurrentFramebufferBinding(FramebufferTarget target);
-        Bool AttachTextureSurface(GLenum fbTarget, GLenum attachment, const MG_Pipe::MGPSurface& surface,
-                                  TextureImpl::BackendTextureObject& texture);
-        // THE HANDLE ARM'S OWN FRAMEBUFFER MEMOS, AND THEY ARE PACKAGE E's STORAGE
-        // (DirectGLES.cpp: g_fboSyncedSerials, g_fboRecordsTrusted). E's review MAJOR-4 handed
-        // this to D because InvalidateFramebufferBindingCache is in THIS file and has three
-        // callers E cannot reach - MG_Test/SanityTest.cpp's ScopedStateGuardMocks::ResetShadows
-        // and ScopedBackendTwinMocks' constructor and destructor - which clear the pre-handle
-        // trio and would leave the handle-arm memos claiming a target is synced across a GLES
-        // function-table swap. Calling it from INSIDE InvalidateFramebufferBindingCache is what
-        // makes forgetting impossible, and that call is written below.
-        //
-        // IT IS GATED, AND HERE IS THE HANDSHAKE, because the definition is `static` in E's file
-        // on the tree this package was built against (esprytdraw v2; now in DirectGLESInternal.h) and an
-        // internal-linkage function cannot be called from Managers.cpp. E's verification round
-        // drops that one keyword; D's verification round flips this constant to 1, in this file,
-        // one line. Neither side can do it silently: the flip has no other reader and the
-        // declaration below has no other definition.
-#define MOBILEGL_ESPRYT_FBO_HANDLE_ARM_MEMOS_LINKED 0
-#if MOBILEGL_ESPRYT_FBO_HANDLE_ARM_MEMOS_LINKED
-        void InvalidateFramebufferHandleArmMemos();
-#endif
         void InvalidateFramebufferBindingCache();
         // A driver framebuffer id is about to be deleted: ES reverts every target that
         // currently binds it to 0, so the binding shadow has to follow or the next
@@ -2437,20 +1902,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // SamplerObject's lifetime id - that handle is this twin's identity and is what
             // FindByHandle memos index - but the client's cache allocates its handles by
 
-            // lands at the identity handle and looking a record up by it can only ever miss.
-            // The carried fact that DOES name the right record is the applier's own
-            // MGPipeApplier().BoundSamplerStates[unit], which the client writes per unit at
-            // bind_sampler_states; the caller that knows the unit passes it here.
-            //
-            // Defaulted so a caller that has no unit - the backend's OWN raw-depth-fetch
-            // sampler (GetRawDepthFetchSampler no longer calls this), a SamplerObject the client has never seen and for
-            // which no record can exist - keeps working: that arm reads the object, which is
-            // the authority for server-owned state. An APPLICATION sampler reaching here
-            // without a handle is the E-side call-site gap and says so once.
-            //
-            // Push-only spelling on purpose: a defaulted parameter is still part of the
-            // signature, so widening it unconditionally would rename this symbol in the PULL
-            // build and P4a's admitted-change set is EMPTY (D-P/G1).
             void SyncToBackend(const MG_State::GLState::SamplerObject& sampler);
             Bool OwnsCurrentNamespace() const;
             void Bind(Uint unit);
@@ -2465,14 +1916,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_isInitialized = false;
             SamplerParameters m_cacheSamplerParameters;
             Uint64 m_syncedSamplerVersion = 0;
-            // P4a (D-B3): the SamplerCso record's Serial at the last completed sync. It replaces
-            // m_syncedSamplerVersion, which is still declared beside it but no longer read: the
-            // pre-handle arm and its MOBILEGL_PIPE_LEGACY_MEMOS switch are retired (ARCHITECTURE.md §9.6).
-            //
-            // The two are not interchangeable and that is the point: the frontend version is per
-            // OBJECT, while the serial is per CONTENT-ADDRESSED CSO, and two frontend samplers
-            // with identical parameters share one CSO and therefore one serial - so under the
-            // handle arm the second of them costs no driver call at all.
             Uint64 m_syncedSamplerSerial = 0;
         };
 
@@ -2514,80 +1957,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the raw-depth-fetch sampler and every caller that carries no handle.
     } // namespace SamplerImpl
 
+    struct NativeObjectNamespace;
+
     namespace RenderbufferImpl {
+        using MG_State::GLState::RenderbufferObject;
+
         class BackendRenderbufferObject {
         public:
             BackendRenderbufferObject();
-            // Deletes the driver renderbuffer; frontend glDeleteRenderbuffers used to leak it
-            // (with its whole image allocation) for the process lifetime.
             ~BackendRenderbufferObject();
             BackendRenderbufferObject(const BackendRenderbufferObject&) = delete;
             BackendRenderbufferObject& operator=(const BackendRenderbufferObject&) = delete;
-            // P5e SEAM (declared by c0e, bodied by fb): the renderbuffer twin of the
-            // framebuffer overload above. MGPSurface::Res names the renderbuffer and the
-            // resource record already carries its format, extent and sample count (P4a), so the
-            // attachment sync needs no frontend RenderbufferObject - which is what deletes the
-            // one live identity probe left in the attachment path (Managers.cpp's renderbuffer
-            // cross-check, the sibling that never got the Transport == Monolith gate its
-            // texture counterpart has).
-            void SyncToBackendByHandle(MG_Pipe::MGPipeHandle renderbuffer);
+            Bool OwnsCurrentNamespace() const;
+            void SyncToBackend(const RenderbufferObject& renderbuffer);
             Uint GetBackendRenderbufferId() const { return m_backendRBOId; }
-            void Bind() const;
 
         private:
             Uint m_backendRBOId = 0;
             Uint m_contextGeneration = 0;
-            Bool m_isInitialized = false;
-            TextureInternalFormat m_cacheInternalFormat = TextureInternalFormat::Unknown;
-            Int m_cacheWidth = 0;
-            Int m_cacheHeight = 0;
-            Int m_cacheSamples = 0;
-            // P4a (D-D2/D-B3): the resource record's Serial at the last completed allocation.
-            // It replaces the four-field cache above AS A GATE - the four members stay, because
-            // they are also what the legacy arm compares and what the twin reports about the
-            // storage it actually holds - and it closes the publication hole D-D2 names:
-            // RenderbufferObject::{SetInternalFormat, AllocateStorage, SetSamples} bump no
-            // version and raise no notice, so `glBindRenderbuffer; glRenderbufferStorage(new)`
-            // on an ALREADY-ATTACHED renderbuffer moved nothing the framebuffer bit could see.
-            // The client now emits resource_respecify straight from those three mutators, the
-            // applier bumps this serial, and one compare here sees it.
-            Uint64 m_syncedResourceSerial = 0;
+            WeakPtr<NativeObjectNamespace> m_nativeNamespace;
+            Uint64 m_nativeNamespaceSerial = 0;
+            Uint64 m_storageVersion = ~Uint64{0};
         };
 
-        extern TwinRegistry<MG_State::GLState::RenderbufferObject, BackendRenderbufferObject,
-                            MG_Pipe::MGPipeKind::Renderbuffer>
-            g_backendRenderbufferObjects;
+        BackendRenderbufferObject& EnsureRenderbufferTwin(const RenderbufferObject& renderbuffer);
     } // namespace RenderbufferImpl
 
-    // P5c (ct), CONTRACT-P5C.md §5.2: object_death's per-kind release, one entry point for all
-    // seven kinds for the same reason the notice switch is one - the answer is the same for
-    // all of them: every holder of the kind's twin table lets go of the twin at this handle.
-    // Called from ServerVerbSink::OnObjectDeath ON THE APPLY THREAD, with the handle the
-    // record carried; the client's allocator is never consulted (rule E). Returns whether any
-    // table released a twin - false for a kind this backend does not twin (Buffer: its death
-    // crosses as resource_destroy) and for a handle no holder holds, which the kind's own
-    // delete opcode may already have released (the idempotent-second-path shape the notice
-    // arms document).
-    Bool ReleaseTwinsForWireObjectDeath(MG_Pipe::MGPipeHandle handle, MG_Pipe::MGPipeKind kind);
-
-    // P12 (on-screen server window): A SERVER SESSION ENDS IN A PROCESS THAT OUTLIVES IT.
-    //
-    // The twin tables above are process globals, and until P12 every server process served ONE
-    // session: the exec'd supervisor forks a child per session and the child exits with it, so the
-    // twins a session built died with its process (InProcessTeardown's deliberate leak). The
-    // in-process display server (mobilegl_server_serve_inprocess, the display Activity's process)
-    // runs sessions ONE AFTER ANOTHER IN ONE PROCESS, and the next session's client mints its
-    // handles from the same {slot, gen} space again. A twin the previous session left behind then
-    // answers for the new session's object: a program twin names a program of the DESTROYED
-    // context, so the link fails with an empty log and every draw no-ops (Espryt on Adreno and on
-    // llvmpipe alike), a stale VAO/buffer twin feeds the driver a dead name (a SIGSEGV inside
-    // Adreno's glDrawElements), and a stale live generation ahead of the new client's refuses its
-    // handle as ProtocolCorruption.
-    //
-    // So the server backend's destruction - the end of a session under a transport, on the apply
-    // thread, after DestroyEGLContext destroyed the context those ids belonged to - drops EVERY
-    // twin of every kind, with InProcessTeardown() answering true for the duration so no twin
-    // destructor calls into the driver (there is no current context, and the ids name nothing).
-    // A no-op once exit() has begun (the statics may already be gone). Monolith never calls it.
-    void DropEveryTwinForEndedServerSession();
 } // namespace MobileGL::MG_Backend::DirectGLES

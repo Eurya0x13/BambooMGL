@@ -8,7 +8,6 @@
 
 #pragma once
 #include <Includes.h>
-#include <MG_Pipe/PipeMutation.h>
 #include <MG_Util/Miscellany/IndexGenerator.h>
 #include "MG_State/GLState/TextureState/TextureObject.h"
 #include "MG_Util/Types.h"
@@ -38,12 +37,6 @@ namespace MobileGL::MG_State::GLState {
             Access = access;
             Format = format;
             ++Version;
-            // P4a D-A4 / final review M-A: the EARLIEST producer of kMGPipeBindShaderImage. The
-            // ImageBindableHint the bit feeds prevents the texture re-mint (a texture the server
-            // knows may be image-bound is allocated image-bindable up front, P9 W2), so it has
-            // to reach the applier before the texture's first sync - at
-            // the bind, not at the next validate point's image walk. Push-only through the
-            // contract's door, like every other hook in this directory (G1).
             if (Texture) Texture->NoteShaderImageBinding();
         }
     };
@@ -85,10 +78,6 @@ namespace MobileGL::MG_State::GLState {
             if (unit > m_maxTouchedUnit && unit < MAX_TEXTURE_IMAGE_UNITS) {
                 m_maxTouchedUnit = unit;
                 ++m_contextValuesGeneration;
-                // Push-on-mutation (MG_Pipe/PipeMutation.h): the high-water mark is a pushed
-                // PipeInputs field, and a bind reached from inside a verb - a backend binding
-                // its own synthesised fallback texture - would otherwise leave the block
-                // describing a smaller scan range than the live context has.
             }
             // Every texture/sampler bind entry point (glBindTexture / glBindTextureUnit /
             // glBindTextures / glBindSampler) routes through here, so bumping the generation here
@@ -139,12 +128,6 @@ namespace MobileGL::MG_State::GLState {
         // -1 until an image unit is bound for the first time, i.e. "there is nothing to sweep".
         Int GetMaxTouchedImageUnit() const { return m_maxTouchedImageUnit; }
         Uint64 GetTextureBindGeneration() const { return m_textureBindGeneration; }
-        // Both counters below are pushed PipeInputs fields AND are moved by writes the
-        // backends make into frontend objects during their own verb - a synthesised fallback
-        // texture's AllocateStorage/SetInternalFormat, a sampler override's SetMinFilter, a
-        // default texture becoming defined. Every such path funnels through these two
-        // methods (and the bind branch above), so noticing here covers the whole family
-        // rather than each writer (P1 lane finding F2; MG_Pipe/PipeMutation.h).
         void BumpTextureBindGeneration() { ++m_textureBindGeneration; }
 
         // Sibling of the bind generation for everything that changes WHICH native texture a
@@ -177,14 +160,8 @@ namespace MobileGL::MG_State::GLState {
         // PARAMS is a glTexParameter or a glSamplerParameter. They are separate because
         // NEW_SAMPLER_VIEWS and NEW_SAMPLERS are separate dirty bits and a Minecraft frame
         // moves them at wildly different rates.
-        void NoteTextureContentChanged() { ++m_anyTextureContentGeneration; }
-        Uint64 GetAnyTextureContentGeneration() const { return m_anyTextureContentGeneration; }
-        void NoteTextureParamsChanged() { ++m_anyTextureParamsGeneration; }
-        Uint64 GetAnyTextureParamsGeneration() const { return m_anyTextureParamsGeneration; }
 
     private:
-        Uint64 m_anyTextureContentGeneration = 0;
-        Uint64 m_anyTextureParamsGeneration = 0;
         // See NoteImageUnitTouched: the image-unit twin of m_maxTouchedUnit, push builds only.
         Int m_maxTouchedImageUnit = -1;
         static Uint64 AllocateContextId();

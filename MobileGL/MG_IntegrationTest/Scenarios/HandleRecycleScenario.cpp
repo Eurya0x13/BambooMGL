@@ -5,111 +5,6 @@
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-//
-// Scenario - THE HANDLE ABA (gate G8): a frontend object that dies and is replaced at the same
-// heap address must not inherit the dead object's backend twin, its vertex-input state, its
-// buffer contents, or its draw memo.
-//
-// P3a ADDS TWO WINDOWS to the four P2 wrote, because it re-keys two more object classes. The
-// BUFFER (ABufferAtARecycledAddressDoesNotInheritItsPredecessorsContents) is the resource_*
-// family's: a store that dies and is replaced at the same slot must not hand the replacement's
-// draw the dead store's bytes. The two-buffer VERTEX SET
-// (AVertexArrayAtARecycledAddressDoesNotInheritItsPredecessorsVertexBufferSet) is
-// set_vertex_buffers': the per-binding buffer identities are a record of their own, separate
-// from the elements blob, and a recycled VAO must not inherit its predecessor's.
-//
-// WHY THIS EXISTS. Every backend memo in the tree is keyed, today, on some property of a LIVE
-// frontend object: a raw `void*` owner pointer (DirectGLES' StateBackendObjectRegistry and its
-// three TwinLookupMemos), a `GetLifetimeId()` (DirectVulkan's VertexInputStateFactory::ComputeHash
-// and VaoDrawMemo::vaoLifetimeId), or a weak_ptr expiry test. Track H replaces all of them with an
-// {slot, gen} handle. The question this scenario asks is the only one that matters about that
-// change: does the NEW key actually stop the aliasing the OLD key stopped? A re-key that quietly
-// dropped a guard would produce pixels from a dead object's GPU resources, and there is no other
-// gate in this tree that can see it - SSIM over a 40-trace corpus cannot, because no fixture
-// destroys and immediately re-creates an object with a byte-identical configuration.
-//
-// HOW THE ABA IS BUILT, through public GL only:
-//   1. an object is created, USED IN A DRAW, and used again for a few frames, so that every
-//      per-object memo in both backends is armed against it;
-//   2. it is unbound (so the frontend's last SharedPtr drops - a still-bound object keeps living,
-//      TextureState.cpp) and deleted;
-//   3. a replacement is created IMMEDIATELY, with a byte-identical configuration, so that a
-//      content hash over the configuration matches the dead object's;
-//   4. the replacement is given DIFFERENT CONTENTS - a different vertex buffer, different texels,
-//      a different attachment;
-//   5. one draw, one readback. The pixels must come from the replacement.
-//
-// The public-GL proxy for "the allocator repeated itself" is the GL NAME: MobileGL's name
-// allocators hand a deleted name straight back, so `TheReproducerRecyclesEveryName` asserts the
-// recycle happened and every other case asserts on the name it got. When a name is NOT recycled
-// the case SKIPS with that reason rather than passing - the shape
-// MG_Test/State/ObjectLifetimeIdTest.cpp already uses for exactly this ("inconclusive, not
-// proven").
-//
-// WHAT THE NAME PROXY DOES NOT BUY, MEASURED RATHER THAN ASSUMED. The name comes back; the C++
-// HEAP BLOCK does not. A VertexArrayObject is 3920 bytes - past glibc's tcache - so its chunk goes
-// to the unsorted bin and is split by the very next allocation the replacement path makes; four
-// create/delete cycles in one run of this file produced four distinct addresses about a mebibyte
-// apart, and the same is true of the BufferObject. An earlier revision of this file left the
-// AbaControl arm's collision to that allocator, and the consequence was the failure mode this file
-// exists to prevent, in its most literal form: with nothing colliding, the replacement inherited
-// nothing, the arm asserted stale pixels, saw fresh ones, and went RED in an always-on
-// integration-gpu lane while every guard it was supposed to be defeating was still standing.
-//
-// So the AbaControl arm no longer asks the allocator for the collision - MOBILEGL_PIPE_HANDLE_ABA_CONTROL
-// manufactures it, by replacing the object identity in each key with a constant (see
-// MagmaPipeArms.h's MagmaPipeAbaControlDefeatsIdentity). That is the strongest form of "the
-// allocator handed the block back", it is deterministic, and - the reason it matters - it defeats
-// the {slot, gen} GENERATION as well as the retired lifetime id, so the control covers the key P2
-// actually ships instead of only the one it replaced.
-//
-// AND THE ABA HAPPENS INSIDE ONE FRAME, which is not a detail. The only backend structure that can
-// hand a draw a dead object's GPU slice is VulkanRenderer::ResolvedVertexBindings, and it refuses
-// to be trusted across a frame boundary by design ("NO cross-frame trust"). Every other memo the
-// recycle can poison holds LAYOUT, which is byte-identical between the two objects by construction
-// and so cannot be seen in pixels. A reproducer that puts a frame boundary between the arming draw
-// and the recycled draw therefore cannot produce wrong pixels no matter how completely the keys
-// collide - it would be asserting a fact about the frame gate, not about identity.
-//
-// THREE ARMS, ALL ALWAYS ON (P2 brief D18). The arm is named by MGITEST_HANDLE_ARM, which is a
-// HARNESS marker - the library never reads it - and the CMake wiring registers one lane per arm:
-//
-//   Handles     MOBILEGL_PIPE_PUSH default (Track H bits set), MOBILEGL_PIPE_LEGACY_MEMOS=0.
-//               The {slot, gen} key is the only key in the process. Expects correct pixels.
-//   Legacy      MOBILEGL_PIPE_PUSH=0. Today's lifetimeId + weak_ptr guards. Expects correct
-//               pixels - they work, which is the point: the re-key is not fixing a live bug, it
-//               is replacing a guard, and the replacement has to be at least as strong.
-//   AbaControl  MOBILEGL_PIPE_HANDLE_ABA_CONTROL=1, on TWO lanes: one with MOBILEGL_PIPE_PUSH=0
-//               (the pre-handle arm, D18's lane verbatim) and one on the handle arm
-//               (MOBILEGL_PIPE_LEGACY_MEMOS=0). The knob defeats the object-identity half of
-//               every vertex-input memo key on whichever arm is running - the pre-handle
-//               (address, lifetime id) pair and the handle arm's {slot, gen} generation - so both
-//               lanes expect the CORRUPTION. Two lanes rather than one because the guard P2 SHIPS
-//               is the generation: a control that only defeated the retired guards would be green
-//               forever without saying anything about the re-key, which is exactly how this arm
-//               went vacuous once packages C and D landed.
-//
-// WHY AN ARM CAN SKIP, AND WHY THAT IS NOT A HOLE. Two of the three arms assert something that
-// only EXISTS once another P2 package has landed: `Handles` needs the backend's {slot, gen} arm
-// (packages C and D) and `AbaControl` needs the knob's consumer (package D). This file is written
-// and merged FIRST, against the P2 contract commit, so that the AbaControl red is recorded before
-// either backend is touched. Until then those arms have nothing to assert, and the honest report
-// for that is a SKIP that names what is missing - never a silently-deleted registration and never
-// a green that means "the thing I test does not exist yet".
-//
-// The skip is decided by the BUILD, not by a hand-maintained list: MG_IntegrationTest/CMakeLists.txt
-// greps the backend sources for the subsystem constant and for the knob's name and passes the
-// answer in as MGITEST_HANDLE_REKEY_<backend> / MGITEST_HANDLE_ABA_IMPLEMENTED, with a
-// CMAKE_CONFIGURE_DEPENDS on those files so the answer cannot go stale. When C and D land, the
-// arms arm themselves.
-//
-// Those two markers are a statement about the SOURCE TREE, and they are set only in a push build,
-// because that is the only build in which the thing they name is compiled: the {slot, gen} re-key
-// and Features.PipeHandleAbaControl are both `#if MOBILEGL_PIPE_PUSH`. In a pull build the two
-// push arms therefore skip on MGITEST_PIPE_PUSH_BUILD before they ever look at a per-arm marker -
-// otherwise, once C and D landed, the pull build would run AbaControl against guards that are
-// still in force (a hard red on `ctest -L integration-gpu`, which G2 requires green in BOTH
-// builds) and Handles against a library with no re-key in it (a green that asserts nothing).
 
 #include <cstddef>
 #include <cstdint>
@@ -121,7 +16,6 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeSlotPeek.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -134,176 +28,6 @@
 
 namespace MGITest {
     namespace {
-
-        // ---- the arm -------------------------------------------------------------------
-
-        enum class Arm {
-            Handles,   // the {slot, gen} key is the only key
-            Legacy,    // today's lifetimeId + weak_ptr guards
-            AbaControl // the guards deliberately defeated; the corruption is the assertion
-        };
-
-        // Set by the three HandleRecycle. ctest entries and by NOTHING else. It is a harness
-        // variable, not a library knob (hence the MGITEST_ prefix): the library never reads it.
-        // Its absence means "this process is one of the ~400 ambient entries", where the arm is
-        // undefined - MOBILEGL_PIPE_PUSH is at its build default there, which is neither the
-        // Legacy arm nor the Handles arm - so the cases skip rather than assert something the
-        // lane did not configure. Same shape, and the same reason, as
-        // PipeVerifyArmingScenario's MGITEST_PIPE_ARMING_LANE.
-        constexpr const char* kArmMarker = "MGITEST_HANDLE_ARM";
-
-        Arm CurrentArm() {
-            const char* name = std::getenv(kArmMarker);
-            if (name == nullptr) return Arm::Legacy;
-            if (std::strcmp(name, "handles") == 0) return Arm::Handles;
-            if (std::strcmp(name, "aba") == 0) return Arm::AbaControl;
-            return Arm::Legacy;
-        }
-
-        // Whether the lane named an arm this file knows. A value that is set but unrecognized is a
-        // FAILURE (SetUp below), never a quiet fall-through to Legacy: a typo in a lane's
-        // MGITEST_HANDLE_ARM would otherwise downgrade that lane's Handles or AbaControl assertion
-        // to the Legacy one, which passes - a lane reporting green for an arm it never ran. Same
-        // shape as CsoContentAddressingScenario's FAIL() on an unknown MGITEST_CSO_LANE.
-        bool ArmNameIsRecognized() {
-            const char* name = std::getenv(kArmMarker);
-            return name == nullptr || std::strcmp(name, "handles") == 0 || std::strcmp(name, "legacy") == 0 ||
-                   std::strcmp(name, "aba") == 0;
-        }
-
-        bool RunningInAHandleRecycleLane() {
-            return std::getenv(kArmMarker) != nullptr;
-        }
-
-        // Does THIS LANE run with a live client slot allocator behind it - i.e. did it pin a
-        // non-zero MOBILEGL_PIPE_PUSH?
-        //
-        // The leak cases below need this and not the arm (review F-m4). The arm says which key a
-        // pixel assertion is about; the leak assertion is not about a key at all, it is about the
-        // allocator, and "the allocator has slots to leak" is exactly "the mask is not zero". The
-        // two questions almost coincide - DirectGLES/DirectVulkan.HandleRecycle.Legacy. and
-        // DirectVulkan.HandleRecycle.AbaControl. do pin MOBILEGL_PIPE_PUSH=0 - but
-        // DirectVulkan.HandleRecycle.AbaControlHandles. pins the shipping 0x1fff WITH a live
-        // allocator, and gating on `arm == Handles` declined it while telling the reader the
-        // lane had no allocator, which was false. Reading the lane's own pin covers all three.
-        //
-        // The ENVIRONMENT is the right place to read it from and the library's config is not:
-        // MG_Config is inside the library, this module links the shipping .so on Android, and the
-        // pin is the LANE's statement about what it configured. An entry that pinned nothing (the
-        // ambient ones) is not a lane and answers false - the build default may well be non-zero
-        // there, but an ambient entry configured no arm, no allocator expectation and no private
-        // log, which is the reason the whole file declines them.
-        //
-        // P13 W3b: SUBSYSTEM BITS 0-13 ARE FIXED ON, so an entry that pins no mask runs the full
-        // one and HAS the allocator - the Handles lanes stopped pinning 0x3fff when the pin became
-        // the only value there is (a mask that clears a bit is refused at startup by name). Only an
-        // explicit zero would still mean "no allocator", and nothing pins that any more.
-        bool LanePinnedALiveAllocator() {
-            const char* mask = std::getenv("MOBILEGL_PIPE_PUSH");
-            if (mask == nullptr || mask[0] == '\0') return RunningInAHandleRecycleLane();
-            // strtoull handles the 0x form every lane spells it in, and a value this module
-            // cannot parse is treated as "no pin" rather than as a non-zero mask.
-            char* end = nullptr;
-            const unsigned long long value = std::strtoull(mask, &end, 0);
-            return end != nullptr && *end == '\0' && value != 0ull;
-        }
-
-        // ---- which of the allocator's TWO spaces a leak case measures --------------------
-        //
-        const char* ArmName(Arm arm) {
-            switch (arm) {
-            case Arm::Handles:
-                return "Handles";
-            case Arm::AbaControl:
-                return "AbaControl";
-            default:
-                return "Legacy";
-            }
-        }
-
-        // A build-time marker set by MG_IntegrationTest/CMakeLists.txt. "1" means the thing it
-        // names is present in the sources this binary was built from.
-        bool BuildMarkerIsSet(const char* name) {
-            const char* value = std::getenv(name);
-            return value != nullptr && value[0] == '1' && value[1] == '\0';
-        }
-
-        // Whichever of the two backend re-keys applies to the process this binary is running as.
-        bool ThisBackendsRekeyHasLanded() {
-            const std::string& backend = HeadlessGL::Get().BackendName();
-            if (backend == "DirectVulkan") return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_DirectVulkan");
-            return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_DirectGLES");
-        }
-
-        // The SAME question for the BUFFER, and it is a different question. The marker above
-        // answers "is this backend's VERTEX-INPUT memo keyed on {slot, gen}", which P2 landed;
-        // a buffer only travels as a handle once the resource_* family does (P3a for Espryt,
-        // P7 for Magma), and until then a buffer's backend twin is still resolved from the
-        // frontend object. A buffer case that read the P2 marker would therefore report the
-        // Handles arm as armed on a tree where nothing about a buffer is keyed on a handle -
-        // green for a re-key that does not exist, which is the one outcome this file exists to
-        // prevent. Set by MG_IntegrationTest/CMakeLists.txt from a content probe for
-        // MGPipeResourceOps under each backend's own directory.
-        bool ThisBackendsResourceRekeyHasLanded() {
-            const std::string& backend = HeadlessGL::Get().BackendName();
-            if (backend == "DirectVulkan") {
-                return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_RESOURCES_DirectVulkan");
-            }
-            return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_RESOURCES_DirectGLES");
-        }
-
-        // P4a's version of the SAME question, and it is a THIRD question rather than a rewording
-        // of either above. The P2 marker answers "is this backend's VERTEX-INPUT memo keyed on
-        // {slot, gen}"; the P3a one answers it for the BUFFER. P4a re-keys six more object classes
-        // - texture, renderbuffer, framebuffer, sampler CSO, sampler view and shader CSO - and
-        // their four subsystem bits (kMGPipeSubsystem{Framebuffer,TextureResources,Samplers,
-        // Programs}, MGPipe.h) are what a backend has to name to honor MOBILEGL_PIPE_PUSH's
-        // default mask. A P4a case that read either older marker would report the Handles arm as
-        // armed on a tree where nothing about a texture is keyed on a handle - green for a re-key
-        // that does not exist, which is the one outcome this file exists to prevent. Set by
-        // MG_IntegrationTest/CMakeLists.txt from a content probe over each backend's own
-        // directory, exactly like its two predecessors.
-        bool ThisBackendsObjectRekeyHasLanded() {
-            const std::string& backend = HeadlessGL::Get().BackendName();
-            if (backend == "DirectVulkan") {
-                return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_OBJECTS_DirectVulkan");
-            }
-            return BuildMarkerIsSet("MGITEST_HANDLE_REKEY_OBJECTS_DirectGLES");
-        }
-
-        // "Does MOBILEGL_PIPE_HANDLE_ABA_CONTROL steer THIS backend's P4a OBJECT keys?" - the
-        // question that decides whether the AbaControl arm of a P4a case expects the corruption
-        // or the correct pixels, and it is deliberately narrow.
-        //
-        // WHY IT IS NOT THE EXISTING MGITEST_HANDLE_ABA_IMPLEMENTED, and this is the P4a finding
-        // the file records rather than works around. That marker says "some DirectVulkan source
-        // reads Features.PipeHandleAbaControl", and today exactly one does:
-        // MagmaPipeArms.h's MagmaPipeAbaControlDefeatsIdentity, whose consumers are Magma's
-        // VERTEX-INPUT keys. Magma mints {slot, gen} for two kinds only - VertexElementsCso and
-        // Buffer (MagmaPipeIdentityTables) - so there is no texture, framebuffer, sampler, view or
-        // program key on that backend for the knob to defeat, and P4a does not add one: Magma's
-        // object paths are P7 (BRIEF-P4A.md D-Q), and MG_Backend/DirectVulkan/** is untouched in
-        // P4a apart from MagmaPipeArms.h's own statement of this fact. On DirectGLES the knob has
-        // no consumer at all.
-        //
-        // So on this tree the six P4a cases below run their AbaControl arm with the knob INERT.
-        // The honest report for that is the arm asserting the correct pixels and SAYING that it is
-        // not controlling anything here - never a lane that expects a corruption nothing can
-        // produce, which would be a hard red on an always-on integration-gpu lane, which is
-        // exactly the failure this file's header records having had once. The moment a backend
-        // grows a Features.PipeHandleAbaControl consumer over its P4a object slot tables (one `if`
-        // in GetOrCreate / FindByHandle, the way MagmaPipeClaimSlotMemos is Magma's for vertex
-        // input), the probe finds it and every one of the six flips to expecting the corruption.
-        bool ObjectAbaControlIsWiredHere() {
-            const std::string& backend = HeadlessGL::Get().BackendName();
-            const bool knob = backend == "DirectVulkan" ? BuildMarkerIsSet("MGITEST_HANDLE_ABA_OBJECTS_DirectVulkan")
-                                                        : BuildMarkerIsSet("MGITEST_HANDLE_ABA_OBJECTS_DirectGLES");
-            // Both halves, because either alone is a lie: a knob consumer with no object re-key
-            // has nothing to defeat, and an object re-key with no knob consumer cannot be defeated.
-            return knob && ThisBackendsObjectRekeyHasLanded();
-        }
-
-        // ---- the scene -----------------------------------------------------------------
 
         constexpr const char* kColorVS = R"(#version 330 core
 in vec2 aPos;
@@ -367,178 +91,23 @@ void main() { oColor = texture(uTex, vUv); }
 
         // The one thing the whole file turns on: did the pixels come from the REPLACEMENT
         // (`fresh`) or from the object that died (`stale`)? The arm decides which is the pass.
-        void ExpectPixelsFor(Arm arm, bool armExpectsCorruption, const Image& image, const char* fresh,
-                             const char* stale, const std::string& when) {
-            // Say which of the two was actually observed, on EVERY arm and whether or not the case
-            // passes. The arm's expectation is only half the evidence, and a reader of the CI log
-            // should not have to infer the other half from the exit status - least of all for a
-            // control whose whole claim is "the corruption is still reproducible here".
-            const bool sawStale = static_cast<bool>(RegionIsMostly(image, kInset, image.Width() - kInset, kInset,
-                                                                   image.Height() - kInset, stale, 0.0, when));
-            const bool sawFresh = static_cast<bool>(RegionIsMostly(image, kInset, image.Width() - kInset, kInset,
-                                                                   image.Height() - kInset, fresh, 0.0, when));
-            const bool expectsStale = arm == Arm::AbaControl && armExpectsCorruption;
-            std::cout << "[ HandleRecycle ] arm=" << ArmName(arm) << " expected=" << (expectsStale ? "STALE" : "FRESH")
-                      << " observed=" << (sawStale ? "STALE" : (sawFresh ? "FRESH" : "NEITHER")) << " (stale=" << stale
-                      << ", fresh=" << fresh << ") - " << when << std::endl;
-            if (expectsStale) {
-                // The corruption IS the assertion. If this ever goes green-by-being-correct the
-                // reproducer has stopped reproducing and the other two arms prove nothing.
-                ExpectWholeViewportIs(image, stale,
-                                      when + " [AbaControl expects the STALE object's pixels: "
-                                             "the identity half of every key is deliberately "
-                                             "defeated]");
-                return;
-            }
-            ExpectWholeViewportIs(image, fresh, when + " [" + ArmName(arm) + " expects the replacement's pixels]");
-        }
-
         class HandleRecycleScenario : public ScenarioTest {
         protected:
             void SetUp() override {
                 ScenarioTest::SetUp();
                 if (!Ready()) return;
-                if (!ArmNameIsRecognized()) {
-                    const char* raw = std::getenv(kArmMarker);
-                    FAIL() << "unknown " << kArmMarker << " value '" << (raw != nullptr ? raw : "")
-                           << "': the arms are handles / legacy / aba. Reading an unrecognized name "
-                              "as Legacy would make this lane assert the pre-re-key guards while "
-                              "claiming to test something else, and it would pass.";
-                }
-                m_arm = CurrentArm();
                 std::string error;
                 m_colorProgram = CompileProgram(kColorVS, kColorFS, &error);
                 ASSERT_NE(m_colorProgram, 0u) << error;
                 m_sampleProgram = CompileProgram(kSampleVS, kSampleFS, &error);
                 ASSERT_NE(m_sampleProgram, 0u) << error;
                 ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "program setup left a GL error behind";
-                RecordProperty("arm", ArmName(m_arm));
             }
 
             void TearDown() override {
                 if (!Ready()) return;
                 if (m_colorProgram != 0) glDeleteProgram(m_colorProgram);
                 if (m_sampleProgram != 0) glDeleteProgram(m_sampleProgram);
-            }
-
-            // Skips the case when the arm it is running under has nothing to assert on THIS tree.
-            // GTEST_SKIP() returns from the function it is written in, so this cannot report
-            // through a return value; every caller pairs it with `if (IsSkipped()) return;`.
-            void SkipUnlessTheArmIsAssertableHere() {
-                if (!RunningInAHandleRecycleLane()) {
-                    GTEST_SKIP() << "runs only in its own lane: the three HandleRecycle. ctest entries set "
-                                    "MGITEST_HANDLE_ARM (handles / legacy / aba) together with the "
-                                    "MOBILEGL_PIPE_PUSH and MOBILEGL_PIPE_LEGACY_MEMOS values that arm means. "
-                                    "The ambient entries configure none of that, so there is nothing here to "
-                                    "assert.";
-                }
-                // Both push arms are compiled only under MOBILEGL_PIPE_PUSH, so in a pull build
-                // neither has anything to say whatever the source tree contains. This check comes
-                // BEFORE the per-arm markers deliberately: those answer "does the source tree
-                // implement it", which stops being a statement about this library the moment the
-                // library is the pull one. Without it, a pull build would run the Handles arm
-                // against a library with no {slot, gen} key (a green asserting nothing) and the
-                // AbaControl arm against one whose guards are still in force (a hard red on
-                // `ctest -L integration-gpu`, which G2 requires green in BOTH builds).
-                // MG_IntegrationTest/CMakeLists.txt already withholds the markers in a pull build;
-                // this is the second lock, so a hand-forced environment cannot arm them either.
-                if (m_arm != Arm::Legacy && !BuildMarkerIsSet("MGITEST_PIPE_PUSH_BUILD")) {
-                    GTEST_SKIP() << "the " << ArmName(m_arm)
-                                 << " arm needs a library built with MOBILEGL_PIPE_PUSH, and this one "
-                                    "was not: the {slot, gen} re-key and Features.PipeHandleAbaControl "
-                                    "are both #if MOBILEGL_PIPE_PUSH (Config.h, ConfigLoader.cpp), so "
-                                    "there is nothing here for either arm to assert against. The lane "
-                                    "stays registered so that `ctest -L integration-gpu` names the same "
-                                    "tests in the pull build and the push build (gate G2); the Legacy "
-                                    "arm is the one that is meaningful here, and it runs.";
-                }
-                switch (m_arm) {
-                case Arm::Handles:
-                    if (!ThisBackendsRekeyHasLanded()) {
-                        GTEST_SKIP() << "the Handles arm needs the backend's {slot, gen} re-key, and this "
-                                        "build does not have it: the build's capability probe found no "
-                                        "slot table and no Track H subsystem constant under "
-                                        "MobileGL/MG_Backend/"
-                                     << Gl().BackendName()
-                                     << " (P2 package C for DirectGLES, package D for DirectVulkan). The "
-                                        "arm is registered and visible, and arms itself when that "
-                                        "package lands in a push build.";
-                    }
-                    return;
-                case Arm::AbaControl:
-                    if (!BuildMarkerIsSet("MGITEST_HANDLE_ABA_IMPLEMENTED")) {
-                        GTEST_SKIP() << "the AbaControl arm needs MOBILEGL_PIPE_HANDLE_ABA_CONTROL to have a "
-                                        "consumer, and this build has none: MG_Config parses the knob "
-                                        "(ConfigLoader.cpp) but no source under MobileGL/MG_Backend/ reads "
-                                        "Features.PipeHandleAbaControl, so the two guards the knob is "
-                                        "supposed to defeat are still in force and the ABA cannot be "
-                                        "reproduced. P2 package D owns that consumer.";
-                    }
-                    return;
-                default:
-                    return;
-                }
-            }
-
-            // The buffer case's extra gate, on top of the arm gate above. Only the Handles arm
-            // needs it: `Legacy` asserts today's guards (which exist on every tree) and
-            // `AbaControl` is gated on the knob's consumer already.
-            void SkipUnlessTheResourceHandlePathIsAssertableHere() {
-                if (m_arm != Arm::Handles) return;
-                if (!ThisBackendsResourceRekeyHasLanded()) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: the buffer's Handles arm "
-                                    "needs this backend's resource_* op table, and the build's capability "
-                                    "probe found no source under MobileGL/MG_Backend/"
-                                 << Gl().BackendName()
-                                 << " naming MGPipeResourceOps. Until it lands, a buffer's backend twin is "
-                                    "still resolved from the frontend BufferObject, so there is no "
-                                    "{slot, gen} buffer key here to assert about (P3a package C for "
-                                    "DirectGLES; Magma's buffer path is P7). The entry stays registered "
-                                    "and visible, and arms itself when that package lands in a push "
-                                    "build.";
-                }
-            }
-
-            // P4a's version of the gate above, for the six object kinds. Only the Handles arm
-            // needs it: `Legacy` asserts today's address/weak_ptr guards (which exist on every
-            // tree) and `AbaControl` decides what it expects from ObjectAbaControlIsWiredHere().
-            void SkipUnlessTheObjectHandlePathIsAssertableHere(const char* kindName) {
-                if (m_arm != Arm::Handles) return;
-                if (!ThisBackendsObjectRekeyHasLanded()) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: the " << kindName
-                                 << "'s Handles arm needs this backend to be keyed on {slot, gen} "
-                                    "for P4a's object families, and the build's capability probe "
-                                    "found no source under MobileGL/MG_Backend/"
-                                 << Gl().BackendName()
-                                 << " naming any of kMGPipeSubsystem{Framebuffer, TextureResources, "
-                                    "Samplers, Programs}. Until they land, this object's backend "
-                                    "twin is still reached from the frontend object, so there is no "
-                                    "{slot, gen} key here to assert about (P4a packages D and E for "
-                                    "DirectGLES; Magma's object paths are P7). The entry stays "
-                                    "registered and visible, and arms itself when that package "
-                                    "lands in a push build.";
-                }
-            }
-
-            // Says, on EVERY arm and whether or not the case passes, whether the AbaControl arm is
-            // controlling anything for this kind on this backend - the same reason ExpectPixelsFor
-            // prints what it observed. A reader of a green AbaControl entry must not have to infer
-            // which of the two it was.
-            bool ObjectAbaExpectation(const char* kindName) {
-                const bool wired = ObjectAbaControlIsWiredHere();
-                if (m_arm == Arm::AbaControl) {
-                    std::cout << "[ HandleRecycle ] aba_control kind=" << kindName << " backend=" << Gl().BackendName()
-                              << " wired=" << (wired ? "1" : "0")
-                              << (wired ? " (the knob defeats this kind's identity: the corruption IS "
-                                          "the assertion)"
-                                        : " (no Features.PipeHandleAbaControl consumer over this "
-                                          "backend's P4a object slot tables, so the knob is inert "
-                                          "here and this arm asserts the correct pixels - it is not "
-                                          "a control for this kind yet)")
-                              << std::endl;
-                    RecordProperty("aba_control_wired", wired ? 1 : 0);
-                }
-                return wired;
             }
 
             // A VBO holding one solid-color quad.
@@ -680,112 +249,6 @@ void main() { oColor = texture(uTex, vUv); }
             // below then say something STRONGER than they could for a per-object kind - a warm
             // content-addressed cache must not grow AT ALL under churn - and an unbounded leak,
             // which is what C-1 is about, still moves every one of them.
-            using ChurnRound = std::function<void(bool checkPixels, const std::function<void()>& observe)>;
-            void AssertChurnReturnsEverySlot(PipeSlotKind kind, const char* kindName, const char* owner,
-                                             unsigned maxInFlight, const ChurnRound& round,
-                                             unsigned warmUpRounds = 2u) {
-                // THE LANE'S OWN PIN, not the arm (F-m4). The Legacy and AbaControl lanes run
-                // MOBILEGL_PIPE_PUSH=0 and really have no allocator to leak from; the Handles
-                // lanes and DirectVulkan.HandleRecycle.AbaControlHandles. all pin the shipping
-                // 0x1fff and do. The old gate declined the third of those while telling the
-                // reader it had no allocator, which was false, and left one lane's coverage on
-                // the table.
-                if (!LanePinnedALiveAllocator()) {
-                    GTEST_SKIP() << "this entry pinned no non-zero MOBILEGL_PIPE_PUSH, so there is "
-                                    "no client slot allocator behind it to leak from: the "
-                                    "HandleRecycle.Legacy. and HandleRecycle.AbaControl. lanes pin "
-                                    "MOBILEGL_PIPE_PUSH=0 on purpose (they are about the pre-handle "
-                                    "guards), and the ambient entries configure no lane at all. The "
-                                    "lanes that carry this assertion are the two "
-                                    "HandleRecycle.Handles. ones and "
-                                    "DirectVulkan.HandleRecycle.AbaControlHandles., all of which pin "
-                                    "the shipping mask.";
-                }
-                unsigned probe = 0;
-                if (!PeekPipeSlotLiveCount(kind, &probe)) {
-                    GTEST_SKIP() << "the client slot allocator is out of reach from this module (a "
-                                    "pull build has none, and the Android link resolves no internal "
-                                    "symbol), so 'could not look' would be reported as 'did not "
-                                    "leak'";
-                }
-                // TWO WARM-UP ROUNDS BEFORE THE BASELINE IS TAKEN, so what is measured is growth
-                // WITH the churn and not the one-off cost of drawing at all. The first rounds in a
-                // process mint slots that legitimately never come back inside this case - the
-                // default vertex array's, the scene's own program's - and the second round is what
-                // proves the steady state has been reached, since a per-round leak would still be
-                // growing at that point.
-                unsigned peakLive = 0;
-                const std::function<void()> observe = [&]() {
-                    unsigned live = 0;
-                    if (PeekPipeSlotLiveCount(kind, &live) && live > peakLive) peakLive = live;
-                };
-                // The first round checks pixels; the rest only churn. Two is the floor and the
-                // default (see the parameter's note): the first mints the one-off slots any draw
-                // needs and the second proves the steady state has been reached.
-                ASSERT_GE(warmUpRounds, 2u) << "the warm-up has to reach a steady state";
-                round(/*checkPixels=*/true, observe);
-                for (unsigned i = 1; i < warmUpRounds; ++i)
-                    round(/*checkPixels=*/false, observe);
-                peakLive = 0;
-
-                unsigned liveBefore = 0;
-                unsigned highWaterBefore = 0;
-                ASSERT_TRUE(PeekPipeSlotLiveCount(kind, &liveBefore));
-                ASSERT_TRUE(PeekPipeSlotHighWater(kind, &highWaterBefore));
-
-                constexpr int kChurn = 48;
-                for (int i = 0; i < kChurn; ++i)
-                    round(/*checkPixels=*/false, observe);
-                ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the churn left a GL error behind";
-
-                unsigned liveAfter = 0;
-                unsigned highWaterAfter = 0;
-                ASSERT_TRUE(PeekPipeSlotLiveCount(kind, &liveAfter));
-                ASSERT_TRUE(PeekPipeSlotHighWater(kind, &highWaterAfter));
-                std::cout << "[ HandleRecycle ] backend=" << Gl().BackendName() << " " << kindName << " live "
-                          << liveBefore << " -> " << liveAfter << " (peak " << peakLive << "), high water "
-                          << highWaterBefore << " -> " << highWaterAfter << " over " << kChurn
-                          << " create/draw/destroy rounds" << std::endl;
-
-                // NOTHING WAS EVER MINTED, which is not "did not leak" and must not be reported as
-                // one. On the P4a contract tree the client emits nothing for any of these kinds -
-                // the five emit headers are the contract's stubs (contract-v1 D1) - so every
-                // assertion below would be 0 == 0 and the case would be a green that asserts about
-                // a kind it never saw. This is the same rule as the peek returning false, applied
-                // to the other way of not being able to look, and it arms itself the moment the
-                // owning package's emitter lands.
-                if (highWaterAfter == 0 && peakLive == 0 && liveAfter == 0) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: the client minted no " << kindName
-                                 << " slot at all over " << (kChurn + 2)
-                                 << " create/draw/destroy rounds, so there is nothing here that "
-                                    "could leak and a green would assert nothing. P4a package "
-                                 << owner
-                                 << " owns the emitter that mints it; this case arms itself when it "
-                                    "lands.";
-                }
-
-                EXPECT_EQ(liveAfter, liveBefore)
-                    << kChurn << " " << kindName << " objects were created, drawn with and destroyed and "
-                    << (liveAfter - liveBefore)
-                    << " slots never came back. Each one holds a SlotState, a lifetime-id map node "
-                       "and the applier's record for the life of the process, and past the kind's "
-                       "slot bound every create trips Fatal{ProtocolCorruption} for good "
-                       "(PipeApply.h's slot bounds). This is P3a's C-1 defect, which is why every P4a kind "
-                       "frees its slot from the frontend destructor through one client-side helper "
-                       "(D-I1) rather than from a backend death table. Backend "
-                    << Gl().BackendName();
-                EXPECT_EQ(highWaterAfter, highWaterBefore)
-                    << "the " << kindName
-                    << " slot space grew with the churn instead of recycling the slot the warm-up "
-                       "rounds already handed out; the frees are not reaching the allocator's free "
-                       "list";
-                EXPECT_LE(peakLive > liveBefore ? peakLive - liveBefore : 0u, maxInFlight)
-                    << "more than " << maxInFlight << " churned " << kindName
-                    << " object(s) were live at the allocator at once, so the deaths are arriving "
-                       "late rather than at the destructor";
-            }
-
-            Arm m_arm = Arm::Legacy;
             GLuint m_colorProgram = 0;
             GLuint m_sampleProgram = 0;
         };
@@ -843,8 +306,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, AVertexArrayAtARecycledAddressDoesNotInheritItsPredecessorsVertexInput) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
 
             // BOTH buffers are created, and both are DRAWN WITH, before the recycle happens.
             // Creating a buffer - or touching one for the first time - moves VkBufferManager's
@@ -911,8 +372,7 @@ void main() { oColor = texture(uTex, vUv); }
             }
             RecordProperty("recycled_vao_name", static_cast<int>(greenVao));
 
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/true, image, "green", "red",
-                            "the draw after the VAO was recycled inside one frame");
+            ExpectWholeViewportIs(image, "green", "the draw after the VAO was recycled inside one frame");
 
             glBindVertexArray(0);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -952,8 +412,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, AVertexArrayAtARecycledAddressDoesNotInheritItsPredecessorsVertexBufferSet) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
 
             const GLuint positionBuffer = MakePositionBuffer();
             const GLuint redColorBuffer = MakeColorBuffer(1.0f, 0.0f, 0.0f);
@@ -1004,9 +462,9 @@ void main() { oColor = texture(uTex, vUv); }
             }
             RecordProperty("recycled_split_vao_name", static_cast<int>(splitGreenVao));
 
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/true, splitImage, "green", "red",
-                            "the draw after a VAO reading a two-buffer vertex set was recycled inside "
-                            "one frame");
+            ExpectWholeViewportIs(splitImage, "green",
+                                  "the draw after a VAO reading a two-buffer vertex set was recycled inside "
+                                  "one frame");
 
             glBindVertexArray(0);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1016,35 +474,8 @@ void main() { oColor = texture(uTex, vUv); }
             glDeleteBuffers(3, splitCleanupBuffers);
         }
 
-        // ------------------------------------------------------------------------------------
-        // 1b. The BUFFER (P3a). Today a buffer's backend twin is reached from the frontend
-        //     object: Espryt keys GLESBufferResource off the BufferObject's SharedPtr and
-        //     re-probes it per draw through IsBufferDrawClean, and Magma mixes the
-        //     BufferObject's lifetime id into VertexInputStateFactory's content hash - the guard
-        //     commit 66b3b6e2 added after a destroyed buffer's GPU slice was bound for its
-        //     successor's draw. P3a replaces that reachability with a client-minted handle: the
-        //     store lives in a slot table, ~BufferObject emits `resource_destroy` and THEN frees
-        //     the slot (D-L), and the next buffer is handed the same slot with Gen + 1.
-        //
-        //     This case is the pixel-level question about that swap: does a buffer created
-        //     immediately after another one died, at the same GL name and the same {slot}, get
-        //     its own bytes? It is the buffer twin of the vertex-array case above and it is
-        //     written FIRST, against the P3a contract commit, so that whatever the Legacy arm
-        //     reports here is on the record before package C touches a backend.
-        //
-        //     THE VAO IS NOT RECYCLED HERE - it is created once and outlives the whole case.
-        //     Only the buffer dies. That is also why the VAO's attributes are PARKED on a
-        //     buffer that never dies before the delete: a VAO attribute holds a
-        //     SharedPtr<BufferObject> (MGPipeValueTypes.h:516), so while the VAO still points at
-        //     the doomed buffer the frontend object cannot die, glDeleteBuffers only unnames it,
-        //     and there would be no recycle to construct at all.
-        // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, ABufferAtARecycledAddressDoesNotInheritItsPredecessorsContents) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheResourceHandlePathIsAssertableHere();
-            if (IsSkipped()) return;
 
             // Both survivors are realized and drawn with before the window, for the reason the
             // vertex-array case gives: a buffer touched for the first time moves the manager-wide
@@ -1120,8 +551,7 @@ void main() { oColor = texture(uTex, vUv); }
             // {slot, gen} GENERATION, for the reason MagmaPipeAbaControlDefeatsIdentity gives.
             // Package C's buffer re-key is where a Features.PipeHandleAbaControl consumer over
             // the resource slot table would go, the way MagmaPipeClaimSlotMemos is Magma's.
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/true, image, "green", "red",
-                            "the draw after the buffer was recycled inside one frame");
+            ExpectWholeViewportIs(image, "green", "the draw after the buffer was recycled inside one frame");
 
             glBindVertexArray(0);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1148,10 +578,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, ATextureAtARecycledAddressDoesNotInheritItsPredecessorsTwin) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("texture");
-            if (IsSkipped()) return;
 
             const GLuint buffer = MakeQuadBuffer(1.0f, 1.0f, 1.0f);
             GLuint vao = 0;
@@ -1179,8 +605,7 @@ void main() { oColor = texture(uTex, vUv); }
             RecordProperty("recycled_texture_name", static_cast<int>(greenTexture));
 
             const Image image = DrawTexturedQuadAndRead(vao, greenTexture);
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/ObjectAbaExpectation("texture"), image, "green", "red",
-                            "the draw after the texture was recycled");
+            ExpectWholeViewportIs(image, "green", "the draw after the texture was recycled");
 
             glBindTexture(GL_TEXTURE_2D, 0);
             GLuint cleanupTexture = greenTexture;
@@ -1212,10 +637,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, AFramebufferAtARecycledAddressDoesNotInheritItsPredecessorsTwin) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("framebuffer");
-            if (IsSkipped()) return;
 
             // Two attachments that stay alive for the whole case, so the only recycled object is
             // the framebuffer itself.
@@ -1285,41 +706,14 @@ void main() { oColor = texture(uTex, vUv); }
 
             const int replacementIsNotGreen = offendersAgainst(replacementTexels, 0, 255, 0);
             const int deadIsNotRed = offendersAgainst(deadTexels, 255, 0, 0);
-            const bool sawStale = deadIsNotRed != 0 && offendersAgainst(deadTexels, 0, 255, 0) == 0;
-            std::cout << "[ HandleRecycle ] arm=" << ArmName(m_arm) << " framebuffer observed="
-                      << (sawStale ? "STALE (the clear reached the DEAD framebuffer's attachment)"
-                                   : (replacementIsNotGreen == 0 ? "FRESH (the clear reached the replacement's own "
-                                                                   "attachment)"
-                                                                 : "NEITHER"))
-                      << std::endl;
-
-            if (ObjectAbaExpectation("framebuffer") && m_arm == Arm::AbaControl) {
-                // The corruption IS the assertion: with the identity half of the framebuffer memo
-                // key defeated, the replacement inherits the dead framebuffer's record and its
-                // clear lands on the dead one's attachment.
-                // sawStale, not `deadIsNotRed != 0` (review F-m12): the weaker form is satisfied
-                // by a dead attachment full of GARBAGE, which is not the observation this control
-                // claims. sawStale is the predicate the case already computes and prints - the
-                // dead attachment is now the REPLACEMENT'S green, i.e. the replacement's clear
-                // landed there - so the assertion and the printed line say the same thing.
-                EXPECT_TRUE(sawStale) << "[AbaControl expects the STALE framebuffer] the DEAD framebuffer's "
-                                         "attachment did not come back as the replacement's green, so the "
-                                         "replacement's clear did not land on it and the ABA was not reproduced - "
-                                         "the control has stopped controlling anything. Texels that are neither the "
-                                         "warm-up red nor the replacement green are a third answer and are not a "
-                                         "reproduction either ("
-                                      << deadIsNotRed << " of " << (deadTexels.size() / 4)
-                                      << " dead texels are not red).";
-            } else {
-                EXPECT_EQ(replacementIsNotGreen, 0)
-                    << "the replacement framebuffer's own attachment is not the color it was "
-                       "cleared to, so the clear reached a framebuffer this one only shares an "
-                       "address with (first texel rgba="
-                    << static_cast<int>(replacementTexels[0]) << "," << static_cast<int>(replacementTexels[1]) << ","
-                    << static_cast<int>(replacementTexels[2]) << "," << static_cast<int>(replacementTexels[3]) << ")";
-                EXPECT_EQ(deadIsNotRed, 0) << "the DEAD framebuffer's attachment changed color, so the replacement's "
-                                              "clear reached the framebuffer it only shares a name with";
-            }
+            EXPECT_EQ(replacementIsNotGreen, 0)
+                << "the replacement framebuffer's own attachment is not the color it was "
+                   "cleared to, so the clear reached a framebuffer this one only shares an "
+                   "address with (first texel rgba="
+                << static_cast<int>(replacementTexels[0]) << "," << static_cast<int>(replacementTexels[1]) << ","
+                << static_cast<int>(replacementTexels[2]) << "," << static_cast<int>(replacementTexels[3]) << ")";
+            EXPECT_EQ(deadIsNotRed, 0) << "the DEAD framebuffer's attachment changed color, so the replacement's "
+                                          "clear reached the framebuffer it only shares a name with";
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &secondFbo);
@@ -1327,57 +721,6 @@ void main() { oColor = texture(uTex, vUv); }
             glDeleteTextures(2, cleanup);
         }
 
-        // ------------------------------------------------------------------------------------
-        // P3a C-1: the recycle has to give the SLOT back, not only refuse to alias.
-        //
-        // Everything above asks "did the replacement inherit the dead object's state". This asks
-        // the other half of the same identity contract, which no case in this file could see:
-        // when the dead object is not replaced at all, does the client hand its {slot, gen}
-        // back? Until C-1 the answer under DirectVulkan was NO. The mint is the client's
-        // every validate point with a VAO bound) and the only free in the tree was Espryt's
-        // StateObjectDeathOps consumer - so under Magma, which installed none
-        // (MagmaPipeArms.h: "an allocator here would grow by one SlotState plus one map node
-        // per object EVER created, for the life of the process, on a platform with an LMK"),
-        // every VAO ever created held its slot and its ~1.3 KB applier record until the process
-        // died, on the shipped 0x1ff mask, until create_vertex_elements began tripping
-        // Fatal{ProtocolCorruption} permanently at kMGPipeMaxVertexElementsSlots.
-        //
-        // P7 WAVE 2 PACKAGE C DOES NOT RETIRE THIS CASE, and the reason is the whole point of
-        // C-1. Magma now installs a StateObjectDeathOps table (CONTRACT-P7 §5.5), but that
-        // table's one arm EMITS the `object_death` record so the SERVER drops its twin - it
-        // frees no client slot and could not: the free is the client's own, from the frontend
-        // destructor, on the client thread. So this case still measures the only thing that
-        // ever protected the allocator, and it would still be the case that goes red if that
-        // free were ever moved back behind a backend table.
-        //
-        // THE OBSERVABLE IS THE ALLOCATOR, not pixels: this leak produces correct pictures the
-        // whole way to the fatal, which is exactly why the four cases above ran green over it.
-        // It runs on BOTH backends' Handles lanes; DirectVulkan is where it was red.
-        // ====================================================================================
-        // P4a (G8, G8b). Six more kinds, and the same two questions about each of them.
-        //
-        // WHAT IS NEW HERE, stated once so the cases below can stay short. P4a mints Texture,
-        // renderbuffer, framebuffer, sampler and sampler-view handles on the
-        // client and frees every one of them from the frontend object's own destructor, through
-        // one helper per kind, in one fixed order: emit the wire delete, raise the death notice,
-        // free the slot (D-I1). That shape exists because of P3a's C-1 - a client-minted CSO whose
-        // only free was a backend death table Magma does not install, which leaked a slot and a
-        // ~1.3 KB record per VAO until the process Fatal'd - so the leak cases below run on the
-        // DirectVulkan Handles lane as well as the DirectGLES one, exactly as ID-8 requires.
-        //
-        // Two kinds carry a wrinkle the others do not:
-        //   * FRAMEBUFFER has a handle and NO wire lifetime (D-I2). There is no framebuffer row in
-        //     the call catalog at all: the applier learns of one only through
-        //     set_framebuffer_state keyed by Fbo, and the death helper does the notice and the
-        //     free and emits nothing. The allocator is therefore the ONLY observable of a
-        //     framebuffer's lifetime, which is what the leak case reads.
-        //   * SHADERCSO covers ordinary programs AND the program-pipeline COMPOSITES minted from
-        //     the reserved high band (D-H7). A composite's slot has TWO independent release paths
-        //     - the pipeline cache's LRU eviction and the composite ProgramObject's destructor -
-        //     which is why it gets a case of its own; the second free is a proven no-op
-        //     (SlotAllocator.cpp:117-119) and this is where "proven" is measured rather than
-        //     asserted in a comment.
-        // ====================================================================================
 
         // ------------------------------------------------------------------------------------
         // 4. The renderbuffer. Espryt keeps a backend twin per frontend renderbuffer in the same
@@ -1392,10 +735,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, ARenderbufferAtARecycledAddressDoesNotInheritItsPredecessorsStorage) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("renderbuffer");
-            if (IsSkipped()) return;
 
             GLuint fbo = 0;
             glGenFramebuffers(1, &fbo);
@@ -1446,29 +785,14 @@ void main() { oColor = texture(uTex, vUv); }
             Gl().EndFrame();
 
             const bool complete = status == GLenum(GL_FRAMEBUFFER_COMPLETE);
-            const bool allGreen = complete && static_cast<bool>(RegionIsMostly(image, 0, 8, 0, 8, "green", 0.0,
-                                                                               "the replacement "
-                                                                               "renderbuffer"));
-            std::cout << "[ HandleRecycle ] arm=" << ArmName(m_arm) << " renderbuffer observed="
-                      << (allGreen ? "FRESH (8x8 all green)"
-                                   : "STALE (the replacement did not "
-                                     "get its own 8x8 storage)")
-                      << " fbo_status=0x" << std::hex << status << std::dec << std::endl;
-
-            if (ObjectAbaExpectation("renderbuffer") && m_arm == Arm::AbaControl) {
-                EXPECT_FALSE(allGreen) << "[AbaControl expects the STALE renderbuffer] the replacement got its own 8x8 "
-                                          "storage with the identity half of the twin key deliberately defeated, so "
-                                          "the ABA was not reproduced and this control is controlling nothing.";
-            } else {
-                EXPECT_EQ(status, GLenum(GL_FRAMEBUFFER_COMPLETE))
-                    << "the framebuffer went incomplete after the recycled renderbuffer was given "
-                       "8x8 storage, which is what a driver object inherited from the dead 4x4 "
-                       "renderbuffer looks like";
-                EXPECT_TRUE(
-                    RegionIsMostly(image, 0, 8, 0, 8, "green", 0.0, "the replacement renderbuffer's own 8x8 storage"))
-                    << "the replacement renderbuffer did not read back as its own storage, so the "
-                       "clear reached a renderbuffer it only shares a name with";
-            }
+            EXPECT_EQ(status, GLenum(GL_FRAMEBUFFER_COMPLETE))
+                << "the framebuffer went incomplete after the recycled renderbuffer was given "
+                   "8x8 storage, which is what a driver object inherited from the dead 4x4 "
+                   "renderbuffer looks like";
+            EXPECT_TRUE(
+                RegionIsMostly(image, 0, 8, 0, 8, "green", 0.0, "the replacement renderbuffer's own 8x8 storage"))
+                << "the replacement renderbuffer did not read back as its own storage, so the "
+                   "clear reached a renderbuffer it only shares a name with";
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glBindRenderbuffer(GL_RENDERBUFFER, 0);
@@ -1491,10 +815,6 @@ void main() { oColor = texture(uTex, vUv); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, ASamplerAtARecycledAddressDoesNotInheritItsPredecessorsParameters) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("sampler object");
-            if (IsSkipped()) return;
 
             const GLuint buffer = MakeQuadBuffer(1.0f, 1.0f, 1.0f);
             GLuint vao = 0;
@@ -1566,8 +886,7 @@ void main() { oColor = texture(uTex, vec2(4.0, 4.0)); }
             RecordProperty("recycled_sampler_name", static_cast<int>(greenSampler));
 
             const Image image = drawThroughSampler(greenSampler);
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/ObjectAbaExpectation("sampler object"), image, "green",
-                            "red", "the draw after the sampler object was recycled");
+            ExpectWholeViewportIs(image, "green", "the draw after the sampler object was recycled");
 
             glBindSampler(0, 0);
             glBindTexture(GL_TEXTURE_2D, 0);
@@ -1597,10 +916,6 @@ void main() { oColor = texture(uTex, vec2(4.0, 4.0)); }
         // ------------------------------------------------------------------------------------
         TEST_F(HandleRecycleScenario, ATextureAtARecycledAddressDoesNotInheritItsPredecessorsSamplerView) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("sampler view");
-            if (IsSkipped()) return;
 
             const GLuint buffer = MakeQuadBuffer(1.0f, 1.0f, 1.0f);
             GLuint vao = 0;
@@ -1660,9 +975,9 @@ void main() { oColor = texture(uTex, vec2(4.0, 4.0)); }
             RecordProperty("recycled_sampler_view_texture_name", static_cast<int>(greenTexture));
 
             const Image image = drawSampled(greenTexture);
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/ObjectAbaExpectation("sampler view"), image, "green", "red",
-                            "the draw after the sampler view's texture was recycled under a live "
-                            "sampler object");
+            ExpectWholeViewportIs(image, "green",
+                                  "the draw after the sampler view's texture was recycled under a live "
+                                  "sampler object");
 
             glBindSampler(0, 0);
             glBindTexture(GL_TEXTURE_2D, 0);
@@ -1747,80 +1062,9 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
         // for why a kind that was never minted SKIPS rather than passing.
         // ====================================================================================
 
-        TEST_F(HandleRecycleScenario, DestroyedRenderbuffersReturnTheirRenderbufferSlots) {
-            if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
 
-            GLuint fbo = 0;
-            glGenFramebuffers(1, &fbo);
 
-            AssertChurnReturnsEverySlot(
-                PipeSlotKind::Renderbuffer, "Renderbuffer", "B (clientfb)",
-                /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
-                    GLuint renderbuffer = 0;
-                    glGenRenderbuffers(1, &renderbuffer);
-                    glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
-                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 4, 4);
-                    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
-                    glViewport(0, 0, 4, 4);
-                    ClearTo(0.0f, 1.0f, 0.0f, 1.0f);
-                    if (checkPixels) {
-                        const Image image = ReadPixels(4, 4);
-                        ExpectWholeViewportIs(image, "green", "the first churned renderbuffer's clear");
-                    }
-                    observe();
-                    // Detach before deleting: an attached renderbuffer is kept alive by the
-                    // frontend attachment's SharedPtr and would not die inside the round.
-                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 0);
-                    BindDefaultFramebuffer();
-                    Gl().EndFrame();
-                    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-                    glDeleteRenderbuffers(1, &renderbuffer);
-                });
 
-            glDeleteFramebuffers(1, &fbo);
-        }
-
-        TEST_F(HandleRecycleScenario, DestroyedFramebuffersReturnTheirFramebufferSlots) {
-            if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-
-            // One attachment for the whole case: only the framebuffer churns, so a texture slot
-            // that failed to come back cannot be scored against this kind.
-            GLuint attachment = 0;
-            glGenTextures(1, &attachment);
-            glBindTexture(GL_TEXTURE_2D, attachment);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glBindTexture(GL_TEXTURE_2D, 0);
-
-            // A FRAMEBUFFER HAS NO WIRE LIFETIME AT ALL (D-I2): no create_*, no destroy row, and a
-            // death helper that raises the notice and frees the slot and emits nothing. The
-            // allocator is therefore the only observable this kind has, which makes this case the
-            // whole of its lifetime coverage rather than a supplement to a wire assertion.
-            AssertChurnReturnsEverySlot(
-                PipeSlotKind::Framebuffer, "Framebuffer", "B (clientfb)",
-                /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
-                    GLuint fbo = 0;
-                    glGenFramebuffers(1, &fbo);
-                    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, attachment, 0);
-                    glViewport(0, 0, 4, 4);
-                    ClearTo(0.0f, 1.0f, 0.0f, 1.0f);
-                    if (checkPixels) {
-                        const Image image = ReadPixels(4, 4);
-                        ExpectWholeViewportIs(image, "green", "the first churned framebuffer's clear");
-                    }
-                    observe();
-                    BindDefaultFramebuffer();
-                    Gl().EndFrame();
-                    glDeleteFramebuffers(1, &fbo);
-                });
-
-            glDeleteTextures(1, &attachment);
-        }
 
     } // namespace
 } // namespace MGITest

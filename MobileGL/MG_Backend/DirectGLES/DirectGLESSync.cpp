@@ -683,10 +683,5 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BufferImpl::UploadRingOnPresent();
         BufferImpl::TrimBufferPool();
 
-        // THE frame boundary for the MGPipe counters: publish this frame's plots, fold the
-        // frame into the run totals and, every 120th frame, emit the summary line.
-        if (MG_Util::PipeStats::Enabled()) {
-            MG_Util::PipeStats::OnPresent();
-        }
     }
 } // namespace MobileGL::MG_Backend::DirectGLES

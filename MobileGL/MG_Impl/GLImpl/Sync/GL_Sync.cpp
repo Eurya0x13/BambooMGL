@@ -14,7 +14,6 @@
 #include <thread>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
-#include <MG_Impl/Pipe/PipeFill.h>
 // CONTRACT-P5.md §7 / ID-14: a null check on a GLFunctionsTable slot may not survive into the
 // client under split - it becomes a caps-mirror read. SlotCaps.h carries the rule and the test
 // that decides which of its two spellings a site takes; in a pull build both expand to exactly
@@ -40,7 +39,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                               GLuint64 timeout) {
             const auto wait = MG_Backend::gBackendFunctionsTable.GL.ClientWaitSync;
             if (!wait || !handle) return GL_ALREADY_SIGNALED;
-            MGP_FILL(ClientWaitSync);
             constexpr GLuint64 quantum = 1000000; // nanoseconds
             if (timeout <= quantum) return wait(handle, flags, timeout);
             if (auto* backend = MG_Backend::pActiveBackendObject.get()) {
@@ -94,11 +92,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         auto syncObject = MakeShared<SyncObject>();
         const auto& gl = MG_Backend::gBackendFunctionsTable.GL;
         if (gl.FenceSync) {
-            MGP_FILL(FenceSync);
             if (auto handle = gl.FenceSync()) {
                 syncObject->BackendHandle = SharedPtr<void>(handle, [release = gl.DeleteSync](void* native) {
                     if (release) {
-                        MGP_FILL(DeleteSync);
                         release(native);
                     }
                 });
@@ -174,7 +170,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         const auto backendWaitSync = MG_Backend::gBackendFunctionsTable.GL.WaitSync;
         if (backendWaitSync && syncObject->BackendHandle.get()) {
-            MGP_FILL(WaitSync);
             backendWaitSync(syncObject->BackendHandle.get(), flags, timeout);
         }
     }
@@ -231,7 +226,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             break;
         case GL_SYNC_STATUS: {
             const auto backendGetSyncStatus = MG_Backend::gBackendFunctionsTable.GL.GetSyncStatus;
-            MGP_FILL(GetSyncStatus);
             const Bool signaled = !backendGetSyncStatus || !syncObject->BackendHandle.get() ||
                                   backendGetSyncStatus(syncObject->BackendHandle.get());
             value = signaled ? GL_SIGNALED : GL_UNSIGNALED;

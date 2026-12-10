@@ -32,7 +32,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                Bool sourceUsesImageCarrier, GLenum format, GLenum type, Vector<Uint8>& bytes);
     Bool ReadTextureImageTight(MG_State::GLState::ITextureObject& texture, GLenum target, GLint level,
                                const IntVec3& extent, GLenum format, GLenum type, Vector<Uint8>& bytes);
-    void BlitNamedFramebuffer(MG_Pipe::MGPipeHandle readFbo, MG_Pipe::MGPipeHandle drawFbo, GLint srcX0, GLint srcY0,
+    void BlitNamedFramebuffer(const MG_State::GLState::FramebufferObject& readFbo,
+                              const MG_State::GLState::FramebufferObject& drawFbo, GLint srcX0, GLint srcY0,
                               GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                               GLbitfield mask, GLenum filter);
     // Whether the NATIVE texture currently holds `level` of `uploadTarget` at `logicalExtent`
@@ -243,19 +244,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     using NativeContextKeyResolver = Bool (*)(Uint64* outSessionKey, Uint64* outContextToken);
     void SetNativeContextKeyResolver(NativeContextKeyResolver resolver);
 
-    // ---------------------------------------------------------------------------------
-    // P14 S6 (docs/Disaggregated/design/11-state-ownership.md): THE TWIN TABLES' KEY, AND ITS
-    // SHAPE IS S4's, ONE LEVEL DOWN. A twin is a DRIVER object, so it lives in one native
-    // context's object namespace; the identity a twin table must be keyed on is therefore
-    // {session, share group} - the SAME two words the applier's OBJECT RECORDS are filed under
-    // (PipeApply.h's MGPipeApplierKey, derived by the same probe and the same `0 means its own
-    // group` rule, so the two agree by construction rather than by two conventions).
-    //
-    // Answers, for the CALLING THREAD, which session it belongs to and which share group that
-    // session's current context is in. Installed once by the server layer beside the native and
-    // applier probes; with no probe installed - or on a thread that is no session's own, which
-    // is the client process, the in-process client+server shape and every unit case - the
-    // answer is the single key {0, 0}, exactly the process-wide table this replaces.
     struct TwinKey {
         Uint64 SessionKey = 0;
         Uint64 ShareGroupKey = 0;
@@ -266,8 +254,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     };
     struct TwinKeyHash {
         SizeT operator()(const TwinKey& key) const {
-            // The 64-bit mix SlotAllocator and the applier's registry already use for their own
-            // pair keys, so every keyed table in this tree hashes a session the same way.
             Uint64 mixed = key.SessionKey ^
                            (key.ShareGroupKey + 0x9E3779B97F4A7C15ull + (key.SessionKey << 6) + (key.SessionKey >> 2));
             mixed ^= mixed >> 33;

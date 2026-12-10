@@ -95,8 +95,6 @@ namespace MobileGL::MG_State::GLState {
         // that sees the new value also sees the object it describes.
         enum class SharedClock : Uint8 {
             FramebufferAttachment,
-            TextureContent,
-            TextureParams,
             SamplingResolution,
             Count,
         };

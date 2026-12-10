@@ -11,7 +11,11 @@
 #include <Includes.h>
 #include <MG_State/GLState/TextureState/TextureObject.h>
 #include <MG_State/GLState/RenderbufferState/RenderbufferObject.h>
-#include <MG_Pipe/MGPipeValueTypes.h>
+#include <MG_State/GLState/StateValues.h>
+
+namespace MobileGL::MG_Backend::DirectGLES::FramebufferImpl {
+    class BackendFramebufferObject;
+} // namespace MobileGL::MG_Backend::DirectGLES::FramebufferImpl
 
 namespace MobileGL {
     enum class FramebufferTarget {
@@ -95,6 +99,8 @@ namespace MobileGL {
             Bool IsComplete() const;
             IntVec3 GetSize() const;
             Bool IsValid() const;
+            TextureInternalFormat GetInternalFormat() const;
+            Int GetSamples() const;
 
         private:
             SharedPtr<MG_State::GLState::ITextureObject> m_texture = nullptr;
@@ -120,10 +126,7 @@ namespace MobileGL {
                 Array<Uint16, static_cast<SizeT>(FramebufferAttachmentType::FramebufferAttachmentTypeCount)>;
 
             FramebufferObject(Uint externalIndex);
-            // P2 step e2. Out of line, and declared only where there is a notice to raise:
-            // in a pull build this class keeps its implicit destructor, which is what keeps
-            // the pull build's symbol set byte-for-byte the pre-P2 one (G1).
-            ~FramebufferObject();
+
 
             void AttachTexture(FramebufferAttachmentType type, const SharedPtr<ITextureObject>& texture,
                                TextureUploadTarget textureUploadTarget = TextureUploadTarget::Unknown, int level = 0,
@@ -133,6 +136,7 @@ namespace MobileGL {
             const FramebufferAttachmentObject& GetAttachment(FramebufferAttachmentType type) const;
             const FramebufferAttachmentObjectArray& GetAllAttachmentObjects() const;
             Bool CheckCompleteness() const;
+            Int GetSamples() const;
             // GL 4.6 core 9.4.2 FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS: some populated attachment is
             // layered while another is not, or the layered color attachments come from textures of
             // different targets. CheckCompleteness() includes it; this tells the status apart.
@@ -171,7 +175,7 @@ namespace MobileGL {
                 return m_attachmentVersions;
             }
 
-            Uint16 GetObjectVersion() const { return m_objectVersion; }
+            Uint64 GetObjectVersion() const { return m_objectVersion; }
 
             // Globally-unique, never-reused id for THIS object's lifetime - the same
             // contract as VertexArrayObject::GetLifetimeId(), and needed for the same
@@ -185,7 +189,10 @@ namespace MobileGL {
             Uint GetExternalIndex() const;
             Bool IsDefaultFramebuffer() const { return m_externalIndex == 0; }
 
+            auto& BackendFramebuffer() const { return m_backend; }
+
         private:
+            mutable SharedPtr<MG_Backend::DirectGLES::FramebufferImpl::BackendFramebufferObject> m_backend;
             static Uint64 AllocateLifetimeId();
 
             void BumpAttachmentVersion(FramebufferAttachmentType type);
@@ -205,7 +212,7 @@ namespace MobileGL {
             Bool m_defaultFixedSampleLocations = false;
 
             // This version will bump when draw/read buffer changes (by `glDrawBuffer(s)`/`glReadBuffer`)
-            Uint16 m_objectVersion = 0;
+            Uint64 m_objectVersion = 0;
         };
 
     } // namespace MG_State::GLState

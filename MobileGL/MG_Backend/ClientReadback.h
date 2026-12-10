@@ -9,6 +9,10 @@
 #pragma once
 #include <Includes.h>
 
+namespace MobileGL {
+    struct PixelStoreParameters;
+} // namespace MobileGL
+
 namespace MobileGL::MG_Backend {
     // Pure CPU helpers of the client-format readback conversion (ReadPixels/GetTexImage repack a wide
     // RGBA(_INTEGER) read into the caller's (format, type) layout). Kept context-free so unit tests can
@@ -60,7 +64,7 @@ namespace MobileGL::MG_Backend {
         // readback conversion paths.
         Bool StoreWideRowsToClient(const Uint8* wide, GLenum wideType, GLsizei width, GLsizei sliceHeight,
                                    GLsizei sliceCount, const ReadbackChannelMapping& mapping, GLenum type, void* pixels,
-                                   Bool applyPackImageParams);
+                                   Bool applyPackImageParams, const PixelStoreParameters& packParams);
 
         // Stores packed 32-bit source words verbatim, with the same destination addressing and PACK
         // parameters as StoreWideRowsToClient. For the sources whose storage word already IS the
@@ -70,6 +74,7 @@ namespace MobileGL::MG_Backend {
         // `srcWords` holds sliceHeight * sliceCount tightly stacked rows of `width` 32-bit words.
         // False when `type` is not a 4-byte packed type.
         Bool StorePackedWordsToClient(const Uint8* srcWords, GLsizei width, GLsizei sliceHeight, GLsizei sliceCount,
-                                      GLenum type, void* pixels, Bool applyPackImageParams);
+                                      GLenum type, void* pixels, Bool applyPackImageParams,
+                                      const PixelStoreParameters& packParams);
     } // namespace ClientReadback
 } // namespace MobileGL::MG_Backend

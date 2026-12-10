@@ -1,35 +1,32 @@
-// MobileGL - MobileGL/MG_IntegrationTest/Harness/PipeApplyPeek.cpp
+// BambooMGL - MobileGL/MG_IntegrationTest/Harness/NativeTexturePeek.cpp
 // Copyright (c) 2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-#include "PipeApplyPeek.h"
+#include "NativeTexturePeek.h"
 
 #if !defined(__ANDROID__)
-#include <MG_Pipe/MGPipe.h>
-#include <MG_Pipe/PipeApply.h>
-#include <MG_Pipe/MGPipeTypes.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Backend/DirectGLES/DirectGLES.h>
-#define MGITEST_PIPE_APPLY_PEEK_LIVE 1
+#define MGITEST_NATIVE_TEXTURE_PEEK 1
 #endif
 
 namespace MGITest {
 
-#if defined(MGITEST_PIPE_APPLY_PEEK_LIVE)
+#if defined(MGITEST_NATIVE_TEXTURE_PEEK)
     namespace {
-        namespace MGP = MobileGL::MG_Pipe;
         namespace MGB = MobileGL::MG_Backend::DirectGLES;
 
         // The frontend texture object a GL name denotes in the CURRENT context, or null. This is
-        // a LOOKUP KEY and nothing else: every value this file reports comes from the applier or
-        // from Espryt, never from the object found here. (Reading the frontend's own parameter
-        // state would answer the question the scenario is asking with the input to it.)
+        // a LOOKUP KEY and nothing else: every value this file reports comes from the GLES driver, never from the
+        // object found here. (Reading the frontend's own parameter state would answer the question the scenario is
+        // asking with the input to it.)
         MobileGL::MG_State::GLState::ITextureObject* FrontendTexture(unsigned glTextureName) {
             if (!MobileGL::MG_State::pGLContext) return nullptr;
             const auto& object =
@@ -115,18 +112,11 @@ namespace MGITest {
         return true;
     }
 
-    bool PeekPipeApplierRefusedNoConsumer(unsigned long long* outCount) {
-        if (outCount == nullptr) return false;
-        *outCount = static_cast<unsigned long long>(MGP::MGPipeApplier().RefusedNoConsumer);
-        return true;
-    }
 #else
     bool PeekEsprytAppliedTextureParams(unsigned, unsigned, EsprytAppliedTextureParamsPeek*) {
         return false;
     }
-    bool PeekPipeApplierRefusedNoConsumer(unsigned long long*) {
-        return false;
-    }
+
 #endif
 
 } // namespace MGITest

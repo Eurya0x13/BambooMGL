@@ -29,7 +29,6 @@
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/TextureState/TextureObject.h>
 #include <MG_State/GLState/TextureState/TextureObject2D.h>
-#include <MG_Test/ScopedPipeVerb.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
 #include <MG_Util/Converters/MGToMG/TextureEnumConverter.h>
@@ -4704,11 +4703,10 @@ TEST_F(TextureTest, StorePackedWordsToClientCopiesWordsVerbatimUnderPackParams) 
     // The store reads the PACK block out of the frontend, and it is only ever reached from a
     // readback verb: a test that calls it directly says so, or the block is unfilled and the
     // first read is Fatal{UnmigratedPipeInput} in a push build.
-    MG_Test::ScopedPipeVerb readback(MG_Pipe::MGPipeVerb::ReadPixels);
-    ASSERT_TRUE(ClientReadback::StorePackedWordsToClient(reinterpret_cast<const Uint8*>(source), /*width=*/3,
-                                                         /*sliceHeight=*/2, /*sliceCount=*/1,
-                                                         GL_UNSIGNED_INT_5_9_9_9_REV, destination,
-                                                         /*applyPackImageParams=*/false));
+    ASSERT_TRUE(ClientReadback::StorePackedWordsToClient(
+        reinterpret_cast<const Uint8*>(source), /*width=*/3,
+        /*sliceHeight=*/2, /*sliceCount=*/1, GL_UNSIGNED_INT_5_9_9_9_REV, destination,
+        /*applyPackImageParams=*/false, MG_State::pGLContext->GetPixelStoreParameters(false)));
     // Row 0 lands at SKIP_ROWS * 16 + SKIP_PIXELS * 4 = 20 bytes = word 5; row 1 one 16-byte
     // stride further along, at word 9.
     for (Int i = 0; i < 3; ++i) {
@@ -4728,11 +4726,10 @@ TEST_F(TextureTest, StorePackedWordsToClientCopiesWordsVerbatimUnderPackParams) 
     MG_Impl::GLImpl::PixelStorei(GL_PACK_ALIGNMENT, 1);
     MG_Impl::GLImpl::PixelStorei(GL_PACK_SWAP_BYTES, GL_TRUE);
     // A second readback, after the PACK parameters moved.
-    readback.Renew();
-    ASSERT_TRUE(ClientReadback::StorePackedWordsToClient(reinterpret_cast<const Uint8*>(source), /*width=*/3,
-                                                         /*sliceHeight=*/1, /*sliceCount=*/1,
-                                                         GL_UNSIGNED_INT_5_9_9_9_REV, destination,
-                                                         /*applyPackImageParams=*/false));
+    ASSERT_TRUE(ClientReadback::StorePackedWordsToClient(
+        reinterpret_cast<const Uint8*>(source), /*width=*/3,
+        /*sliceHeight=*/1, /*sliceCount=*/1, GL_UNSIGNED_INT_5_9_9_9_REV, destination,
+        /*applyPackImageParams=*/false, MG_State::pGLContext->GetPixelStoreParameters(false)));
     EXPECT_EQ(destination[0], 0x0000FCF8u); // byte-reversed 0xF8FC0000
     EXPECT_EQ(destination[1], 0x00000060u);
 

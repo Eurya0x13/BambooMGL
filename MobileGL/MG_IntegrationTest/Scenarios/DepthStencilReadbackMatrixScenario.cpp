@@ -44,7 +44,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI

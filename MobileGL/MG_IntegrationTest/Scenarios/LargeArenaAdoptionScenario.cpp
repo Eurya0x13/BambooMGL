@@ -50,7 +50,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PersistentMapPeek.h"
-#include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -228,37 +227,7 @@ void main() { word = 0xC0FFEEu; }
 
             // GTEST_SKIP() returns from the function it is written in, so this cannot report
             // through a return value; the caller pairs it with `if (IsSkipped()) return;`.
-            void SkipUnlessTheRoundtripCounterIsReadableHere() {
-                if (std::getenv(kLaneMarker) == nullptr) {
-                    GTEST_SKIP() << "runs only in its own lane: the MapPersistentRoundtrips. ctest entry "
-                                    "sets MGITEST_MPR_LANE together with MOBILEGL_PIPE_PUSH's P3a mask, "
-                                    "MOBILEGL_PIPE_STATS=1, MOBILEGL_PIPE_STATS_PERIOD=1 and a private "
-                                    "MOBILEGL_LOG_FILE_PATH. The ambient entries and the two subsystem "
-                                    "arms configure none of that, and their log is shared - a read there "
-                                    "would race a neighbor's bring-up.";
-                    return;
-                }
-                if (!BuildMarkerIsSet("MGITEST_PIPE_PUSH_BUILD")) {
-                    GTEST_SKIP() << "this library was built without MOBILEGL_PIPE_PUSH, so "
-                                    "CallClass::MapPersistentRoundtrips does not exist and the summary "
-                                    "line carries no mpr=. The entry stays registered so that "
-                                    "`ctest -L integration-gpu` names the same tests in both builds (G2).";
-                    return;
-                }
-                if (!BuildMarkerIsSet("MGITEST_PIPE_RESOURCE_EMITTER_PRESENT")) {
-                    GTEST_SKIP() << "subsystem not implemented on this tree: no source under "
-                                    "the direct buffer mapping path reports MapPersistentRoundtrips, so nothing "
-                                    "emits map_persistent and mpr= is structurally zero. P3a package B "
-                                    "owns that emitter; this entry arms itself when it lands.";
-                    return;
-                }
-                if (PipeStatsWindow::LibraryLogPath().empty()) {
-                    GTEST_SKIP() << "the lane configured no MOBILEGL_LOG_FILE_PATH, and the library's "
-                                    "summary line is the only channel this module has for reading "
-                                    "PipeStats";
-                    return;
-                }
-            }
+
 
             std::array<unsigned char, 4> CenterPixel() {
                 std::array<unsigned char, 4> px = {0, 0, 0, 0};
@@ -542,73 +511,7 @@ void main() { word = 0xC0FFEEu; }
         EXPECT_EQ(marker, 0xC0FFEEu) << "the compute write into the adopted arena did not reach the CPU readback";
     }
 
-    // G10, the per-adoption half: ONE storage definition of an arena costs ONE map_persistent
-    // emission, however many draws read it afterwards.
-    //
-    // The arena SetUp defined is deliberately re-defined inside the counted window rather than
-    // measured from outside it: the window a summary line reports is "since the previous line",
-    // so the definition has to happen between the two swaps that bracket it, and a case that
-    // counted SetUp's definition would be reading a window it did not control.
-    //
-    // ONE reading case per lane, for the reason PipeStatsWindow.h gives: the library truncates the
-    // log per process, so two readers in a lane race under `ctest -j`.
-    TEST_F(LargeArenaAdoptionScenario, AnAdoptionCostsExactlyOneMapPersistentRoundtrip) {
-        if (!Ready() || IsSkipped()) return;
-        SkipUnlessTheRoundtripCounterIsReadableHere();
-        if (IsSkipped()) return;
 
-        Gl().EndFrame(); // close the setup window, SetUp's own definition included
-
-        // One definition of a store past the 16 MiB adoption threshold, taken by RE-SPECIFYING
-        // SetUp's arena while m_vao's attributes are still pointing into it - and the attributes
-        // are deliberately NOT re-declared afterwards, so the draws below can only land if the
-        // backend VAO followed the new store on its own.
-        //
-        // That is the hard shape on purpose. It was routed around in the first cut of this file
-        // because feat/disaggregated did not yet carry `dev`'s d7655247 ("rebind VAOs when an
-        // adopted buffer is respecified - the immediate retire path forgot the buffer-id
-        // generation") and the workload was a hard SIGSEGV inside the vertex fetch on the first
-        // draw after the re-specification. ID-9 merged that fix (feat/disaggregated 5cb826b0) and
-        // requires it to hold in BOTH the legacy and the handle arm of the respecify/retire path,
-        // so this workload counts the path rather than avoiding it: under the
-        // ResourceSubsystemOn./Off. lanes the same body runs on both arms, and a handle arm that
-        // re-implemented the retire without the rebind is a crash here rather than a silent
-        // divergence found on device.
-        glBindBuffer(GL_ARRAY_BUFFER, m_arena);
-        glBufferData(GL_ARRAY_BUFFER, kArenaBytes, nullptr, GL_DYNAMIC_DRAW);
-        ASSERT_EQ(FirstGLError(), 0u) << "re-specifying the arena inside the counted window failed";
-
-        // ... and then a frame's worth of traffic against it, of the shape the arena exists for:
-        // a SubData per draw, every one of which lands in the adopted mapping and none of which
-        // may acquire it again.
-        for (int draw = 0; draw < kDrawsInTheWindow; ++draw) {
-            UploadQuad(0.f, 1.f, 0.f);
-            DrawQuad();
-        }
-        const auto px = CenterPixel();
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_GT(px[1], 200) << "the draws inside the counted window never landed, so the count below "
-                                 "would be a number about nothing";
-
-        Gl().EndFrame(); // the swap that emits the window covering exactly the work above
-        const PipeStatsWindow::Window window = PipeStatsWindow::LastFromLaneLog();
-        ASSERT_TRUE(window.found) << "no 'MGPipe stats:' line in " << PipeStatsWindow::LibraryLogPath()
-                                  << ": either MOBILEGL_PIPE_STATS / MOBILEGL_PIPE_STATS_PERIOD did not "
-                                     "reach the process, or nothing reached PipeStats::OnPresent.";
-        RecordProperty("stats_line", window.line.c_str());
-
-        const long long roundtrips = PipeStatsWindow::CounterOrAbsent(window, "mpr");
-        ASSERT_GE(roundtrips, 0) << "the summary line carries no mpr= field: " << window.line;
-        EXPECT_EQ(roundtrips, 1)
-            << "one storage definition of an adopted arena is one map_persistent emission "
-               "(ARCHITECTURE.md §12, D-B2: mint OR decline, both need an answer from the resource "
-               "owner). This window defined the arena once and drew from it "
-            << kDrawsInTheWindow << " times, so 1 is the whole cost; " << kDrawsInTheWindow
-            << " would mean the acquisition moved onto the draw path - the ~167 ms/arena hiccup this "
-               "adoption removed, re-introduced - and 0 would mean the emission stopped happening. It "
-               "reported: "
-            << window.line;
-    }
 
     // P11 A2 (§2): WHICH TIER THE ARENA REALLY LANDED IN. The cases above
     // are green whether the arena adopted or stayed emulated, so the lane declares the arm

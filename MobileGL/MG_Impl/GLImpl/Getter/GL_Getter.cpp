@@ -34,7 +34,6 @@
 #include <MG_Util/Async/ShaderCompilePool.h>
 #include <MG_Util/ShaderTranspiler/Types.h>
 #include <MG_Backend/BackendObjects.h>
-#include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_Impl/EGLImpl/EGLImpl.h>
 // CONTRACT-P5.md §7 / ID-14: a null check on a GLFunctionsTable slot may not survive into the
 // client under split - it becomes a caps-mirror read. SlotCaps.h carries the rule and the test
@@ -1323,7 +1322,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                                                                             : GetMinComputeWorkGroupSize(index);
             GLint backendValue = 0;
             if (getIntegeri) {
-                    MGP_FILL(GetIntegeri_v);
                 getIntegeri(target, index, &backendValue);
             }
             *data = std::max(backendValue, minimum);
@@ -1513,7 +1511,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                 // build and G1 cannot see this edit: the Bool-valued spelling moved this
                 // function by -150 bytes for no behavioral reason at all.
                 if (const auto getGpuTimestampNs = (MG_Backend::gBackendFunctionsTable.GL.GetGpuTimestampNs)) {
-                    MGP_FILL(GetGpuTimestampNs);
                     timestamp = getGpuTimestampNs();
                 }
             }
@@ -2562,7 +2559,6 @@ namespace MobileGL::MG_Impl::GLImpl {
                 // build and G1 cannot see this edit: the Bool-valued spelling moved this
                 // function by -150 bytes for no behavioral reason at all.
                 if (const auto getGpuTimestampNs = (MG_Backend::gBackendFunctionsTable.GL.GetGpuTimestampNs)) {
-                    MGP_FILL(GetGpuTimestampNs);
                     timestamp = getGpuTimestampNs();
                 }
             }

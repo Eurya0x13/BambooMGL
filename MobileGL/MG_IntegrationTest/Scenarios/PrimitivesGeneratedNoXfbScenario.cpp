@@ -44,7 +44,7 @@
 #include <utility>
 #include <vector>
 
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
 
@@ -248,25 +248,21 @@ void main() {
             const std::string& BuildLog() const { return m_buildLog; }
 
             static std::filesystem::path LibraryLogPath() {
-                // P6: the path is a BASE NAME and the library writes one log per role; PipeStatsWindow
-                // derives the suffix, so the rule lives in one place.
-                return std::filesystem::path(MGITest::PipeStatsWindow::LibraryLogPath());
+                return std::filesystem::path(MGITest::LibraryLog::LibraryLogPath());
             }
 
             // ONE MARK PER ROLE. The library writes a log per role, so "how long is the log
             // right now" is two numbers; a single scalar applied to the concatenation would slide
             // by whatever the other role wrote in between and start the read mid-line.
-            static MGITest::PipeStatsWindow::LogMark LibraryLogMark() {
-                return MGITest::PipeStatsWindow::MarkLaneLog();
-            }
+            static MGITest::LibraryLog::LogMark LibraryLogMark() { return MGITest::LibraryLog::MarkLaneLog(); }
 
             // BOTH ROLES. The arming diagnostics this case looks for are emitted by the
             // BACKEND, and under inproc the backend runs on the apply thread - the server role -
             // so the line lands in the server's log. Reading only the client's found nothing and
             // reported the emulation unarmed, which accused the product of a defect the reader
             // had invented.
-            static std::string LibraryLogSince(const MGITest::PipeStatsWindow::LogMark& mark) {
-                return MGITest::PipeStatsWindow::ReadLaneLogSince(mark);
+            static std::string LibraryLogSince(const MGITest::LibraryLog::LogMark& mark) {
+                return MGITest::LibraryLog::ReadLaneLogSince(mark);
             }
 
             GLuint m_vao = 0;
@@ -527,7 +523,7 @@ void main() {
             // Taken BEFORE the draw, so the line this looks for can only be one this
             // process wrote for this span. The latch fires on the FIRST rerouted
             // draw, which is inside the query below.
-            const MGITest::PipeStatsWindow::LogMark before = LibraryLogMark();
+            const MGITest::LibraryLog::LogMark before = LibraryLogMark();
             const GLuint generated = QueryGenerated([]() { glDrawArrays(GL_TRIANGLES, 0, 3); });
             EXPECT_EQ(DrainGLErrors(), 0u);
             EXPECT_EQ(generated, 1u) << "the pinned-on lane did not even count correctly";

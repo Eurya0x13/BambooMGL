@@ -1,5 +1,6 @@
-// MobileGL - MobileGL/MG_Impl/Pipe/OwnedDrawInputs.h
+// BambooMGL - MobileGL/MG_Backend/DirectGLES/OwnedDrawInputs.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -9,29 +10,32 @@
 // Client memory becomes ordinary owned buffer resources before a draw.
 #pragma once
 
-#include <MG_Impl/Pipe/ClientFetchPlan.h>
+#include "ClientFetchPlan.h"
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <algorithm>
 #include <cstring>
 #include <limits>
 
-namespace MobileGL::MG_Pipe {
+namespace BambooMGL_Backend::DirectGLES {
+    using namespace MobileGL;
 
     // These private buffers have no GL name or frontend binding. Their normal
     // resource records own the bytes on the server, and normal resource retirement
     // keeps an already submitted draw alive after this client-side scope ends.
     // Restore the application's wire bindings before destroying the private handles.
-    class MGPipeOwnedDrawInputs {
+    class OwnedDrawInputs {
     public:
         using Buffer = MG_State::GLState::BufferObject;
         using Context = MG_State::GLState::GLContext;
 
-        explicit MGPipeOwnedDrawInputs(Context& context) : m_context(context) {}
-        const Array<Buffer*, kMGPipeMaxVertexAttribs>& VertexBuffers() const { return m_vertexSources; }
+        explicit OwnedDrawInputs(Context& context) : m_context(context) {}
+        const Array<Buffer*, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS>& VertexBuffers() const {
+            return m_vertexSources;
+        }
         Buffer* IndexBuffer() const { return m_indexBuffer.get(); }
 
-        ~MGPipeOwnedDrawInputs() {
+        ~OwnedDrawInputs() {
             // The bindings no longer name them: the buffers go back to the share group for the
             // next client-array draw. Their next respecify orphans the store this draw reads.
             auto& group = *m_context.GetShareGroup();
@@ -40,7 +44,7 @@ namespace MobileGL::MG_Pipe {
             if (m_indexBuffer) group.ReturnClientArrayBuffer(std::move(m_indexBuffer));
         }
 
-        Bool Prepare(MGPipeClientDrawInputs inputs, Bool hasClientVertices, const void* clientIndices,
+        Bool Prepare(ClientDrawInputs inputs, Bool hasClientVertices, const void* clientIndices,
                      Uint64 clientIndexBytes) {
             const auto& vao = m_context.GetBoundVertexArray();
             if (!vao) return !hasClientVertices && clientIndexBytes == 0;
@@ -126,15 +130,15 @@ namespace MobileGL::MG_Pipe {
             const SharedPtr<Buffer>* Parameters = nullptr;
         };
 
-        static Bool ReadBytes(void* user, MGPipeClientBufferKind kind, Uint64 offset, SizeT size, void* destination) {
+        static Bool ReadBytes(void* user, ClientBufferKind kind, Uint64 offset, SizeT size, void* destination) {
             const auto& sources = *static_cast<const ByteSources*>(user);
             switch (kind) {
-            case MGPipeClientBufferKind::Element:
-                return MGPipeReadBufferShadow(*sources.Elements, offset, size, destination);
-            case MGPipeClientBufferKind::IndirectCommand:
-                return MGPipeReadBufferShadow(*sources.Commands, offset, size, destination);
-            case MGPipeClientBufferKind::IndirectCount:
-                return MGPipeReadBufferShadow(*sources.Parameters, offset, size, destination);
+            case ClientBufferKind::Element:
+                return ReadBufferShadow(*sources.Elements, offset, size, destination);
+            case ClientBufferKind::IndirectCommand:
+                return ReadBufferShadow(*sources.Commands, offset, size, destination);
+            case ClientBufferKind::IndirectCount:
+                return ReadBufferShadow(*sources.Parameters, offset, size, destination);
             }
             return false;
         }
@@ -180,9 +184,9 @@ namespace MobileGL::MG_Pipe {
         }
 
         Context& m_context;
-        MGPipeClientFetchPlan m_plan;
-        Array<UniquePtr<Buffer>, kMGPipeMaxVertexAttribs> m_vertexBuffers{};
+        ClientFetchPlan m_plan;
+        Array<UniquePtr<Buffer>, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_vertexBuffers{};
         UniquePtr<Buffer> m_indexBuffer;
-        Array<Buffer*, kMGPipeMaxVertexAttribs> m_vertexSources{};
+        Array<Buffer*, MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS> m_vertexSources{};
     };
-} // namespace MobileGL::MG_Pipe
+} // namespace BambooMGL_Backend::DirectGLES

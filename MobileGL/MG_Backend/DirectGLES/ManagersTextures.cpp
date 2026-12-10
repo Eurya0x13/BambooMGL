@@ -264,9 +264,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 for (const auto& [target, level] : levels)
                     mipmap->MarkStorageDirty(target, level);
             }
-            if (m_isInitialized && MG_Util::PipeStats::Enabled()) {
-                MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::TextureRemintPulls, 1);
-            }
             m_imageBindableStorageRequired = true;
             m_isInitialized = false;
             m_forceTextureParamsResync = true;

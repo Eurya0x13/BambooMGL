@@ -68,14 +68,6 @@ target_include_directories(DrawTextureReadsTest PRIVATE ${MGL_ROOT}/include ${MG
 target_link_libraries(DrawTextureReadsTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(DrawTextureReadsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
-# P3b/P4b R-5: D-K2's dependency rule had six statements and nothing compared them. This binary
-# is where the comparison can live, because it is the one that links BOTH the client check
-# (MG_Impl/Pipe, through MG_Pipe) and the server gate (MG_Backend/DirectGLES's resolvers).
-add_executable(SubsystemDepsTest SubsystemDepsTest.cpp)
-target_include_directories(SubsystemDepsTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
-target_link_libraries(SubsystemDepsTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
-gtest_discover_tests(SubsystemDepsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
-
 # DirectGLES's narrow integer attributes: the per-draw plan, and an armed vertex stage's ESSL.
 add_executable(IntegerAttributePlanTest IntegerAttributePlanTest.cpp)
 target_include_directories(IntegerAttributePlanTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)

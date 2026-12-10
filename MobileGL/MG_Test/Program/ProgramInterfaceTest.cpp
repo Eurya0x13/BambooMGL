@@ -1927,7 +1927,7 @@ void main() { color = u + v; }
     // glGetProgramiv is legal on a program that has never linked - GL 4.6 sec. 7.3 says the
     // queried state simply has its initial value - but the reflection-backed pnames read
     // Artifacts().program, which is null until a link produces one. That dereference was a
-    // SIGSEGV inside glslang::TProgram::getNumPipeInputs, and KHR-GL30.api.coverage walks into it
+    // SIGSEGV inside glslang::TProgram::getNumLiveAttributes, and KHR-GL30.api.coverage walks into it
     // (it queries GL_ACTIVE_ATTRIBUTES right after a glGetAttribLocation that failed). It only
     // became reachable once the glCopyTexImage2D throw ahead of it in the same case stopped
     // killing the run first.

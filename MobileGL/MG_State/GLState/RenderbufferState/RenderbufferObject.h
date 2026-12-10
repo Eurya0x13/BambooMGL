@@ -11,6 +11,10 @@
 #include <MG_Util/Math/VectorTypes.h>
 #include <MG_State/GLState/TextureState/TextureEnum.h>
 
+namespace MobileGL::MG_Backend::DirectGLES::RenderbufferImpl {
+    class BackendRenderbufferObject;
+} // namespace MobileGL::MG_Backend::DirectGLES::RenderbufferImpl
+
 namespace MobileGL {
     enum class RenderbufferTarget {
         Renderbuffer,
@@ -25,10 +29,7 @@ namespace MobileGL {
                 using TargetEnum = RenderbufferTarget;
 
                 RenderbufferObject(Uint externalIndex);
-                // P2 step e2. Out of line, and declared only where there is a notice to raise:
-                // in a pull build this class stays trivially destructible, which is what keeps
-                // the pull build's symbol set byte-for-byte the pre-P2 one (G1).
-                ~RenderbufferObject();
+
 
                 Uint GetExternalIndex() const;
                 void SetInternalFormat(TextureInternalFormat format);
@@ -38,6 +39,7 @@ namespace MobileGL {
                 Int GetHeight() const;
                 TextureInternalFormat GetInternalFormat() const;
                 Bool IsAllocated() const;
+                Uint64 GetStorageVersion() const { return m_storageVersion; }
                 const ComponentSizes& GetComponentSizes() const;
                 Int GetRedSize() const;
                 Int GetGreenSize() const;
@@ -55,13 +57,13 @@ namespace MobileGL {
                 // renderbuffer answer to a dead one's cache entry.
                 Uint64 GetLifetimeId() const { return m_lifetimeId; }
 
+                auto& BackendRenderbuffer() const { return m_backend; }
+
             private:
+                mutable SharedPtr<MG_Backend::DirectGLES::RenderbufferImpl::BackendRenderbufferObject> m_backend;
                 static Uint64 AllocateLifetimeId();
-                // P4a D-D2: resource_respecify, from every storage-defining setter. Non-virtual
-                // and push-only, so the pull build's object layout is untouched (P4a's
-                // admitted-resize set is EMPTY); defined in RenderbufferObject.cpp, which is the
-                // one translation unit that includes the client emitter.
-                void PipePublishDescriptor();
+                void NoteStorageChange();
+                Uint64 m_storageVersion = 0;
 
                 Uint m_externalIndex = 0;
                 const Uint64 m_lifetimeId = AllocateLifetimeId();

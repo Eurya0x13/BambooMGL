@@ -5,15 +5,6 @@
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-//
-// The one place this module looks past the GL API into the active backend's caps block.
-//
-// It exists for exactly one assertion: that the six per-axis compute limits the MGPipe
-// caps block carries (DynamicBackendParameters::MaxComputeWorkGroupCount/Size, plan B
-// section 4.4.1) are the same numbers glGetIntegeri_v answers today, since P0.5 retires
-// the getter in favor of the caps. A separate translation unit, because the scenario
-// sources include the GL headers with prototypes and MobileGL's umbrella header is not
-// meant to meet them in one file.
 
 #pragma once
 

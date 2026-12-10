@@ -12,10 +12,6 @@
 #endif
 #include "Config.h"
 #include <MG_Backend/IndexedDrawBatch.h>
-// For kMGPipeSubsystemsMigratedAtP5e, the push build's PipePush default (the P2, P3a and P4a
-// constants beside it are the phase-by-phase controls, not the default). Push-only, so the
-// pull build's translation unit is unchanged.
-#include <MG_Pipe/MGPipe.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -32,7 +28,7 @@ namespace MobileGL::MG_Config {
     // defaults), so it is safe to read even if MG_ConfigLoader::Init has not run yet.
     FeaturesTable Features;
     Bool AutoSelectBackend = false;
-    RecordArmTable RecordArm;
+    PersistentMapSettings PersistentMaps;
 } // namespace MobileGL::MG_Config
 
 namespace MobileGL::MG_ConfigLoader {
@@ -58,8 +54,7 @@ namespace MobileGL::MG_ConfigLoader {
     // MOBILEGL_BACKEND_TYPE line in client.conf so that switch cannot be silently shadowed.
     //
     // MOBILEGL_CONFIG_FILE / MOBILEGL_BACKEND_FILE name other files; set to empty they turn the
-    // file off. The defaults exist only on desktop Linux: an Android app configures its process
-    // itself, and a server process (MOBILEGL_IPC_ROLE=server) never reads the clients' file.
+    // file off. The defaults exist only on desktop Linux. An Android app configures its own process.
     namespace {
 #if defined(__linux__) && !defined(__ANDROID__)
         constexpr const char* kDefaultConfigFile = "/etc/mobilegl/client.conf";
@@ -316,37 +311,7 @@ namespace MobileGL::MG_ConfigLoader {
         return static_cast<Uint32>(parsedValue);
     }
 
-    // Same contract as QueryEnvUint32, over 64 bits and accepting an explicit 0x prefix: the
-    // one consumer is a subsystem BITMASK, and a bitmask written in decimal is unreadable.
-    // Decimal otherwise - never strtoull's base 0, whose "leading zero means octal" rule
-    // silently read MOBILEGL_PIPE_PUSH=010 as 8 - and a '-' anywhere is rejected rather than
-    // wrapped, which strtoull would otherwise do without complaint (-1 -> every bit set).
-    inline Uint64 QueryEnvUint64(const String& key, Uint64 defaultValue) {
-        auto it = acceptedEnvVariablesMap->find(key);
-        if (it == acceptedEnvVariablesMap->end()) {
-            return defaultValue;
-        }
 
-        const String& value = it->second;
-        const char* text = value.c_str();
-        int base = 10;
-        if (value.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
-            text += 2;
-            base = 16;
-        }
-        char* parseEnd = nullptr;
-        errno = 0;
-        const bool negative = value.find('-') != String::npos;
-        const unsigned long long parsedValue = negative ? 0 : std::strtoull(text, &parseEnd, base);
-        if (negative || parseEnd == text || *parseEnd != '\0' || errno == ERANGE) {
-            MGLOG_W("Config: Ignoring invalid env variable %s='%s'; expected a non-negative integer "
-                    "(decimal, or 0x-prefixed hexadecimal), using default %llu",
-                    key.c_str(), value.c_str(), static_cast<unsigned long long>(defaultValue));
-            return defaultValue;
-        }
-
-        return static_cast<Uint64>(parsedValue);
-    }
 
     inline void InitFeatures() {
         auto& features = MG_Config::Features;
@@ -366,8 +331,6 @@ namespace MobileGL::MG_ConfigLoader {
         features.MagmaWriteRename = QueryEnvQuirkOverride("MOBILEGL_MAGMA_WRITE_RENAME");
         features.EsprytVaoShadow = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_VAO_SHADOW");
         BambooMGL_Backend::IndexedDrawBatch::enabled = QueryEnvFlag("MOBILEGL_GLES_INDEXED_DRAW_BATCH", true);
-        features.PipeVertexElementsDedup = QueryEnvQuirkOverride("MOBILEGL_PIPE_VERTEX_ELEMENTS_DEDUP");
-        features.PipeFramebufferStateMemo = QueryEnvQuirkOverride("MOBILEGL_PIPE_FRAMEBUFFER_STATE_MEMO");
         features.AdvertiseFp64 = QueryEnvFlag("MOBILEGL_ADVERTISE_FP64");
         features.MagmaR11G11B10FFallback = QueryEnvFlag("MOBILEGL_MAGMA_R11G11B10F_FALLBACK");
         features.MagmaAllowInvalidSpirv = QueryEnvFlag("MOBILEGL_MAGMA_ALLOW_INVALID_SPIRV");
@@ -418,32 +381,6 @@ namespace MobileGL::MG_ConfigLoader {
         features.MagmaE5RawReads = QueryEnvQuirkOverride("MOBILEGL_MAGMA_E5_RAW_READS");
         features.MagmaSplitSliceCopies = QueryEnvQuirkOverride("MOBILEGL_MAGMA_SPLIT_SLICE_COPIES");
         features.MagmaReemitStateAfterDiscard = QueryEnvQuirkOverride("MOBILEGL_MAGMA_REEMIT_STATE_AFTER_DISCARD");
-        // MGPipe. Nothing here needs adding to an allow-list: InitializeAcceptedEnvVariables
-        // accepts every MOBILEGL_ / LIBGL_ prefixed variable in the environment, so a name
-        // that starts with MOBILEGL_ is visible to these queries by construction.
-        // A push build with the knob unset runs every subsystem migrated so far, so the
-        // shipped path is the one the gates measure; MOBILEGL_PIPE_PUSH=0 in the
-        // environment is the all-subsystems-pull control that reproduces P1 exactly, and
-        // kMGPipeSubsystemsMigratedAtP3a (0x1ff) is the phase-by-phase control - P4a's four
-        // subsystems off, everything P3a landed still on.
-        features.PipePush = QueryEnvUint64("MOBILEGL_PIPE_PUSH", MG_Pipe::kMGPipeSubsystemsMigratedAtP5e);
-        // P13 W3b (ID-P13-3): bits 0-13 are fixed on. The arms a cleared bit used to select
-        // (the pre-handle memos, the pull build's frontend reads) are gone, so a cleared bit has
-        // nothing to run; it is refused here, by name, before any backend is brought up, rather
-        // than discovered as an armless subsystem at its first draw. Bit 63 (CSO content
-        // addressing off) stays a switch.
-        if ((features.PipePush & MG_Pipe::kMGPipeSubsystemsMigratedAtP5e) != MG_Pipe::kMGPipeSubsystemsMigratedAtP5e) {
-            MGLOG_F("MGPipe: Fatal{PipeSubsystemsFixedOn, \"MOBILEGL_PIPE_PUSH=0x%llx clears subsystem "
-                    "bit(s) 0x%llx; bits 0-13 are fixed on since P13 - only bit 63 may be set or "
-                    "cleared\"}",
-                    static_cast<unsigned long long>(features.PipePush),
-                    static_cast<unsigned long long>(MG_Pipe::kMGPipeSubsystemsMigratedAtP5e & ~features.PipePush));
-            std::abort();
-        }
-        features.PipeStats = QueryEnvFlag("MOBILEGL_PIPE_STATS");
-        features.PipeIndexMirrorMb = QueryEnvUint32("MOBILEGL_PIPE_INDEX_MIRROR_MB", 64, 0, 4096);
-        features.PipeStatsPeriod = QueryEnvUint32("MOBILEGL_PIPE_STATS_PERIOD", 120, 1, 1000000);
-        QueryEnvVariable("MOBILEGL_PIPE_STATS_FILE", features.PipeStatsFile, "");
     }
 
     inline void InitBackendType() {
@@ -481,15 +418,11 @@ namespace MobileGL::MG_ConfigLoader {
 #undef ENTRY
     }
 
-
-    // P13 W5: the record arm's knobs (Config.h RecordArmTable), in every build that has the arm.
-    inline void InitRecordArm() {
-        MG_Config::RecordArmTable& ipc = MG_Config::RecordArm;
-        // Whole-range push is the 0 arm; with it on (default) only blocks whose
-        // xxHash64 changed since the last push are shipped.
-        ipc.PersistentHashSuppress = QueryEnvUint32("MOBILEGL_IPC_PERSISTENT_HASH_SUPPRESS", 1, 0, 1);
-        ipc.PersistentMprotect = QueryEnvUint32("MOBILEGL_PIPE_PERSISTENT_MPROTECT", 1, 0, 1);
-        if (ipc.PersistentMprotect == 0) {
+    inline void InitPersistentMaps() {
+        auto& settings = MG_Config::PersistentMaps;
+        settings.PersistentHashSuppress = QueryEnvUint32("MOBILEGL_IPC_PERSISTENT_HASH_SUPPRESS", 1, 0, 1);
+        settings.PersistentMprotect = QueryEnvUint32("MOBILEGL_PIPE_PERSISTENT_MPROTECT", 1, 0, 1);
+        if (settings.PersistentMprotect == 0) {
             MGLOG_W("Config: MOBILEGL_PIPE_PERSISTENT_MPROTECT=0 - no SIGSEGV handler is installed "
                     "for persistent write maps; every one takes the hash scan");
         }
@@ -501,7 +434,7 @@ namespace MobileGL::MG_ConfigLoader {
 
         InitBackendType();
         InitFeatures();
-        InitRecordArm();
+        InitPersistentMaps();
 
         // Destroy the map since we won't need it anymore
         acceptedEnvVariablesMap.reset();

@@ -499,6 +499,21 @@ void main() {
             GTEST_SKIP() << "the compute stage has no image uniforms";
         }
         ExpectDispatchStillRuns(kFormatlessImage2DComputeSource, "format-less image2D");
+
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, kElements, 1);
+        float pixels[kElements]{};
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kElements, 1, GL_RED, GL_FLOAT, pixels);
+        glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+        glDispatchCompute(kElements, 1, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, pixels);
+        EXPECT_EQ(FirstGLError(), 0u);
+        for (float value : pixels)
+            EXPECT_EQ(value, 1.0f);
+        glDeleteTextures(1, &texture);
     }
 
 } // namespace MGITest

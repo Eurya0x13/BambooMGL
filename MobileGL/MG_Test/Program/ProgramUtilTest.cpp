@@ -1913,7 +1913,7 @@ TEST_F(ProgramUtilTest, CompileAndLinkBlitProgram) {
     }
     auto program = program_res.value();
     program->buildReflection();
-    auto inCnt = program->getNumPipeInputs();
+    auto inCnt = program->getNumLiveAttributes();
     for (int i = 0; i < inCnt; i++) {
         auto& in = program->getPipeInput(i);
         auto it = attribLocations.find(in.name);

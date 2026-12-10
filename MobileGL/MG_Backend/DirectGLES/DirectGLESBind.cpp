@@ -8,8 +8,8 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include "GpuWriteSet.h"
 #include <MG_Backend/IndexedDrawBatch.h>
-#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/Core.h>
 
@@ -270,7 +270,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // (the frontend VAO), so a location past AttributeCount
                     // reads Enabled = 0, which is the same answer the frontend's cold
                     // attribute slot gave.
-                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !vao->IsAttributeEnabled(location)) {
+                    if (location >= MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS ||
+                        !vao->IsAttributeEnabled(location)) {
                         pending |= (1u << location);
                     }
                 }
@@ -286,7 +287,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (Uint32 remaining = pendingMask; remaining != 0; remaining &= remaining - 1) {
                 const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
 
-                const auto& currentValue = MG_Pipe::gPipeInputs->GetCurrentVertexAttribute(location);
+                const auto& currentValue = MG_State::pGLContext->GetCurrentVertexAttribute(location);
                 const auto typeInfo = MG_State::GLState::ClassifyVertexAttribType(program->GetAttribType(location));
                 switch (typeInfo.baseType) {
                 case MG_State::GLState::VertexAttribBaseType::Float:
@@ -311,64 +312,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace VertexArrayImpl
 
     void BindCurrentFBO(FramebufferTarget target) {
-#ifdef TRACY_ENABLE
-        ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-        // The handle arm reads the record instead of the binding slot, which is one of the
-        // five GetFramebufferBindingSlotChecked call sites this phase retires. Everything the
-        // pre-handle arm below is careful about is careful here for the same reasons and in
-        // the same order: NO FAST PATH on any version (the skip is BindFramebufferId's job and
-        // its shadow is where the cost actually is), and the DEFAULT framebuffer is bound
-        // THROUGH THE SHADOW, never raw. What changes is only where the two questions - "which
-        // framebuffer" and "is it the default one" - are answered: the record's Fbo and its
-        // IsDefault byte, rather than the bound object's address and a comparison against
-        // pDefaultFramebufferInfo->defaultFBO.
-        if (FramebufferImpl::g_fboRecordsTrusted) {
-            const MG_Pipe::MGPFramebufferState* const recordPtr = BoundFramebufferRecord(target);
-            // The record's own handle is the "has this binding ever been described" test, not
-            // FramebufferSerial - which MGPipeApplierReset advances whether or not anything
-            // was ever emitted (see SyncCurrentFBOByRecord). The trust latch above is the
-            // other half: it says the sync that ran a moment ago found these two records
-            // describing these two bindings.
-            // P4a decline-site F5: FLIPPED AT THE VERIFICATION ROUND to an assertion, same
-            //   argument and same shape as F7 above - the trust latch implies a record with a
-            //   non-null handle on both targets, and a silent decline here would look exactly
-            //   like a legitimate one.
-            MOBILEGL_ASSERT(recordPtr != nullptr && !MG_Pipe::MGPipeHandleIsNull(recordPtr->Fbo));
-            if (recordPtr != nullptr && !MG_Pipe::MGPipeHandleIsNull(recordPtr->Fbo)) {
-                const MG_Pipe::MGPFramebufferState& record = *recordPtr;
-                if (record.IsDefault == 0) {
-                    auto* twinEntry = FramebufferImpl::g_backendFramebufferObjects.FindByHandle(record.Fbo);
-                    // P4a decline-site F6: S - already loud, and it KEPT this shape at the
-                    //   verification round: binding nothing is exactly what the pre-handle arm
-                    //   does in the same situation, so the two arms stay at parity.
-                    if (twinEntry && *twinEntry) {
-                        (*twinEntry)->Bind(target);
-                        return;
-                    } else {
-                        MGLOG_E_ONCE("No backend FBO found (maybe not synced) for the current %s FBO record, "
-                                     "cannot bind FBO.",
-                                     (target == FramebufferTarget::Read ? "READ" : "DRAW"));
-                    }
-                } else {
-                    MGLOG_D("Binding default framebuffer as %s FBO",
-                            (target == FramebufferTarget::Read ? "READ" : "DRAW"));
-                    if (FramebufferImpl::CurrentFramebufferBinding(target) != 0) FlushAheadOfWindowBufferUse();
-                    // Through the shadow: a raw bind here would leave the shadow claiming
-                    // the previous user FBO, false-skipping its next re-bind.
-                    FramebufferImpl::BindFramebufferId(
-                        target == FramebufferTarget::Draw ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, 0);
-                    return;
-                }
-                return;
-            }
+        const auto* framebuffer = FramebufferImpl::BoundFramebuffer(target);
+        if (const auto* twin = framebuffer ? framebuffer->BackendFramebuffer().get() : nullptr) {
+            twin->Bind(target);
+            return;
         }
-        // P5e (fb, §5.4): the pre-handle arm below reads the binding slot, so under a transport
-        // reaching it is the same refusal SyncCurrentFBO takes. Reaching it means either the
-        // sync's trust latch is clear - and the sync aborted before it could be - or this bind
-        // ran with no sync in front of it, which the latch exists to catch.
-        RefuseFramebufferBindingSlotRead();
-        return;
+        if (FramebufferImpl::CurrentFramebufferBinding(target) != 0) FlushAheadOfWindowBufferUse();
+        FramebufferImpl::BindFramebufferId(MG_Util::ConvertFramebufferTargetToGLEnum(target), 0);
     }
 
     static void RememberIndexedDrawPreparation(VertexArrayImpl::BackendVertexArrayObject* vao,
@@ -384,9 +334,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Bool indexed = Bool(syncBit & DrawSyncBit::IndexBuffer);
         const Uint32 baseInstance =
             VertexArrayImpl::BackendUsesNativeBaseInstance() ? 0 : VertexArrayImpl::drawBaseInstance;
-        if (MG_Util::PipeStats::Enabled()) {
-            MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::Draws, 1);
-        }
         auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
         const auto textureKeys = TextureImpl::CaptureDrawTextureSyncKeys(frontendProgram);
 
@@ -394,6 +341,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The draw's integer arrays and the program's narrow-integer seeds.
         IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(frontendProgram);
         if (vaoTwin) vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
+        // Start the next draw framebuffer's texture batch before deciding how to upload its textures.
+        // Framebuffer synchronization may leave the previous native binding in place until the draw.
+        const auto* drawFramebuffer =
+            FramebufferImpl::FindFramebufferTwin(FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw));
+        TextureImpl::NoteDrawTextureFramebuffer(drawFramebuffer ? drawFramebuffer->GetBackendFramebufferId() : 0);
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         // A draw reads and writes through its image units too, so the unit bindings have to be
         // as current as the sampled ones. Gated (see the sweep): a program with no image binding
@@ -545,9 +497,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Uint64 programLifetime = program ? program->GetLifetimeId() : 0;
         const Uint32 programLinkVersion = program ? program->GetLinkVersion() : 0;
         const Uint32 programBindingVersion = program ? program->GetBackendStateVersion() : 0;
-        const auto& state = MG_Pipe::MGPipeApplier();
         const Uint64 samplerViewsSerial = keys.sampledSerial;
-        const Uint64 contextSerial = state.ContextSerial;
+        const Uint64 contextSerial = keys.contextId;
         ResolvedTextureBindingMemo* memoSlot = nullptr;
         for (auto& candidate : g_resolvedTextureBindingMemos) {
             if (candidate.valid && candidate.programLifetime == programLifetime) {
@@ -613,8 +564,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (state == BufferImpl::UboRingSlotState::Allocated || state == BufferImpl::UboRingSlotState::Reused) {
             if (state == BufferImpl::UboRingSlotState::Allocated) {
                 std::memcpy(write, bytes, size);
-                if (MG_Util::PipeStats::Enabled())
-                    MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal, size);
             }
             BufferImpl::BindBufferRangeCached(GL_UNIFORM_BUFFER, 0, ringId, static_cast<GLintptr>(slot.offset),
                                               static_cast<GLsizeiptr>(bindSize));
@@ -625,8 +574,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (program.GetLastUploadedGlobalUboVersion() != version) {
             g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, id);
             g_GLESFuncs.glBufferSubData(GL_UNIFORM_BUFFER, 0, size, bytes);
-            if (MG_Util::PipeStats::Enabled())
-                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::StageUboGlobal, size);
             g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
             program.SetLastUploadedGlobalUboVersion(version);
         }
@@ -656,7 +603,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MG_State::GLState::GLContext* frontendContext = nullptr;
             MG_State::GLState::ProgramObject* frontendProgram = nullptr;
             PrgramImpl::BackendProgramObjectImpl* backendProgram = nullptr;
-            MG_Record::PersistentMapTracker* persistentMaps = nullptr;
+            MG_State::GLState::PersistentMapTracker* persistentMaps = nullptr;
             const void* uboData = nullptr;
             Uint64 frontendProgramLifetime = 0;
             Uint32 frontendLinkVersion = 0;
@@ -765,7 +712,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (offset % indexSize || offset / indexSize > std::numeric_limits<Uint32>::max()) return false;
             }
 
-            if (prepared.hasGpuWriteTargets) MG_Record::MarkGpuWritesForDraw();
+            if (prepared.hasGpuWriteTargets) BambooMGL_Backend::DirectGLES::MarkGpuWritesForDraw();
             twin->Bind();
             auto& backend = *prepared.backendProgram;
             const Uint32 version = program.GetUBOContentVersion();
@@ -791,15 +738,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool DrawFramebufferReady(FramebufferTarget target) {
-            const auto* record = BoundFramebufferRecord(target);
-            if (!record || !record->Complete) return false;
-            if (record->IsDefault) return true;
-            const auto ready = [](const MG_Pipe::MGPSurface& surface) {
-                return !surface.Layered && !surface.NumViews &&
-                       (surface.Kind != MG_Pipe::kMGPipeSurfaceKindTexture || DrawTextureReady(surface.Texture));
-            };
-            return ready(record->Depth) && ready(record->Stencil) &&
-                   std::all_of(std::begin(record->Color), std::end(record->Color), ready);
+            const auto* framebuffer = FramebufferImpl::BoundFramebuffer(target);
+            if (!framebuffer) return false;
+            if (framebuffer->IsDefaultFramebuffer()) return true;
+            const auto* twin = framebuffer->BackendFramebuffer().get();
+            return twin && twin->ReadyForIndexedDraw();
         }
     } // namespace
 
@@ -809,12 +752,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         indexedDraw.nativeBindingsReady = false;
         indexedDraw.tryNativeDraw = nullptr;
         if (!std::exchange(indexedDraw.canRememberBindings, false)) return;
-        const auto& state = MG_Pipe::MGPipeApplier();
         auto* program = GetCurrentBackendProgram();
         constexpr Uint32 stages =
             (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
         if (!program || !frontendProgram || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
-            (frontendProgram->GetLinkedStageMask() & ~stages) || state.IsTransformFeedbackActive ||
+            (frontendProgram->GetLinkedStageMask() & ~stages) || MG_State::pGLContext->IsTransformFeedbackActive() ||
             !keys.imageUnits.empty() || !VertexArrayImpl::BoundIndexBuffer() ||
             !DrawFramebufferReady(FramebufferTarget::Draw) || !DrawFramebufferReady(FramebufferTarget::Read))
             return;
@@ -843,7 +785,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) &&
             !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
             auto& prepared = g_preparedIndexedDraw;
-            auto& mapTracker = MG_Record::PersistentMapTracker::Instance();
+            auto& mapTracker = MG_State::GLState::PersistentMapTracker::Instance();
             prepared.frontendContext = context;
             prepared.persistentMaps = mapTracker.MemberCount() ? &mapTracker : nullptr;
             prepared.uniformWriteSetVersion = frontendProgram->GetUniformWriteSetVersion();
@@ -861,49 +803,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             indexedDraw.tryNativeDraw = TryNativeIndexedDraw;
         }
         indexedDraw.nativeBindingsReady = true;
-    }
-
-    Bool TryPrepareIndexedDraw() {
-        if (!indexedDraw.reuseBindings || !indexedDraw.nativeBindingsReady) return false;
-        auto& prepared = g_preparedIndexedDraw;
-        if (prepared.context != CurrentNativeContextSerial() ||
-            prepared.contextGeneration != g_backendContextGeneration || prepared.frame != CurrentFrameSerial() ||
-            prepared.buffers != BufferImpl::CurrentBufferMutationEpoch())
-            return false;
-
-        auto* program = GetCurrentBackendProgram();
-        const auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
-        if (!frontendProgram || frontendProgram != prepared.frontendProgram ||
-            frontendProgram->GetLifetimeId() != prepared.frontendProgramLifetime ||
-            frontendProgram->GetLinkVersion() != prepared.frontendLinkVersion || !program ||
-            program->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId)
-            return false;
-        const auto* frontend = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
-        auto* index = VertexArrayImpl::BoundIndexBuffer();
-        if (!frontend || !index || frontend->UsesClientAttributes() || VertexArrayImpl::drawClientIndices) return false;
-        if (prepared.vaoLifetime != frontend->GetLifetimeId() || prepared.vaoConfig != frontend->GetConfigVersion() ||
-            prepared.indexLifetime != index->GetLifetimeId()) {
-            auto* vao = VertexArrayImpl::GetVaoTwin(frontend);
-            if (!vao) return false;
-            const auto plan = ResolveIntegerAttributePlanForDraw(frontendProgram);
-            if (plan.NeedsSeeds() || program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16)
-                return false;
-            BufferImpl::SyncDrawBuffers(vao, frontend, true, false);
-            if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
-            vao->Sync(*frontend, plan, 0, index);
-            vao->Bind();
-            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, frontendProgram);
-            RememberNativeIndexedVao(vao);
-            prepared.vaoLifetime = frontend->GetLifetimeId();
-            prepared.vaoConfig = frontend->GetConfigVersion();
-            prepared.indexLifetime = index->GetLifetimeId();
-        }
-        const Uint32 version = frontendProgram->GetUBOContentVersion();
-        if (prepared.uboVersion != version) {
-            SyncDrawGlobalConstants(*program, *frontendProgram);
-            prepared.uboVersion = version;
-        }
-        return true;
     }
 
     // Binds the current program's backend object and re-establishes its per-program
@@ -970,10 +869,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                 }
                 if (backendResource && backendResource->id != 0) {
-                    // WHOLE-VS-RANGE IS THE RECORD's TEST, not `range.end == 0`: a
-                    // base binding travels as kMGPipeWholeBuffer precisely so the
-                    // extent is re-resolved HERE, against the storage this server
-                    // holds, rather than frozen at the client's emission.
                     const auto range = point.GetRange();
                     if (!point.HasExplicitRange()) {
                         BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, lastUBOBinding, backendResource->id);

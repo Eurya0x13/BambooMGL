@@ -22,24 +22,6 @@ option(MOBILEGL_ENABLE_TRACY      "Enable tracy for profiling"                  
 option(MOBILEGL_BUILD_TRACE_REPLAY "Build desktop apitrace replay runner"            OFF)
 option(MOBILEGL_TRACE_ANGLE_VARIANTS "Enable signed trace-APK ANGLE variant loading" OFF)
 option(MOBILEGL_IOS               "Build MobileGL for iOS instead of macOS when APPLE is set" OFF)
-# The PipeInputs strangler (ARCHITECTURE.md 9.2) is finished: since P13 every build pushes, and
-# there is neither an option nor a macro for it (W3a removed the option, W3b the `#if` guards and
-# the definition). A -DMOBILEGL_PIPE_PUSH=OFF (or the OFF that every pre-P13 build tree holds in its
-# cache, the old default) is named and dropped rather than honored: a warning, not an error, so an
-# existing tree reconfigures. The RUNTIME MOBILEGL_PIPE_PUSH environment bitmask is unrelated.
-if (DEFINED CACHE{MOBILEGL_PIPE_PUSH} AND NOT "$CACHE{MOBILEGL_PIPE_PUSH}")
-    message(WARNING "MobileGL: MOBILEGL_PIPE_PUSH=OFF asks for the pull build, which P13 retired; "
-                    "ignored - every build pushes now")
-endif()
-unset(MOBILEGL_PIPE_PUSH CACHE)
-# Track H's old-versus-new arm (ARCHITECTURE.md 9.6) - MOBILEGL_PIPE_LEGACY_MEMOS - retired with the
-# pull path in P13 W3b: the pre-handle memo arm is no longer compiled anywhere. Named and dropped,
-# like MOBILEGL_PIPE_PUSH=OFF above (every pre-P13 tree holds the old default ON in its cache).
-if (DEFINED CACHE{MOBILEGL_PIPE_LEGACY_MEMOS} AND "$CACHE{MOBILEGL_PIPE_LEGACY_MEMOS}")
-    message(WARNING "MobileGL: MOBILEGL_PIPE_LEGACY_MEMOS=ON asks for the pre-handle memo arm, "
-                    "which P13 retired; ignored")
-endif()
-unset(MOBILEGL_PIPE_LEGACY_MEMOS CACHE)
 set(MOBILEGL_LOG_ACTIVE_LEVEL "MOBILEGL_LOG_LEVEL_INFO" CACHE STRING "MobileGL active log level macro")
 
 if (ANDROID)
@@ -311,7 +293,6 @@ set(SOURCE_FILES
 
     MobileGL/MG_Util/Metrics/BufferMetrics.cpp
 
-    MobileGL/MG_Util/Metrics/PipeStats.cpp
 
     MobileGL/MG_Util/Converters/GLToStr/GLEnumConverter.cpp
     MobileGL/MG_Util/Converters/EGLToStr/EGLEnumConverter.cpp
@@ -517,34 +498,10 @@ set(SOURCE_FILES
 )
 
 list(APPEND SOURCE_FILES
-    MobileGL/MG_Backend/MGPipe/PipeInputs.cpp
-    MobileGL/MG_Impl/Pipe/PipeFill.cpp
-    # P2's contract: the chunk table and its subset hash, the in-process applier, and
-    # the client's {slot, gen} allocator. All three are push-only, which is how the
-    # pull build gains no symbol from P2 (G1) - a declaration emits nothing.
-    MobileGL/MG_Pipe/MGPipeRenderStateSpans.cpp
-    MobileGL/MG_Pipe/PipeApply.cpp
-    MobileGL/MG_Pipe/PipeDeviceLossKnobs.cpp
-    MobileGL/MG_Impl/Pipe/SlotAllocator.cpp
-    # P4a's contract: the reflection-archive serializer over ProgramArtifacts.h's
-    # VisitFields tables. Push-only for the same G1 reason as the three above - in
-    # monolith the archive never crosses (create_shader_state hands the two structs over
-    # by pointer beside the record), so the codec is live code only in the VERIFY lane,
-    # where the applier serializes, deserializes and field-compares before storing.
-    MobileGL/MG_State/GLState/ProgramState/ProgramArtifactsCodec.cpp
-    # P5's contract (integrator ruling R-17, package c1): the MONOLITH arm of the
-    # client->wire routing - the thirty-seven adapters that install gMGPipeScreen /
-    # gMGPipeContext over the MGPipeApply* entry points, and the reply mailbox the four
-    # acceptance rows answer through. Push-only for the same G1 reason as the five above:
-    # the two tables are inline variables that are zero in a pull build and nothing there
-    # can reach a thunk.
-    MobileGL/MG_Pipe/PipeRoute.cpp
-)
-
-list(APPEND SOURCE_FILES
     MobileGL/MG_State/GLState/BufferState/PersistentMapTracker.cpp
     MobileGL/MG_Backend/DirectGLES/LocalCommands.cpp
-    MobileGL/MG_Impl/Pipe/Verb/GpuWriteSet.cpp
+    MobileGL/MG_Backend/DirectGLES/GpuWriteSet.cpp
+    MobileGL/MG_State/GLState/ProgramState/ProgramArtifactsCodec.cpp
 )
 
 if (APPLE AND NOT MOBILEGL_IOS)
@@ -598,10 +555,6 @@ message(STATUS "MOBILEGL_COMPILE_DEF=${MOBILEGL_COMPILE_DEF}")
 set(MOBILEGL_INCLUDE_DIR
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/MobileGL
-        # The MGPipe boundary headers. They are reachable as <MG_Pipe/MGPipe.h> through the
-        # line above too; this entry allows short include paths
-        # as <MGPipe.h> once MG_Pipe stops being a leaf of the frontend tree.
-        ${CMAKE_SOURCE_DIR}/MobileGL/MG_Pipe
         ${spirv-tools_SOURCE_DIR}
         ${spirv-tools_SOURCE_DIR}/include
         ${spirv-tools_BINARY_DIR}
@@ -623,7 +576,7 @@ target_compile_definitions(mgl_build_iface INTERFACE
         $<$<BOOL:${MOBILEGL_TRACE_ANGLE_VARIANTS}>:MOBILEGL_TRACE_ANGLE_VARIANTS=1>
 )
 
-set(MGL_MODULES util pipe backend frontend)
+set(MGL_MODULES util backend frontend)
 foreach(MGL_MODULE IN LISTS MGL_MODULES)
     set(MGL_MODULE_SOURCES_${MGL_MODULE})
 endforeach()
@@ -632,8 +585,6 @@ foreach(MGL_SOURCE IN LISTS SOURCE_FILES)
         list(APPEND MGL_MODULE_SOURCES_frontend ${MGL_SOURCE})
     elseif (MGL_SOURCE MATCHES "^MobileGL/MG_Backend/")
         list(APPEND MGL_MODULE_SOURCES_backend ${MGL_SOURCE})
-    elseif (MGL_SOURCE MATCHES "^MobileGL/MG_Pipe/")
-        list(APPEND MGL_MODULE_SOURCES_pipe ${MGL_SOURCE})
     else()
         list(APPEND MGL_MODULE_SOURCES_util ${MGL_SOURCE})
     endif()

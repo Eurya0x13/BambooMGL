@@ -494,7 +494,7 @@ TEST(ProgramArtifactsCodec, ACountOnlyTheByteBoundAdmitsIsRefusedBeforeItsResize
            "charged one byte per element instead of its minimum encoded size; exit 3 is a decode that "
            "did not refuse; 64+ is the fixture";
 #else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off (the archive codec is push-only), or no RLIMIT_AS / fork here";
+    GTEST_SKIP() << "RLIMIT_AS and fork are unavailable";
 #endif
 }
 

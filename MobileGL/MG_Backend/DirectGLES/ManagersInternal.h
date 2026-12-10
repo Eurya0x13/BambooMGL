@@ -9,13 +9,9 @@
 #pragma once
 #include "Managers.h"
 #include "SubgroupPolicy.h"
-#include <MG_Backend/MGPipe/PipeInputs.h>
 // P3a: the handle-shaped resource op table, the applier's records and the reverse channel.
 // Both headers are compiled into the library only under push, so they are included here
 // under the same condition - a pull build must gain no declaration it cannot link.
-#include <MG_Pipe/MGPipeCallbacks.h>
-#include <MG_Pipe/MGPipeHostSpan.h>
-#include <MG_Pipe/PipeApply.h>
 // needs only the name - the deleter is captured where the archive is constructed - but the
 // program build reads through it, so the one translation unit that does needs the whole type.
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
@@ -24,12 +20,10 @@
 #include "DirectGLES.h"
 #include "BackendObject_DirectGLES.h"
 #include <Config.h>
-#include <MG_State/GLState/StateObjectDeathNotice.h>
 #include <MG_Util/ShaderTranspiler/ShaderCompiler.h>
 #include <MG_Util/ShaderTranspiler/TranslationCache.h>
 
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
-#include <MG_Util/Metrics/PipeStats.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/DataTypeConverter.h>
 #include <MG_Util/Converters/MGToGL/BufferEnumConverter.h>
@@ -272,91 +266,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SizeT UnpackRingMaxBytes();
     } // namespace BufferImpl
 
-    // The release-build VOICE for StateBackendObjectRegistry::GetOrCreateByHandle's two
-    // silent refusals, shared by the kinds P4a re-keys so the wording cannot drift between
-    // them. It is shared across the remaining resource registries,
-    // lifted into one template because a copy per kind is a chance per kind to write one of
-    // them differently.
-    //
-    // ITS CALLERS IN THIS PACKAGE ARE THE FRAMEBUFFER ATTACHMENT WALK'S TWO
-    // (FramebufferImpl::SyncAttachmentSurface: the texture registry and the renderbuffer
-    // registry), because that is where a HANDLE arrives in a payload - MGPSurface::Res -
-    // and an ADOPTION is what the arm owes rather than a lookup. The other three re-keyed
-    // kinds resolve at sites in DirectGLES.cpp (package E's SyncCurrentFBO, the lazy
-    // sampler mint and SyncCurrentProgram), so their first adoption is E's to write; this
-    // template is what they call so all five say the same thing.
-    //
-    // WHY A VOICE AT ALL: the table asserts, and MOBILEGL_ASSERT compiles out at INFO -
-    // which all three gate builds and every shipped build are - so an object that silently
-    // stops being twinned is exactly the failure mode the refusal exists to replace.
-    //
-    // Returns null on the legacy arm too, so a caller that reaches this without checking
-    // its family's arm gets nothing rather than a twin the legacy arm would never see.
-    //
-    // SPLIT IN TWO (review N-3), and the split is what makes the two refusals REACHABLE.
-    // Both of this package's call sites stand behind a cross-check that the record's Res
-    // equals registry.HandleOf(frontendObject) - the LIVE handle - so by the time the
-    // adoption ran, the slot was in bounds and the generation was current BY CONSTRUCTION
-    // and neither refusal below could ever fire: the letter of M-4 was closed and its
-    // substance was not. The record's handle is the UNTRUSTED input and the frontend is the
-    // corroboration, so the validity question is asked FIRST, on its own, at both sites;
-    // the adoption then performs the resolve. Asking it first is also side-effect free,
-    // which the ordering rule N-1 states for the framebuffer refusal wants here too:
-    // GetOrCreateByHandle can reset an incumbent twin, and a handle this predicate rejects
-    // must not reach it.
-    template <typename Registry>
-    Bool PipeTwinHandleIsAdoptable(Registry& registry, MG_Pipe::MGPipeHandle handle, const char* kindName) {
-        if (MG_Pipe::MGPipeHandleIsNull(handle)) return false;
-        if (handle.Slot >= Registry::SlotTable::kMaxHandleSlot) {
-            MGLOG_E_ONCE("MGPipe: %s handle slot %u is past the backend table's %u bound - "
-                         "refusing to twin it",
-                         kindName, handle.Slot, Registry::SlotTable::kMaxHandleSlot);
-            return false;
-        }
-        const Uint32 liveGen = registry.LiveGenAt(handle.Slot);
-        if (liveGen != 0 && liveGen > handle.Gen) {
-            // SlotTables.h:301-321: forward is a recycle and resets the twin, BACKWARD is
-            // refused, because adopting it would release the incumbent LIVE twin's driver
-            // id and then stamp the slot back to the dead object's generation, after which
-            // the incumbent's own FindByHandle refuses it and it is silently handed a
-            // fresh, empty twin - a leak AND an object that loses its storage with no
-            // diagnostic. That is the shape commit d7655247 fixed on the buffer side.
-            MGLOG_E_ONCE("MGPipe: %s handle {%u, %u} names a generation BEHIND the live "
-                         "twin's %u - refusing rather than dropping the incumbent's driver "
-                         "object",
-                         kindName, handle.Slot, handle.Gen, liveGen);
-            return false;
-        }
-        return true;
-    }
-
-    namespace {
-        template <typename Registry>
-        typename Registry::BackendPtr* AdoptTwinByHandle(Registry& registry, MG_Pipe::MGPipeHandle handle,
-                                                         const char* kindName) {
-            if (!PipeTwinHandleIsAdoptable(registry, handle, kindName)) return nullptr;
-            return registry.GetOrCreateByHandle(handle);
-        }
-    } // namespace
-
-    // ---- P4a: the record readers (Managers.h documents the contract) ----
-
-    namespace {
-        // One shape for all five, so a kind cannot grow a different liveness rule than its
-        // neighbors: index the applier's own dense table, refuse a slot it has not grown to,
-        // refuse a record that is not Live, and refuse a generation that has moved on under
-        // the caller. The last of the three is the one that matters: a stale handle resolving
-        // to its successor's record is how a twin ends up describing another object's storage.
-        template <typename Record>
-        const Record* PipeRecordAt(const Vector<Record>& table, MG_Pipe::MGPipeHandle handle) {
-            if (MG_Pipe::MGPipeHandleIsNull(handle)) return nullptr;
-            if (handle.Slot >= table.size()) return nullptr;
-            const Record& record = table[handle.Slot];
-            if (!record.Live || record.Gen != handle.Gen) return nullptr;
-            return &record;
-        }
-    } // namespace
-
     namespace TextureImpl {
         // Sets the backend GL unpack state to MobileGL's upload default for the scope,
         // then restores it. The previous state is read from a shadow instead of via
@@ -461,50 +370,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool IsIntegerWidenableFormat(TextureInternalFormat format);
 
         // P5e (tx2): the GL name a log line wants, from whichever side of the arm can answer it.
-        // Desc.GlNameForDiag is the declared diagnostics carrier (MGPipeTypes.h) and it is the
-        // ONLY thing the by-handle arm may say about a texture's frontend name - a GL name is
-        // never an identity, never a memo key and never part of a hash (section 4.2.1). The
-        // twenty-odd GetExternalIndex() log reads this family carried (scout G-S2-4) all become
-        // this call.
-        static Uint32 TextureDiagName(const SharedPtr<MG_State::GLState::ITextureObject>& stateTextureObject,
-                                      const MG_Pipe::MGPipeResourceRecord* record) {
-            if (stateTextureObject) return static_cast<Uint32>(stateTextureObject->GetExternalIndex());
-            return record != nullptr ? record->Desc.GlNameForDiag : 0u;
-        }
-
-        // P5e (fix1, ID-81 / CONTRACT-P5E §5.8): THE NULL FRONTEND OBJECT IS A CONTRACT AND THIS
-        // IS WHERE IT IS CHECKED, ONCE, FOR ALL THREE SYNC BODIES.
-        //
-        // tx2's three sync bodies accept a null `stateTextureObject` because the RECORD answers
-        // every read they make - but only where the record arm is actually SELECTED. Two reads
-        // inside SyncMipmapsToBackend are gated on `Transport != Monolith` (the texture-VIEW test
-        // and RequireImageBindableStorage's re-dirty transition, §5.2), and every read in all
-        // three is gated on TextureResourceSubsystemEnabled() through `pushedStorage`. So a null
-        // object is servable exactly when BOTH hold, and the by-handle entries beside them
-        // (SyncTextureToBackendByHandle / SyncMipmapsToBackendByHandle) pass null on the strength
-        // of a NOTED HANDLE, which says nothing about either.
-        //
-        // The device found the gap: with MOBILEGL_TRANSPORT=monolith the push build still drives
-        // its framebuffer attachments from the record (P4a, D-C2), fb's SyncAttachmentSurface
-        // called the by-handle storage sync from that arm, and `stateTextureObject->IsTextureView()`
-        // dereferenced the null SharedPtr in Lightmap.<init> -> clearColorTexture -> glClear.
-        // The arm selection is repaired at that call site; this refusal is what makes the shape
-        // UNREPEATABLE rather than merely repaired - a null frontend object reaching a body that
-        // can still read one aborts BY NAME instead of taking a SIGSEGV three frames deep.
-        //
-
-        // Returns true when the caller must decline (no handle noted: the caller's bug it always
-        // was, named by the caller's own log line), false when the record arm can serve the call,
-        // and never returns at all when a handle was noted on an arm that cannot serve it.
-        static Bool RefuseNullFrontendTextureOffTheHandleArm(const char* entry, MG_Pipe::MGPipeHandle notedHandle) {
-            if (MG_Pipe::MGPipeHandleIsNull(notedHandle)) return true;
-            return false;
-        }
-// The guard the three sync bodies spell. In the PULL build it folds to the constant the
-// pre-fix1 text folded to, so that build's preprocessed text gains no call (D-P).
-#define MGB_TEXTURE_NULL_FRONTEND_REFUSED(twin, entry)                                                                 \
-    (RefuseNullFrontendTextureOffTheHandleArm((entry), (twin).PushedSyncHandle()))
-
         extern Array<Array<BackendTextureObject*, (SizeT)TextureTarget::TextureTargetCount>,
                      MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;

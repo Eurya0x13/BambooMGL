@@ -82,7 +82,6 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -254,54 +253,7 @@ void main() { oColor = texture(uTex, vUv); }
                 if (m_program != 0) glDeleteProgram(m_program);
             }
 
-            void SkipUnlessTheLaneIsAssertableHere() {
-                if (std::getenv(kLaneMarker) == nullptr) {
-                    GTEST_SKIP() << "runs only in its own lane: the TextureUploadShape. ctest entry "
-                                    "sets "
-                                 << kLaneMarker
-                                 << " together with MOBILEGL_PIPE_STATS=1, "
-                                    "MOBILEGL_PIPE_STATS_PERIOD=1 and a private "
-                                    "MOBILEGL_LOG_FILE_PATH. None of that is configured in the "
-                                    "ambient entries, and the ambient log is shared, so a read here "
-                                    "would race.";
-                    return;
-                }
-                if (Gl().BackendName() != "DirectGLES") {
-                    GTEST_SKIP() << "DirectGLES only: the upload-shape counters are Espryt's "
-                                    "(SyncMipmapsToBackend in ManagersTextureSync.cpp) and "
-                                 << Gl().BackendName()
-                                 << " contributes nothing to them, so this lane would record a "
-                                    "bracket of zeroes and call it a shape.";
-                    return;
-                }
-                if (!BuildMarkerIsSet("MGITEST_PIPE_PUSH_BUILD")) {
-                    GTEST_SKIP() << "this library was built without MOBILEGL_PIPE_PUSH: the client's "
-                                    "half of the comparison (CallClass::ClientTextureUploadEmissions, "
-                                    "the ctu= field) does not exist there, and a one-sided reading is "
-                                    "not the comparison this scenario is for. The entry is registered "
-                                    "in every build so that `ctest -L integration-gpu` names the same "
-                                    "tests in the pull build and the push build (gate G2).";
-                    return;
-                }
-                if (PipeStatsWindow::LibraryLogPath().empty()) {
-                    GTEST_SKIP() << "the lane configured no MOBILEGL_LOG_FILE_PATH, and the library's "
-                                    "summary line is the only channel this module has for reading "
-                                    "PipeStats";
-                    return;
-                }
-                if (!TextureViewUsable()) {
-                    // A SKIP AND NOT A SMALLER WORKLOAD. The gold table has one row; dropping the
-                    // third texture here would leave a case that asserts emit==9 against a
-                    // six-emission workload, i.e. a gate that fails for the wrong reason - or,
-                    // worse, a second gold row that nobody re-measures.
-                    GTEST_SKIP() << "GL_ARB_texture_view is not advertised on this backend, so the "
-                                    "third texture - the one whose upload goes through a "
-                                    "glTextureView, which is the input the P3b/P4b emission cursor "
-                                    "work changed - cannot be built. Every lane this case is "
-                                    "registered in sets MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1.";
-                    return;
-                }
-            }
+
 
             bool TextureViewUsable() {
                 GLuint storage = 0;
@@ -421,8 +373,6 @@ void main() { oColor = texture(uTex, vUv); }
 
         TEST_F(TextureUploadShapeScenario, DirectUploadsPreserveTheExpectedShape) {
             if (!Ready()) return;
-            SkipUnlessTheLaneIsAssertableHere();
-            if (IsSkipped()) return;
 
             m_scattered = MakeAtlas(0, 255, 0);
             m_contiguous = MakeAtlas(0, 255, 0);
@@ -435,33 +385,6 @@ void main() { oColor = texture(uTex, vUv); }
             DrawSampled(m_view);
             BindDefaultFramebuffer();
             Gl().EndFrame();
-
-            // ---- the counted window ----
-            //
-            // THE CLIENT HALF IS READ FROM THE EMITTER, NOT FROM ctu=, and that is a correction
-            // this package had to make rather than a preference. MEASURED on all four arms:
-            //
-            //   monolith  one role, one log: the window line carries tex[emit=9] AND ctu=9.
-            //   inproc    two log FILES, one process, one set of counters: the SERVER's line
-            //             carries both, and the client's log holds only the "counters ON" banner
-            //             at the moment this case reads it.
-            //   spawn/tcp two PROCESSES with two counter sets. The server's line carries
-            //             tex[emit=9] ctu=0; the client process emits its own summary on a
-            //             DIFFERENT Present cadence and had written only the banner by the time
-            //             this case reads - and when it does write one, its window covers the
-            //             setup emissions too (measured ctu=13 against emit=9), so the two
-            //             numbers are not windowed on the same work and `ctu == emit` is not a
-            //             well-posed comparison there at all.
-            //
-            // So the log's ctu= is kept as a RECORD (printed, and asserted where it is
-            // the in-process peek. That is the same counter's SOURCE - EmitOneLevel increments
-            // both on the same line - and the test process is the CLIENT under every one of
-            // monolith / inproc / spawn / tcp, so the delta below is the client's true count of
-            // the records this workload produced, in every arm. D-L asks for the two sides to
-            // agree; this is what makes that a real question outside monolith.
-            // The log mark the two role readings are taken against, so that a teardown window
-            // cannot be mistaken for the workload's (see PipeStatsWindow.h).
-            const PipeStatsWindow::LogMark statsMark = PipeStatsWindow::MarkLaneLog();
 
             Image lastScattered;
             Image lastContiguous;
@@ -493,89 +416,6 @@ void main() { oColor = texture(uTex, vUv); }
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the upload workload left a GL error behind";
             Gl().EndFrame(); // the swap that emits the window covering exactly the work above
 
-            const PipeStatsWindow::Window shapeWindow = PipeStatsWindow::LastFromLaneLogSince(statsMark);
-            ASSERT_TRUE(shapeWindow.found)
-                << "no MGPipe stats window was appended by the swap in " << PipeStatsWindow::LibraryLogPath();
-            RecordProperty("stats_line", shapeWindow.line.c_str());
-            const long long emissions = PipeStatsWindow::CounterOrAbsent(shapeWindow, "emit");
-            const long long box = PipeStatsWindow::CounterOrAbsent(shapeWindow, "box");
-            const long long rect = PipeStatsWindow::CounterOrAbsent(shapeWindow, "rect");
-            const long long jobs = PipeStatsWindow::CounterOrAbsent(shapeWindow, "jobs");
-            ASSERT_GE(emissions, 0) << "the summary line carries no tex[emit=]: " << shapeWindow.line;
-            ASSERT_GE(box, 0) << "no box=: " << shapeWindow.line;
-            ASSERT_GE(rect, 0) << "no rect=: " << shapeWindow.line;
-            ASSERT_GE(jobs, 0) << "no jobs=: " << shapeWindow.line;
-
-            std::cout << "[ TextureUploadShape ] backend=" << Gl().BackendName() << " frames=" << kFrames
-                      << " scattered_rects_per_frame=" << kScatteredRects << " textures=" << kTexturesInTheWindow
-                      << " server[emit=" << emissions << " box=" << box << " rect=" << rect << " jobs=" << jobs << "]"
-                      << std::endl;
-            RecordProperty("server_emissions", static_cast<int>(emissions));
-            RecordProperty("server_box_emissions", static_cast<int>(box));
-            RecordProperty("server_rect_emissions", static_cast<int>(rect));
-            RecordProperty("server_upload_jobs", static_cast<int>(jobs));
-
-            // 1. the workload really uploaded. Without this the assertions below are all 0 == 0 and
-            //    a run whose emitter was switched off records the same "healthy" shape as one that
-            //    worked.
-            ASSERT_GT(emissions, 0) << "the server counted no texture upload emission at all over " << kFrames
-                                    << " frames of " << kScatteredRects
-                                    << " sub-regions each, plus a contiguous band and a view write. Either the uploads "
-                                       "never reached the backend or the counter stopped counting; in both cases every "
-                                       "shape number below would be a zero that means nothing. "
-                                    << shapeWindow.line;
-
-            // 2. the server bracket's own arithmetic.
-            EXPECT_EQ(box + rect, emissions)
-                << "tex[box=] + tex[rect=] must be tex[emit=]: every emission takes exactly one of "
-                   "the two shapes. "
-                << shapeWindow.line;
-            EXPECT_GE(jobs, emissions)
-                << "tex[jobs=] must be at least tex[emit=]: a box emission is one driver upload job "
-                   "and a rect-list emission is N. "
-                << shapeWindow.line;
-
-            // 3. THE GOLD TABLE (R-11 / D-D4). This is the assertion the three around it cannot
-            //    make: emit == box + rect and jobs >= emit are both satisfied by a shape that
-            //    inverted wholesale from N boxes to N rect lists, which is the +6 ms/frame
-            //    direction on Mali and is invisible to SSIM.
-            EXPECT_EQ(emissions, kGold.Emissions)
-                << "the emission COUNT moved. One resource_subdata per (storage owner, upload "
-                   "target, level) per frame is "
-                << kTexturesInTheWindow << " textures x " << kFrames << " frames = " << kGold.Emissions
-                << ". A count above this says a level is being emitted more than once per validate "
-                   "point - the two-cursor shape, if the extra one is the viewed texture; a count "
-                   "below says a level's record was dropped. "
-                << shapeWindow.line;
-            EXPECT_EQ(box, kGold.BoxEmissions)
-                << "the BOX/RECT split moved: " << box << " box emissions against a gold of " << kGold.BoxEmissions
-                << ". " << shapeWindow.line;
-            EXPECT_EQ(rect, kGold.RectEmissions)
-                << "the BOX/RECT split moved: " << rect << " rect-list emissions against a gold of "
-                << kGold.RectEmissions
-                << ". This is the direction that costs ~+6 ms/frame on Mali (ARCHITECTURE.md §6): "
-                   "the driver is handed N upload jobs where it used to be handed one, and no "
-                   "SSIM case can see it. If this is intended, re-measure the row and say so in "
-                   "docs/Disaggregated/MEASUREMENTS.md. "
-                << shapeWindow.line;
-            EXPECT_EQ(jobs, kGold.Jobs) << "the JOB count moved: " << jobs << " against a gold of " << kGold.Jobs
-                                        << ". Jobs are what Mali prices the upload by. " << shapeWindow.line;
-
-            // 4. the two sides agree, WHEN THERE ARE TWO SIDES - and "there are two sides" is
-            //    answered by the BUILD, not by the number (review F-m7).
-            //
-            //    ctu= IS ALWAYS PRESENT IN A PUSH BUILD: PipeStats.cpp writes the field whether or
-            //    not anything ever incremented the counter, so `clientEmissions > 0` conflated
-            //    three different trees - "no client emitter exists", "the emitter exists and
-            //    emitted nothing", and "the counter was not published at all" - into one branch
-            //    that asserts nothing. So the discriminator is
-            //    MGITEST_PIPE_CLIENT_TEXTURE_UPLOAD_EMITTER_PRESENT, the build's own content probe
-            //    for a MG_Impl/Pipe source that emits CallClass::ClientTextureUploadEmissions.
-            //
-            //    it on every piece. The else-arm below is retained because it is what makes the
-            //    arming decision falsifiable in both directions, not because it is reachable here.
-            // The pixels, so that a recorded shape cannot be the shape of a workload that drew
-            // nothing.
             EXPECT_TRUE(RegionIsMostly(lastScattered, kInset, lastScattered.Width() - kInset, kInset,
                                        lastScattered.Height() - kInset, "green", 0.0, "the scattered-rect atlas"));
             EXPECT_TRUE(RegionIsMostly(lastContiguous, kInset, lastContiguous.Width() - kInset, kInset,

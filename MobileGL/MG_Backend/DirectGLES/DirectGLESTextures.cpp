@@ -45,55 +45,29 @@ namespace MobileGL::MG_Backend::DirectGLES {
             reads.RecordSamplerWalk(keys.contextId, keys.sampledSerial);
         }
 
-        struct FboAttachmentSyncEntry {
-            MG_State::GLState::ITextureObject* texture;
-        };
+        struct AttachmentTextures {
+            Uint64 lifetime = 0;
+            Uint64 version = 0;
+            Vector<MG_State::GLState::ITextureObject*> textures;
 
-        static Vector<FboAttachmentSyncEntry> g_fboAttachmentSyncList;
-        static MG_Pipe::MGPipeHandle g_fboAttachmentSyncListFbo = MG_Pipe::kMGPipeNullHandle;
-        static Uint64 g_fboAttachmentSyncListContentHash = 0;
-        static Uint64 g_fboAttachmentSyncListContextSerial = 0;
-        static Uint g_fboAttachmentSyncListContextGeneration = 0;
-        static Bool g_fboAttachmentSyncListValid = false;
-
-        // The read framebuffer's, same shape and same reasons. Its own list because it is
-        // keyed on a different framebuffer and deduped against the draw one.
-        static Vector<FboAttachmentSyncEntry> g_readFboAttachmentSyncList;
-        static MG_Pipe::MGPipeHandle g_readFboAttachmentSyncListFbo = MG_Pipe::kMGPipeNullHandle;
-        static Uint64 g_readFboAttachmentSyncListContentHash = 0;
-        static Uint64 g_readFboAttachmentSyncListContextSerial = 0;
-        static Uint g_readFboAttachmentSyncListContextGeneration = 0;
-        static Bool g_readFboAttachmentSyncListValid = false;
-
-        // Rebuild-or-replay, shared by both lists. The record's texture surfaces ARE the
-        // membership (§5.4); a renderbuffer-only framebuffer - the common Minecraft frame -
-        // reduces to the key compare and an empty loop.
-        //
-        // ONE CALL PER ENTRY, and it is tx2's by-handle seam rather than the three the
-        // pre-handle arm makes: SyncTextureToBackendByHandle is the by-handle twin of
-        // SyncTextureObjectToBackend, which is what the REBUILD has always called here, so the
-        // params / builtin-sampler / mipmap work and its own clean gate are inside it. Calling
-        // the three separately would need by-handle forms of the first two that nothing
-        // declares, and would put this file's copy of the clean gate beside tx2's.
-        static void SyncRecordAttachmentTextures(const MG_Pipe::MGPFramebufferState& record,
-                                                 Vector<FboAttachmentSyncEntry>& list, Bool listValid) {
-            if (listValid) {
-                for (const auto& entry : list) {
-                    SyncTexture(*entry.texture);
+            void Sync(const FramebufferImpl::FramebufferObject* framebuffer) {
+                if (!framebuffer || framebuffer->IsDefaultFramebuffer()) return;
+                if (lifetime != framebuffer->GetLifetimeId() || version != framebuffer->GetObjectVersion()) {
+                    textures.clear();
+                    for (const auto& attachment : framebuffer->GetAllAttachmentObjects()) {
+                        auto* texture = attachment.GetTexture().get();
+                        if (texture && std::find(textures.begin(), textures.end(), texture) == textures.end())
+                            textures.push_back(texture);
+                    }
+                    lifetime = framebuffer->GetLifetimeId();
+                    version = framebuffer->GetObjectVersion();
                 }
-                return;
+                for (auto* texture : textures) {
+                    const auto* twin = FindTextureTwin(texture);
+                    if (!twin || !twin->IsDrawSyncClean(*texture)) SyncTexture(*texture);
+                }
             }
-            list.clear();
-            const auto add = [&](const MG_Pipe::MGPSurface& surface) {
-                if (!surface.Texture) return;
-                SyncTexture(*surface.Texture);
-                list.push_back({surface.Texture});
-            };
-            for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i)
-                add(record.Color[i]);
-            add(record.Depth);
-            add(record.Stencil);
-        }
+        };
 
         static TextureTarget SamplerUniformTextureTarget(GLenum uniformType) {
             switch (uniformType) {
@@ -243,50 +217,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return keys;
         }
 
-        // Sync both bindings so a read-only attachment sees parameter changes too.
-        static void SyncFramebufferAttachmentTexturesByRecord() {
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const MG_Pipe::MGPipeHandle drawHandle = st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Draw)];
-            const MG_Pipe::MGPipeHandle readHandle = st.BoundFramebuffer[SizeT(MG_Pipe::MGPipeFramebufferTarget::Read)];
-            const MG_Pipe::MGPFramebufferState* const drawRecord = BoundFramebufferRecord(FramebufferTarget::Draw);
-            const MG_Pipe::MGPFramebufferState* const readRecord = BoundFramebufferRecord(FramebufferTarget::Read);
-            const Uint64 contextSerial = st.ContextSerial;
-
-            if (drawRecord == nullptr) {
-                // Not a decline this function can refuse on: SyncCurrentFBO runs before every
-                // caller of this one and is where the missing record is named and refused
-                // (RefuseFramebufferBindingSlotRead). Here it only means "nothing to walk".
-                g_fboAttachmentSyncListValid = false;
-                g_fboAttachmentSyncList.clear();
-            } else {
-                const Bool listValid = g_fboAttachmentSyncListValid && g_fboAttachmentSyncListFbo == drawRecord->Fbo &&
-                                       g_fboAttachmentSyncListContentHash == drawRecord->ContentHash &&
-                                       g_fboAttachmentSyncListContextSerial == contextSerial &&
-                                       g_fboAttachmentSyncListContextGeneration == g_backendContextGeneration;
-                SyncRecordAttachmentTextures(*drawRecord, g_fboAttachmentSyncList, listValid);
-                g_fboAttachmentSyncListFbo = drawRecord->Fbo;
-                g_fboAttachmentSyncListContentHash = drawRecord->ContentHash;
-                g_fboAttachmentSyncListContextSerial = contextSerial;
-                g_fboAttachmentSyncListContextGeneration = g_backendContextGeneration;
-                g_fboAttachmentSyncListValid = true;
-            }
-
-            if (readRecord == nullptr || readHandle == drawHandle) {
-                g_readFboAttachmentSyncListValid = false;
-                g_readFboAttachmentSyncList.clear();
-                return;
-            }
-            const Bool readListValid = g_readFboAttachmentSyncListValid &&
-                                       g_readFboAttachmentSyncListFbo == readRecord->Fbo &&
-                                       g_readFboAttachmentSyncListContentHash == readRecord->ContentHash &&
-                                       g_readFboAttachmentSyncListContextSerial == contextSerial &&
-                                       g_readFboAttachmentSyncListContextGeneration == g_backendContextGeneration;
-            SyncRecordAttachmentTextures(*readRecord, g_readFboAttachmentSyncList, readListValid);
-            g_readFboAttachmentSyncListFbo = readRecord->Fbo;
-            g_readFboAttachmentSyncListContentHash = readRecord->ContentHash;
-            g_readFboAttachmentSyncListContextSerial = contextSerial;
-            g_readFboAttachmentSyncListContextGeneration = g_backendContextGeneration;
-            g_readFboAttachmentSyncListValid = true;
+        static void SyncFramebufferAttachmentTextures() {
+            static AttachmentTextures drawTextures, readTextures;
+            const auto* draw = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw);
+            const auto* read = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Read);
+            drawTextures.Sync(draw);
+            if (read != draw) readTextures.Sync(read);
         }
 
         void SyncNeccessaryTextures(const DrawTextureSyncKeys& keys) {
@@ -301,11 +237,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
                 SyncTexture(texture);
             }
-            SyncFramebufferAttachmentTexturesByRecord();
+            SyncFramebufferAttachmentTextures();
         }
 
         void SyncNeccessaryTextures() {
-            SyncFramebufferAttachmentTexturesByRecord();
+            SyncFramebufferAttachmentTextures();
         }
 
         // Whether glBindImageTexture's `layered` means anything for this target - asked of the
@@ -398,11 +334,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glBindImageTexture(unit, bindTextureId, level, layered, layer, access, bindFormat);
         }
 
-        // MGPImageView::Access -> the GL token glBindImageTexture takes. The three numbers are
-        // MGPipeValueTypes.h's, so this is a spelling change and not a second table; anything
-        // else on the wire is Fatal{ProtocolCorruption, "ImageView.Access"} AT THE READER,
-        // which is what the value header's comment asks for (it may not log, so it answers the
-        // question and the caller owns the refusal).
         struct InvalidImagePlaceholder {
             GLuint Id = 0;
             GLenum Target = 0;

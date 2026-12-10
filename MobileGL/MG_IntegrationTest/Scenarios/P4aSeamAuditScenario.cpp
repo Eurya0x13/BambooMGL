@@ -5,53 +5,6 @@
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-//
-// Scenario - THE FOUR SEAMS THE P4a FABLE SEAM AUDIT PROVED, each pinned by the public-GL sequence
-// (or the white-box reading) that was red on the tree the audit read and is green with its fix.
-//
-// The audit's rule, which every case here is an instance of: EVERY FIELD OF EVERY EMITTED RECORD
-// NAMES THE FRONTEND SETTER THAT CHANGES IT, AND THAT SETTER MOVES A COUNTER THE EMITTING BIT'S
-// SHUTTER READS. A record whose field has a setter no shutter sees is a stale record with nothing
-// to refuse - no census line, no Fatal, a wrong picture or a permanent silent fallback - which is
-// why none of the 80 scenarios before this file caught any of the four (Tracker.h carries the
-// record-field -> setter -> shutter table this file is the gate for).
-//
-//   F-3  set_framebuffer_state INLINES an attachment's format (D-C1) and a storage redefinition of
-//        an ATTACHED texture or renderbuffer moved nothing bit 11 read: Espryt's handle arm then
-//        answered its alpha-widening / snorm-clamp / integer masks from the stale copy. AND THE
-//        PRE-HANDLE ARM WAS NOT FRESH EITHER, which these cases found on the 0x1ff / 0 / pull
-//        lanes: a redefinition that keeps the driver id (mutable texture storage regenerated in
-//        place, a renderbuffer re-storaged in place) moves neither the framebuffer's frontend
-//        versions nor the backend-id generation the FBO memo reads, so SyncToBackend never
-//        re-ran and the masks stayed on both arms. The texture half is fixed on both arms OF A
-//        PUSH BUILD (an in-place regeneration now takes the same generation a re-mint takes -
-//        compiled under MOBILEGL_PIPE_PUSH because G1 keeps the pull library byte-identical to
-//        the P4a baseline, so the pull build keeps the pre-P4a hole until the fix lands on dev on
-//        its own and the texture cases decline by name there); the renderbuffer half only on the
-//        handle arm, where the resource record carries the re-storage - on the pre-handle arm a
-//        renderbuffer's twin is only ever reached from inside the FBO walk the memo skips (D-D2's
-//        documented hole, pre-P4a code), so that case asserts on the handle arm and declines by
-//        name elsewhere. Three cases, both directions, texture and renderbuffer. DirectGLES only:
-//        the masks are Espryt's substitution machinery.
-//   F-1  set_sampler_views is resolved for the PROGRAM IN USE and bit 12's shutter read no program
-//        input, so a glUseProgram alone never re-emitted it; E's record epoch (the two set serials)
-//        then kept the program-independent texture sync list from ever rebuilding, and a texture
-//        bound to an EMPTY slot under one program was never synced for the next. One case, both
-//        backends, red as a black quad.
-//   F-2  bit 14's plain-program arm mixed a per-program COUNTER two programs routinely share, so a
-//        program switch never re-emitted set_shader_images and the window stayed the previous
-//        program's - and E's SD-4 (a buffer image never reaching the record at all) is the same
-//        bit through the null -> program transition. One case, white-box, both backends run it.
-//   F-4  BindCurrentUnitSamplers' record arm looked a CONTENT-addressed CSO handle up in the
-//        IDENTITY-keyed twin registry: a miss on every draw, hidden because the pre-handle program
-//        pass bound the same values. One case, white-box: the unit's driver sampler must be the
-//        CSO's own twin.
-//
-// A WHITE-BOX READING THAT CANNOT BE TAKEN IS DECLINED BY NAME AND THE CASE CONTINUES with its
-// public-GL half (the shape TextureParamsWithoutASamplerViewScenario.cpp argues for): a pull
-// build, Magma, or a lane whose mask leaves Espryt's sampler family on its legacy arm has no
-// record arm to assert about, and skipping the whole case there would delete the public-GL
-// verdict those lanes carry. Every decline is printed and RecordProperty'd.
 
 #include <cstdint>
 #include <cstring>
@@ -60,7 +13,6 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/P4aSeamPeek.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -315,26 +267,10 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             DrawQuad();
             ReadPixelFloat(kSize / 2, kSize / 2, pixel);
             EXPECT_NEAR(pixel[1], 1.0f, 0.05f) << "the draw did not land at all";
-            // PUSH BUILDS ONLY, EVERY ARM OF THEM. The pre-handle half of the fix (an in-place
-            // regeneration takes the backend-id generation a re-mint takes) is Espryt code the
-            // pull build would share, and G1 keeps the pull library byte-identical to the P4a
-            // baseline - so it is compiled under MOBILEGL_PIPE_PUSH and the pull build keeps the
-            // pre-P4a hole until the same lines land on dev on their own. The peek returns true
-            // exactly where it could look, which for a case that already skipped off Espryt means
-            // "a push build"; what it writes (is the handle arm live) does not matter here.
-            bool framebufferArmLive = false;
-            if (PeekEsprytFramebufferHandleArmIsLive(&framebufferArmLive)) {
-                EXPECT_NEAR(pixel[3], 0.25f, 0.02f)
-                    << "the draw's alpha never reached a four-channel attachment: the framebuffer record "
-                       "(handle arm) or the FBO twin's memo (pre-handle arm) still describes the "
-                       "three-channel storage the texture was attached with, so alpha stayed masked off (F-3)";
-            } else {
-                std::cout << "[ P4aSeamAudit ] texture respecify verdict DECLINED on the pull build (the "
-                             "in-place regeneration bump is push-only by G1); alpha read "
-                          << pixel[3] << std::endl;
-                RecordProperty("p4a_seam_white_box", "declined");
-                RecordProperty("p4a_seam_white_box_reason", "texture respecify: pull build (G1)");
-            }
+            EXPECT_NEAR(pixel[3], 0.25f, 0.02f)
+                << "the draw's alpha never reached a four-channel attachment: the framebuffer record "
+                   "(handle arm) or the FBO twin's memo (pre-handle arm) still describes the "
+                   "three-channel storage the texture was attached with, so alpha stayed masked off (F-3)";
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
@@ -400,19 +336,9 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             // so the verdict is taken where the record is consumed and declined by name elsewhere
             // (measured: alpha 1.0 on the pull build and at 0x1ff / 0, the mask of the storage the
             // renderbuffer was attached with).
-            bool framebufferArmLive = false;
-            if (PeekEsprytFramebufferHandleArmIsLive(&framebufferArmLive) && framebufferArmLive) {
-                EXPECT_NEAR(pixel[3], 0.25f, 0.02f)
-                    << "the draw's alpha never reached the four-channel renderbuffer: the framebuffer "
-                       "record still describes the storage it was attached with (F-3)";
-            } else {
-                std::cout << "[ P4aSeamAudit ] renderbuffer re-storage verdict DECLINED on the pre-handle arm "
-                             "(D-D2's documented hole: no frontend version and no backend generation moves on a "
-                             "renderbuffer re-storage until the FBO walk the memo skips); alpha read "
-                          << pixel[3] << std::endl;
-                RecordProperty("p4a_seam_white_box", "declined");
-                RecordProperty("p4a_seam_white_box_reason", "renderbuffer re-storage: pre-handle arm (D-D2)");
-            }
+            EXPECT_NEAR(pixel[3], 0.25f, 0.02f)
+                << "the draw's alpha never reached the four-channel renderbuffer: the framebuffer "
+                   "record still describes the storage it was attached with (F-3)";
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
@@ -483,27 +409,11 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             DrawQuad();
             glDisable(GL_BLEND);
             ReadPixelFloat(kSize / 2, kSize / 2, pixel);
-            // PUSH BUILDS ONLY, EVERY ARM OF THEM (the mirror). The pre-handle half of the fix (an in-place
-            // regeneration takes the backend-id generation a re-mint takes) is Espryt code the
-            // pull build would share, and G1 keeps the pull library byte-identical to the P4a
-            // baseline - so it is compiled under MOBILEGL_PIPE_PUSH and the pull build keeps the
-            // pre-P4a hole until the same lines land on dev on their own. The peek returns true
-            // exactly where it could look, which for a case that already skipped off Espryt means
-            // "a push build"; what it writes (is the handle arm live) does not matter here.
-            bool framebufferArmLive = false;
-            if (PeekEsprytFramebufferHandleArmIsLive(&framebufferArmLive)) {
-                EXPECT_NEAR(pixel[0], 1.0f, 0.05f)
-                    << "GL_DST_ALPHA read the stored alpha of a three-channel attachment and it was not "
-                       "1.0: the framebuffer record (handle arm) or the FBO twin's memo (pre-handle arm) "
-                       "still describes the four-channel storage the texture was attached with, so the "
-                       "draw was let write alpha (F-3, mirror)";
-            } else {
-                std::cout << "[ P4aSeamAudit ] three-channel respecify verdict DECLINED on the pull build (the "
-                             "in-place regeneration bump is push-only by G1); red read "
-                          << pixel[0] << std::endl;
-                RecordProperty("p4a_seam_white_box", "declined");
-                RecordProperty("p4a_seam_white_box_reason", "three-channel respecify: pull build (G1)");
-            }
+            EXPECT_NEAR(pixel[0], 1.0f, 0.05f)
+                << "GL_DST_ALPHA read the stored alpha of a three-channel attachment and it was not "
+                   "1.0: the framebuffer record (handle arm) or the FBO twin's memo (pre-handle arm) "
+                   "still describes the four-channel storage the texture was attached with, so the "
+                   "draw was let write alpha (F-3, mirror)";
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
@@ -724,12 +634,6 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                                        "the draw through the bound sampler object"))
                 << "red means the texture's own REPEAT sampler applied instead of the bound object's "
                    "CLAMP_TO_BORDER";
-
-            EsprytUnitSamplerPeek peek{};
-            if (PeekEsprytUnitSampler(0, sampler, &peek)) {
-                EXPECT_NE(peek.TwinSamplerId, 0u);
-                EXPECT_EQ(peek.BoundSamplerId, peek.TwinSamplerId);
-            }
 
             glBindSampler(0, 0);
             glBindTexture(GL_TEXTURE_2D, 0);

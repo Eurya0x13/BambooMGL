@@ -1018,12 +1018,6 @@ namespace MobileGL::MG_State::GLState {
             Artifacts().infoLog = "No program binary format is supported.";
         }
         Bool GetValidateStatus() const { return m_validateStatus; }
-        // Artifacts().program is null until a link produces reflection, and glGetProgramiv is
-        // perfectly legal on a program that never linked (GL 4.6 sec. 7.3: the queried state is
-        // simply its initial value, zero). Dereferencing it there took the process down with a
-        // SIGSEGV inside glslang::TProgram::getNumPipeInputs - KHR-GL30.api.coverage does exactly
-        // this after a failed glGetAttribLocation, and reached it as soon as the CopyTexImage2D
-        // throw ahead of it stopped killing the run first.
         Int GetActiveAttributesCount() const { return static_cast<Int>(Artifacts().pipeInputReflection.size()); }
         // Size of the BLOCK index space - every block the relaxed parse produced except the
         // synthesized MGL_GLOBAL_UBO, which DoReflection filters out. NOT the answer to
@@ -1441,15 +1435,6 @@ namespace MobileGL::MG_State::GLState {
 
         static Uint64 AllocateLifetimeId();
 
-        // ---- GL-thread-owned state: never joins ----
-        // Most of this is never produced by a link at all. The three version counters
-        // (m_backendStateVersion / m_uboContentVersion / m_linkVersion) ARE
-        // link-observable, but they are bumped exclusively on the GL thread
-        // (BumpLinkObservableVersions in Link()'s prologue and glProgramBinary's
-        // failure path) - the link BODY, which stage 4 moves to a worker, never
-        // writes them.
-        // Hot per-draw fields packed into the first cache line for ValidatePrimitiveModeForBackend
-        // and MGPipeTracker::Update.
         const Uint m_externalIndex = 0;
         Uint32 m_linkedStageMask = 0;
         const Uint64 m_lifetimeId = 0;

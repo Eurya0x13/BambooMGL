@@ -65,10 +65,9 @@ Example:
 - Keep files to about 3,000 lines and functions to about 300 lines.
 - Modules are layered. A file includes files of its own layer and of the layers below it, never above:
   1. the root headers (`Includes.h`, `Config.h`), `MG_Util` and `MG_State`;
-  2. `MG_Pipe`;
-  3. `MG_Backend` and `MG_Impl`;
-  4. the root `.cpp` files ;
-  5. `MG_Test`, `MG_IntegrationTest` and `MG_Benchmark`.
+  2. `MG_Backend` and `MG_Impl`;
+  3. the root `.cpp` files;
+  4. `MG_Test`, `MG_IntegrationTest` and `MG_Benchmark`.
 - Each backend is isolated. Files under `MG_Backend/DirectGLES/` or `MG_Backend/DirectVulkan/` are included only by the same backend, by the registry files directly in `MG_Backend/`, by the root `.cpp` files and by tests.
 - Platform-specific APIs stay behind an abstraction, never raw in logic code.
 - A fix that restores intended behavior ships unconditionally. Add a switch only for a real trade-off.

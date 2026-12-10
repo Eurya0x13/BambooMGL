@@ -8,10 +8,8 @@
 
 #include "TextureObject.h"
 #include "MG_State/GLState/Core.h"
-#include "MG_State/GLState/StateObjectDeathNotice.h"
 #include "MG_Util/Types.h"
 #include <MG_Util/Metrics/TextureMetrics.h>
-#include <MG_Pipe/PipeMutation.h>
 namespace MobileGL {
     namespace MG_State {
         namespace GLState {
@@ -43,6 +41,15 @@ namespace MobileGL {
                 }
             }
 
+            void TextureObjectBase::SetDepthStencilTextureMode(GLenum mode) {
+                if (m_depthStencilTextureMode == mode) return;
+                m_depthStencilTextureMode = mode;
+                ++m_textureParamsVersion;
+                // D-E3's whole point, at the one site that proves it: the depth-stencil mode of a
+                // texture that is ONLY the READ framebuffer's attachment reaches the driver, because
+                // set_texture_params is addressed by resource and is independent of every binding.
+            }
+
             TextureObjectBase::TextureObjectBase(TextureTarget target, Uint externalIndex)
                 : m_externalIndex(externalIndex), m_lifetimeId(AllocateLifetimeId()), m_target(target) {
                 m_sampler = MakeShared<SamplerObject>(0);
@@ -61,28 +68,6 @@ namespace MobileGL {
                     m_sampler->SetWrapT(SamplerWrapMode::ClampToEdge);
                     m_sampler->SetWrapR(SamplerWrapMode::ClampToEdge);
                 }
-                // P4a D-D1: A RESOURCE EXISTS BEFORE ANYTHING CAN NAME IT, so resource_create is
-                // emitted from the constructor and carries no storage - the store is defined
-                // lazily by the first respecify and every backend already tolerates a resource
-                // with none. The handle itself is minted whatever the subsystem bitmask says,
-                // because set_framebuffer_state and set_sampler_views name this texture by handle
-                // out of two different subsystems.
-                //
-                // NOTHING THE DERIVED CLASS IMPLEMENTS IS TOUCHED HERE and that is a
-                // correctness requirement rather than a style: the derived object does not exist
-                // yet, so ITextureObject::GetStorageType and ::GetUploadTargets - PURE, with no
-                // body on this base - would be undefined behavior. The emitter reads GetTarget()
-                // and GetExternalIndex(), which TextureObjectBase itself overrides and which
-                // therefore dispatch to this class's own bodies over members the mem-init list
-                // has already written; the storage kind is derived from the target, which is
-                // exact (TextureObjectBuffer is the only class that reports Buffer and
-                // TextureBuffer is the only target it is constructed with).
-                //
-                // TWO CALLS AND NOT ONE (c0b): the MINT is unconditional in a push build -
-                // set_framebuffer_state and set_sampler_views name this texture by handle out of
-                // two other subsystems, so gating it would make them emit null handles in exactly
-                // the A/B arm that exists to isolate the families - and the CREATE is what the
-                // subsystem gate in PipeFill.cpp decides.
                 (void)target;
                 (void)externalIndex;
             }
@@ -131,7 +116,6 @@ namespace MobileGL {
                 m_internalFormat = format;
                 BumpShapeVersion();
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
                 // The format is BOTH halves: a descriptor field the backend allocates from and a
                 // parameter the swizzle / depth-stencil push reads, so both records move. It is
                 // also the last statement of both glTexBuffer entry points, which is what
@@ -160,7 +144,6 @@ namespace MobileGL {
 
                 m_sampler->SetBorderColor(color);
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             const IntVec4& TextureObjectBase::GetBorderColorI() const {
@@ -174,7 +157,6 @@ namespace MobileGL {
 
                 m_sampler->SetBorderColorI(color);
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             const UintVec4& TextureObjectBase::GetBorderColorUI() const {
@@ -189,7 +171,6 @@ namespace MobileGL {
 
                 m_sampler->SetBorderColorUI(color);
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             BorderColorForm TextureObjectBase::GetBorderColorForm() const {
@@ -239,7 +220,6 @@ namespace MobileGL {
                     break;
                 }
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             void TextureObjectBase::SetSwizzleParamRGBA(const Vec4<TextureSwizzleParam>& values) {
@@ -247,7 +227,6 @@ namespace MobileGL {
 
                 m_swizzleParams = values;
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             const UintVec2& TextureObjectBase::GetLevelRange() const {
@@ -278,7 +257,6 @@ namespace MobileGL {
                 if (!UpdateEffectiveLevelRange()) return;
 
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
                 BumpShapeVersion();
                 // The level range is PARAMS, not a descriptor field: the record carries
                 // BaseLevel / MaxLevel and the storage is untouched. The descriptor is deduped on
@@ -290,7 +268,6 @@ namespace MobileGL {
                 if (!UpdateEffectiveLevelRange()) return;
 
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
                 BumpShapeVersion();
             }
 
@@ -308,11 +285,6 @@ namespace MobileGL {
                 m_immutableLevels = levels;
                 UpdateEffectiveLevelRange();
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
-                // Immutable is a descriptor fact the backend reads - and NOT a request for an
-                // acknowledgment: MGPipeResourceRespecifyNeedsAck names the buffer target
-                // explicitly, because texture allocation is lazy in monolith and stays lazy in
-                // split. The level clamp above is params.
             }
 
             Uint16 TextureObjectBase::GetTextureParamsVersion() const {
@@ -340,7 +312,6 @@ namespace MobileGL {
 
             void TextureObjectBase::BumpContentVersion() {
                 ++m_contentVersion;
-                MGP_NOTE_AGGREGATE(TextureContent);
             }
 
             Int TextureObjectBase::GetSamples() const {
@@ -352,7 +323,6 @@ namespace MobileGL {
                 m_samples = samples;
                 BumpShapeVersion();
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             Bool TextureObjectBase::HasFixedSampleLocations() const {
@@ -364,7 +334,6 @@ namespace MobileGL {
                 m_fixedSampleLocations = fixedSampleLocations;
                 BumpShapeVersion();
                 ++m_textureParamsVersion;
-                MGP_NOTE_AGGREGATE(TextureParams);
             }
 
             Uint64 TextureObjectBase::GetLifetimeId() const {
@@ -426,7 +395,6 @@ namespace MobileGL {
                                                               Bool dirty) {
                 if (dirty) {
                     ++m_contentVersion;
-                    MGP_NOTE_AGGREGATE(TextureContent);
                 }
                 m_textureStorage.MarkDirty(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, dirty);
             }
@@ -438,7 +406,6 @@ namespace MobileGL {
             void TextureObjectWithOneMipmap::MarkStorageDirtyRegion(TextureUploadTarget uploadTarget, Uint mipmapLevel,
                                                                     IntVec3 offset, IntVec3 size) {
                 ++m_contentVersion;
-                MGP_NOTE_AGGREGATE(TextureContent);
                 m_textureStorage.MarkDirtyRegion(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, offset,
                                                  size);
                 // THE DRAIN LIST IS KEYED ON THE STORAGE OWNER FOR FREE: TextureObjectView

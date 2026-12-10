@@ -12,7 +12,7 @@
 #include <atomic>
 #include "../BufferState/BufferObject.h"
 #include "MG_Util/Types.h"
-#include <MG_Pipe/MGPipeValueTypes.h>
+#include <MG_State/GLState/StateValues.h>
 
 namespace MobileGL {
     namespace MG_State {

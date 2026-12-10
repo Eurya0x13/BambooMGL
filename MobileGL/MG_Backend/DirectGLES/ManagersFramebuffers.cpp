@@ -11,48 +11,96 @@
 #include "ManagersInternal.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
-    const MG_Pipe::MGPipeResourceRecord* PipeRenderbufferRecordForHandle(MG_Pipe::MGPipeHandle res) {
-        return PipeRecordAt(MG_Pipe::MGPipeApplier().RenderbufferResources, res);
-    }
-
     namespace FramebufferImpl {
-        BackendFramebufferObject::BackendFramebufferObject() {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            // Identity until a non-identity draw-buffer array forces a relocation. A framebuffer
-            // that is never draw-bound never runs the recompute, so the table has to start out
-            // matching what the attachment loop will physically do.
-            for (Uint i = 0; i < MAX_COLOR_ATTACHMENT_SLOTS; ++i) {
+        namespace {
+            // Per-context ownership keeps window and application FBO names in their native namespaces.
+            struct FramebufferObjects {
+                Vector<BackendFramebufferObject*> Live;
+                Vector<GLuint> Retired;
+            };
+            UnorderedMap<Uint64, FramebufferObjects>& Framebuffers() {
+                static auto& objects = *new UnorderedMap<Uint64, FramebufferObjects>();
+                return objects;
+            }
+
+            void DeleteFramebuffer(GLuint id) {
+                NoteFramebufferIdDeleted(id);
+                TextureImpl::DeleteDrawTextureFramebuffer(id);
+                g_GLESFuncs.glDeleteFramebuffers(1, &id);
+            }
+        } // namespace
+
+        SizeT ColorAttachmentCount() {
+            return std::clamp<Int>(g_GLESCapabilities.MaxColorAttachments, 0, 32);
+        }
+
+        BackendFramebufferObject::BackendFramebufferObject(const FramebufferObject& framebuffer)
+            : m_framebuffer(framebuffer), m_nativeContextSerial(CurrentNativeContextSerial()),
+              m_contextGeneration(g_backendContextGeneration) {
+            m_frontendDrawBuffers.fill(FramebufferAttachmentType::None);
+            m_frontendDrawBuffers[0] = FramebufferAttachmentType::Color0;
+            for (Uint i = 0; i < ColorSlots; ++i)
                 m_backendColorSlots[i] = GL_COLOR_ATTACHMENT0 + i;
-            }
-            m_physicalAttachments.fill(MG_Pipe::MGPSurface{});
+            m_physicalAttachments.fill(NativeAttachment{});
+            m_syncedDefaults = {0, 0, 0, 0, GL_FALSE};
             g_GLESFuncs.glGenFramebuffers(1, &m_backendFBOId);
-            m_nativeContextSerial = CurrentNativeContextSerial();
-            if (m_backendFBOId == 0) {
-                MGLOG_E_ONCE("Failed to generate framebuffer object.");
-                MGLOG_E_ONCE("ES glGetError(): %s", MG_Util::ConvertGLEnumToString(g_GLESFuncs.glGetError()).c_str());
-            } else {
-                MGLOG_D("Generated framebuffer object with ID: %u.", m_backendFBOId);
-            }
+            Framebuffers()[m_nativeContextSerial].Live.push_back(this);
         }
 
         BackendFramebufferObject::~BackendFramebufferObject() {
-            if (InProcessTeardown()) {
-                return; // see InProcessTeardown(): the driver may be unloaded already
+            if (InProcessTeardown()) return;
+            const auto it = Framebuffers().find(m_nativeContextSerial);
+            if (it == Framebuffers().end()) return;
+            std::erase(it->second.Live, this);
+            if (!m_backendFBOId || m_contextGeneration != g_backendContextGeneration) return;
+            if (OwnsCurrentContext() && IsBackendContextCurrentOnThisThread()) {
+                DeleteFramebuffer(m_backendFBOId);
+            } else {
+                it->second.Retired.push_back(m_backendFBOId);
             }
-            // A different native context can have a framebuffer with the same numeric name.
-            if (m_backendFBOId == 0 || m_nativeContextSerial != CurrentNativeContextSerial()) {
-                return;
+        }
+
+        void OnNativeContextDestroyed(Uint64 serial) {
+            Framebuffers().erase(serial);
+        }
+
+        void ForEachFramebufferTwin(const std::function<void(BackendFramebufferObject&)>& callback) {
+            const auto it = Framebuffers().find(CurrentNativeContextSerial());
+            if (it == Framebuffers().end()) return;
+            for (auto* twin : it->second.Live) {
+                if (twin->OwnsCurrentContext()) callback(*twin);
             }
-            // Scrub the binding shadow whether or not the id can still be deleted: a
-            // recycled name must never satisfy the shadow's dedup.
-            NoteFramebufferIdDeleted(m_backendFBOId);
-            if (g_GLESFuncs.glDeleteFramebuffers) {
-                g_GLESFuncs.glDeleteFramebuffers(1, &m_backendFBOId);
-                TextureImpl::DeleteDrawTextureFramebuffer(m_backendFBOId);
-            }
-            m_backendFBOId = 0;
+        }
+
+        Bool BackendFramebufferObject::OwnsCurrentContext() const {
+            return m_nativeContextSerial == CurrentNativeContextSerial() &&
+                   m_contextGeneration == g_backendContextGeneration;
+        }
+
+        BackendFramebufferObject* FindFramebufferTwin(const FramebufferObject* framebuffer) {
+            auto* twin = framebuffer ? framebuffer->BackendFramebuffer().get() : nullptr;
+            return twin && twin->OwnsCurrentContext() ? twin : nullptr;
+        }
+
+        BackendFramebufferObject& EnsureFramebufferTwin(const FramebufferObject& framebuffer) {
+            auto& twin = framebuffer.BackendFramebuffer();
+            if (!twin || !twin->OwnsCurrentContext()) twin = MakeShared<BackendFramebufferObject>(framebuffer);
+            return *twin;
+        }
+
+        thread_local const FramebufferObject* g_namedDrawFramebuffer = nullptr;
+
+        const FramebufferObject* BoundFramebuffer(FramebufferTarget target) {
+            if (target == FramebufferTarget::Draw && g_namedDrawFramebuffer) return g_namedDrawFramebuffer;
+            return MG_State::pGLContext->GetFramebufferBindingSlot(target).GetBoundObject().get();
+        }
+
+        void DrainRetiredFramebuffers() {
+            const auto it = Framebuffers().find(CurrentNativeContextSerial());
+            if (it == Framebuffers().end()) return;
+            for (GLuint id : it->second.Retired)
+                DeleteFramebuffer(id);
+            it->second.Retired.clear();
         }
 
         void BackendFramebufferObject::Bind(FramebufferTarget target) const {
@@ -125,54 +173,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void InvalidateFramebufferBindingCache() {
             g_driverFBOBindings = {0, 0};
             g_driverFBOBindingKnown = {false, false};
-            // The per-target "already synced" memo describes work pushed into the ES context
-            // that is being left or replaced. Both callers (MakeCurrent, DestroyEGLContext)
-            // mean the context may have been reset under us, so claim nothing is synced:
-            // a null object never matches a real binding, so SyncCurrentFBO re-pushes.
-            g_fboSyncedSlotVersions = {0};
-            g_fboSyncedObjectVersions = {0};
-            g_fboSyncedObjects = {};
-#if MOBILEGL_ESPRYT_FBO_HANDLE_ARM_MEMOS_LINKED
-            // E's MAJOR-4 / A9: the handle arm's own memos say the same thing about the same
-            // targets, so they are invalidated HERE rather than at each of the nine call sites -
-            // six in DirectGLES.cpp and three in SanityTest.cpp, and it was the three that were
-            // missed. See the declaration in Managers.h for why the call is gated and which line
-            // each package flips.
-            InvalidateFramebufferHandleArmMemos();
-#endif
         }
 
-        void BackendFramebufferObject::InvalidateSyncedState() {
-            std::fill(std::begin(m_frontendDrawBuffers), std::end(m_frontendDrawBuffers),
-                      FramebufferAttachmentType::Unknown);
-            std::fill(std::begin(m_backendDrawBuffers), std::end(m_backendDrawBuffers), GL_NONE);
-            // NOTE: this does NOT empty the backend ES framebuffer - m_backendFBOId keeps every
-            // attachment it had, possibly under a non-identity permutation. Declaring the table
-            // identity here is safe only because every gate that decides which points get
-            // re-issued is invalidated too - the attachment versions below, and under
-            // MOBILEGL_PIPE_PUSH the record memos stamped at the end of this function - so the
-            // next sync re-attaches all non-empty attachments at their identity points AND
-            // (see SyncToBackend's attachment loop) detaches any color point whose frontend owner
-            // is empty. Without that detach a stale image would survive under a point the table now
-            // claims for a different, empty attachment.
-            for (Uint i = 0; i < MAX_COLOR_ATTACHMENT_SLOTS; ++i) {
-                m_backendColorSlots[i] = GL_COLOR_ATTACHMENT0 + i;
+        Bool BackendFramebufferObject::DetachTexture(GLuint name) {
+            Bool detached = false;
+            for (SizeT slot = 0; slot < m_physicalAttachments.size(); ++slot) {
+                auto& binding = m_physicalAttachments[slot];
+                if (!binding || !binding->Texture || binding->Name != name) continue;
+                const GLenum point = slot == ColorSlots       ? GL_DEPTH_ATTACHMENT
+                                     : slot == ColorSlots + 1 ? GL_STENCIL_ATTACHMENT
+                                                              : GL_COLOR_ATTACHMENT0 + slot;
+                Bind(FramebufferTarget::Draw);
+                g_GLESFuncs.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, point, GL_RENDERBUFFER, 0);
+                binding = NativeAttachment{};
+                detached = true;
             }
-            m_frontendReadBuffer = FramebufferAttachmentType::Unknown;
-            m_backendReadBuffer = GL_NONE;
-            std::fill(m_syncedFrontendAttachmentVersions.begin(), m_syncedFrontendAttachmentVersions.end(),
-                      static_cast<Uint16>(~0u));
-            // Every attachment version is invalidated above, so the next walk re-attaches
-            // everything regardless; stamp the generation so it does not re-arm twice.
-            m_syncedBackendIdGeneration = g_attachmentBackendIdGeneration;
-            // The record memos are the gate the PIPE_PUSH arms' attachment walks actually read -
-            // the handle arm has nothing narrower under its key - so leaving them standing here
-            // would let a re-sync of the same record skip the re-attach this function exists to
-            // force. 0 is never a live hash, so a zeroed memo is a guaranteed miss.
-            m_syncedRecordHashes = {0};
-            m_syncedAttachmentRecordHash = 0;
-            m_physicalAttachments = {};
-            m_syncedNoAttachmentDefaultsValid = false;
+            if (detached) m_attachmentVersion = ~Uint64{0};
+            return detached;
         }
 
         static Bool IsSnormFormat(TextureInternalFormat format) {
@@ -239,368 +256,128 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        // THE FOUR CROSS-OBJECT MASKS, ANSWERED FROM THE RECORD (ID-12 DV-5, review M-3 / DV-5).
-        //
-        // All four reduce to (internal format, TEXTURE TARGET) for a texture attachment and to
-        // (internal format) for a renderbuffer one, and MGPSurface now carries both inline -
-        // InternalFormat since D-C1 and TextureTarget since c0c widened Pad0 into it. So the
-        // handle arm stops reading the frontend attachment objects to compute them, which is
-        // what D-C1's "the four cross-object masks fall out at push time with no lookup" meant.
-        //
-        // ShouldUseCaveatTextureFormat / BackendTextureFormatAddsAlpha / their renderbuffer
-        // siblings are UNTOUCHED - two of them are on D-N's byte-identical list. Only what they
-        // are ASKED changes, which is the whole point of carrying the target rather than
-        // inventing a TextureUploadTarget -> TextureTarget inverse: feeding a D-N-pinned
-        // function a guessed input would silently change what every texture is allocated as.
-        //
-        // Kind IS the gate (c0c: "consulted only when Kind == kMGPipeSurfaceKindTexture"), and
-        // kMGPipeSurfaceNoTextureTarget on a texture point is a seam defect - refused loudly and
-        // answered false, never guessed. False is the safe direction for all four: the mask
-        // turns an emulation ON, and an emulation that does not run leaves the driver's own
-        // (correct-for-the-real-format) behavior, while one that runs on the wrong buffer
-        // clamps or overwrites texels the application wrote.
-        static Bool PushedSurfaceTextureTarget(const MG_Pipe::MGPSurface& surface, TextureTarget* out) {
-            if (surface.TextureTarget == MG_Pipe::kMGPipeSurfaceNoTextureTarget) {
-                MGLOG_E_ONCE("MGPipe: attachment surface {%u, %u} says Kind=texture but carries no "
-                             "texture target - refusing to guess one for the cross-object masks",
-                             surface.Res.Slot, surface.Res.Gen);
-                return false;
-            }
-            *out = static_cast<TextureTarget>(surface.TextureTarget);
-            return true;
+        static TextureTarget AttachmentTextureTarget(const FramebufferAttachmentObject& attachment) {
+            const auto target = attachment.GetTexture()->GetTarget();
+            return target == TextureTarget::External ? TextureTarget::Texture2D : target;
         }
 
-        static Bool IsSnormFallbackSurface(const MG_Pipe::MGPSurface& surface) {
-            const auto format = static_cast<TextureInternalFormat>(surface.InternalFormat);
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindTexture) {
-                TextureTarget target = TextureTarget::Unknown;
-                return PushedSurfaceTextureTarget(surface, &target) && IsSnormFormat(format) &&
-                       TextureImpl::ShouldUseCaveatTextureFormat(format, target);
-            }
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindRenderbuffer) {
-                return IsSnormFormat(format) && TextureImpl::ShouldUseCaveatRenderbufferFormat(format);
-            }
-            return false;
+        static TextureUploadTarget AttachmentUploadTarget(const FramebufferAttachmentObject& attachment) {
+            const auto target = attachment.GetTextureUploadTarget();
+            if (target != TextureUploadTarget::Unknown) return target;
+            const auto& targets = attachment.GetTexture()->GetUploadTargets();
+            return targets.size() == 1 ? targets.front() : TextureUploadTarget::Unknown;
         }
 
-        static Bool IsUnormFallbackSurface(const MG_Pipe::MGPSurface& surface) {
-            const auto format = static_cast<TextureInternalFormat>(surface.InternalFormat);
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindTexture) {
-                TextureTarget target = TextureTarget::Unknown;
-                return PushedSurfaceTextureTarget(surface, &target) && IsUnormFormat(format) &&
-                       TextureImpl::ShouldUseCaveatTextureFormat(format, target);
+        static Bool AddsAlpha(const FramebufferAttachmentObject& attachment) {
+            const auto format = attachment.GetInternalFormat();
+            if (attachment.IsTexture()) {
+                return TextureImpl::BackendTextureFormatAddsAlpha(format, AttachmentTextureTarget(attachment));
             }
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindRenderbuffer) {
-                return IsUnormFormat(format) && TextureImpl::ShouldUseCaveatRenderbufferFormat(format);
-            }
-            return false;
+            return attachment.IsRenderbuffer() && TextureImpl::BackendRenderbufferFormatAddsAlpha(format);
         }
 
-        static Bool IsAlphaWidenedColorSurface(const MG_Pipe::MGPSurface& surface) {
-            const auto format = static_cast<TextureInternalFormat>(surface.InternalFormat);
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindTexture) {
-                TextureTarget target = TextureTarget::Unknown;
-                return PushedSurfaceTextureTarget(surface, &target) &&
-                       TextureImpl::BackendTextureFormatAddsAlpha(format, target);
-            }
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindRenderbuffer) {
-                return TextureImpl::BackendRenderbufferFormatAddsAlpha(format);
-            }
-            return false;
+        static const FramebufferAttachmentObject* ReadColorAttachment() {
+            const auto* framebuffer = BoundFramebuffer(FramebufferTarget::Read);
+            if (!framebuffer || framebuffer->IsDefaultFramebuffer()) return nullptr;
+            const auto point = framebuffer->GetReadBuffer();
+            if (point < FramebufferAttachmentType::Color0 || point > FramebufferAttachmentType::Color31) return nullptr;
+            return &framebuffer->GetAttachment(point);
         }
 
-        static Bool IsIntegerColorSurface(const MG_Pipe::MGPSurface& surface) {
-            // No target and no caveat table: integerness is a property of the format alone, so
-            // this one is the same question on both arms.
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindNone) {
-                return false;
-            }
-            return IsIntegerColorFormat(static_cast<TextureInternalFormat>(surface.InternalFormat));
+        Bool IsAlphaWidenedFallbackReadAttachment() {
+            const auto* attachment = ReadColorAttachment();
+            return attachment && AddsAlpha(*attachment);
         }
 
-        // The record's surface for an attachment POINT, or null when this record does not
-        // describe that point at all. MGPFramebufferState carries Color[8] + Depth + Stencil
-        // (D-C1), which is every point a framebuffer can hold on the handle arm: D-C3 refuses
-        // bit 9 outright on a driver reporting more than 8 color attachments, and the
-        // FRONT/BACK points belong to the DEFAULT framebuffer, which has no twin at all.
-        const MG_Pipe::MGPSurface* PushedSurfaceForAttachment(const MG_Pipe::MGPFramebufferState& record,
-                                                              FramebufferAttachmentType point) {
-            if (point == FramebufferAttachmentType::Depth) return &record.Depth;
-            if (point == FramebufferAttachmentType::Stencil) return &record.Stencil;
-            if (point < FramebufferAttachmentType::Color0 || point > FramebufferAttachmentType::Color31) {
-                return nullptr;
-            }
-            const Int index = static_cast<Int>(point) - static_cast<Int>(FramebufferAttachmentType::Color0);
-            if (index >= static_cast<Int>(MG_Pipe::kMGPipeMaxColorAttachments)) return nullptr;
-            return &record.Color[static_cast<SizeT>(index)];
+        Bool IsFixedPointFallbackReadAttachment() {
+            const auto* attachment = ReadColorAttachment();
+            return attachment && IsSnormFormat(attachment->GetInternalFormat());
         }
 
-        Bool AttachTextureSurface(GLenum glFBOTarget, GLenum glBackendAttachment, const MG_Pipe::MGPSurface& surface,
+        Bool AttachTextureSurface(GLenum target, GLenum attachment, const FramebufferAttachmentObject& surface,
                                   TextureImpl::BackendTextureObject& texture) {
-            const Uint textureId = texture.GetBackendTextureId();
-            if (textureId == 0) return false;
-            const auto uploadTarget = static_cast<TextureUploadTarget>(surface.UploadTarget);
-            if (surface.NumViews != 0) {
-                // GL_OVR_multiview. The frontend only builds one where the driver has the
-                // extension, but the record is the untrusted half: a multiview surface on a
-                // driver without the entry point is refused by name, never called through.
-                if (!g_GLESCapabilities.SupportsMultiview || !g_GLESFuncs.glFramebufferTextureMultiviewOVR) {
-                    MGLOG_E_ONCE("MGPipe: attachment surface {%u, %u} is multiview, but this driver has no "
-                                 "GL_OVR_multiview - refusing to attach it",
-                                 surface.Res.Slot, surface.Res.Gen);
+            const Uint name = texture.GetBackendTextureId();
+            if (!name) return false;
+            const auto uploadTarget = AttachmentUploadTarget(surface);
+            const Int level = surface.GetTextureLevel();
+            const Int layer = surface.GetTextureLayer();
+            if (surface.IsMultiview()) {
+                if (!g_GLESCapabilities.SupportsMultiview || !g_GLESFuncs.glFramebufferTextureMultiviewOVR)
                     return false;
-                }
-                g_GLESFuncs.glFramebufferTextureMultiviewOVR(
-                    glFBOTarget, glBackendAttachment, textureId, static_cast<GLint>(surface.Level),
-                    static_cast<GLint>(surface.Layer), static_cast<GLsizei>(surface.NumViews));
-            } else if (surface.Layered != 0) {
+                g_GLESFuncs.glFramebufferTextureMultiviewOVR(target, attachment, name, level, layer,
+                                                             surface.GetNumViews());
+            } else if (surface.IsLayered()) {
                 if (!g_GLESFuncs.glFramebufferTexture) return false;
-                g_GLESFuncs.glFramebufferTexture(glFBOTarget, glBackendAttachment, textureId,
-                                                 static_cast<GLint>(surface.Level));
+                g_GLESFuncs.glFramebufferTexture(target, attachment, name, level);
             } else if (uploadTarget == TextureUploadTarget::Texture3D ||
                        uploadTarget == TextureUploadTarget::Texture2DArray ||
                        uploadTarget == TextureUploadTarget::Texture1DArray ||
                        uploadTarget == TextureUploadTarget::CubeMapArray ||
                        uploadTarget == TextureUploadTarget::Texture2DMultisampleArray) {
                 if (!g_GLESFuncs.glFramebufferTextureLayer) return false;
-                g_GLESFuncs.glFramebufferTextureLayer(glFBOTarget, glBackendAttachment, textureId,
-                                                      static_cast<GLint>(surface.Level),
-                                                      static_cast<GLint>(surface.Layer));
+                g_GLESFuncs.glFramebufferTextureLayer(target, attachment, name, level, layer);
             } else {
-                auto glTextureTarget = TextureImpl::ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
-                if (glTextureTarget == GL_UNKNOWN_MGL) {
-                    TextureTarget target = TextureTarget::Unknown;
-                    if (!PushedSurfaceTextureTarget(surface, &target)) {
-                        return false;
-                    }
-                    glTextureTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(target);
+                auto glTarget = TextureImpl::ConvertTextureUploadTargetToBackendGLEnum(uploadTarget);
+                if (glTarget == GL_UNKNOWN_MGL) {
+                    glTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(AttachmentTextureTarget(surface));
                 }
-                const Bool cubeFace = glTextureTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
-                                      glTextureTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
-                if (!cubeFace && glTextureTarget != GL_TEXTURE_2D && glTextureTarget != GL_TEXTURE_2D_MULTISAMPLE) {
-                    return false;
-                }
-                // A generated name without storage may still need its first bind.
-                if (!texture.HasBackendStorage()) {
-                    texture.Bind(cubeFace ? GL_TEXTURE_CUBE_MAP : glTextureTarget);
-                }
-                g_GLESFuncs.glFramebufferTexture2D(glFBOTarget, glBackendAttachment, glTextureTarget, textureId,
-                                                   static_cast<GLint>(surface.Level));
+                const Bool cubeFace =
+                    glTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && glTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+                if (!cubeFace && glTarget != GL_TEXTURE_2D && glTarget != GL_TEXTURE_2D_MULTISAMPLE) return false;
+                if (!texture.HasBackendStorage()) texture.Bind(cubeFace ? GL_TEXTURE_CUBE_MAP : glTarget);
+                g_GLESFuncs.glFramebufferTexture2D(target, attachment, glTarget, name, level);
             }
             return true;
         }
 
-        // Storage sync and write tracking still run when the physical point already
-        // has the right attachment. A recreated native name requires reattachment.
-        static Bool SyncAttachmentSurface(GLenum glFBOTarget, const MG_Pipe::MGPSurface& surface,
-                                          GLenum glBackendAttachment, Bool attach) {
-            if (!surface.HasAttachment()) {
-                // An empty point: the caller detached it on exactly this test, so attaching
-                // nothing here is the whole of the agreement. (The legacy arm does the same.)
-                return true;
-            }
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindTexture) {
-                auto* attachment = surface.Texture;
-                if (!attachment) return false;
-                const auto& backendTextureObject = TextureImpl::EnsureTextureTwin(*attachment);
-                const Uint64 generation = g_attachmentBackendIdGeneration;
-                const GLuint oldName = backendTextureObject->GetBackendTextureId();
-                backendTextureObject->SyncMipmapsToBackend(*attachment);
-                // From here on every draw, clear and blit into this framebuffer can write the
-                // texture behind the staged shadow's back (the frontend arm's note, by handle).
-                TextureImpl::NoteDriverSideTextureWrite(*attachment);
-                if (!attach && generation == g_attachmentBackendIdGeneration &&
-                    oldName == backendTextureObject->GetBackendTextureId())
-                    return true;
-                return AttachTextureSurface(glFBOTarget, glBackendAttachment, surface, *backendTextureObject);
-            }
-            if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindRenderbuffer) {
-                // Same order as the texture arm above, for the same reason (N-3).
-                if (!PipeTwinHandleIsAdoptable(RenderbufferImpl::g_backendRenderbufferObjects, surface.Res,
-                                               "renderbuffer")) {
-                    return false;
-                }
-                auto* twinSlot =
-                    AdoptTwinByHandle(RenderbufferImpl::g_backendRenderbufferObjects, surface.Res, "renderbuffer");
-                if (twinSlot == nullptr) {
-                    return false;
-                }
-                if (!*twinSlot) {
-                    *twinSlot = MakeShared<RenderbufferImpl::BackendRenderbufferObject>();
-                }
-                SharedPtr<RenderbufferImpl::BackendRenderbufferObject> backendRenderbufferObject = *twinSlot;
-                if (!backendRenderbufferObject) {
-                    MGLOG_E_ONCE("%s: No backend renderbuffer found for FBO attachment.", __func__);
-                    return false;
-                }
-                // P5e (fb): the four allocation values were already record-supplied (D-D2); what
-                // moves here is the LOOKUP - the handle the surface carries, never HandleOf on
-                // an object the apply thread was handed.
-                //
-                // P5e (fix1, ID-81): arm-selected for the texture arm's reason, and here it is a
-                // BEHAVIOR difference even though the by-handle body dereferences nothing: the
-                // object form reports a refused allocation to the application through the live
-                // GLContext (RecordError) and the by-handle form deliberately does not, because
-                // under a transport there is no application on this side to report it to. On the
-                // push-monolith arm there is, so the monolith arm keeps the object form.
-                const Uint64 generation = g_attachmentBackendIdGeneration;
-                const GLuint oldName = backendRenderbufferObject->GetBackendRenderbufferId();
-                backendRenderbufferObject->SyncToBackendByHandle(surface.Res);
-                if (!attach && generation == g_attachmentBackendIdGeneration &&
-                    oldName == backendRenderbufferObject->GetBackendRenderbufferId())
-                    return true;
-                g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, glBackendAttachment, GL_RENDERBUFFER,
-                                                      backendRenderbufferObject->GetBackendRenderbufferId());
-                return true;
-            }
-            MGLOG_E_ONCE("MGPipe: attachment surface {%u, %u} carries Kind=%u, which is neither a texture "
-                         "nor a renderbuffer nor an empty point - refusing to attach",
-                         surface.Res.Slot, surface.Res.Gen, surface.Kind);
-            return false;
+        void BackendFramebufferObject::SyncReadBuffer() {
+            auto point = m_framebuffer.GetReadBuffer();
+            if (point < FramebufferAttachmentType::Color0 || point > FramebufferAttachmentType::Color31 ||
+                m_framebuffer.GetAttachment(point).IsEmpty())
+                point = FramebufferAttachmentType::None;
+            const GLenum selected = GetBackendAttachmentType(point);
+            if (selected == m_backendReadBuffer) return;
+            Bind(FramebufferTarget::Read);
+            g_GLESFuncs.glReadBuffer(selected);
+            m_backendReadBuffer = selected;
         }
 
-        // The read attachment's storage carries an alpha channel its frontend format does not
-        // (the three-channel color-renderable widening). GL answers such a read with 1.0, but
-        // the storage holds whatever the draw wrote there, so the readback has to overwrite it.
-        Bool IsAlphaWidenedFallbackReadAttachment() {
-            const auto* record = MG_Pipe::MGPipeApplier().ReadFramebuffer();
-            return record && IsAlphaWidenedColorSurface(record->ReadSurface);
-        }
-
-        Bool IsFixedPointFallbackReadAttachment() {
-            const auto* record = MG_Pipe::MGPipeApplier().ReadFramebuffer();
-            return record && record->ReadSurface.Kind != MG_Pipe::kMGPipeSurfaceKindNone &&
-                   IsSnormFormat(static_cast<TextureInternalFormat>(record->ReadSurface.InternalFormat));
-            const auto& readFBO =
-                MG_Pipe::gPipeInputs->GetFramebufferBindingSlot(FramebufferTarget::Read).GetBoundObject();
-            if (!readFBO) {
-                return false;
-            }
-            const auto readBuffer = readFBO->GetReadBuffer();
-            if (readBuffer < FramebufferAttachmentType::Color0 || readBuffer > FramebufferAttachmentType::Color31) {
-                return false;
-            }
-            // Any signed-normalized attachment, not just the ones currently substituted:
-            // ES has no GL_CLAMP_READ_COLOR at all, so even a natively stored SNORM buffer
-            // hands back the negative half that desktop GL clamps away.
-            const auto& attachmentObject = readFBO->GetAttachment(readBuffer);
-            if (attachmentObject.IsTexture()) {
-                const auto& textureObject = attachmentObject.GetTexture();
-                return textureObject && IsSnormFormat(textureObject->GetFormat());
-            }
-            if (attachmentObject.IsRenderbuffer()) {
-                const auto& renderbufferObject = attachmentObject.GetRenderbuffer();
-                return renderbufferObject && IsSnormFormat(renderbufferObject->GetInternalFormat());
-            }
-            return false;
-        }
-
-        const MG_Pipe::MGPFramebufferState* PushedFramebufferRecord(MG_Pipe::MGPipeHandle fbo) {
-            // FramebufferRecordFor answers null for the null handle and for a slot nothing has
-            // described (both silent - that is every framebuffer before its first emission), and
-            // refuses a stale generation loudly while counting it in
-            // StaleFramebufferRecordLookups. So there is no second emptiness test here to get out
-            // of step with the applier's, and none of the three cases is a binding question.
-            return MG_Pipe::MGPipeApplier().FramebufferRecordFor(fbo);
-        }
-
-        // The record's DrawBuffers[] is an ATTACHMENT INDEX with -1 for None (D-C1), which is
-        // what the frontend array holds for every framebuffer that has a twin. It deliberately
-        // cannot spell FrontLeft / FrontRight / BackLeft / BackRight: those are the DEFAULT
-        // framebuffer's own tokens, the default framebuffer has no BackendFramebufferObject at
-        // all (it is pDefaultFramebufferInfo->defaultFBO, which is why MGPipeHandles.h reserves
-        // {0,1} for it), and the legacy arm's branch for them says so in as many words - "shouldn't
-        // remap". So the conversion below is total for every object that reaches this twin, and
-        // the record's IsDefault is the thing a later phase would test if that ever changed.
-        static void DecodePushedDrawBuffers(const MG_Pipe::MGPFramebufferState& record,
-                                            FramebufferAttachmentType* out) {
-            for (Uint i = 0; i < MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS; ++i) {
-                const Int8 index = record.DrawBuffers[i];
-                out[i] = index < 0 ? FramebufferAttachmentType::None
-                                   : static_cast<FramebufferAttachmentType>(
-                                         static_cast<Int>(FramebufferAttachmentType::Color0) + index);
+        void BackendFramebufferObject::UpdateDrawFormatMasks() {
+            m_snormMask = m_unormMask = m_widenedAlphaMask = m_integerMask = 0;
+            for (Uint i = 0; i < m_frontendDrawBuffers.size(); ++i) {
+                const auto point = m_frontendDrawBuffers[i];
+                if (point < FramebufferAttachmentType::Color0 || point > FramebufferAttachmentType::Color31) continue;
+                const auto& attachment = m_framebuffer.GetAttachment(point);
+                if (attachment.IsEmpty()) continue;
+                const auto format = attachment.GetInternalFormat();
+                if (IsIntegerColorFormat(format)) m_integerMask |= 1u << i;
+                if (AddsAlpha(attachment)) m_widenedAlphaMask |= 1u << i;
+                if (!IsSnormFormat(format) && !IsUnormFormat(format)) continue;
+                const Bool caveat =
+                    attachment.IsTexture()
+                        ? TextureImpl::ShouldUseCaveatTextureFormat(format, AttachmentTextureTarget(attachment))
+                        : TextureImpl::ShouldUseCaveatRenderbufferFormat(format);
+                if (caveat) (IsSnormFormat(format) ? m_snormMask : m_unormMask) |= 1u << i;
             }
         }
 
-        // P5e (fb, §5.4): the record half of SyncReadBufferToBackend, lifted out of it so the
-        // by-handle sync can run it WITHOUT a frontend object. Nothing inside reads one: the
-        // frontend index was only ever a diagnostic, and it is passed as a number now
-        // (GlNameForDiag is 0 on the handle arm, which reads as "the record did not say").
-        void BackendFramebufferObject::ApplyReadBufferFromRecord(const MG_Pipe::MGPFramebufferState& record,
-                                                                 Uint glNameForDiag) {
-            // D-C1 makes the NULL Res the spelling of "no attachment" and c0c's
-            // kMGPipeSurfaceKindNone makes Kind agree with it on a zero-initialized record.
-            // Res stays the test - it is the one D-C1 fixes - and Kind is CROSS-CHECKED
-            // rather than consulted: the two are one statement the emitter has to make
-            // twice, and a record where they disagree is a seam defect, not an empty point.
-            // Picking a winner silently is what this refuses to do.
-            const Bool readSurfaceEmpty = !record.ReadSurface.HasAttachment();
-            if (readSurfaceEmpty != (record.ReadSurface.Kind == MG_Pipe::kMGPipeSurfaceKindNone)) {
-                MGLOG_E_ONCE("MGPipe: framebuffer %u's resolved read surface says Res={%u, %u} and "
-                             "Kind=%u, which disagree about whether it names anything - refusing "
-                             "rather than choosing one of them",
-                             glNameForDiag, record.ReadSurface.Res.Slot, record.ReadSurface.Res.Gen,
-                             record.ReadSurface.Kind);
-                return;
-            }
-            FramebufferAttachmentType pushedReadBuf = FramebufferAttachmentType::None;
-            if (!readSurfaceEmpty) {
-                // EVERY FIELD THAT IDENTIFIES THE IMAGE, not the three v1 compared (m-4).
-                // The same image legally sits at two color points - a layered attachment of
-                // one array and a single slice of it are different surfaces of one Res - so a
-                // partial comparison resolves to the lower index and the refusal branch below
-                // ("refusing to guess") would then be doing part of the guessing itself.
-                // InternalFormat and TextureTarget are properties of the RESOURCE rather than
-                // of the point, so they add nothing to the identity and are left out.
-                Bool matched = false;
-                for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
-                    const auto& color = record.Color[i];
-                    if (color.SameObject(record.ReadSurface) && color.Layered == record.ReadSurface.Layered &&
-                        color.Level == record.ReadSurface.Level && color.NumViews == record.ReadSurface.NumViews &&
-                        color.Layer == record.ReadSurface.Layer &&
-                        color.UploadTarget == record.ReadSurface.UploadTarget) {
-                        pushedReadBuf = static_cast<FramebufferAttachmentType>(
-                            static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(i));
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    MGLOG_E_ONCE("MGPipe: framebuffer %u's resolved read surface {%u, %u} matches no "
-                                 "color attachment of its own record - refusing to guess a read "
-                                 "buffer",
-                                 glNameForDiag, record.ReadSurface.Res.Slot, record.ReadSurface.Res.Gen);
-                    return;
-                }
-            }
-            if (pushedReadBuf == m_frontendReadBuffer) {
-                return;
-            }
-            m_frontendReadBuffer = pushedReadBuf;
-
-            const GLenum glPushedReadBuffer = GetBackendAttachmentType(pushedReadBuf);
-            if (m_backendReadBuffer != glPushedReadBuffer) {
-                m_backendReadBuffer = glPushedReadBuffer;
-                // Still bound as READ first, for the reason the legacy arm gives below:
-                // glReadBuffer targets whatever FBO is bound to GL_READ_FRAMEBUFFER.
-                Bind(FramebufferTarget::Read);
-                g_GLESFuncs.glReadBuffer(glPushedReadBuffer);
-            }
+        void BackendFramebufferObject::ApplyDrawFormatMasks() const {
+            PrgramImpl::g_snormFallbackClampOutputMask = m_snormMask;
+            PrgramImpl::g_unormFallbackClampOutputMask = m_unormMask;
+            g_alphaWidenedDrawBufferMask = m_widenedAlphaMask;
+            g_integerColorDrawBufferMask = m_integerMask;
         }
 
-        // P5e (fb): the by-handle entry, for SyncCurrentFBOByRecord's "one object on both
-        // bindings" skip - the one path that applies a read buffer without doing the rest of
-        // the sync. A framebuffer with no record is the caller's seam defect, not a silent
-        // no-op, so it says so.
-        void BackendFramebufferObject::SyncReadBufferToBackendByHandle(MG_Pipe::MGPipeHandle fbo) {
-            const auto* record = PushedFramebufferRecord(fbo);
-            if (record == nullptr) {
-                MGLOG_E_ONCE("MGPipe: framebuffer handle {%u, %u} has no applier record, so its read "
-                             "buffer cannot be pushed",
-                             fbo.Slot, fbo.Gen);
-                return;
+        Bool BackendFramebufferObject::ReadyForIndexedDraw() const {
+            if (!m_framebuffer.CheckCompleteness()) return false;
+            for (const auto& attachment : m_framebuffer.GetAllAttachmentObjects()) {
+                if (attachment.IsLayered() || attachment.IsMultiview()) return false;
+                if (const auto* texture = attachment.GetTexture().get()) {
+                    const auto* twin = TextureImpl::FindTextureTwin(texture);
+                    if (!twin || !twin->IsDrawSyncClean(*texture)) return false;
+                }
             }
-            ApplyReadBufferFromRecord(*record, 0);
+            return true;
         }
 
         Bool BackendFramebufferObject::RecomputeBackendColorSlots(
@@ -611,15 +388,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // index the frontend accepted is always < slotCount. Indices at or above it can never own
             // an image and stay on their identity point - never touched, never a GL error.
             const Uint slotCount =
-                std::min<Uint>(MAX_COLOR_ATTACHMENT_SLOTS,
-                               static_cast<Uint>(std::max<Int>(g_GLESCapabilities.MaxColorAttachments, 1)));
+                std::min<Uint>(ColorSlots, static_cast<Uint>(std::max<Int>(g_GLESCapabilities.MaxColorAttachments, 1)));
 
-            GLenum newSlots[MAX_COLOR_ATTACHMENT_SLOTS];
-            for (Uint i = 0; i < MAX_COLOR_ATTACHMENT_SLOTS; ++i) {
+            GLenum newSlots[ColorSlots];
+            for (Uint i = 0; i < ColorSlots; ++i) {
                 newSlots[i] = GL_COLOR_ATTACHMENT0 + i;
             }
-            Bool assigned[MAX_COLOR_ATTACHMENT_SLOTS] = {false};
-            Bool slotTaken[MAX_COLOR_ATTACHMENT_SLOTS] = {false};
+            Bool assigned[ColorSlots] = {false};
+            Bool slotTaken[ColorSlots] = {false};
 
             // 1. ES pins draw-buffer slot s to GL_COLOR_ATTACHMENTs, so an attachment named by draw
             //    buffer slot s has no choice: its image must sit at backend point s. This has to
@@ -676,233 +452,129 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
 
             Bool moved = false;
-            for (Uint a = 0; a < MAX_COLOR_ATTACHMENT_SLOTS; ++a) {
+            for (Uint a = 0; a < ColorSlots; ++a) {
                 if (m_backendColorSlots[a] == newSlots[a]) {
                     continue;
                 }
                 m_backendColorSlots[a] = newSlots[a];
                 moved = true;
-                // This attachment's image now belongs at a different backend point. Its frontend
-                // version has not changed, so the attachment loop would skip it; force it.
-                m_syncedFrontendAttachmentVersions[static_cast<SizeT>(FramebufferAttachmentType::Color0) + a] =
-                    static_cast<Uint16>(~0u);
             }
             return moved;
         }
 
-        // ---- P5e (fb, CONTRACT-P5E.md §5.4): the reverse index, texture -> framebuffers ------
-        //
-        // WHY IT EXISTS. ScopedDetachedTextureFramebufferAttachments used to answer "which
-        // framebuffers currently have this texture attached" by walking every live twin and
-        // reading each one's FRONTEND attachment array. Under P5e that walk is the last place
-        // the server holds a frontend framebuffer across records - id re-typed ForEachLive and
-        // left the StateForHandle read greppable, naming this package as the one that replaces
-        // it. The records already carry the answer: every applied set_framebuffer_state names
-        // its eleven surfaces, so the relation is maintained where the record is consumed.
-        //
-        // ---- P5e (fb, §5.4): BackendFramebufferObject::SyncToBackend BY HANDLE ---------------
-        //
-        // The record's ELEVEN SURFACES ARE THE POINT SET. The object form walks the frontend's
-        // 41 attachment points to learn which exist; this one does not have to, because the
-        // emitter REFUSES a framebuffer holding a point at or above the wire width
-        // (FramebufferEmit.h's two refusals) and the FRONT/BACK tokens belong to the default
-        // framebuffer, which has no twin. So Color[0..7] + Depth + Stencil is the whole of it,
-        // and a framebuffer that could not be described that way never produced a record at all.
-        //
-        // Per-point state is keyed by the physical ES attachment index. Draw-buffer
-        // remapping can move a logical color attachment without changing its surface.
-        void BackendFramebufferObject::SyncToBackendByHandle(MG_Pipe::MGPipeHandle fbo, FramebufferTarget asTarget) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            const MG_Pipe::MGPFramebufferState* const recordPtr = PushedFramebufferRecord(fbo);
-            if (recordPtr == nullptr) {
-                MGLOG_E_ONCE("MGPipe: framebuffer handle {%u, %u} has no applier record, so it is not "
-                             "configured here; nothing is bound by this refusal, but the caller's own "
-                             "bind still targets it",
-                             fbo.Slot, fbo.Gen);
-                return;
-            }
-            const MG_Pipe::MGPFramebufferState& record = *recordPtr;
-            if (record.IsDefault != 0) {
-                // The default framebuffer has no twin (pDefaultFramebufferInfo->defaultFBO is the
-                // frontend object and MGPipeHandles.h reserves {0,1} for it), so reaching this
-                // body with one is a caller that skipped its own IsDefault branch.
-                MGLOG_E_ONCE("MGPipe: framebuffer handle {%u, %u} describes the DEFAULT framebuffer, "
-                             "which has no twin to configure",
-                             fbo.Slot, fbo.Gen);
-                return;
-            }
-            // Kept in step for the monolith-glue overloads that still resolve their record
-            // through it (SyncReadBufferToBackend's push arm).
-            m_pushedSyncHandle = fbo;
-            const GLenum glFBOTarget = MG_Util::ConvertFramebufferTargetToGLEnum(asTarget);
-            Bind(asTarget);
-
-            FramebufferObject::FramebufferAttachmentArray stateDrawBuffers{};
-            DecodePushedDrawBuffers(record, stateDrawBuffers.data());
-
-            // 1. Remap draw buffers. Same rule as the object form: glDrawBuffers writes the
-            //    DRAW-bound framebuffer's state, so a READ-only sync must neither issue it nor
-            //    stamp the memo (the Minecraft 26.x OIT bug the object form names).
-            Bool attachmentPointsMoved = false;
-            const Bool drawBufferClean =
-                memcmp(m_frontendDrawBuffers, stateDrawBuffers.data(),
-                       FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType)) == 0;
-            const Bool drawBuffersMoved = !drawBufferClean && asTarget == FramebufferTarget::Draw;
-            if (drawBuffersMoved) {
-                memcpy(m_frontendDrawBuffers, stateDrawBuffers.data(),
-                       FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType));
-                std::fill(m_backendDrawBuffers, m_backendDrawBuffers + FramebufferObject::MAX_DRAW_BUFFERS, GL_NONE);
-                int nEffectiveBuffers = 0;
-                for (GLint i = 0; i < FramebufferObject::MAX_DRAW_BUFFERS; ++i) {
-                    const auto frontendBuf = stateDrawBuffers[i];
-                    if (frontendBuf == FramebufferAttachmentType::None) {
-                        m_backendDrawBuffers[i] = GL_NONE;
-                        continue;
+        void BackendFramebufferObject::SyncToBackend(FramebufferTarget target) {
+            using SharedClock = MG_State::GLState::ShareGroupState::SharedClock;
+            const Uint64 sharedVersion =
+                MG_State::pGLContext->GetShareGroup()->ReadSharedClock(SharedClock::FramebufferAttachment);
+            const Uint64 version = m_framebuffer.GetObjectVersion();
+            Bool remapped = false;
+            if (target == FramebufferTarget::Draw && m_drawVersion != version) {
+                const auto& drawBuffers = m_framebuffer.GetDrawBuffers();
+                if (m_frontendDrawBuffers != drawBuffers) {
+                    m_frontendDrawBuffers = drawBuffers;
+                    remapped = RecomputeBackendColorSlots(drawBuffers);
+                    decltype(m_backendDrawBuffers) backend{};
+                    GLsizei count = 1;
+                    for (Uint i = 0; i < drawBuffers.size(); ++i) {
+                        if (drawBuffers[i] == FramebufferAttachmentType::None) continue;
+                        backend[i] = GL_COLOR_ATTACHMENT0 + i;
+                        count = i + 1;
                     }
-                    // DecodePushedDrawBuffers cannot produce a FRONT/BACK token - those are the
-                    // default framebuffer's own and it has no twin - so the object form's
-                    // "shouldn't remap" branch has no counterpart here.
-                    m_backendDrawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
-                    nEffectiveBuffers = i + 1;
+                    if (backend != m_backendDrawBuffers) {
+                        Bind(FramebufferTarget::Draw);
+                        g_GLESFuncs.glDrawBuffers(count, backend.data());
+                        m_backendDrawBuffers = backend;
+                    }
                 }
-                g_GLESFuncs.glDrawBuffers(nEffectiveBuffers, m_backendDrawBuffers);
-                if (RecomputeBackendColorSlots(stateDrawBuffers)) {
-                    m_frontendReadBuffer = FramebufferAttachmentType::Unknown;
-                    attachmentPointsMoved = true;
+                m_drawVersion = version;
+                UpdateDrawFormatMasks();
+            }
+            const Bool changed = remapped || version != m_attachmentVersion ||
+                                 sharedVersion != m_sharedAttachmentVersion ||
+                                 g_attachmentBackendIdGeneration != m_syncedBackendIdGeneration;
+            if (changed) {
+                SyncAttachments(target, version, sharedVersion);
+                UpdateDrawFormatMasks();
+            }
+            if (remapped) m_syncedReadVersion = ~Uint64{0};
+            if (target == FramebufferTarget::Read && (changed || m_syncedReadVersion != version)) {
+                SyncReadBuffer();
+                m_syncedReadVersion = version;
+            }
+            if (target == FramebufferTarget::Draw) ApplyDrawFormatMasks();
+        }
+
+        void BackendFramebufferObject::SyncAttachments(FramebufferTarget target, Uint64 version, Uint64 sharedVersion) {
+            const GLenum glTarget = MG_Util::ConvertFramebufferTargetToGLEnum(target);
+            Bool hasAttachment = false;
+            Bool allSynced = true;
+            const auto syncPoint = [&](FramebufferAttachmentType point, SizeT slot) {
+                const auto& attachment = m_framebuffer.GetAttachment(point);
+                const GLenum glPoint = GetBackendAttachmentType(point);
+                auto& held = m_physicalAttachments[slot];
+                NativeAttachment native;
+                TextureImpl::BackendTextureObject* texture = nullptr;
+                if (attachment.IsTexture()) {
+                    auto& frontend = *attachment.GetTexture();
+                    auto& twin = *TextureImpl::EnsureTextureTwin(frontend);
+                    twin.SyncMipmapsToBackend(frontend);
+                    TextureImpl::NoteDriverSideTextureWrite(frontend);
+                    texture = &twin;
+                    native = {frontend.GetLifetimeId(),     twin.GetBackendTextureId(),
+                              attachment.GetTextureLevel(), attachment.GetTextureLayer(),
+                              attachment.GetNumViews(),     AttachmentUploadTarget(attachment),
+                              attachment.IsLayered(),       true};
+                } else if (attachment.IsRenderbuffer()) {
+                    const auto& frontend = *attachment.GetRenderbuffer();
+                    auto& twin = RenderbufferImpl::EnsureRenderbufferTwin(frontend);
+                    twin.SyncToBackend(frontend);
+                    native = {frontend.GetLifetimeId(), twin.GetBackendRenderbufferId()};
                 }
-            }
-
-            // The four cross-object masks, off the record's own surfaces (ID-12 DV-5).
-            if (asTarget == FramebufferTarget::Draw) {
-                Uint32 snormClampOutputMask = 0;
-                Uint32 unormClampOutputMask = 0;
-                Uint32 alphaWidenedMask = 0;
-                Uint32 integerColorMask = 0;
-                for (Uint i = 0; i < FramebufferObject::MAX_DRAW_BUFFERS && i < 32; ++i) {
-                    const auto frontendBuf = stateDrawBuffers[i];
-                    if (frontendBuf < FramebufferAttachmentType::Color0 ||
-                        frontendBuf > FramebufferAttachmentType::Color31) {
-                        continue;
-                    }
-                    const MG_Pipe::MGPSurface* surface = PushedSurfaceForAttachment(record, frontendBuf);
-                    if (surface == nullptr) continue; // unrepresentable: DecodePushedDrawBuffers' range
-                    if (IsSnormFallbackSurface(*surface)) {
-                        snormClampOutputMask |= (1u << i);
-                    } else if (IsUnormFallbackSurface(*surface)) {
-                        unormClampOutputMask |= (1u << i);
-                    }
-                    if (IsAlphaWidenedColorSurface(*surface)) alphaWidenedMask |= (1u << i);
-                    if (IsIntegerColorSurface(*surface)) integerColorMask |= (1u << i);
-                }
-                PrgramImpl::g_snormFallbackClampOutputMask = snormClampOutputMask;
-                PrgramImpl::g_unormFallbackClampOutputMask = unormClampOutputMask;
-                g_alphaWidenedDrawBufferMask = alphaWidenedMask;
-                g_integerColorDrawBufferMask = integerColorMask;
-            }
-
-            // 2. Remap read buffer, READ-target only, for the reason the object form gives.
-            if (asTarget == FramebufferTarget::Read) {
-                ApplyReadBufferFromRecord(record, 0);
-            }
-
-            // 3. The attachments. Three gates, and the key is the object's rather than the
-            //    binding's: idGenerationMoved ("I re-minted a driver id, so a point may hold a
-            //    dead one"), attachmentPointsMoved ("the color permutation moved, so a point
-            //    whose record did not change still has to be re-issued") and the record hash.
-            //    NOT m_syncedRecordHashes: the per-target array is the object arm's re-arm
-            //    trigger, and the points written below belong to the driver FBO rather than to
-            //    the binding they were walked for - see m_syncedAttachmentRecordHash.
-            const Bool idGenerationMoved = m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration;
-            if (idGenerationMoved) {
-                m_syncedBackendIdGeneration = g_attachmentBackendIdGeneration;
-            }
-            const Bool syncAttachments =
-                idGenerationMoved || attachmentPointsMoved || m_syncedAttachmentRecordHash != record.ContentHash;
-            if (syncAttachments) {
-                Bool allSynced = true;
-                const auto applyPoint = [&](FramebufferAttachmentType point, const MG_Pipe::MGPSurface& surface) {
-                    const Bool color =
-                        point >= FramebufferAttachmentType::Color0 && point <= FramebufferAttachmentType::Color31;
-                    const GLenum attachment = color ? GetBackendAttachmentType(point)
-                                                    : MG_Util::ConvertFramebufferAttachmentTypeToGLEnum(point);
-                    if (attachment == GL_NONE || attachment == GL_UNKNOWN_MGL) return;
-                    const SizeT slot =
-                        color ? attachment - GL_COLOR_ATTACHMENT0
-                              : MAX_COLOR_ATTACHMENT_SLOTS + (point == FramebufferAttachmentType::Stencil ? 1 : 0);
-                    if (color && slot >= static_cast<SizeT>(g_GLESCapabilities.MaxColorAttachments)) return;
-                    auto& held = m_physicalAttachments[slot];
-                    const Bool empty = !surface.HasAttachment();
-                    if (empty) {
-                        if (!held || held->Kind != MG_Pipe::kMGPipeSurfaceKindNone) {
-                            g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, attachment, GL_RENDERBUFFER, 0);
-                            held = MG_Pipe::MGPSurface{};
-                        }
-                        return;
-                    }
-                    // The physical point can keep its attachment while its storage is synchronized.
-                    const Bool same =
-                        !idGenerationMoved && m_syncedBackendIdGeneration == g_attachmentBackendIdGeneration && held &&
-                        held->SameObject(surface) && held->Level == surface.Level && held->Layer == surface.Layer &&
-                        held->Layered == surface.Layered && held->NumViews == surface.NumViews &&
-                        held->UploadTarget == surface.UploadTarget && held->TextureTarget == surface.TextureTarget;
-                    if (SyncAttachmentSurface(glFBOTarget, surface, attachment, !same)) {
-                        held = surface;
-                    } else {
+                hasAttachment |= !attachment.IsEmpty();
+                if (held == native) return;
+                Bind(target);
+                if (texture) {
+                    if (!AttachTextureSurface(glTarget, glPoint, attachment, *texture)) {
                         held.reset();
                         allSynced = false;
+                        return;
                     }
-                };
-                for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
-                    applyPoint(static_cast<FramebufferAttachmentType>(
-                                   static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(i)),
-                               record.Color[i]);
+                } else {
+                    g_GLESFuncs.glFramebufferRenderbuffer(glTarget, glPoint, GL_RENDERBUFFER, native.Name);
                 }
-                applyPoint(FramebufferAttachmentType::Depth, record.Depth);
-                applyPoint(FramebufferAttachmentType::Stencil, record.Stencil);
-                m_syncedAttachmentRecordHash = allSynced ? record.ContentHash : 0;
+                held = native;
+            };
+            const Uint64 idGeneration = g_attachmentBackendIdGeneration;
+            for (SizeT i = 0, count = ColorAttachmentCount(); i < count; ++i) {
+                const auto point =
+                    static_cast<FramebufferAttachmentType>(static_cast<SizeT>(FramebufferAttachmentType::Color0) + i);
+                syncPoint(point, GetBackendAttachmentType(point) - GL_COLOR_ATTACHMENT0);
             }
+            syncPoint(FramebufferAttachmentType::Depth, ColorSlots);
+            syncPoint(FramebufferAttachmentType::Stencil, ColorSlots + 1);
 
-            // 4. ARB_framebuffer_no_attachments. With no attachment at all the record's geometry
-            //    IS the framebuffer's default width/height/layers/samples (FillGeometry), and the
-            //    driver FBO needs them too: without a default size an attachment-less ES
-            //    framebuffer is incomplete and every draw into it is dropped. With attachments the
-            //    defaults are ignored by GL, so they are only pushed for the empty shape.
-            Bool hasAnyAttachment = !(record.Depth.Kind == MG_Pipe::kMGPipeSurfaceKindNone ||
-                                      MG_Pipe::MGPipeHandleIsNull(record.Depth.Res)) ||
-                                    !(record.Stencil.Kind == MG_Pipe::kMGPipeSurfaceKindNone ||
-                                      MG_Pipe::MGPipeHandleIsNull(record.Stencil.Res));
-            for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments && !hasAnyAttachment; ++i) {
-                hasAnyAttachment = !(record.Color[i].Kind == MG_Pipe::kMGPipeSurfaceKindNone ||
-                                     MG_Pipe::MGPipeHandleIsNull(record.Color[i].Res));
-            }
-            if (!hasAnyAttachment) {
-                const Array<Int, 5> defaults = {
-                    static_cast<Int>(record.Width), static_cast<Int>(record.Height), static_cast<Int>(record.Layers),
-                    std::min<Int>(static_cast<Int>(record.Samples), g_GLESCapabilities.MaxFramebufferSamples),
-                    static_cast<Int>(record.FixedSampleLocations != 0 ? GL_TRUE : GL_FALSE)};
-                if (!m_syncedNoAttachmentDefaultsValid || m_syncedNoAttachmentDefaults != defaults) {
-                    g_GLESFuncs.glFramebufferParameteri(glFBOTarget, GL_FRAMEBUFFER_DEFAULT_WIDTH, defaults[0]);
-                    g_GLESFuncs.glFramebufferParameteri(glFBOTarget, GL_FRAMEBUFFER_DEFAULT_HEIGHT, defaults[1]);
-                    if (g_GLESCapabilities.SupportsFramebufferDefaultLayers) {
-                        g_GLESFuncs.glFramebufferParameteri(glFBOTarget, GL_FRAMEBUFFER_DEFAULT_LAYERS, defaults[2]);
-                    }
-                    g_GLESFuncs.glFramebufferParameteri(glFBOTarget, GL_FRAMEBUFFER_DEFAULT_SAMPLES, defaults[3]);
-                    g_GLESFuncs.glFramebufferParameteri(glFBOTarget, GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS,
-                                                        defaults[4]);
-                    m_syncedNoAttachmentDefaults = defaults;
-                    m_syncedNoAttachmentDefaultsValid = true;
+            if (!hasAttachment) {
+                const Array<Int, 5> values{
+                    m_framebuffer.GetDefaultWidth(), m_framebuffer.GetDefaultHeight(), m_framebuffer.GetDefaultLayers(),
+                    std::min(m_framebuffer.GetDefaultSamples(), g_GLESCapabilities.MaxFramebufferSamples),
+                    m_framebuffer.GetDefaultFixedSampleLocations() ? GL_TRUE : GL_FALSE};
+                constexpr Array<GLenum, 5> params{GL_FRAMEBUFFER_DEFAULT_WIDTH, GL_FRAMEBUFFER_DEFAULT_HEIGHT,
+                                                  GL_FRAMEBUFFER_DEFAULT_LAYERS, GL_FRAMEBUFFER_DEFAULT_SAMPLES,
+                                                  GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS};
+                for (SizeT i = 0; i < params.size(); ++i) {
+                    if (values[i] == m_syncedDefaults[i] ||
+                        (i == 2 && !g_GLESCapabilities.SupportsFramebufferDefaultLayers))
+                        continue;
+                    Bind(target);
+                    g_GLESFuncs.glFramebufferParameteri(glTarget, params[i], values[i]);
                 }
+                m_syncedDefaults = values;
             }
-
-            // The walk itself can re-mint a driver id (the storage sync behind a texture
-            // surface), invalidating points this walk already attached. Re-enter until the
-            // generation is quiescent, exactly as the object form does - every pass syncs each
-            // dirty texture clean, so each repeat finds strictly fewer re-mints.
-            if (m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration) {
-                SyncToBackendByHandle(fbo, asTarget);
-            }
+            m_attachmentVersion = allSynced ? version : ~Uint64{0};
+            m_sharedAttachmentVersion = sharedVersion;
+            m_syncedBackendIdGeneration = idGeneration;
+            // A texture view can remint a name that also appeared at an earlier point in the walk.
+            if (idGeneration != g_attachmentBackendIdGeneration) SyncAttachments(target, version, sharedVersion);
         }
 
         GLenum BackendFramebufferObject::GetBackendAttachmentType(FramebufferAttachmentType frontendAtt) const {
@@ -920,17 +592,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return m_backendColorSlots[index];
         }
 
-        TwinRegistry<MG_State::GLState::FramebufferObject, BackendFramebufferObject, MG_Pipe::MGPipeKind::Framebuffer>
-            g_backendFramebufferObjects;
-        Array<Uint16, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedSlotVersions = {0};
-        // Tracks the bound FBO's object version (bumped on any attachment/drawbuffer change)
-        // per target: re-attaching textures or changing draw buffers on an already-bound FBO
-        // must re-sync it even when the binding-slot version has not moved.
-        Array<Uint16, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedObjectVersions = {0};
-        Array<MG_State::GLState::FramebufferObject*, SizeT(FramebufferTarget::FramebufferTargetCount)>
-            g_fboSyncedObjects = {};
         Uint64 g_attachmentBackendIdGeneration = 0;
-        Array<Uint64, SizeT(FramebufferTarget::FramebufferTargetCount)> g_fboSyncedBackendIdGenerations = {0};
     } // namespace FramebufferImpl
 
     namespace ScratchFBOImpl {
@@ -1285,143 +947,59 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace PixelStoreImpl
 
     namespace RenderbufferImpl {
-        BackendRenderbufferObject::BackendRenderbufferObject() {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
+        BackendRenderbufferObject& EnsureRenderbufferTwin(const RenderbufferObject& renderbuffer) {
+            auto& twin = renderbuffer.BackendRenderbuffer();
+            if (!twin || !twin->OwnsCurrentNamespace()) twin = MakeShared<BackendRenderbufferObject>();
+            return *twin;
+        }
+
+        BackendRenderbufferObject::BackendRenderbufferObject()
+            : m_contextGeneration(g_backendContextGeneration), m_nativeNamespace(ActiveNativeContext().Objects),
+              m_nativeNamespaceSerial(CurrentNativeObjectNamespaceSerial()) {
             g_GLESFuncs.glGenRenderbuffers(1, &m_backendRBOId);
-            m_contextGeneration = g_backendContextGeneration;
-            if (m_backendRBOId == 0) {
-                MGLOG_E_ONCE("Failed to generate renderbuffer object.");
-                MGLOG_E_ONCE("ES glGetError(): %s", MG_Util::ConvertGLEnumToString(g_GLESFuncs.glGetError()).c_str());
-            }
+        }
+
+        Bool BackendRenderbufferObject::OwnsCurrentNamespace() const {
+            return m_contextGeneration == g_backendContextGeneration &&
+                   m_nativeNamespaceSerial == CurrentNativeObjectNamespaceSerial();
         }
 
         BackendRenderbufferObject::~BackendRenderbufferObject() {
-            if (InProcessTeardown()) {
-                return; // see InProcessTeardown(): the driver may be unloaded already
-            }
-            if (m_backendRBOId == 0) {
-                return;
-            }
-            // No driver-level renderbuffer-binding shadow exists (Bind() always issues the
-            // call), so there is nothing to scrub here - only the id to release.
-            if (m_contextGeneration == g_backendContextGeneration && g_GLESFuncs.glDeleteRenderbuffers) {
+            if (InProcessTeardown() || !m_backendRBOId) return;
+            if (m_contextGeneration != g_backendContextGeneration || !g_GLESFuncs.glDeleteRenderbuffers) return;
+            if (OwnsCurrentNamespace() && IsBackendContextCurrentOnThisThread()) {
                 g_GLESFuncs.glDeleteRenderbuffers(1, &m_backendRBOId);
+            } else if (auto objects = m_nativeNamespace.lock()) {
+                objects->RetireRenderbuffer(m_backendRBOId);
             }
-            m_backendRBOId = 0;
         }
 
-        void BackendRenderbufferObject::Bind() const {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
+        void BackendRenderbufferObject::SyncToBackend(const RenderbufferObject& renderbuffer) {
+            if (m_storageVersion == renderbuffer.GetStorageVersion()) return;
             g_GLESFuncs.glBindRenderbuffer(GL_RENDERBUFFER, m_backendRBOId);
-        }
+            if (!renderbuffer.IsAllocated()) return;
 
-        // P4a (D-D2): the four values BackendRenderbufferObject::SyncToBackend allocates from,
-        // spelled once per arm. Macros for the reason the texture-parameter block gives: in the
-        // PULL build each expands to the pre-P4a expression at its original site, so that
-        // build's tokens and its symbol sizes are unchanged (D-P).
-        //
-        // ARCHITECTURE.md §4.1 keeps the renderbuffer an INDEPENDENT frontend class while giving
-        // it the same discriminated MGPResourceDesc a texture gets, and this is where that pays:
-        // the same four fields, read out of the same record type, with Desc.Target telling the
-        // applier which of the three per-kind tables the record lives in.
-#define MGB_RBO_FORMAT                                                                                                 \
-    (pushedRecord != nullptr ? static_cast<TextureInternalFormat>(pushedRecord->Desc.InternalFormat)                   \
-                             : stateRBOObject->GetInternalFormat())
-#define MGB_RBO_WIDTH                                                                                                  \
-    (pushedRecord != nullptr ? static_cast<Int>(pushedRecord->Desc.Width)                                              \
-                             : static_cast<Int>(stateRBOObject->GetWidth()))
-#define MGB_RBO_HEIGHT                                                                                                 \
-    (pushedRecord != nullptr ? static_cast<Int>(pushedRecord->Desc.Height)                                             \
-                             : static_cast<Int>(stateRBOObject->GetHeight()))
-#define MGB_RBO_SAMPLES                                                                                                \
-    (pushedRecord != nullptr ? static_cast<Int>(pushedRecord->Desc.Samples)                                            \
-                             : static_cast<Int>(stateRBOObject->GetSamples()))
-
-#undef MGB_RBO_FORMAT
-#undef MGB_RBO_WIDTH
-#undef MGB_RBO_HEIGHT
-#undef MGB_RBO_SAMPLES
-
-        // P5e (fb, CONTRACT-P5E.md §5.4): the same allocation, keyed on the renderbuffer HANDLE.
-        //
-        // THE FOUR VALUES WERE ALREADY THE RECORD'S at P4a (D-D2) - what the object form still
-        // needed the frontend for was the LOOKUP, `HandleOf(stateRBOObject.get())`, a
-        // client-allocator probe on the apply thread. On this arm the handle arrives from the
-        // attachment surface that named it, so nothing is probed and nothing is dereferenced.
-        // An OVERLOAD rather than a changed signature (the monolith glue keeps its tokens).
-        void BackendRenderbufferObject::SyncToBackendByHandle(MG_Pipe::MGPipeHandle renderbuffer) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            const MG_Pipe::MGPipeResourceRecord* const pushedRecord = PipeRenderbufferRecordForHandle(renderbuffer);
-            if (pushedRecord == nullptr) {
-                MGLOG_E_ONCE("MGPipe: renderbuffer handle {%u, %u} has no applier record, so its "
-                             "storage cannot be allocated from the pushed descriptor",
-                             renderbuffer.Slot, renderbuffer.Gen);
-                return;
-            }
-            if (m_isInitialized && m_syncedResourceSerial != 0 && m_syncedResourceSerial == pushedRecord->Serial) {
-                return;
-            }
-
-            // A RE-STORAGE IS A REDEFINITION ON THE SAME DRIVER ID (P4a fable seam F-3): the
-            // allocation below re-defines the storage behind the name the framebuffer twins
-            // already attached, and no record of THEIRS moves for it, so the attachment memo
-            // has to be re-armed the same way a texture re-mint arms it. The first allocation
-            // is not a redefinition.
-            if (m_isInitialized) {
-                ++FramebufferImpl::g_attachmentBackendIdGeneration;
-            }
-
-            Bind();
-
-            const auto internalFormat = static_cast<TextureInternalFormat>(pushedRecord->Desc.InternalFormat);
-            const Int width = static_cast<Int>(pushedRecord->Desc.Width);
-            const Int height = static_cast<Int>(pushedRecord->Desc.Height);
-            const Int samples = static_cast<Int>(pushedRecord->Desc.Samples);
+            const auto format = renderbuffer.GetInternalFormat();
             GLenum glInternalFormat, glType, glFormat;
-            TextureImpl::GenerateRenderbufferFormatInfo(internalFormat, &glInternalFormat, &glFormat, &glType);
-
-            // Drain first, for the object form's reason: a driver that refuses the allocation
-            // (a multi-gigabyte renderbuffer is refused routinely) used to leave the twin
-            // claiming storage it does not have, and the attachment then rendered nowhere.
+            TextureImpl::GenerateRenderbufferFormatInfo(format, &glInternalFormat, &glFormat, &glType);
             DebugImpl::ErrorLopper::Clear();
+            const Int samples = renderbuffer.GetSamples();
             if (samples > 0) {
-                const auto backendSamples = static_cast<GLsizei>(ClampSamplesToBackendSupport(
-                    GetRenderbufferFormatCapabilityTargetIndex(), internalFormat, glFormat, samples));
+                const auto backendSamples = ClampSamplesToBackendSupport(GetRenderbufferFormatCapabilityTargetIndex(),
+                                                                         format, glFormat, samples);
                 g_GLESFuncs.glRenderbufferStorageMultisample(GL_RENDERBUFFER, backendSamples, glInternalFormat,
-                                                             static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+                                                             renderbuffer.GetWidth(), renderbuffer.GetHeight());
             } else {
-                g_GLESFuncs.glRenderbufferStorage(GL_RENDERBUFFER, glInternalFormat, static_cast<GLsizei>(width),
-                                                  static_cast<GLsizei>(height));
+                g_GLESFuncs.glRenderbufferStorage(GL_RENDERBUFFER, glInternalFormat, renderbuffer.GetWidth(),
+                                                  renderbuffer.GetHeight());
             }
             if (g_GLESFuncs.glGetError() == GL_OUT_OF_MEMORY) {
-                MGLOG_E_ONCE("Renderbuffer {%u, %u} storage allocation ran out of memory: %dx%d, "
-                             "samples=%d, format=%s",
-                             renderbuffer.Slot, renderbuffer.Gen, width, height, samples,
-                             MG_Util::ConvertGLEnumToString(glInternalFormat).c_str());
-                // NO RecordError HERE. The object form reports the OOM to the application
-                // through the live GLContext; on this arm there is no application on this side
-                // of the wire to report it to, and gPipeInputs->RecordError is itself one of the
-                // BARRIER-PULLED rows (FieldOwnership.def) that rule F forbids an unbarriered
-                // apply to touch. The client raises its own errors from its own validator.
+                MG_State::pGLContext->RecordError(
+                    ErrorCode::OutOfMemory,
+                    MakeUnique<GenericErrorInfo>("DirectGLES", __func__, "Renderbuffer storage allocation failed."));
             }
             DebugImpl::ErrorLopper::Clear();
-
-            m_cacheInternalFormat = internalFormat;
-            m_cacheWidth = width;
-            m_cacheHeight = height;
-            m_cacheSamples = samples;
-            m_syncedResourceSerial = pushedRecord->Serial;
-            m_isInitialized = true;
+            m_storageVersion = renderbuffer.GetStorageVersion();
         }
-
-        TwinRegistry<MG_State::GLState::RenderbufferObject, BackendRenderbufferObject,
-                     MG_Pipe::MGPipeKind::Renderbuffer>
-            g_backendRenderbufferObjects;
     } // namespace RenderbufferImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

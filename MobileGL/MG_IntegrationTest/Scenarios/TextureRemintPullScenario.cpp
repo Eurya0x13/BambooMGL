@@ -69,8 +69,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/P4aFinalFixPeek.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -301,23 +300,9 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
                                     << ")";
             }
 
-            // W2-d: where the peek can see the server's count (monolith, inproc) - and only on a
-            // push build, which is where PipeStats exists; the pull build's peek answers false (P11
-            // M: the skip retired above now runs H there too, and A always did).
-            bool RemintCountVisible() const {
-                unsigned long long ignored = 0;
-                return m_espryt && PeekPipeStatsTextureRemintPulls(&ignored);
-            }
-            unsigned long long RemintCount() {
-                unsigned long long count = 0;
-                EXPECT_TRUE(PeekPipeStatsTextureRemintPulls(&count));
-                return count;
-            }
-
-
-            void ExpectFallbackNamedSince(const PipeStatsWindow::LogMark& mark) {
+            void ExpectFallbackNamedSince(const LibraryLog::LogMark& mark) {
                 if (!m_forced) return;
-                const std::string log = PipeStatsWindow::ReadLaneLogSince(mark);
+                const std::string log = LibraryLog::ReadLaneLogSince(mark);
                 EXPECT_NE(log.find(kFallbackMarker), std::string::npos)
                     << kForceReadbackFailure << " is set but the library log after the image bind carries no '"
                     << kFallbackMarker << "' line: either the knob did not reach the library (the entry "
@@ -335,21 +320,15 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
 
         TEST_F(TextureRemintPullScenario, AnUploadedMutableTextureKeepsItsTexelsAcrossTheImageBind) {
             if (!Ready()) return;
-            const bool counted = RemintCountVisible() && !m_forced;
-            const unsigned long long before = counted ? RemintCount() : 0;
             const GLuint texture = NewTexture();
             const auto pattern = Pattern(kEdge, 0x40);
             glBindTexture(GL_TEXTURE_2D, texture);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kEdge, kEdge, 0, GL_RGBA, GL_UNSIGNED_BYTE, pattern.data());
             NearestWithMaxLevel(texture, 0);
             SyncBySampling(texture);
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             ExpectTexels("an uploaded mutable texture", ImageCopy(texture, 0, GL_RGBA8, "rgba8"), kEdge, pattern);
             ExpectFallbackNamedSince(mark);
-            if (counted) {
-                EXPECT_EQ(RemintCount(), before + 1)
-                    << "the re-mint of a mutable texture the backend already held was not counted (trp=)";
-            }
         }
 
         TEST_F(TextureRemintPullScenario, AGpuClearAfterTheUploadSurvivesTheImageBind) {
@@ -496,8 +475,6 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
 
         TEST_F(TextureRemintPullScenario, AWidenedFormatsGpuClearSurvivesTheCarrierRemint) {
             if (!Ready()) return;
-            const bool counted = RemintCountVisible();
-            const unsigned long long before = counted ? RemintCount() : 0;
             const GLuint texture = NewTexture();
             std::vector<GLubyte> rg(static_cast<std::size_t>(kEdge * kEdge) * 2u, 0x33);
             glBindTexture(GL_TEXTURE_2D, texture);
@@ -512,11 +489,6 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
             SyncBySampling(texture);
             ExpectTexels("a widened rg8 texture's GPU clear", ImageCopy(texture, 0, GL_RG8, "rg8"), kEdge,
                          Solid(kEdge, 128, 64, 0, 255), 2);
-            if (counted) {
-                EXPECT_EQ(RemintCount(), before + 1)
-                    << "the carrier re-mint of a widened texture the backend already held was not counted "
-                       "(trp=)";
-            }
         }
 
         TEST_F(TextureRemintPullScenario, AWidenedFormatsUploadSurvivesTheCarrierRemint) {
@@ -534,7 +506,7 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             NearestWithMaxLevel(texture, 0);
             SyncBySampling(texture);
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             ExpectTexels("a widened rg8 upload", ImageCopy(texture, 0, GL_RG8, "rg8"), kEdge,
                          Solid(kEdge, 0x33, 0x99, 0, 255), 2);
             ExpectFallbackNamedSince(mark);
@@ -554,7 +526,7 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8_SNORM, kEdge, kEdge, 0, GL_RGBA, GL_BYTE, texels.data());
             NearestWithMaxLevel(texture, 0);
             SyncBySampling(texture);
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             ExpectTexels("an RGBA8_SNORM upload", ImageCopy(texture, 0, GL_RGBA8_SNORM, "rgba8_snorm", true), kEdge,
                          Solid(kEdge, 255, 128, 0, 255), 3);
             ExpectFallbackNamedSince(mark);
@@ -575,7 +547,7 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kEdge, kEdge, GL_RGBA, GL_SHORT, texels.data());
             NearestWithMaxLevel(texture, 0);
             SyncBySampling(texture);
-            const auto mark = PipeStatsWindow::MarkLaneLog();
+            const auto mark = LibraryLog::MarkLaneLog();
             ExpectTexels("an RGBA16_SNORM immutable upload",
                          ImageCopy(texture, 0, GL_RGBA16_SNORM, "rgba16_snorm", true), kEdge,
                          Solid(kEdge, 255, 128, 0, 255), 3);

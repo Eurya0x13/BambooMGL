@@ -41,7 +41,7 @@
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
-#include "../Harness/PipeStatsWindow.h"
+#include "../Harness/LibraryLog.h"
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -127,22 +127,22 @@ void main() { o_color = vec4(1.0); }
         // The library log, for the arming assertion. MOBILEGL_LOG_FILE_PATH is read at log-init,
         // every process in the lane appends to it, and only bytes appended after the snapshot
         // count. P11 M2: ON A SPLIT BUILD IT IS A BASE NAME - the library writes one file per role
-        // (PipeStatsWindow.h) - and the latched line comes from the RENDERER, which under a
+        // (LibraryLog.h) - and the latched line comes from the RENDERER, which under a
         // transport is the server role: the apply thread under inproc, the spawned server process
         // under spawn (it inherits this entry's environment, budget and log base included). So the
         // mark and the read cover both roles, as PrimitivesGeneratedNoXfbScenario's arming does; a
         // read of the literal base found no file and reported an unsplit renderer. In the pull
         // build the client role is the whole log.
         std::string LibraryLogPath() {
-            return PipeStatsWindow::LibraryLogPath();
+            return LibraryLog::LibraryLogPath();
         }
 
-        PipeStatsWindow::LogMark LibraryLogSize() {
-            return PipeStatsWindow::MarkLaneLog();
+        LibraryLog::LogMark LibraryLogSize() {
+            return LibraryLog::MarkLaneLog();
         }
 
-        std::string LibraryLogSince(const PipeStatsWindow::LogMark& mark) {
-            return PipeStatsWindow::ReadLaneLogSince(mark);
+        std::string LibraryLogSince(const LibraryLog::LogMark& mark) {
+            return LibraryLog::ReadLaneLogSince(mark);
         }
 
         std::string Describe(const Rgba8& c) {
@@ -338,7 +338,7 @@ void main() { o_color = vec4(1.0); }
                 return ReadPixels(kSide, kSide);
             }
 
-            PipeStatsWindow::LogMark m_logBefore{};
+            LibraryLog::LogMark m_logBefore{};
             GLuint m_vao = 0;
             GLuint m_vbo = 0;
             GLuint m_rectProgram = 0;
