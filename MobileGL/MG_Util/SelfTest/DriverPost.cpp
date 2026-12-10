@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/SelfTest/DriverPost.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -14,16 +15,18 @@
 #include "MG_Util/BackendLoaders/OpenGL/Loader.h"
 #include <Config.h>
 #include <MGGitHash.h>
+#if MOBILEGL_HAS_DIRECT_GLES
 #include <MG_Backend/DirectGLES/BackendObject_DirectGLES.h>
 #include <MG_Backend/DirectGLES/MultiDraw.h>
+#include <MG_Backend/DirectGLES/Utils.h>
+#include <MG_Backend/DirectGLES/SubgroupPolicy.h>
+#endif
 #if MOBILEGL_HAS_DIRECT_VULKAN
 #include <MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h>
 #endif
 // Only for the compile-time MAX_VERTEX_ATTRIBS constant asserted below. The POST still executes no
 // MG_State code: it runs standalone, before MG_State::Init().
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
-#include <MG_Backend/DirectGLES/Utils.h>
-#include <MG_Backend/DirectGLES/SubgroupPolicy.h>
 #include <MG_Backend/SubgroupImplementation.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>

@@ -516,51 +516,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseInstance(0);
     }
 
-    static Bool ClearScissorCoversDrawFramebuffer() {
-        if (!g_GLESCapabilities.MaliGFullScissorClear || !RenderStateImpl::DriverScissorTestEnabled()) return false;
-        Int width = 0, height = 0;
-        if (const auto* framebuffer = BoundFramebufferRecord(FramebufferTarget::Draw);
-            framebuffer && !framebuffer->IsDefault) {
-            width = framebuffer->Width;
-            height = framebuffer->Height;
-        } else if (FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw) == 0) {
-            QueryCurrentSurfaceSize(width, height);
-        }
-        return RenderStateImpl::DriverScissorCovers(width, height);
-    }
-
-    ScopedFramebufferClear::ScopedFramebufferClear(Bool firstDrawUse)
-        : m_fullScissor(ClearScissorCoversDrawFramebuffer()), m_firstDrawUse(firstDrawUse), m_scissor(m_fullScissor) {}
-
-    void ScopedFramebufferClear::DiscardDepthStencil(GLbitfield mask) const {
-        constexpr GLbitfield clearBits = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
-        if (!m_firstDrawUse || (mask & ~clearBits) || !(mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) ||
-            (!m_fullScissor && RenderStateImpl::DriverScissorTestEnabled()) || !g_GLESFuncs.glInvalidateFramebuffer ||
-            RenderStateImpl::DriverRasterizerDiscardEnabled()) {
-            return;
-        }
-        const auto info = FramebufferImpl::CurrentClearDiscardInfo();
-        if (!info.complete) return;
-        const auto& state = MG_Pipe::gPipeInputs->GetRenderStateParameters();
-        const Bool defaultFramebuffer = FramebufferImpl::HasBoundDefaultDrawFramebuffer();
-        GLenum attachments[2];
-        GLsizei count = 0;
-        if ((mask & GL_DEPTH_BUFFER_BIT) && state.DepthMask) {
-            attachments[count++] = defaultFramebuffer ? GL_DEPTH : GL_DEPTH_ATTACHMENT;
-        }
-        if ((mask & GL_STENCIL_BUFFER_BIT) && info.stencilBits > 0) {
-            const Uint stencilMask =
-                info.stencilBits >= 32 ? ~Uint{0} : (Uint{1} << static_cast<Uint>(info.stencilBits)) - 1;
-            // Clears use the front-face stencil write mask for the whole attachment.
-            if ((state.StencilStates[0].WriteMask & stencilMask) == stencilMask) {
-                attachments[count++] = defaultFramebuffer ? GL_STENCIL : GL_STENCIL_ATTACHMENT;
-            }
-        }
-        if (count != 0) {
-            g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, attachments);
-        }
-    }
-
     void Clear(GLbitfield mask) {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
@@ -573,7 +528,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the framebuffer this clear will land on.
         RenderStateImpl::SyncRenderState(/*forColorClear=*/(mask & GL_COLOR_BUFFER_BIT) != 0);
 
-        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
+        BindCurrentFBO(FramebufferTarget::Draw);
 
         // Debug-only diagnostics: is each offscreen clear complete and unscissored?
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG
@@ -692,7 +647,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         if (remainingMask != 0) {
-            if (remainingMask == mask) clear.DiscardDepthStencil(mask);
             g_GLESFuncs.glClear(remainingMask);
         }
     }
@@ -1050,7 +1004,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
-        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::SharedVertexLayout;
+        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer;
         PrepareForDraw(syncBit);
 #if !MOBILEGL_PIPE_VERIFY
         RememberIndexedDrawPreparation();
@@ -1085,7 +1039,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
-        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::SharedVertexLayout;
+        DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer;
         PrepareForDraw(syncBit);
 #if !MOBILEGL_PIPE_VERIFY
         RememberIndexedDrawPreparation();

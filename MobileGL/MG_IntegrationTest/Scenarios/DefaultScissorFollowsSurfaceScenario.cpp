@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/DefaultScissorFollowsSurfaceScenario.cpp
 // Copyright (c) 2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -35,6 +36,67 @@ namespace MGITest {
     namespace {
 
         class DefaultScissorFollowsSurfaceScenario : public ScenarioTest {};
+
+        TEST_F(DefaultScissorFollowsSurfaceScenario, IndexedDrawsRefreshScissorAfterChangingOnlyTheSurface) {
+            if (!Ready() || IsSkipped()) return;
+            const EGLDisplay display = eglGetCurrentDisplay();
+            const EGLContext context = eglGetCurrentContext();
+            const EGLSurface first = eglGetCurrentSurface(EGL_DRAW);
+            EGLint width = 0, height = 0, configId = 0, configs = 0;
+            ASSERT_TRUE(eglQuerySurface(display, first, EGL_WIDTH, &width));
+            ASSERT_TRUE(eglQuerySurface(display, first, EGL_HEIGHT, &height));
+            ASSERT_TRUE(eglQueryContext(display, context, EGL_CONFIG_ID, &configId));
+            const EGLint pick[] = {EGL_CONFIG_ID, configId, EGL_NONE};
+            EGLConfig config = nullptr;
+            ASSERT_TRUE(eglChooseConfig(display, pick, &config, 1, &configs));
+            ASSERT_EQ(configs, 1);
+            const EGLint size[] = {EGL_WIDTH, width * 2, EGL_HEIGHT, height * 2, EGL_NONE};
+            const EGLSurface second = eglCreatePbufferSurface(display, config, size);
+            if (second == EGL_NO_SURFACE) GTEST_SKIP() << "no second pbuffer surface on this platform";
+
+            constexpr auto vertex = R"(#version 330 core
+void main() {
+    const vec2 vertices[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
+    gl_Position = vec4(vertices[gl_VertexID], 0, 1);
+}
+)";
+            constexpr auto fragment = R"(#version 330 core
+out vec4 color;
+void main() { color = vec4(0, 1, 0, 1); }
+)";
+            std::string error;
+            const GLuint program = CompileProgram(vertex, fragment, &error);
+            ASSERT_NE(program, 0u) << error;
+            GLuint vao = 0, indexBuffer = 0;
+            glGenVertexArrays(1, &vao);
+            glBindVertexArray(vao);
+            glGenBuffers(1, &indexBuffer);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuffer);
+            const std::array<GLuint, 3> indices{0, 1, 2};
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
+            glUseProgram(program);
+            glEnable(GL_SCISSOR_TEST);
+            glViewport(0, 0, width * 2, height * 2);
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, nullptr);
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, nullptr);
+            ASSERT_TRUE(eglMakeCurrent(display, second, second, context));
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, nullptr);
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, nullptr);
+            std::array<GLubyte, 4> pixel{};
+            glReadPixels(width * 2 - 1, height * 2 - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+            EXPECT_EQ(pixel[1], 255);
+            EXPECT_EQ(pixel[0], 0);
+
+            ASSERT_TRUE(eglMakeCurrent(display, first, first, context));
+            eglDestroySurface(display, second);
+            glDeleteVertexArrays(1, &vao);
+            glDeleteBuffers(1, &indexBuffer);
+            glUseProgram(0);
+            glDeleteProgram(program);
+            glDisable(GL_SCISSOR_TEST);
+            glViewport(0, 0, width, height);
+            EXPECT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
+        }
 
         TEST_F(DefaultScissorFollowsSurfaceScenario, AClearOnALargerSurfaceMadeCurrentReachesItsFarCorner) {
             if (!Ready() || IsSkipped()) return;

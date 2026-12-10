@@ -828,6 +828,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     // hint about what changed, never a limit on what is shown.
     EGLBoolean SwapBuffersWithDamage(EGLDisplay dpy, EGLSurface draw, const EGLint* rects, EGLint n_rects) {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
 #if MOBILEGL_BUILD_DISAGGREGATED
         // The present is this thread's context's (GLStreamScope in EGLImpl.h).
         if (StreamGateActive()) StreamBindCallingThreadLocked();
@@ -1102,6 +1103,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     EGLBoolean MakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
@@ -1217,6 +1219,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         }
         // Under the operation lock, like every GL call: what ends here writes records.
         const std::lock_guard<std::recursive_mutex> destroyLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         // P14 S1. Read BEFORE the client's own book drops the context: after DestroyContext
         // the handle no longer resolves and the token is unrecoverable. The frame is sent
         // AFTER the client's state machine has accepted the destroy, so one EGL refused never
@@ -1252,6 +1255,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     EGLBoolean DestroySurface(EGLDisplay dpy, EGLSurface surface) {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
@@ -1280,6 +1284,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     EGLBoolean Terminate(EGLDisplay dpy) {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
@@ -1314,6 +1319,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     EGLBoolean ReleaseThread() {
         // EGL thread release also runs when an application thread exits.
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
+        BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         if (!MG_State::pEGLContext) {
             EGLStateContext::ResetThreadAPI();
             return EGL_TRUE;

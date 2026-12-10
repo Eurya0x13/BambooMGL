@@ -370,7 +370,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void InvalidateSyncedRenderState();
 
         Bool DriverScissorTestEnabled();
-        Bool DriverScissorCovers(Int width, Int height);
         Bool DriverRasterizerDiscardEnabled();
 
         void SyncRenderState(Bool forColorClear);
@@ -398,7 +397,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // Defined with the surface registry, below.
     void FlushAheadOfWindowBufferUse();
 
-    Bool BindCurrentFBO(FramebufferTarget target);
+    void BindCurrentFBO(FramebufferTarget target);
 
     void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
                                          const MG_Pipe::MGPipeShaderCsoRecord* programRecord);
@@ -787,8 +786,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // the wrong rows, too - and the image kept the frame it held before.
     class ScopedScissorDisable {
     public:
-        explicit ScopedScissorDisable(Bool disable = true)
-            : m_wasEnabled(disable && RenderStateImpl::DriverScissorTestEnabled()) {
+        ScopedScissorDisable() : m_wasEnabled(RenderStateImpl::DriverScissorTestEnabled()) {
             if (m_wasEnabled) g_GLESFuncs.glDisable(GL_SCISSOR_TEST);
         }
         ~ScopedScissorDisable() {
@@ -799,17 +797,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     private:
         const Bool m_wasEnabled;
-    };
-
-    class ScopedFramebufferClear {
-    public:
-        explicit ScopedFramebufferClear(Bool firstDrawUse);
-        void DiscardDepthStencil(GLbitfield mask) const;
-
-    private:
-        const Bool m_fullScissor;
-        const Bool m_firstDrawUse;
-        ScopedScissorDisable m_scissor;
     };
 
     // Binds the shared scratch FBO at READ (isRead) or DRAW for one temp operation,
@@ -964,9 +951,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 activeToken = 0;
         EGLContext boundContext = EGL_NO_CONTEXT;
         EGLSurface boundDraw = EGL_NO_SURFACE;
-        std::optional<Bool> boundDrawBackBuffered;
-        Int boundDefaultStencilBits = -1;
-        MG_Pipe::MGPipeHandle lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
         // QueryCurrentSurfaceSize's memo (P15): the last answer, good while the session, the
         // registry epoch and the surface-size epoch all hold.
         Bool sizeMemoValid = false;
@@ -975,14 +959,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     };
 
     extern thread_local NativeThreadState t_native;
-
-    namespace FramebufferImpl {
-        inline Bool BeginDrawFramebufferUse(MG_Pipe::MGPipeHandle fbo) {
-            if (!g_GLESCapabilities.MaliGDiscardClearedDepthStencil) return false;
-            // Scratch bindings do not reopen the application's discard opportunity.
-            return !(std::exchange(t_native.lastDrawFramebuffer, fbo) == fbo);
-        }
-    } // namespace FramebufferImpl
 
     static void ResolveNativeKey(Uint64& outSession, Uint64& outToken) {
         if (t_native.forcedValid) {
@@ -1020,8 +996,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight);
 
     EGLSurface CurrentContextDrawSurface();
-    Int CurrentDefaultStencilBits();
-    Bool IsCurrentWindowBackBuffered();
 
     extern thread_local EGLSurface t_ageAskedSurface;
 

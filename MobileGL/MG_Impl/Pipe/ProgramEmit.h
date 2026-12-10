@@ -217,7 +217,7 @@ namespace MobileGL::MG_Pipe {
                     m_lastConstants.Blob.Seg = kMGHostSpanSegNone;
                     m_lastConstants.Blob.Offset = reinterpret_cast<Uint64>(image + first);
                     m_lastConstants.Blob.Size = 0;
-                    MGPipePublishGlobalConstants(m_lastConstants, image + first, length, first);
+                    MGPipeRouteSetGlobalConstants(m_lastConstants, image + first, static_cast<Uint64>(length));
                     latch->ConstantsVersion = version;
                     ++m_constantSets;
                     ++m_constantSpans;
@@ -238,7 +238,7 @@ namespace MobileGL::MG_Pipe {
             // monolith convention (the bytes ride beside the record) that CONTRACT-P5 table 1
             // rule A cannot keep under split. It is the row's largest and least bounded blob,
             // per program per frame, so it is also the one R-10's max-record counter watches.
-            MGPipePublishGlobalConstants(m_lastConstants, image, size);
+            MGPipeRouteSetGlobalConstants(m_lastConstants, image, static_cast<Uint64>(size));
             if (latch != nullptr) {
                 latch->ConstantsLive = true;
                 latch->ConstantsEpoch = m_constantsEpoch;

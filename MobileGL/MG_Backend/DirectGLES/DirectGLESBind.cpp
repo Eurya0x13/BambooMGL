@@ -515,8 +515,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the frontend overload's preprocessed text does not move, so the pull build gains no
         // symbol and no byte. The price is that vi's memo arm is COPIED rather than shared; a
         // shared tail would have rewritten the pull build's one, which G1 measures at 0/0/0/0.
-        void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin, MG_Pipe::MGPipeHandle cso,
-                                              Bool sharedLayout) {
+        void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin, MG_Pipe::MGPipeHandle cso) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -608,7 +607,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 memo.valid = true;
             }
             // Plus the enabled arrays the walk had to disable (Managers.h, GetDisabledEnabledAttribMask).
-            const Uint32 unavailable = sharedLayout ? 0 : vaoTwin->GetDisabledEnabledAttribMask();
+            const Uint32 unavailable = vaoTwin->GetDisabledEnabledAttribMask();
             const Uint32 pendingMask = memo.pendingMask | (unavailable & memo.activeMask);
             if (pendingMask == 0) return;
 
@@ -779,7 +778,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     } // namespace TextureImpl
 
-    Bool BindCurrentFBO(FramebufferTarget target) {
+    void BindCurrentFBO(FramebufferTarget target) {
 #ifdef TRACY_ENABLE
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -813,8 +812,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     //   does in the same situation, so the two arms stay at parity.
                     if (twinEntry && *twinEntry) {
                         (*twinEntry)->Bind(target);
-                        return target == FramebufferTarget::Draw &&
-                               FramebufferImpl::BeginDrawFramebufferUse(record.Fbo);
+                        return;
                     } else {
                         MGLOG_E_ONCE("No backend FBO found (maybe not synced) for the current %s FBO record, "
                                      "cannot bind FBO.",
@@ -828,10 +826,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     // the previous user FBO, false-skipping its next re-bind.
                     FramebufferImpl::BindFramebufferId(
                         target == FramebufferTarget::Draw ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, 0);
-                    return target == FramebufferTarget::Draw &&
-                           FramebufferImpl::BeginDrawFramebufferUse(MG_Pipe::kMGPipeDefaultFramebuffer);
+                    return;
                 }
-                return false;
+                return;
             }
         }
         // P5e (fb, §5.4): the pre-handle arm below reads the binding slot, so under a transport
@@ -839,7 +836,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // sync's trust latch is clear - and the sync aborted before it could be - or this bind
         // ran with no sync in front of it, which the latch exists to catch.
         RefuseFramebufferBindingSlotRead();
-        return false;
+        return;
     }
 
     void PrepareForDraw(DrawSyncFlags syncBit) {
@@ -858,10 +855,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
         const MG_Pipe::MGPipeHandle programCso = MG_Pipe::MGPipeApplier().DrawProgram;
         IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(programCso);
-        const GLuint sharedVao = vaoTwin && (syncBit & DrawSyncBit::SharedVertexLayout)
-                                     ? VertexArrayImpl::TryBindSharedVertexLayout(integerPlan)
-                                     : 0;
-        if (!sharedVao) VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
+        VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         // A draw reads and writes through its image units too, so the unit bindings have to be
         // as current as the sampled ones. Gated (see the sweep): a program with no image binding
@@ -873,7 +867,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         TextureImpl::MarkWritableImageBufferTexturesGpuWritten();
         FramebufferImpl::SyncCurrentFBO();
         const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(programCso, true, &integerPlan);
-        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso) && !sharedVao)
+        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso))
             VertexArrayImpl::SyncCurrentVAOFromRecords(vaoTwin, integerPlan);
         RenderStateImpl::SyncRenderState();
 
@@ -883,16 +877,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #ifdef TRACY_ENABLE
             ZoneScopedNC("BindCurrentVAO", TRACY_ZONECOLOR_BACKEND);
 #endif
-            if (sharedVao) {
-                VertexArrayImpl::BindBackendVAOId(sharedVao);
-            } else if (vaoTwin) {
+            if (vaoTwin) {
                 vaoTwin->Bind();
             } else {
                 VertexArrayImpl::BindBackendVAOId(0);
             }
         }
 
-        VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso, sharedVao != 0);
+        VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso);
 
         BindCurrentTextures(textureKeys);
         BindCurrentProgramWithResources(textureKeys, programCso, programRecord);
@@ -1241,8 +1233,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                         MG_Pipe::MGPipeHandle programCso,
                                         const MG_Pipe::MGPipeShaderCsoRecord& programRecord) {
         const Uint globalUboSize = programRecord.Desc.GlobalUboSize;
-        if (globalUboSize > 0 && (backendProgram.HasGlobalUboBlock() || backendProgram.HasNativeGlobalUniforms() ||
-                                  backendProgram.HasNativeChunkOffset())) {
+        if (globalUboSize > 0 && backendProgram.HasGlobalUboBlock()) {
 #ifdef TRACY_ENABLE
             ZoneScopedNC("UpdateGlobalUBO", TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -1261,11 +1252,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const auto* uboBytes = globalConstants->GlobalConstants.data();
             const SizeT uboSize = globalUboSize;
             Uint32 uboContentVersion = globalConstants->GlobalConstantsVersion;
-            if (backendProgram.HasNativeGlobalUniforms()) {
-                backendProgram.UploadNativeGlobalUniforms(uboBytes, uboSize, uboContentVersion);
-            } else if (backendProgram.HasNativeChunkOffset()) {
-                uboContentVersion = backendProgram.UploadNativeChunkOffset(uboBytes, uboContentVersion);
-            }
             if (backendProgram.HasGlobalUboBlock()) {
                 // Preferred path: write changed contents into a fresh slot of the
                 // shared persistent-mapped ring and bind it as a range. The GPU
@@ -1401,12 +1387,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             vao->AdoptUnchangedBufferSets(state);
             BufferImpl::SyncNeccessaryBuffers(vao, true, false);
             if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
-            const GLuint sharedVao = VertexArrayImpl::TryBindSharedVertexLayout(plan);
-            if (!sharedVao) {
-                VertexArrayImpl::SyncCurrentVAOFromRecords(vao, plan);
-                vao->Bind();
-            }
-            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram, sharedVao != 0);
+            VertexArrayImpl::SyncCurrentVAOFromRecords(vao, plan);
+            vao->Bind();
+            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram);
             prepared.vertexElements = state.BoundVertexElements;
             prepared.vertexBuffers = state.VertexBuffersSerial;
             prepared.indexBuffer = state.IndexBufferSerial;

@@ -3108,7 +3108,6 @@ namespace MobileGL::MG_Pipe {
             Uint64 epoch = 0;
             Uint64 context = 0;
             Uint64 applier = 0;
-            MGPipeVerb verb = MGPipeVerb::kVerbCount;
         };
         thread_local IndexedDrawFill g_indexedDrawFill;
 
@@ -3122,8 +3121,7 @@ namespace MobileGL::MG_Pipe {
         }
 
         Bool TryReuseIndexedDrawFill(MGPipeVerb verb, PipeInputs& inputs) {
-            if (!nativeBindingsReady || g_indexedDrawFill.epoch != commandEpoch || g_indexedDrawFill.verb != verb ||
-                !CanReuseIndexedDrawFill(verb))
+            if (!nativeBindingsReady || g_indexedDrawFill.epoch != commandEpoch || !CanReuseIndexedDrawFill(verb))
                 return false;
             auto* ctx = LiveContext();
             if (!ctx || g_indexedDrawFill.context != ctx->GetTextureContextId() ||
@@ -3148,8 +3146,8 @@ namespace MobileGL::MG_Pipe {
             if (dirty & MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers)) EmitVertexBuffers(*ctx);
             if (dirty & MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer)) EmitIndexBuffer(*ctx);
 
-            // This is the same verb as the last full fill. Its other residual fields and
-            // their freshness stamps still describe the current context.
+            // Both indexed entry points use the draw field set and its existing stamps.
+            MGPipeFillAccess::SetVerb(inputs, verb);
             const SizeT cls = static_cast<SizeT>(MGPipeVerbClass::kDraw);
             MGPipeFillAccess::CopyFastDynamicFields(inputs, *ctx, g_fillPlan.FastDynamicMask[cls] & 1u, dirty, 0);
             reuseBindings = true;
@@ -3417,7 +3415,7 @@ namespace MobileGL::MG_Pipe {
         EntryCompare(inputs, mask);
 #elif MOBILEGL_HAS_DIRECT_GLES
         if (fillOwed && CanReuseIndexedDrawFill(verb) && commandEpoch == drawEpoch) {
-            g_indexedDrawFill = {drawEpoch, ctx->GetTextureContextId(), MGPipeApplierContextSerial(), verb};
+            g_indexedDrawFill = {drawEpoch, ctx->GetTextureContextId(), MGPipeApplierContextSerial()};
             canRememberBindings = true;
         }
 #endif

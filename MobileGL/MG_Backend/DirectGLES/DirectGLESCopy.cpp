@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESCopy.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1645,9 +1646,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState();
 
-        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
+        BindCurrentFBO(FramebufferTarget::Draw);
         if (buffer == GL_DEPTH_STENCIL && drawbuffer == 0)
-            clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         g_GLESFuncs.glClearBufferfi(buffer, drawbuffer, depth, stencil);
     }
 
@@ -1673,8 +1673,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
-        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
-        if (buffer == GL_DEPTH && drawbuffer == 0) clear.DiscardDepthStencil(GL_DEPTH_BUFFER_BIT);
+        BindCurrentFBO(FramebufferTarget::Draw);
         GLfloat widenedValue[4] = {};
         g_GLESFuncs.glClearBufferfv(
             buffer, drawbuffer,
@@ -1689,8 +1688,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // SyncCurrentFBO early-outs for the default framebuffer, so without this
         // bind a user-FBO -> default-FBO switch would leave the clear landing on
         // the stale driver DRAW binding (the fi/fv/uiv siblings all bind too).
-        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
-        if (buffer == GL_STENCIL && drawbuffer == 0) clear.DiscardDepthStencil(GL_STENCIL_BUFFER_BIT);
+        BindCurrentFBO(FramebufferTarget::Draw);
         GLint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferiv(
             buffer, drawbuffer,
@@ -1702,7 +1700,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         FramebufferImpl::SyncCurrentFBO();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
-        const ScopedFramebufferClear clear(BindCurrentFBO(FramebufferTarget::Draw));
+        BindCurrentFBO(FramebufferTarget::Draw);
         GLuint widenedValue[4] = {};
         g_GLESFuncs.glClearBufferuiv(
             buffer, drawbuffer,

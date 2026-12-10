@@ -18,7 +18,6 @@
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/Record/RecordVerbSink.h>
 #include <MG_Pipe/PipeClientSeam.h>
-#include <MG_Pipe/PipeRoute.h>
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Pipe/PipeVerbSink.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
@@ -1707,11 +1706,6 @@ namespace MobileGL::MG_Record {
         table.GL.BindTransformFeedback = &EmitBindTransformFeedback;
         table.GL.DeleteTransformFeedback = &EmitDeleteTransformFeedback;
         g_monolithVerbPort = true;
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
-        MG_Pipe::MGPipeEnableDirectGlesState(MG_Config::ActiveBackendType == BackendType::DirectGLES &&
-                                             MG_Config::RecordArmAliasesFrontend() && !MG_Util::PipeStats::Enabled() &&
-                                             !MG_Config::Features.PipeVerify);
-#endif
     }
 
     Bool MonolithVerbPortInstalled() {

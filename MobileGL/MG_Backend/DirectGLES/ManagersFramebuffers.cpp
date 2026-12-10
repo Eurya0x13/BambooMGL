@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/ManagersFramebuffers.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -110,55 +111,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_driverFBOBindings[idx];
         }
 
-        Bool HasBoundDefaultDrawFramebuffer() {
-            const SizeT draw = SizeT(FramebufferTarget::Draw);
-            return g_driverFBOBindingKnown[draw] && g_driverFBOBindings[draw] == 0;
-        }
-
-        ClearDiscardInfo CurrentClearDiscardInfo() {
-            const auto* record = BoundFramebufferRecord(FramebufferTarget::Draw);
-            if (!record) return {};
-            if (record->IsDefault) {
-                if (!HasBoundDefaultDrawFramebuffer() || CurrentContextDrawSurface() == EGL_NO_SURFACE) return {};
-                return {true, CurrentDefaultStencilBits()};
-            }
-            if (!record->Complete) return {};
-            const auto* twin = g_backendFramebufferObjects.FindByHandle(record->Fbo);
-            if (!twin || !*twin ||
-                (*twin)->GetBackendFramebufferId() != CurrentFramebufferBinding(FramebufferTarget::Draw))
-                return {};
-            return (*twin)->GetClearDiscardInfo(record->ContentHash);
-        }
-
-        ClearDiscardInfo BackendFramebufferObject::GetClearDiscardInfo(Uint64 recordHash) const {
-            if (m_nativeContextSerial != CurrentNativeContextSerial() ||
-                m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration ||
-                m_syncedAttachmentRecordHash != recordHash) {
-                return {};
-            }
-            return m_clearDiscardInfo.value_or(ClearDiscardInfo{});
-        }
-
-        void BackendFramebufferObject::CacheClearDiscardInfo(const MG_Pipe::MGPFramebufferState& record) {
-            if (m_clearDiscardInfo || !record.Complete || m_syncedAttachmentRecordHash != record.ContentHash ||
-                (MG_Pipe::MGPipeHandleIsNull(record.Depth.Res) && MG_Pipe::MGPipeHandleIsNull(record.Stencil.Res))) {
-                return;
-            }
-            ClearDiscardInfo info;
-            info.complete = g_GLESFuncs.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-            if (info.complete && !MG_Pipe::MGPipeHandleIsNull(record.Stencil.Res)) {
-                GLint object = GL_NONE;
-                g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                                                  GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &object);
-                if (object != GL_NONE) {
-                    g_GLESFuncs.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                                                      GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
-                                                                      &info.stencilBits);
-                }
-            }
-            m_clearDiscardInfo = info;
-        }
-
         void NoteFramebufferIdDeleted(Uint id) {
             if (id == 0) {
                 return;
@@ -219,7 +171,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // force. 0 is never a live hash, so a zeroed memo is a guaranteed miss.
             m_syncedRecordHashes = {0};
             m_syncedAttachmentRecordHash = 0;
-            m_clearDiscardInfo.reset();
             m_physicalAttachments = {};
             m_syncedNoAttachmentDefaultsValid = false;
         }
@@ -877,7 +828,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                        FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType)) == 0;
             const Bool drawBuffersMoved = !drawBufferClean && asTarget == FramebufferTarget::Draw;
             if (drawBuffersMoved) {
-                m_clearDiscardInfo.reset();
                 memcpy(m_frontendDrawBuffers, stateDrawBuffers.data(),
                        FramebufferObject::MAX_DRAW_BUFFERS * sizeof(FramebufferAttachmentType));
                 std::fill(m_backendDrawBuffers, m_backendDrawBuffers + FramebufferObject::MAX_DRAW_BUFFERS, GL_NONE);
@@ -948,7 +898,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const Bool syncAttachments =
                 idGenerationMoved || attachmentPointsMoved || m_syncedAttachmentRecordHash != record.ContentHash;
             if (syncAttachments) {
-                m_clearDiscardInfo.reset();
                 Bool allSynced = true;
                 const auto applyPoint = [&](FramebufferAttachmentType point, const MG_Pipe::MGPSurface& surface) {
                     const Bool color =
@@ -1033,8 +982,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // dirty texture clean, so each repeat finds strictly fewer re-mints.
             if (m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration) {
                 SyncToBackendByHandle(fbo, asTarget);
-            } else if (asTarget == FramebufferTarget::Draw && g_GLESCapabilities.MaliGDiscardClearedDepthStencil) {
-                CacheClearDiscardInfo(record);
             }
         }
 

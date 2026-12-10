@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/BackendLoaders/OpenGL/Loader.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1100,12 +1101,6 @@ namespace MobileGL {
             Bool SupportsReadStencil = false;
             Bool SupportsReadDepthStencil = false;
             Bool UsePackedTextureBatching = false;
-            Bool MaliGSharedVertexLayout = false;
-            Bool MaliGFullScissorClear = false;
-            Bool MaliGDiscardClearedDepthStencil = false;
-            Bool MaliGDiscardWindowDepthStencil = false;
-            Bool MaliGNativeGlobalUniforms = false;
-            Bool MaliGDirectWindowBlit = false;
             String GLESShadingLanguageVersionString;
             Bool SupportsPersistentMapping = false;
             Bool SupportsNorm16Texture = false;

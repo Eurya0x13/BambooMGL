@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/Managers.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -94,8 +95,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         None = 0,
         IndexBuffer = 1 << 0,
         IndirectBuffer = 1 << 1,
-        Instancing = 1 << 2,
-        SharedVertexLayout = 1 << 3
+        Instancing = 1 << 2
     };
     // Deliberately the shared Flags<> rather than hand-written operators for this enum:
     // a namespace-local operator| here would hide MobileGL::operator|(Bit, Bit) from
@@ -1516,7 +1516,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // re-bind) reaches the driver once. Invalidate whenever the ES context is
         // replaced - ids restart and the resting binding is 0 again.
         void BindBackendVAOId(Uint id);
-        GLuint TryBindSharedVertexLayout(const IntegerAttributePlan& plan);
         void InvalidateVAOBindingCache();
         // ES resets the binding to 0 when the currently bound VAO is deleted.
         void NoteVAOIdDeleted(Uint id);
@@ -2130,11 +2129,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
-        struct ClearDiscardInfo {
-            Bool complete = false;
-            Int stencilBits = 0;
-        };
-
         class BackendFramebufferObject {
         public:
             BackendFramebufferObject();
@@ -2165,7 +2159,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // with an active transport; monolith resolves through HandleOf as it always did.
             MG_Pipe::MGPipeHandle m_pushedSyncHandle = MG_Pipe::kMGPipeNullHandle;
             void InvalidateSyncedState();
-            ClearDiscardInfo GetClearDiscardInfo(Uint64 recordHash) const;
             Uint GetBackendFramebufferId() const { return m_backendFBOId; }
             void Bind(FramebufferTarget target) const;
             //            FramebufferAttachmentType GetCompactedAttachmentTypeAtDrawBufferIndex(Int index);
@@ -2248,8 +2241,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Attachment state belongs to the driver FBO. Read and draw syncs update
             // the same points and share the applied record hash.
             Uint64 m_syncedAttachmentRecordHash = 0;
-            std::optional<ClearDiscardInfo> m_clearDiscardInfo;
-            void CacheClearDiscardInfo(const MG_Pipe::MGPFramebufferState& record);
             Array<std::optional<MG_Pipe::MGPSurface>, MAX_COLOR_ATTACHMENT_SLOTS + 2> m_physicalAttachments{};
             // The ARB_framebuffer_no_attachments defaults (width, height, layers, samples,
             // fixed sample locations) last pushed to the driver FBO with glFramebufferParameteri.
@@ -2417,8 +2408,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // GL_FRAMEBUFFER binds both targets.
         void BindFramebufferId(GLenum fbTarget, Uint id);
         Uint CurrentFramebufferBinding(FramebufferTarget target);
-        Bool HasBoundDefaultDrawFramebuffer();
-        ClearDiscardInfo CurrentClearDiscardInfo();
         Bool AttachTextureSurface(GLenum fbTarget, GLenum attachment, const MG_Pipe::MGPSurface& surface,
                                   TextureImpl::BackendTextureObject& texture);
         // THE HANDLE ARM'S OWN FRAMEBUFFER MEMOS, AND THEY ARE PACKAGE E's STORAGE
@@ -2879,10 +2868,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const FloatVec2& GetPassthroughTessControlInnerLevel() const { return m_passthroughTessControlInnerLevel; }
 
             Bool HasGlobalUboBlock() const { return m_globalUboBackendBlockIndex >= 0; }
-            Bool HasNativeGlobalUniforms() const { return !m_nativeGlobalLocations.empty(); }
-            Bool HasNativeChunkOffset() const { return m_nativeChunkOffsetLocation >= 0; }
-            void UploadNativeGlobalUniforms(const void* bytes, SizeT size, Uint32 version);
-            Uint32 UploadNativeChunkOffset(const Uint8* bytes, Uint32 version);
             const Vector<Int>& GetUniformBlockBackendIndices() const { return m_uniformBlockBackendIndices; }
             Vector<SamplerUniformBinding>& GetSamplerUniformBindings() { return m_samplerUniformBindings; }
             Uint32 GetLastUploadedGlobalUboVersion() const { return m_lastUploadedGlobalUboVersion; }
@@ -2962,11 +2947,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                    const Vector<Vector<unsigned int>>& shaderSpirvs,
                                                    const String& vertexStageEssl, const String& tessEvalStageEssl);
 
-            struct NativeChunkOffset {
-                String name;
-                Uint offset = 0;
-            };
-            static NativeChunkOffset FindNativeChunkOffset(const ProgramBuildSource& src);
             // One stage's SPIR-V through the DirectGLES pass chain and SPIRV-Cross, producing
             // the raw emitted ESSL and the interface blocks this stage's XFB flattening
             // rewrote. This is the segment the L2 shader-translation memo keys on, so every
@@ -2980,8 +2960,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                       const std::map<String, String>& inputBlockRenames,
                                       const std::map<String, String>& outputBlockRenames, Bool stripInputBlockLocations,
                                       Bool stripOutputBlockLocations, Int atomicCounterEsslBindingTop,
-                                      Bool narrowIntegerSeedsArmed, Bool enableSpirvValidation, SizeT nativeGlobalBytes,
-                                      const NativeChunkOffset& chunkOffset, String& outSource,
+                                      Bool narrowIntegerSeedsArmed, Bool enableSpirvValidation, String& outSource,
                                       std::set<String>& outFlattenedXfbBlockNames,
                                       Vector<Int>& outAtomicCounterGlBindings, String& outError) const;
 
@@ -3026,18 +3005,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Int m_globalUboBackendBlockSize = 0;
             Vector<Int> m_uniformBlockBackendIndices; // frontend block index -> backend index (-1 = absent)
             Vector<SamplerUniformBinding> m_samplerUniformBindings;
-            static constexpr SizeT kMaxNativeGlobalBytes = 1024;
-            Bool m_nativeGlobalUniformsRefused = false;
-            Vector<GLint> m_nativeGlobalLocations;
-            Vector<GLfloat> m_nativeGlobalValues;
-            Bool m_nativeGlobalsUploaded = false;
-            Bool m_nativeChunkOffsetRefused = false;
-            GLint m_nativeChunkOffsetLocation = -1;
-            Uint m_nativeChunkOffsetByteOffset = 0;
-            Array<GLfloat, 3> m_nativeChunkOffsetValue{};
-            Vector<Uint8> m_splitGlobalUboSnapshot;
-            Uint32 m_lastSplitSourceVersion = ~0u;
-            Uint32 m_splitGlobalUboVersion = 0;
             Uint32 m_lastUploadedGlobalUboVersion = ~0u;
             BufferImpl::UboRingAllocation m_globalUboRingAllocation;
             Uint32 m_syncedLinkVersion = ~0u;

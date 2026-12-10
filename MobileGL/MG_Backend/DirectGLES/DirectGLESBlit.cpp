@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESBlit.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -926,20 +927,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return copied;
     }
 
-    static Bool IsDirectWindowColorBlit(const MG_Pipe::MGPFramebufferState* read,
-                                        const MG_Pipe::MGPFramebufferState* draw, GLbitfield mask, GLenum filter) {
-        if (!g_GLESCapabilities.MaliGDirectWindowBlit || mask != GL_COLOR_BUFFER_BIT ||
-            (filter != GL_NEAREST && filter != GL_LINEAR) || !read || !draw || !read->Complete || !draw->Complete ||
-            read->IsDefault || !draw->IsDefault || read->Samples != 0 || draw->Samples != 0) {
-            return false;
-        }
-        // Both endpoints use the ordinary normalized RGBA8 path, and the window
-        // cannot alias the user framebuffer's read image.
-        return read->ReadSurface.Kind != MG_Pipe::kMGPipeSurfaceKindNone &&
-               read->ReadSurface.InternalFormat == static_cast<Uint32>(TextureInternalFormat::RGBA8) &&
-               draw->Color[0].InternalFormat == static_cast<Uint32>(TextureInternalFormat::RGBA8);
-    }
-
     struct NativeBlitSamples {
         GLint read = 0;
         GLint draw = 0;
@@ -1005,10 +992,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                              GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter,
                                              const MG_Pipe::MGPFramebufferState* read,
                                              const MG_Pipe::MGPFramebufferState* draw) {
-        if (IsDirectWindowColorBlit(read, draw, mask, filter)) {
-            g_GLESFuncs.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
-            return;
-        }
         if (IsSingleAspectSelfBlit(read, draw, mask) && DriverBlitAspectsSharingAnImage(mask) == mask) {
             if (!BlitWithinOneImage(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter)) {
                 MGLOG_E_ONCE("BlitFramebuffer: a blit within one image could not be staged through a scratch copy");
@@ -1308,9 +1291,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             SyncAndBindFramebufferByHandle(readFbo, FramebufferTarget::Read, /*forceSync=*/true);
             SyncAndBindFramebufferByHandle(drawFbo, FramebufferTarget::Draw, /*forceSync=*/true);
-            FramebufferImpl::BeginDrawFramebufferUse(
-                MG_Pipe::MGPipeHandleIsNull(drawFbo) ? MG_Pipe::kMGPipeDefaultFramebuffer : drawFbo);
-
             MGLOG_D("ES BlitNamedFramebuffer({%u,%u} -> {%u,%u}, %d, %d, %d, %d, %d, %d, %d, %d, 0x%x, %s)",
                     readFbo.Slot, readFbo.Gen, drawFbo.Slot, drawFbo.Gen, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0,
                     dstX1, dstY1, mask, MG_Util::ConvertGLEnumToString(filter).c_str());

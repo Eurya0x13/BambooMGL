@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESContext.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1145,27 +1146,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return t_native.boundDraw;
     }
 
-    Int CurrentDefaultStencilBits() {
-        Int& cached = t_native.boundDefaultStencilBits;
-        if (cached < 0) {
-            EGLint bits = 0;
-            const EGLConfig config = ActiveNativeContext().Config;
-            cached = config && GetConfigAttrib(config, EGL_STENCIL_SIZE, bits) ? std::max(bits, 0) : 0;
-        }
-        return cached;
-    }
-
-    Bool IsCurrentWindowBackBuffered() {
-        auto& cached = t_native.boundDrawBackBuffered;
-        if (!cached.has_value()) {
-            EGLint renderBuffer = EGL_NONE;
-            cached = g_EGLFuncs.eglQueryContext &&
-                     g_EGLFuncs.eglQueryContext(g_Display, t_native.boundContext, EGL_RENDER_BUFFER, &renderBuffer) &&
-                     renderBuffer == EGL_BACK_BUFFER;
-        }
-        return *cached;
-    }
-
     namespace {
         // Whether the driver of `display` has EGL_EXT_buffer_age (or EGL_KHR_partial_update, which
         // defines the same query). Asked once per display.
@@ -1711,9 +1691,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         InvalidateEglVerifiedStamp();
         t_native.boundContext = tuple.Context;
         t_native.boundDraw = draw;
-        t_native.boundDrawBackBuffered.reset();
-        t_native.lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
-        t_native.boundDefaultStencilBits = -1;
         t_nativeContextThread.BoundSerial = tuple.Serial;
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();

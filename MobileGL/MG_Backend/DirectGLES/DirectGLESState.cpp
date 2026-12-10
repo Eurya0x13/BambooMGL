@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESState.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -380,16 +381,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (SyncedRenderStateDescribesCurrentContext())
                 return (g_syncedRenderStateParameters.ScissorTestEnabledMask & 1u) != 0;
             return g_GLESFuncs.glIsEnabled != nullptr && g_GLESFuncs.glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
-        }
-
-        Bool DriverScissorCovers(Int width, Int height) {
-            if (width <= 0 || height <= 0 || !SyncedRenderStateDescribesCurrentContext() ||
-                !(g_syncedRenderStateParameters.ScissorTestEnabledMask & 1u)) {
-                return false;
-            }
-            const auto& box = g_syncedBackendScissorBox;
-            return box.x() <= 0 && box.y() <= 0 && static_cast<Int64>(box.x()) + box.z() >= width &&
-                   static_cast<Int64>(box.y()) + box.w() >= height;
         }
 
         Bool DriverRasterizerDiscardEnabled() {

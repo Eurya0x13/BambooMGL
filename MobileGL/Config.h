@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/Config.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -138,12 +139,6 @@ namespace MobileGL::MG_Config {
         // pointer to the driver VAO only when they differ from what that VAO already holds (a
         // shadow on the VAO twin). Auto is ON; ForceOff re-emits the whole configuration per walk.
         QuirkOverride EsprytVaoShadow = QuirkOverride::Auto;
-        Bool EsprytSharedVertexLayout = false;
-        Bool EsprytFullScissorClear = false;
-        Bool EsprytNativeGlobalUniforms = false;
-        Bool EsprytDiscardClearedDepthStencil = false;
-        Bool EsprytDiscardWindowDepthStencil = false;
-        Bool EsprytDirectWindowBlit = false;
         // MOBILEGL_PIPE_VERTEX_ELEMENTS_DEDUP: a VAO configuration change whose vertex-elements
         // record is byte-identical to the one its handle last published (a glBindVertexBuffer
         // that only changed the buffer) re-publishes nothing. Auto is ON; ForceOff re-creates.

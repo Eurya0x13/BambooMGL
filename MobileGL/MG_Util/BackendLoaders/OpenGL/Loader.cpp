@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/BackendLoaders/OpenGL/Loader.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -2164,21 +2165,6 @@ namespace MobileGL::MG_Util::BackendLoader {
         caps.IsMaliGRenderer = PackedTextureUpload::IsNativeMaliGRenderer(caps.GLESRendererString);
         caps.UsePackedTextureBatching = PackedTextureUpload::BatchingEnabled(
             caps.GLESRendererString, MG_Config::Features.EsprytBatchTextureUploads);
-        const Bool vertexBindingApi = glesFuncs.glBindVertexBuffer && glesFuncs.glVertexAttribFormat &&
-                                      glesFuncs.glVertexAttribIFormat && glesFuncs.glVertexAttribBinding;
-        const auto& version = caps.GLESVersion;
-        caps.MaliGSharedVertexLayout = caps.IsMaliGRenderer && MG_Config::Features.EsprytSharedVertexLayout &&
-                                       vertexBindingApi &&
-                                       (version.Major > 3 || (version.Major == 3 && version.Minor >= 1));
-        caps.MaliGFullScissorClear = caps.IsMaliGRenderer && MG_Config::Features.EsprytFullScissorClear;
-        caps.MaliGDiscardClearedDepthStencil =
-            caps.IsMaliGRenderer && MG_Config::Features.EsprytDiscardClearedDepthStencil;
-        caps.MaliGDiscardWindowDepthStencil = caps.IsMaliGRenderer &&
-                                              MG_Config::Features.EsprytDiscardWindowDepthStencil &&
-                                              glesFuncs.glInvalidateFramebuffer;
-        caps.MaliGNativeGlobalUniforms = caps.IsMaliGRenderer && MG_Config::Features.EsprytNativeGlobalUniforms;
-        caps.MaliGDirectWindowBlit = caps.IsMaliGRenderer && MG_Config::Features.EsprytDirectWindowBlit;
-
         switch (MG_Config::Features.EsprytInvalidImagePlaceholder) {
         case MG_Config::QuirkOverride::ForceOn:
             caps.UseInvalidImagePlaceholder = true;

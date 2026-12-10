@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESSync.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -663,14 +664,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
         const Bool contextCurrent = IsBackendContextCurrentOnThisThread();
-        if (g_GLESCapabilities.MaliGDiscardWindowDepthStencil && windowSurface && contextCurrent &&
-            FramebufferImpl::HasBoundDefaultDrawFramebuffer() && IsCurrentWindowBackBuffered()) {
-            // Swapping a window leaves ancillary contents undefined. Only discard from
-            // the already-bound default framebuffer, before any command flushes the pass.
-            constexpr GLenum attachments[] = {GL_DEPTH, GL_STENCIL};
-            g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 2, attachments);
-        }
-
         // A present orders all GPU work up to this point for frame pacing and ring reuse.
         const Bool canFence = contextCurrent && g_GLESFuncs.glFenceSync;
         if (canFence) TextureImpl::ReclaimPackedDrawFramebuffers();
@@ -724,7 +717,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             mglSwapped = g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface);
         }
         if (mglSwapped == EGL_TRUE) {
-            t_native.lastDrawFramebuffer = MG_Pipe::kMGPipeNullHandle;
             TextureImpl::EndDrawTextureBatch();
             TextureImpl::PackedUploadFramePresented();
         }

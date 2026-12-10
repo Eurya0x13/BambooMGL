@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/Init.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -154,6 +155,16 @@ namespace MobileGL {
             MGLOG_I("Config: automatically selected DirectGLES");
 #endif
         }
+#if !MOBILEGL_HAS_DIRECT_VULKAN
+        if (MG_Config::ActiveBackendType == BackendType::DirectVulkan) {
+            MGLOG_E(
+                "MOBILEGL_BACKEND_TYPE=DirectVulkan requires a Vulkan build; this library contains only DirectGLES");
+        }
+#elif !MOBILEGL_HAS_DIRECT_GLES
+        if (MG_Config::ActiveBackendType == BackendType::DirectGLES) {
+            MGLOG_E("MOBILEGL_BACKEND_TYPE=DirectGLES requires a GLES build; this library contains only DirectVulkan");
+        }
+#endif
         MGLOG_I("Config loaded");
         // Immediately after the config load and before anything can count: the MGPipe
         // boundary counters latch their enable flag here, so every counting site in the

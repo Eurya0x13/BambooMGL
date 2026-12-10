@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/ShaderTranspiler/SpvcSession.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -104,11 +105,6 @@ namespace MobileGL {
 
                 spvc_result CreateOptions(spvc_compiler_options* options);
                 spvc_result SetOptions(spvc_compiler_options options);
-                Bool FlattenGlobalUniformBlock(SizeT expectedBytes);
-                // Keep the original block layout while routing one vec3 into a default uniform.
-                Bool PrepareNativeChunkOffset(const String& memberName, Uint offset, Bool& blockPresent);
-                static Bool FinishNativeChunkOffset(String& essl, const String& memberName, Bool blockPresent);
-                static constexpr const char* kNativeChunkOffsetUniform = "mg_NativeChunkOffset";
                 Vector<InterfaceVariable> GetShaderInterface(spvc_resource_type resource_type) const;
                 spvc_result SetVertexAttribLocation(const UnorderedMap<String, Uint>& location);
                 // Rewrites the Binding decoration of shader storage blocks before emission, so
