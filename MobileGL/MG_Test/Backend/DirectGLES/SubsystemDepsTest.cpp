@@ -106,8 +106,7 @@ TEST(SubsystemDepsTest, EveryRowNamesExactlyOneFamilyAndNoRowRequiresItself) {
     }
     // The families the rule is about. Bit 8 and bit 13 are in the table too, which is the half
     // MGPipe.h's old "THREE OF THEM" comment was missing.
-    EXPECT_EQ(seen, kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers |
-                        kMGPipeSubsystemPrograms);
+    EXPECT_EQ(seen, kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers);
 }
 
 TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine) {
@@ -122,7 +121,6 @@ TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine)
                                                    kMGPipeSubsystemsMigratedAtP5e & ~kMGPipeSubsystemTextureResources))
         << "bit 11 without bit 10 must not be live - the symmetric half of the fourth row";
     // ...and the mirrors that really are fine.
-    EXPECT_TRUE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemPrograms, 0ull)) << "bit 12 depends on nothing";
     EXPECT_TRUE(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources,
                                                   kMGPipeSubsystemResources | kMGPipeSubsystemSamplers |
                                                       kMGPipeSubsystemTextureResources))
@@ -144,8 +142,7 @@ TEST(SubsystemDepsTest, TheFourthRowIsPresentAndTheWithdrawnMirrorPairIsNotFine)
 // disagreement means records crossing to a server whose matching handle arm did not come up.
 // ---------------------------------------------------------------------------------------------
 TEST(SubsystemDepsTest, TheClientNeverEmitsAFamilyTheTableRefuses) {
-    const Uint64 families[] = {kMGPipeSubsystemFramebuffer, kMGPipeSubsystemTextureResources, kMGPipeSubsystemSamplers,
-                               kMGPipeSubsystemPrograms};
+    const Uint64 families[] = {kMGPipeSubsystemFramebuffer, kMGPipeSubsystemTextureResources, kMGPipeSubsystemSamplers};
     int emitted = 0;
     for (const Uint64 mask : InterestingMasks()) {
         for (const Uint64 family : families) {

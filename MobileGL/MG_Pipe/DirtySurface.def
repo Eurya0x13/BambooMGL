@@ -166,19 +166,8 @@
     /*   BindVertexArray is bit 5's, for the same reason one level down: the shutter mixes  */  \
     /*     the bound VAO's identity with its configuration version, and this is the bind.   */  \
     /*     Three call sites.                                                                */ \
-    X(UseProgram,                         NEW_SHADER|NEW_SAMPLER_VIEWS|NEW_SHADER_IMAGES)      \
+    X(UseProgram,                         NEW_SAMPLER_VIEWS|NEW_SHADER_IMAGES)      \
     X(BindVertexArray,                    NEW_VERTEX_ELEMENTS)                                 \
-    /* NOT NEW_SHADER, and the derivation refutes it outright rather than leaving it a      */  \
-    /* judgment: this mutator writes m_boundProgramPipeline (plus the pipeline name table) */  \
-    /* and bit 6's shutter reads m_currentProgram's lifetime id and link version - disjoint */  \
-    /* sets, on every path. That is not an oversight in the shutter either: it reads        */  \
-    /* GetCurrentProgram() and DELIBERATELY NOT GetProgramForDraw(), because the tracker    */  \
-    /* must not force a compile just to answer "did the shader move", and flattening a      */  \
-    /* pipeline into its composite is exactly the compile it would force. What a bind moves */  \
-    /* is which program the validate point will flatten, and that field -                   */  \
-    /* GetProgramForDraw - is in the may-read mask of every class that draws and is copied  */  \
-    /* by the residual fill at every verb of those classes, EMITTED-AND-STILL-PULLED like   */  \
-    /* GetBoundVertexArray. So the pull is what holds on every path, and it is the answer.  */ \
     X(BindProgramPipelineObject,          kPulledEveryVerb)                                    \
     /* No shutter at all, and none is needed: the transform-feedback binding reaches the    */  \
     /* backend through GetBoundTransformFeedbackLifetimeId and its siblings, which are in   */  \
@@ -188,13 +177,11 @@
     /* ---- an object's death: no generation, since no object is left to carry one.         */  \
     /* kExplicitDestroy: the destructor (last reference, not glDelete*) runs the kind's     */  \
     /* MGPipeEmit*DestroyAndFree (PipeMutation.h): the wire delete if the kind has one      */  \
-    /* (framebuffers do not), then the backend notice, then the slot free. Buffers send     */  \
-    /* resource_destroy, VAOs delete_vertex_elements, programs and pipeline composites      */  \
-    /* delete_shader_state. kUnpublishedDestroy: program pipelines and shaders have no      */  \
-    /* lifetime id and never cross the boundary, so no record names their death.            */  \
+    /* (framebuffers do not), then the backend notice, then the slot free. Programs,       */  \
+    /* program pipelines and shaders have no publication record to release.                */  \
     X(MarkBufferObjectForDeletion,        kExplicitDestroy)                                     \
     X(MarkFramebufferObjectForDeletion,   kExplicitDestroy)                                     \
-    X(MarkProgramForDeletion,             kExplicitDestroy)                                     \
+    X(MarkProgramForDeletion,             kUnpublishedDestroy)                                     \
     X(MarkProgramPipelineForDeletion,     kUnpublishedDestroy)                                  \
     X(MarkRenderbufferObjectForDeletion,  kExplicitDestroy)                                     \
     X(MarkSamplerObjectForDeletion,       kExplicitDestroy)                                     \
@@ -226,7 +213,6 @@
 // MGPipeSlots().Acquire() (reference parameter `buffer`). Marking keeps the taint rule strict;
 // for SetNamedTransformFeedbackBinding only the bit after kPulledPartialShutter is suspended.
 #define MGP_DIRTY_SURFACE_UNDECIDED_LIST(X)                                                     \
-    X(UseProgram,      NEW_SHADER)                                                              \
     X(UseProgram,      NEW_SAMPLER_VIEWS)                                                       \
     X(UseProgram,      NEW_SHADER_IMAGES)                                                       \
     X(BindVertexArray, NEW_VERTEX_ELEMENTS)                                                     \

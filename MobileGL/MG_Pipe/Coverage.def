@@ -61,9 +61,6 @@
     X(GetPolygonOffsetFactor,                   SetDynamicState)         \
     X(GetPolygonOffsetUnits,                    SetDynamicState)         \
     X(GetPrimitiveRestartIndex,                 SetDynamicState)                 \
-    X(GetProgramForDispatch,                    SetDispatchProgram)      \
-    X(GetProgramForDraw,                        SetDrawProgram)          \
-    X(GetProgramObject,                         CreateShaderState)       \
     /* ANSWERED by P2: it is in the pipeline half. SetProvokingVertexMode calls      */  \
     /* BumpVersions(), and the chunk table's rule is exactly that, so it rides       */  \
     /* pipeline chunk P4 - a strict superset of what ComputePipelineStateHash used   */  \
@@ -81,7 +78,6 @@
     X(GetTransformFeedbackCapturedVertices,     SetContextValues)                 \
     X(GetTransformFeedbackGeneration,           kClientResolved)  \
     X(GetTransformFeedbackPausedPrimitiveCounter, SetContextValues)       \
-    X(GetTransformFeedbackProgram,              kClientResolved)  \
     X(GetViewport,                              SetDynamicState)         \
     X(GetViewportIndexed,                       SetDynamicState)         \
     X(IsCapabilityEnabled,                      CreateRenderState)       \
@@ -89,7 +85,6 @@
     X(IsTransformFeedbackActive,                SetContextValues)       \
     X(IsTransformFeedbackPaused,                SetContextValues)       \
     X(InvalidateCompileEnv,                     kClientResolved)         \
-    X(ValidateProgramName,                      kClientResolved)         \
     X(RecordError,                              kReverseChannel)         \
     /* The D21 XFB counter-slot rekey's reads (VulkanRenderer.cpp); the calls they   */  \
     /* map to are GetTransformFeedbackGeneration's.                                 */  \
@@ -98,7 +93,7 @@
 
 // X(Accessor, Reason) - the STICKY fields (P1 brief D6): the only PipeInputs fields whose
 // value is valid across verbs, so the poison's per-verb generation does not apply to them.
-// Exactly the seven F-class (forwarded) accessors, and the argument for each is the same:
+// Exactly the five F-class (forwarded) accessors, and the argument for each is the same:
 // it takes an argument that is not verb state - a GL name, a lifetime id, a target - i.e.
 // it is a lookup or a reverse-channel write, not a state read; there is no value the
 // filler could copy and no verb whose fill could make it stale; phase C replaces them
@@ -108,10 +103,8 @@
 // gen_pipe.py refuses a name that is not an accessor above.
 #define MGP_COVERAGE_STICKY_LIST(X)                                                                        \
     X(GetBufferBindingPointCount, "keyed by target: a constexpr capacity table, not verb state")           \
-    X(GetProgramObject,           "keyed by GL name: an object lookup, not verb state")                    \
     X(GetTextureObject,           "keyed by GL name: an object lookup, not verb state")                    \
     X(HasOpenTransformFeedbackSpan, "keyed by lifetime id: an object lookup, not verb state")              \
-    X(ValidateProgramName,        "keyed by GL name: a name-table lookup, not verb state")                 \
     X(InvalidateCompileEnv,       "reverse channel: a write into the frontend, not a state read")          \
     X(RecordError,                "reverse channel: a write into the frontend, not a state read")
 
@@ -160,8 +153,6 @@
     X(GetPolygonOffsetFactor,                   SetDynamicState)         \
     X(GetPolygonOffsetUnits,                    SetDynamicState)         \
     X(GetPrimitiveRestartIndex,                 SetDynamicState)         \
-    X(GetProgramForDispatch,                    SetDispatchProgram)      \
-    X(GetProgramForDraw,                        SetDrawProgram)          \
     X(GetProvokingVertexMode,                   CreateRenderState)       \
     X(GetRenderStateParameters,                 CreateRenderState)       \
     X(GetRenderStateParametersVersion,          BindRenderState)         \

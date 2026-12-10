@@ -1502,6 +1502,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Conservatively drop the redundant-glUseProgram guard: re-issuing one bind
         // after a MakeCurrent is cheaper than trusting a possibly-reset context.
         PrgramImpl::g_lastUsedBackendProgramId = 0;
+        PrgramImpl::g_currentDrawBackendProgram = nullptr;
         // The GLContext becoming current may be a fresh one whose slot versions
         // restarted at zero; the broadcast memo's key is only monotonic within one.
         PrgramImpl::InvalidateBroadcastMemo();

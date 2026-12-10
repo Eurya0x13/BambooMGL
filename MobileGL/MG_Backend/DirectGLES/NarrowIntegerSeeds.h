@@ -11,8 +11,6 @@
 #include "IntegerAttributePlan.h"
 
 #include <Includes.h>
-#include <MG_Pipe/MGPipeHandles.h>
-#include <MG_Pipe/PipeApply.h>
 
 // The program half of IntegerAttributePlan: the two width uniforms a program carries once some
 // draw has fed it 8/16-bit data of the other signedness, and the per-draw plan that drives them.
@@ -27,6 +25,13 @@
 // uniform, or whose link dropped one, is "refused" and its draws keep the application's type for
 // 8/16-bit data; a build that fails outright disables arming until the application relinks the
 // object, and it is rebuilt without the seeds. A relink is presumed to arm until its build says no.
+namespace MobileGL::MG_State::GLState {
+    class ProgramObject;
+} // namespace MobileGL::MG_State::GLState
+namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
+    class BackendProgramObjectImpl;
+} // namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl
+
 namespace MobileGL::MG_Backend::DirectGLES {
     struct NarrowIntegerSeedState {
         Bool wanted = false;
@@ -63,20 +68,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     };
 
-    // The program's 32-bit int and uint vertex inputs, memoized on the record.
-    IntegerVertexInputMasks IntegerVertexInputsOf(const MG_Pipe::MGPipeShaderCsoRecord& record);
-
-    // The draw's plan, from the program's record and the bound vertex-elements record. All zero for
-    // a program without integer inputs, which costs two loads.
-    IntegerAttributePlan ResolveIntegerAttributePlanForDraw(MG_Pipe::MGPipeHandle program);
-    // After the program sync: true when this draw's build refused the seeds the plan counted on,
-    // in which case the plan has dropped them and the vertex array must be synced again.
-    Bool DropRefusedNarrowIntegerSeeds(IntegerAttributePlan& plan, MG_Pipe::MGPipeHandle program);
-    // After Use(): the two widths on the program the draw runs, when they differ from what it holds.
-    void PushNarrowIntegerWidthsForDraw(const IntegerAttributePlan& plan, MG_Pipe::MGPipeHandle program);
-
-    // PrepareBuild from the record the build is for.
-    void PrepareNarrowIntegerSeedBuild(NarrowIntegerSeedState& state, const MG_Pipe::MGPipeShaderCsoRecord& record);
+    IntegerAttributePlan ResolveIntegerAttributePlanForDraw(const MG_State::GLState::ProgramObject* program);
+    Bool DropRefusedNarrowIntegerSeeds(IntegerAttributePlan& plan, const MG_State::GLState::ProgramObject* program,
+                                       const PrgramImpl::BackendProgramObjectImpl* twin);
+    void PushNarrowIntegerWidthsForDraw(const IntegerAttributePlan& plan, PrgramImpl::BackendProgramObjectImpl* twin);
+    void PrepareNarrowIntegerSeedBuild(NarrowIntegerSeedState& state, const MG_State::GLState::ProgramObject& program);
     // The build's three steps: reset at its start, note each stage's final ESSL, verify after the link.
     void BeginNarrowIntegerSeedBuild(NarrowIntegerSeedState& state);
     void NoteNarrowIntegerSeedSource(NarrowIntegerSeedState& state, const String& source, GLenum shaderType);

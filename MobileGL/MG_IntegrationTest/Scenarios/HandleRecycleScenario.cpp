@@ -210,48 +210,6 @@ namespace MGITest {
 
         // ---- which of the allocator's TWO spaces a leak case measures --------------------
         //
-        // Every kind but ShaderCso has one space. ShaderCso has two: the ordinary program slots,
-        // and the reserved high band the program-pipeline COMPOSITES are minted out of through
-        // the allocator's one door, AllocateComposite (D-H7). c0b split their high-water marks
-        // (contract-v2.md 4.3) precisely so that a leak case can be written about either, and
-        // the composite's case has to read the BAND's - a band slot that never comes back moves
-        // neither of the ordinary numbers, which is the review's F-M4: the case would have
-        // reported green having never looked at the thing it exists for.
-        //
-        // Stated at every call site rather than defaulted, for PipeSlotPeek's `no default:`
-        // reason: a new leak case must say which space it is about, because the wrong answer is
-        // a green that asserts nothing rather than a compile error.
-        enum class SlotSpace {
-            Ordinary,
-            CompositeBand,
-        };
-
-        const char* SpaceSuffix(SlotSpace space) {
-            return space == SlotSpace::CompositeBand ? " [composite band]" : "";
-        }
-
-        bool ReadSpaceLiveCount(PipeSlotKind kind, SlotSpace space, unsigned* out) {
-            return space == SlotSpace::CompositeBand ? MGITest::PeekPipeCompositeSlotLiveCount(out)
-                                                     : MGITest::PeekPipeSlotLiveCount(kind, out);
-        }
-
-        bool ReadSpaceHighWater(PipeSlotKind kind, SlotSpace space, unsigned* out) {
-            return space == SlotSpace::CompositeBand ? MGITest::PeekPipeCompositeSlotHighWater(out)
-                                                     : MGITest::PeekPipeSlotHighWater(kind, out);
-        }
-
-        // The value a space's high-water mark has when NOTHING of it was ever handed out: 0 for
-        // the ordinary space, and the band's BASE for the band, because CompositeHighWater() is
-        // an absolute slot number. Reading this wrong is what would turn the band's "nothing was
-        // ever minted" skip into a silent pass on a tree that mints composites.
-        bool ReadSpaceHighWaterFloor(SlotSpace space, unsigned* out) {
-            if (space != SlotSpace::CompositeBand) {
-                *out = 0;
-                return true;
-            }
-            return MGITest::PeekPipeCompositeSlotBandBase(out);
-        }
-
         const char* ArmName(Arm arm) {
             switch (arm) {
             case Arm::Handles:
@@ -704,13 +662,6 @@ void main() { oColor = texture(uTex, vUv); }
             //
             // `space` says WHICH of the allocator's two spaces the three assertions are about, and
             // it is the difference between an assertion and a green that reads the wrong counter:
-            // only ShaderCso has two, and only the composite case is about the band.
-            //
-            // `maxInFlight` is how many slots of the kind IN THAT SPACE one round may legitimately
-            // hold at its peak: 1 where the round creates one object of it, more where the round
-            // creates several. The composite round creates three ShaderCsos - two stage programs
-            // and the composite they are flattened into - but only ONE of the three is a band
-            // slot, so the band's answer is 1 and the ordinary space's would have been 3.
             // `warmUpRounds` is how many rounds run BEFORE the baseline is taken, and for one
             // kind it is not two.
             //
@@ -730,8 +681,8 @@ void main() { oColor = texture(uTex, vUv); }
             // content-addressed cache must not grow AT ALL under churn - and an unbounded leak,
             // which is what C-1 is about, still moves every one of them.
             using ChurnRound = std::function<void(bool checkPixels, const std::function<void()>& observe)>;
-            void AssertChurnReturnsEverySlot(PipeSlotKind kind, SlotSpace space, const char* kindName,
-                                             const char* owner, unsigned maxInFlight, const ChurnRound& round,
+            void AssertChurnReturnsEverySlot(PipeSlotKind kind, const char* kindName, const char* owner,
+                                             unsigned maxInFlight, const ChurnRound& round,
                                              unsigned warmUpRounds = 2u) {
                 // THE LANE'S OWN PIN, not the arm (F-m4). The Legacy and AbaControl lanes run
                 // MOBILEGL_PIPE_PUSH=0 and really have no allocator to leak from; the Handles
@@ -751,19 +702,12 @@ void main() { oColor = texture(uTex, vUv); }
                                     "the shipping mask.";
                 }
                 unsigned probe = 0;
-                if (!ReadSpaceLiveCount(kind, space, &probe)) {
+                if (!PeekPipeSlotLiveCount(kind, &probe)) {
                     GTEST_SKIP() << "the client slot allocator is out of reach from this module (a "
                                     "pull build has none, and the Android link resolves no internal "
                                     "symbol), so 'could not look' would be reported as 'did not "
                                     "leak'";
                 }
-                unsigned highWaterFloor = 0;
-                if (!ReadSpaceHighWaterFloor(space, &highWaterFloor)) {
-                    GTEST_SKIP() << "the composite band's base is out of reach from this module, so "
-                                    "'no composite was ever minted' cannot be told apart from 'the "
-                                    "band did not grow' and a green here would assert nothing";
-                }
-
                 // TWO WARM-UP ROUNDS BEFORE THE BASELINE IS TAKEN, so what is measured is growth
                 // WITH the churn and not the one-off cost of drawing at all. The first rounds in a
                 // process mint slots that legitimately never come back inside this case - the
@@ -773,7 +717,7 @@ void main() { oColor = texture(uTex, vUv); }
                 unsigned peakLive = 0;
                 const std::function<void()> observe = [&]() {
                     unsigned live = 0;
-                    if (ReadSpaceLiveCount(kind, space, &live) && live > peakLive) peakLive = live;
+                    if (PeekPipeSlotLiveCount(kind, &live) && live > peakLive) peakLive = live;
                 };
                 // The first round checks pixels; the rest only churn. Two is the floor and the
                 // default (see the parameter's note): the first mints the one-off slots any draw
@@ -786,8 +730,8 @@ void main() { oColor = texture(uTex, vUv); }
 
                 unsigned liveBefore = 0;
                 unsigned highWaterBefore = 0;
-                ASSERT_TRUE(ReadSpaceLiveCount(kind, space, &liveBefore));
-                ASSERT_TRUE(ReadSpaceHighWater(kind, space, &highWaterBefore));
+                ASSERT_TRUE(PeekPipeSlotLiveCount(kind, &liveBefore));
+                ASSERT_TRUE(PeekPipeSlotHighWater(kind, &highWaterBefore));
 
                 constexpr int kChurn = 48;
                 for (int i = 0; i < kChurn; ++i)
@@ -796,12 +740,12 @@ void main() { oColor = texture(uTex, vUv); }
 
                 unsigned liveAfter = 0;
                 unsigned highWaterAfter = 0;
-                ASSERT_TRUE(ReadSpaceLiveCount(kind, space, &liveAfter));
-                ASSERT_TRUE(ReadSpaceHighWater(kind, space, &highWaterAfter));
-                std::cout << "[ HandleRecycle ] backend=" << Gl().BackendName() << " " << kindName << SpaceSuffix(space)
-                          << " live " << liveBefore << " -> " << liveAfter << " (peak " << peakLive << "), high water "
-                          << highWaterBefore << " -> " << highWaterAfter << " (floor " << highWaterFloor << ") over "
-                          << kChurn << " create/draw/destroy rounds" << std::endl;
+                ASSERT_TRUE(PeekPipeSlotLiveCount(kind, &liveAfter));
+                ASSERT_TRUE(PeekPipeSlotHighWater(kind, &highWaterAfter));
+                std::cout << "[ HandleRecycle ] backend=" << Gl().BackendName() << " " << kindName << " live "
+                          << liveBefore << " -> " << liveAfter << " (peak " << peakLive << "), high water "
+                          << highWaterBefore << " -> " << highWaterAfter << " over " << kChurn
+                          << " create/draw/destroy rounds" << std::endl;
 
                 // NOTHING WAS EVER MINTED, which is not "did not leak" and must not be reported as
                 // one. On the P4a contract tree the client emits nothing for any of these kinds -
@@ -810,9 +754,9 @@ void main() { oColor = texture(uTex, vUv); }
                 // a kind it never saw. This is the same rule as the peek returning false, applied
                 // to the other way of not being able to look, and it arms itself the moment the
                 // owning package's emitter lands.
-                if (highWaterAfter == highWaterFloor && peakLive == 0 && liveAfter == 0) {
+                if (highWaterAfter == 0 && peakLive == 0 && liveAfter == 0) {
                     GTEST_SKIP() << "subsystem not implemented on this tree: the client minted no " << kindName
-                                 << SpaceSuffix(space) << " slot at all over " << (kChurn + 2)
+                                 << " slot at all over " << (kChurn + 2)
                                  << " create/draw/destroy rounds, so there is nothing here that "
                                     "could leak and a green would assert nothing. P4a package "
                                  << owner
@@ -821,8 +765,8 @@ void main() { oColor = texture(uTex, vUv); }
                 }
 
                 EXPECT_EQ(liveAfter, liveBefore)
-                    << kChurn << " " << kindName << SpaceSuffix(space)
-                    << " objects were created, drawn with and destroyed and " << (liveAfter - liveBefore)
+                    << kChurn << " " << kindName << " objects were created, drawn with and destroyed and "
+                    << (liveAfter - liveBefore)
                     << " slots never came back. Each one holds a SlotState, a lifetime-id map node "
                        "and the applier's record for the life of the process, and past the kind's "
                        "slot bound every create trips Fatal{ProtocolCorruption} for good "
@@ -831,12 +775,12 @@ void main() { oColor = texture(uTex, vUv); }
                        "(D-I1) rather than from a backend death table. Backend "
                     << Gl().BackendName();
                 EXPECT_EQ(highWaterAfter, highWaterBefore)
-                    << "the " << kindName << SpaceSuffix(space)
+                    << "the " << kindName
                     << " slot space grew with the churn instead of recycling the slot the warm-up "
                        "rounds already handed out; the frees are not reaching the allocator's free "
                        "list";
                 EXPECT_LE(peakLive > liveBefore ? peakLive - liveBefore : 0u, maxInFlight)
-                    << "more than " << maxInFlight << " churned " << kindName << SpaceSuffix(space)
+                    << "more than " << maxInFlight << " churned " << kindName
                     << " object(s) were live at the allocator at once, so the deaths are arriving "
                        "late rather than at the destructor";
             }
@@ -1413,7 +1357,7 @@ void main() { oColor = texture(uTex, vUv); }
         // P4a (G8, G8b). Six more kinds, and the same two questions about each of them.
         //
         // WHAT IS NEW HERE, stated once so the cases below can stay short. P4a mints Texture,
-        // Renderbuffer, Framebuffer, SamplerCso, SamplerViewCso and ShaderCso handles on the
+        // renderbuffer, framebuffer, sampler and sampler-view handles on the
         // client and frees every one of them from the frontend object's own destructor, through
         // one helper per kind, in one fixed order: emit the wire delete, raise the death notice,
         // free the slot (D-I1). That shape exists because of P3a's C-1 - a client-minted CSO whose
@@ -1732,22 +1676,9 @@ void main() { oColor = texture(uTex, vec2(4.0, 4.0)); }
         }
 
         // ------------------------------------------------------------------------------------
-        // 7. The program (ShaderCso). Espryt used to reach a program's backend twin through
-        //    g_programTwinLookupMemo (since removed), which was keyed on the frontend
-        //    ProgramObject; P4a re-keys it on the shader CSO's {slot, gen} and gives the program a
-        //    create_shader_state / delete_shader_state lifetime of its own.
-        //
-        //    A program's color is BAKED INTO ITS SOURCE here rather than passed as a uniform, so
-        //    "the draw used the dead program" is the only thing the pixels can mean: a uniform
-        //    would be re-set on the replacement and would hide exactly the inheritance the case is
-        //    about.
-        // ------------------------------------------------------------------------------------
-        TEST_F(HandleRecycleScenario, AProgramAtARecycledAddressDoesNotInheritItsPredecessorsShaderCso) {
+        // Changing the shader source exposes a stale native program even when GL reuses its name.
+        TEST_F(HandleRecycleScenario, AProgramAtARecycledNameDoesNotInheritItsPredecessorsExecutable) {
             if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-            SkipUnlessTheObjectHandlePathIsAssertableHere("program");
-            if (IsSkipped()) return;
 
             static const char* kRedFS = R"(#version 330 core
 out vec4 oColor;
@@ -1781,11 +1712,12 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
                 ExpectWholeViewportIs(warm, "red", "program warm-up frame " + std::to_string(frame));
             }
 
-            // Unbind first: a program that is still current is kept alive by the frontend, so
-            // glDeleteProgram would only flag it and the object would not die here.
+            glDeleteProgram(redProgram);
+            BindDefaultFramebuffer();
+            ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
+            glDrawArrays(GL_TRIANGLES, 0, kVertexCount);
+            ExpectWholeViewportIs(ReadPixels(Gl().Width(), Gl().Height()), "red", "deleted current program");
             glUseProgram(0);
-            GLuint doomed = redProgram;
-            glDeleteProgram(doomed);
 
             const GLuint greenProgram = CompileProgram(kColorVS, kGreenFS, &error);
             ASSERT_NE(greenProgram, 0u) << error;
@@ -1800,8 +1732,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             RecordProperty("recycled_program_name", static_cast<int>(greenProgram));
 
             const Image image = drawWith(greenProgram);
-            ExpectPixelsFor(m_arm, /*armExpectsCorruption=*/ObjectAbaExpectation("program"), image, "green", "red",
-                            "the draw after the program was recycled");
+            ExpectWholeViewportIs(image, "green", "the draw after the program was recycled");
 
             glUseProgram(0);
             glDeleteProgram(greenProgram);
@@ -1827,7 +1758,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             ConfigureQuadVao(vao, buffer);
 
             AssertChurnReturnsEverySlot(
-                PipeSlotKind::Texture, SlotSpace::Ordinary, "Texture", "B (clientfb)",
+                PipeSlotKind::Texture, "Texture", "B (clientfb)",
                 /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
                     const GLuint texture = MakeSolidTexture(0, 255, 0);
                     const Image image = DrawTexturedQuadAndRead(vao, texture);
@@ -1865,7 +1796,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             // DeleteSamplerState), which is precisely why it needs a case of its own: a helper
             // that forgot one of its three frees leaks only that kind and nothing else moves.
             AssertChurnReturnsEverySlot(
-                PipeSlotKind::SamplerViewCso, SlotSpace::Ordinary, "SamplerViewCso", "C (clientsp)",
+                PipeSlotKind::SamplerViewCso, "SamplerViewCso", "C (clientsp)",
                 /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
                     const GLuint texture = MakeSolidTexture(0, 255, 0);
                     const Image image = DrawTexturedQuadAndRead(vao, texture);
@@ -1894,7 +1825,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             glGenFramebuffers(1, &fbo);
 
             AssertChurnReturnsEverySlot(
-                PipeSlotKind::Renderbuffer, SlotSpace::Ordinary, "Renderbuffer", "B (clientfb)",
+                PipeSlotKind::Renderbuffer, "Renderbuffer", "B (clientfb)",
                 /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
                     GLuint renderbuffer = 0;
                     glGenRenderbuffers(1, &renderbuffer);
@@ -1939,7 +1870,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             // allocator is therefore the only observable this kind has, which makes this case the
             // whole of its lifetime coverage rather than a supplement to a wire assertion.
             AssertChurnReturnsEverySlot(
-                PipeSlotKind::Framebuffer, SlotSpace::Ordinary, "Framebuffer", "B (clientfb)",
+                PipeSlotKind::Framebuffer, "Framebuffer", "B (clientfb)",
                 /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
                     GLuint fbo = 0;
                     glGenFramebuffers(1, &fbo);
@@ -1988,7 +1919,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             constexpr int kDistinctSamplerContents = 16;
             int round = 0;
             AssertChurnReturnsEverySlot(
-                PipeSlotKind::SamplerCso, SlotSpace::Ordinary, "SamplerCso", "C (clientsp)",
+                PipeSlotKind::SamplerCso, "SamplerCso", "C (clientsp)",
                 /*maxInFlight=*/1u,
                 [&](bool checkPixels, const std::function<void()>& observe) {
                     GLuint sampler = 0;
@@ -2029,145 +1960,6 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             glDeleteBuffers(1, &cleanupBuffer);
         }
 
-        TEST_F(HandleRecycleScenario, DestroyedProgramsReturnTheirShaderCsoSlots) {
-            if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-
-            const GLuint buffer = MakeQuadBuffer(1.0f, 1.0f, 1.0f);
-            GLuint vao = 0;
-            glGenVertexArrays(1, &vao);
-            ConfigureQuadVao(vao, buffer);
-
-            // A DIFFERENT SOURCE PER ROUND, for D-F1's reason applied to programs: a shader CSO is
-            // keyed on (ShaderCso, Version) and a program archive is content-addressed, so 48
-            // identical programs could legitimately be one CSO. The constant in the fragment
-            // shader moves per round.
-            int round = 0;
-            AssertChurnReturnsEverySlot(
-                PipeSlotKind::ShaderCso, SlotSpace::Ordinary, "ShaderCso", "C (clientsp)",
-                /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
-                    const std::string fs = "#version 330 core\nout vec4 oColor;\nvoid main() { "
-                                           "oColor = vec4(0.0, 1.0, 0.0, 1.0) + vec4(" +
-                                           std::to_string(round) + ".0 * 0.0); }\n";
-                    ++round;
-                    std::string error;
-                    const GLuint program = CompileProgram(kColorVS, fs.c_str(), &error);
-                    ASSERT_NE(program, 0u) << error;
-                    BindDefaultFramebuffer();
-                    ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
-                    glUseProgram(program);
-                    glBindVertexArray(vao);
-                    glDrawArrays(GL_TRIANGLES, 0, kVertexCount);
-                    const Image image = ReadPixels(Gl().Width(), Gl().Height());
-                    Gl().EndFrame();
-                    if (checkPixels) {
-                        ExpectWholeViewportIs(image, "green", "the first churned program's draw");
-                    }
-                    observe();
-                    glUseProgram(0);
-                    glDeleteProgram(program);
-                });
-
-            glBindVertexArray(0);
-            glDeleteVertexArrays(1, &vao);
-            GLuint cleanupBuffer = buffer;
-            glDeleteBuffers(1, &cleanupBuffer);
-        }
-
-        // ------------------------------------------------------------------------------------
-        // The COMPOSITE's own leak case (G8b, D-H7). It is a separate case and not a second phase
-        // of the one above for the reason the band exists at all: a composite's ShaderCso slot
-        // comes out of the reserved high band (kMGPipeShaderCsoCompositeSlotBase = 983040) through
-        // the allocator's ONE door into it, AllocateComposite, and it is released by TWO
-        // independent paths - ProgramPipelineObject::GetCachedDrawProgram's LRU eviction and the
-        // composite ProgramObject's own destructor. The second free is a no-op only because Free
-        // refuses a slot that is not live at that generation (SlotAllocator.cpp:117-119); if it
-        // ever stopped being one, this is where a double free or a never-freed band slot shows up,
-        // and nowhere else - the band is sparse against the ordinary program space by design, so
-        // an ordinary program's leak case cannot see it.
-        // ------------------------------------------------------------------------------------
-        TEST_F(HandleRecycleScenario, EvictedPipelineCompositesReturnTheirShaderCsoSlots) {
-            if (!Ready()) return;
-            SkipUnlessTheArmIsAssertableHere();
-            if (IsSkipped()) return;
-
-            const GLuint buffer = MakeQuadBuffer(1.0f, 1.0f, 1.0f);
-            GLuint vao = 0;
-            glGenVertexArrays(1, &vao);
-            ConfigureQuadVao(vao, buffer);
-
-            static const char* kSeparableVS = R"(#version 410 core
-in vec2 aPos;
-in vec3 aColor;
-out gl_PerVertex { vec4 gl_Position; };
-out vec3 vColor;
-void main() {
-    vColor = aColor;
-    gl_Position = vec4(aPos, 0.0, 1.0);
-}
-)";
-            int round = 0;
-            AssertChurnReturnsEverySlot(
-                PipeSlotKind::ShaderCso,
-                // THE BAND'S OWN COUNTERS, not the ordinary ShaderCso space's (review F-M4,
-                // contract-v2.md 4.3/7.6). A round creates THREE ShaderCsos - the two stage
-                // programs and the composite the pipeline flattens them into - and the two stage
-                // programs are ORDINARY slots. So the ordinary space moves in this case whether
-                // or not a composite ever comes back, the "nothing was ever minted" skip would
-                // not fire, and every assertion below would have been a statement about the two
-                // stage programs while the band - the double-free-refusal case the band exists to
-                // police - went unread.
-                SlotSpace::CompositeBand, "ShaderCso (pipeline composites)", "C (clientsp)",
-                // ONE in flight, because in the BAND a round holds exactly one slot: the
-                // composite. (Against the ordinary space the answer would have been three.)
-                /*maxInFlight=*/1u, [&](bool checkPixels, const std::function<void()>& observe) {
-                    // A DIFFERENT FRAGMENT STAGE PER ROUND: the composite is keyed on
-                    // ProgramPipelineObject::ComputeDrawProgramSignature(), the per-stage
-                    // {lifetimeId, GetLinkVersion()} array, so a round that rebuilt an identical
-                    // pipeline out of the same two programs would legitimately reuse one composite
-                    // and the case would assert nothing about the release paths.
-                    const std::string fsSource =
-                        "#version 410 core\nin vec3 vColor;\nout vec4 oColor;\nvoid main() { oColor "
-                        "= vec4(vColor, 1.0) + vec4(" +
-                        std::to_string(round) + ".0 * 0.0); }\n";
-                    ++round;
-                    const char* vsSource = kSeparableVS;
-                    const char* fsSourcePtr = fsSource.c_str();
-                    const GLuint vs = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &vsSource);
-                    const GLuint fs = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fsSourcePtr);
-                    GLuint pipeline = 0;
-                    glGenProgramPipelines(1, &pipeline);
-                    glUseProgramStages(pipeline, GL_VERTEX_SHADER_BIT, vs);
-                    glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, fs);
-
-                    BindDefaultFramebuffer();
-                    ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
-                    glUseProgram(0);
-                    glBindProgramPipeline(pipeline);
-                    glBindVertexArray(vao);
-                    glDrawArrays(GL_TRIANGLES, 0, kVertexCount);
-                    const Image image = ReadPixels(Gl().Width(), Gl().Height());
-                    Gl().EndFrame();
-                    if (checkPixels) {
-                        // The draw has to actually happen: GetProgramForDraw() flattens the
-                        // pipeline into a composite at the validate point and nowhere else, so a
-                        // round whose draw was dropped mints no composite and the case would be
-                        // measuring an empty churn.
-                        ExpectWholeViewportIs(image, "white", "the first churned composite's draw");
-                    }
-                    observe();
-                    glBindProgramPipeline(0);
-                    glDeleteProgramPipelines(1, &pipeline);
-                    glDeleteProgram(vs);
-                    glDeleteProgram(fs);
-                });
-
-            glBindVertexArray(0);
-            glDeleteVertexArrays(1, &vao);
-            GLuint cleanupBuffer = buffer;
-            glDeleteBuffers(1, &cleanupBuffer);
-        }
 
     } // namespace
 } // namespace MGITest

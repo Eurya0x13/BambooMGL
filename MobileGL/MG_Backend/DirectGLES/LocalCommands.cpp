@@ -15,7 +15,6 @@
 #include <MG_Impl/Pipe/OwnedDrawInputs.h>
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Impl/Pipe/PipeFill.h>
-#include <MG_Impl/Pipe/ProgramEmit.h>
 #include <MG_Impl/Pipe/TextureEmit.h>
 #include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
@@ -551,17 +550,7 @@ namespace BambooMGL_Backend::DirectGLES {
     void ShaderStorageBlockBinding(GLuint program, const GLchar* storageBlockName, GLuint storageBlockBinding) {
         if (!storageBlockName) return;
         BeforeReadOnlyCommand();
-        auto& state = MGPipeApplier();
-        const auto& object = MG_State::pGLContext->GetProgramObject(program);
-        if (object) {
-            object->JoinLinkAndSpirv();
-            Uint64 bytes = 0;
-            auto& emitter = MGPipeProgramEmitterInstance();
-            state.VerbStorageBlockProgram = emitter.AcquireShaderCso(*object, bytes);
-            emitter.EmitProgramBindings(*object, state.VerbStorageBlockProgram);
-        }
         Native::ShaderStorageBlockBinding(program, storageBlockName, storageBlockBinding);
-        state.VerbStorageBlockProgram = kMGPipeNullHandle;
     }
 
     void DispatchCompute(GLuint numGroupsX, GLuint numGroupsY, GLuint numGroupsZ) {
@@ -581,15 +570,9 @@ namespace BambooMGL_Backend::DirectGLES {
     void BeginTransformFeedback(GLenum primitiveMode) {
         BeforeReadOnlyCommand();
         auto& state = MGPipeApplier();
-        StreamOutputSpan span{};
         auto& context = *MG_State::pGLContext;
         state.BoundStreamOutputLifetimeId = context.GetBoundTransformFeedbackLifetimeId();
-        const auto& program = context.GetTransformFeedbackProgram();
-        if (program) {
-            Uint64 bytes = 0;
-            span.CaptureProgram = MG_Pipe::MGPipeProgramEmitterInstance().AcquireShaderCso(*program, bytes);
-        }
-        state.StreamOutputSpans[state.BoundStreamOutputLifetimeId] = span;
+        state.StreamOutputSpans.insert(state.BoundStreamOutputLifetimeId);
         Native::XfbImpl::BeginTransformFeedback(primitiveMode);
     }
 

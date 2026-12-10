@@ -1324,47 +1324,6 @@ namespace MobileGL::MG_Pipe {
         }
 
         // ----------------------------------------------------------------------------
-        // P4a: the ShaderCso band split, mirrored from the allocator's.
-        //
-        // The composite band starts at 983040, so ONE program-pipeline composite in a
-        // slot-indexed vector would grow that vector to ~983k records of ~240 bytes each - a
-        // 236 MB spike on the first pipeline draw, which would be a defect this commit
-        // introduced rather than one it inherited. Both spaces are kept dense against their OWN
-        // high-water mark instead, exactly as MGPipeSlotAllocator keeps the band in a table of
-        // its own.
-        //
-        // THE SERVER STILL NEVER LEARNS A HANDLE IS A COMPOSITE. The split is an indexing detail
-        // on this side of the wire: create / bind / delete_shader_state and set_global_constants
-        // name a composite exactly as they name any other program, and none of them branches on
-        // it outside these two functions.
-        // ----------------------------------------------------------------------------
-        MGPipeShaderCsoRecord* ShaderCsoRecordAt(Uint32 slot) {
-            if (MGPipeIsCompositeShaderSlot(slot)) {
-                return RecordAt(MGPipeApplier().CompositeShaderCsos, slot - kMGPipeShaderCsoCompositeSlotBase,
-                                kMGPipeShaderCsoSlotLimit - kMGPipeShaderCsoCompositeSlotBase);
-            }
-            // The ordinary table is bounded by the BAND'S BASE and not by the slot limit: an
-            // ordinary program can never be handed a band slot (the allocator refuses it), so a
-            // slot at or above the base that is not a composite is out of range by definition.
-            return RecordAt(MGPipeApplier().ShaderCsos, slot, kMGPipeShaderCsoCompositeSlotBase);
-        }
-
-        MGPipeShaderCsoRecord* FindShaderCso(MGPipeHandle cso) {
-            if (MGPipeIsCompositeShaderSlot(cso.Slot)) {
-                return FindIn(MGPipeApplier().CompositeShaderCsos,
-                              MGPipeHandle{cso.Slot - kMGPipeShaderCsoCompositeSlotBase, cso.Gen});
-            }
-            return FindIn(MGPipeApplier().ShaderCsos, cso);
-        }
-
-        MGPipeShaderCsoRecord* ResolveShaderCso(const char* call, MGPipeHandle cso) {
-            MGPipeShaderCsoRecord* record = FindShaderCso(cso);
-            MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, cso.Slot, cso.Gen,
-                            kResourceRefusalNote);
-            if (record == nullptr) ++MGPipeApplier().RefusedObjectCalls;
-            return record;
-        }
-
     } // namespace
 
     // MGPipeApplier() is defined with the registry at the top of this file: it is the one
@@ -1446,9 +1405,6 @@ namespace MobileGL::MG_Pipe {
         MGPipeApplier().BoundShaderImages = {};
         MGPipeApplier().ShaderImageStart = 0;
         MGPipeApplier().ShaderImageCount = 0;
-        MGPipeApplier().DrawProgram = kMGPipeNullHandle;
-        MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
-        MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
         MGPipeApplier().BoundStreamOutputLifetimeId = 0;
         // Begin is emitted once per span, not on make-current. Its immutable object
         // snapshot survives with the resource/program records until End or release;
@@ -1466,7 +1422,6 @@ namespace MobileGL::MG_Pipe {
         ++MGPipeApplier().SamplerViewsSerial;
         ++MGPipeApplier().SamplerStatesSerial;
         ++MGPipeApplier().ShaderImagesSerial;
-        ++MGPipeApplier().ProgramBindingSerial;
     }
 
     void MGPipeObjectRecords::UpdatePendingTexture(MGPipeResourceRecord& record) {
@@ -1510,8 +1465,6 @@ namespace MobileGL::MG_Pipe {
         MGPipeApplier().RenderbufferResources.clear();
         MGPipeApplier().SamplerCsos.clear();
         MGPipeApplier().SamplerViewCsos.clear();
-        MGPipeApplier().ShaderCsos.clear();
-        MGPipeApplier().CompositeShaderCsos.clear();
         // AND THE FRAMEBUFFER RECORDS, which MGPipeApplierReset above deliberately keeps. Here
         // there is nothing for them to outlive: the served context is going away and the
         // framebuffers it owned are container objects that go with it. A table left standing
@@ -1519,9 +1472,6 @@ namespace MobileGL::MG_Pipe {
         // with the same generation, if the next context happens to reach the same one - and
         // that is the aliasing every other table is cleared to prevent.
         MGPipeApplier().FramebufferRecords.clear();
-        MGPipeApplier().DrawProgram = kMGPipeNullHandle;
-        MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
-        MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
         MGPipeApplier().BoundStreamOutputLifetimeId = 0;
         MGPipeApplier().StreamOutputSpans.clear();
         // AND "THE WORKING HANDLES THEY COULD NAME" IS ALL OF THEM, NOT JUST THE THREE ABOVE.
@@ -1553,7 +1503,6 @@ namespace MobileGL::MG_Pipe {
         ++MGPipeApplier().SamplerViewsSerial;
         ++MGPipeApplier().SamplerStatesSerial;
         ++MGPipeApplier().ShaderImagesSerial;
-        ++MGPipeApplier().ProgramBindingSerial;
     }
 
     void MGPipeApplyCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
@@ -2472,349 +2421,6 @@ namespace MobileGL::MG_Pipe {
     // P5e's two entry points, DECLARED BY c0e (§1)
     // ---------------------------------------------------------------------------------
     //
-    // set_shader_buffers HAS ITS BODY (package sb); set_program_bindings still refuses by name
-    // until package pg writes its own. A record that reached an unbodied one would be a binding
-    // set the server accepted and dropped, so the answer there is a named abort rather than a
-    // quiet return: the picture would be wrong and the lane would be green, which is the one
-    // failure mode this campaign spends its refusals on.
-
-    // set_shader_buffers: one record per class (uniform, storage, atomic counter). The body
-    // validates the window, copies the tail into that class's array, takes the writable mask and
-    // moves the serial; the backend resolves each range's handle at its own sync point. It does
-    // not use ApplyUnitWindow, which serves the one merged texture-unit space, because this row
-    // has three windows keyed by Class and its own named refusals. There is no consumer check:
-    // the client sends these only to a server that publishes the buffer-binding consumer
-    // (PipeFill.cpp's P5eFamilyIsLive), and an unread window loses nothing because the emitter
-    // latches only its set-hash suppressor.
-    // P5e (pg) WRITES THE SECOND BODY. The three post-link mutable reflection fields -
-    // glUniformBlockBinding's block-to-point map, glUniform1i's sampler unit per uniform
-    // LOCATION, and glShaderStorageBlockBinding's name-keyed override set - all live INSIDE
-    // the frontend's LinkArtifacts and all move after the link that produced it. An archive
-    // snapshot alone therefore answers the wrong question: a twin built from it would bind the
-    // uniform blocks the program was LINKED with rather than the ones it is BOUND with.
-    void MGPipeApplySetProgramBindings(const MGPProgramBindings& hdr, const Int32* blockBindings,
-                                       const MGPProgramSamplerUnit* samplerUnits,
-                                       const MGPProgramStorageOverride* storageOverrides,
-                                       const char* const* storageOverrideNames) {
-        // THE BOUNDS ARE THE DECODER'S AND ARE RE-ASSERTED HERE, because the monolith adapter
-        // reaches this entry point without passing the decoder at all: under monolith the only
-        // validation a record ever gets is the one the applier does itself, which is the rule
-        // every sibling in this file already keeps.
-        const char* fault = nullptr;
-        if (hdr.BlockBindingCount > kMGPipeMaxProgramBlockBindings)
-            fault = "BlockBindingCount";
-        else if (hdr.SamplerUnitCount > kMGPipeMaxProgramSamplerUnits)
-            fault = "SamplerUnitCount";
-        else if (hdr.StorageOverrideCount > kMGPipeMaxProgramStorageOverrides)
-            fault = "StorageOverrideCount";
-        else if (hdr.BlockBindingCount != 0 && blockBindings == nullptr)
-            fault = "BlockBindings";
-        else if (hdr.SamplerUnitCount != 0 && samplerUnits == nullptr)
-            fault = "SamplerUnits";
-        else if (hdr.StorageOverrideCount != 0 && (storageOverrides == nullptr || storageOverrideNames == nullptr)) {
-            fault = "StorageOverrides";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " set_program_bindings {slot=%u, gen=%u}: %s is out of range or "
-                                          "its tail is absent (%u/%u/%u declared)",
-                hdr.Cso.Slot, hdr.Cso.Gen, fault, hdr.BlockBindingCount, hdr.SamplerUnitCount,
-                hdr.StorageOverrideCount);
-            return;
-        }
-        // P4a's belt, for MGPipeApplyBindShaderState's reason: with no consumer this applier
-        // holds no shader CSO record at all, so the resolution below would report the designed
-        // state as RefusedObjectCalls.
-        if (NoP4aConsumer()) return;
-
-        MGPipeShaderCsoRecord* record = ResolveShaderCso("set_program_bindings", hdr.Cso);
-        if (record == nullptr) return;
-
-        // WHOLE-SET REPLACEMENT, NOT A MERGE, in all three tails. Each one describes the
-        // program's complete state for its index space as the client observed it at emit; a
-        // merge would leave a block binding the application has since reset to its declared
-        // default sitting on top of the archive's value for ever, and there is no per-entry
-        // "cleared" token on the wire that could say otherwise.
-        record->BlockBindings.assign(blockBindings, blockBindings + hdr.BlockBindingCount);
-        record->SamplerUnits.assign(samplerUnits, samplerUnits + hdr.SamplerUnitCount);
-        record->StorageOverrides.clear();
-        record->StorageOverrides.reserve(hdr.StorageOverrideCount);
-        for (Uint32 i = 0; i < hdr.StorageOverrideCount; ++i) {
-            MGPipeProgramStorageOverride entry;
-            // COPIED, NOT POINTED AT (rule C). The name rides SEG_STAGE and the staged run
-            // retires with the record that named it; the rebuild that reads this may be a
-            // frame later, and by then those bytes are somebody else's.
-            entry.Name = storageOverrideNames[i] != nullptr ? String(storageOverrideNames[i]) : String();
-            entry.Binding = storageOverrides[i].Binding;
-            record->StorageOverrides.push_back(Move(entry));
-        }
-        record->Signature = hdr.Signature;
-        // ADVANCED, NEVER RETURNED TO A VALUE IT HAS HANDED OUT - VertexBuffersSerial's rule.
-        // Both texture-unit memos and the program twin's clean condition key on it (ruling 6),
-        // so a serial that went backwards would make a memo match state it has never seen.
-        ++record->BindingsSerial;
-    }
-
-    // ================================================================================
-    // The shader CSO, the two program bindings and the default uniform block.
-    //
-    // The server never re-links: SPIR-V and the reflection archive cross, never source, and
-    // GL_LINK_STATUS is answered by the client from its ProgramObject (ARCHITECTURE.md §7).
-    // The other inputs a backend program is specialized on (framebuffer clamp masks, storage
-    // binding signature, image formats, patch parameters) arrive through other records.
-    // ================================================================================
-
-    void MGPipeApplyCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
-                                      const MG_State::GLState::SpirvArtifacts* spirv,
-                                      SharedPtr<const MG_State::GLState::ProgramArchive> archive) {
-        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot, "create_shader_state named the reserved slot 0");
-        if (desc.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
-
-        // THE ONE BLOB RULE, over seven blob refs at once. All seven are declared with Size 0 in
-        // monolith - "this record does not declare its blob" - and the artifacts ride beside the
-        // record through the two companion pointers, so a record that declares nothing AND
-        // carries nothing describes a program with no reflection and no SPIR-V, which is not a
-        // program. The declared lengths themselves cross-check nothing here: no other field of
-        // MGPProgramDesc describes how long a module or an archive is, so the rule is inert on
-        // this record by construction rather than by omission, and it becomes a real one when
-        // the transport that fills those refs in lands with the splitter that owns them.
-        const char* fault = nullptr;
-        if (link == nullptr || spirv == nullptr) {
-            fault = "the record declares no blobs and carries no artifacts";
-        } else if (desc.GlobalUboSize > kMGPipeMaxGlobalConstantsBytes) {
-            fault = "the default uniform block is larger than any program may declare";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
-                                     "ProtocolCorruption") " create_shader_state {slot=%u, gen=%u}: %s (stages=0x%x, "
-                                                           "globalUboSize=%u, bound %u)",
-                                 desc.Cso.Slot, desc.Cso.Gen, fault, desc.StageMask, desc.GlobalUboSize,
-                                 kMGPipeMaxGlobalConstantsBytes);
-            return;
-        }
-
-        MGPipeShaderCsoRecord* recordAt = ShaderCsoRecordAt(desc.Cso.Slot);
-        if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " create_shader_state {slot=%u, gen=%u}: the slot is outside the record "
-                                          "table's bound (%u)",
-                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxShaderCsoSlots);
-            return;
-        }
-
-
-        // P4a's belt, after the blob rule, the slot bound and the verify round trip - all three
-        // are checks on the RECORD and stay honest on every backend - and before it is stored.
-        if (NoP4aConsumer()) return;
-
-        MGPipeShaderCsoRecord& record = *recordAt;
-        // A RE-ISSUE ON THE SAME HANDLE IS HOW A RELINK TRAVELS: the handle is minted per
-        // frontend program and Gen moves only on slot reuse, so an existing record of the same
-        // identity keeps its serial and counts up from it, and a record of a different identity
-        // is a recycled slot and starts over.
-        if (!record.Live || record.Gen != desc.Cso.Gen) {
-            record = MGPipeShaderCsoRecord{};
-            record.Gen = desc.Cso.Gen;
-        } else {
-            ++record.Serial;
-            // A RELINK REPLACES THE DEFAULT UNIFORM BLOCK'S LAYOUT, so the image and the version
-            // keyed to the old one go with it - keeping them would leave a block sized to a
-            // layout that no longer exists, and the sentinel is exactly the value that says
-            // "nothing has been uploaded for this program". The client re-emits against the
-            // layout that now exists; the serial announces the clearing so a twin cannot match
-            // what it uploaded before the relink.
-            record.GlobalConstants.clear();
-            record.GlobalConstantsVersion = ~Uint32{0};
-            ++record.GlobalConstantsSerial;
-        }
-        record.Live = true;
-        // The DESCRIPTOR is what is stored, and the artifacts are not: in monolith the backend
-        // reads the frontend's own archive, and under split the descriptor is what the
-        // deserialized archive is attached to. Either way the applier owns identity, extent and
-        // order, and never content.
-        record.Desc = desc;
-        // P5e (pg), gap G-A: "under split the descriptor is what the deserialized archive is
-        // attached to" is now literally true, and this is the attachment. ADOPTED
-        // UNCONDITIONALLY, INCLUDING A NULL: a monolith create must CLEAR an archive a
-        // previous split-arm create left behind, because the record outlives a transport
-        // change (MGPipeApplierReset keeps the CSO table - a program lives in a share group)
-        // and a stale archive is worse than none.
-        //
-        // AFTER Desc, so a reader that sees the new descriptor sees the artifacts it describes;
-        // the apply thread is the only writer and the only reader, so ordering here is about
-        // reading this function rather than about memory visibility.
-        record.Archive = Move(archive);
-        // THE RE-ISSUE CLEARS THE THREE BINDING TAILS for the reason it clears GlobalConstants
-        // one branch up: they are indices INTO the archive that has just been replaced, so a
-        // surviving tail would name block indices and uniform locations of a program that no
-        // longer exists. Unconditional rather than inside the else-branch above, because a
-        // recycled slot must not inherit its predecessor's bindings either - and a fresh record
-        // has empty tails, so the clear costs a live program nothing. The client re-emits
-        // set_program_bindings immediately after this create (ProgramEmit.h), which is the
-        // ordering the applier relies on: emitting them BEFORE would put them where this line
-        // wipes them.
-        record.BlockBindings.clear();
-        record.SamplerUnits.clear();
-        record.StorageOverrides.clear();
-        record.Signature = 0;
-        ++record.BindingsSerial;
-    }
-
-    void MGPipeApplyBindShaderState(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "bind_shader_state on kind %u",
-                        handle.Kind);
-        // P4a's belt, and first for set_texture_params' reason: with no consumer this applier
-        // holds no shader CSO record, so the resolution below would report the designed state
-        // as RefusedObjectCalls. The null-handle unbind is behind it too - a binding this
-        // applier never made is not one it may clear.
-        if (NoP4aConsumer()) return;
-        // The null handle is legal and means "nothing bound", which is a GL state and not an
-        // error; a DEAD handle leaves the previous binding untouched and is counted, which is
-        // bind_render_state's precedent for the same question.
-        if (MGPipeHandleIsNull(handle.Handle)) {
-            MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
-            ++MGPipeApplier().ProgramBindingSerial;
-            return;
-        }
-        const MGPipeShaderCsoRecord* record = ResolveShaderCso("bind_shader_state", handle.Handle);
-        if (record == nullptr) return;
-        MGPipeApplier().BoundShaderCso = handle.Handle;
-        ++MGPipeApplier().ProgramBindingSerial;
-    }
-
-    void MGPipeApplyDeleteShaderState(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "delete_shader_state on kind %u",
-                        handle.Kind);
-        // A COMPOSITE'S SLOT HAS TWO INDEPENDENT RELEASE PATHS - the pipeline cache's eviction
-        // and the composite program's own destructor - and both arrive here through one client
-        // helper. The second is a refusal: the record is already gone, so it is counted and
-        // dropped, which is the same defined no-op every other death notice gets and is why the
-        // double free is a proven no-op rather than a race.
-        MGPipeShaderCsoRecord* record = ResolveShaderCso("delete_shader_state", handle.Handle);
-        if (record == nullptr) return;
-
-        const Uint32 gen = record->Gen;
-        *record = MGPipeShaderCsoRecord{};
-        record->Gen = gen;
-
-        // UNLIKE THE UNIT SETS, THE THREE PROGRAM BINDINGS ARE CLEARED. They are single handles
-        // rather than a window of "the last set as received", and each of them is resolved
-        // against the record that has just been dropped - leaving one behind would mean the
-        // next verb resolving a binding to a record this applier no longer has, which is the
-        // refusal counter firing for a state the applier itself created.
-        Bool cleared = false;
-        if (MGPipeApplier().BoundShaderCso == handle.Handle) {
-            MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
-            cleared = true;
-        }
-        if (MGPipeApplier().DrawProgram == handle.Handle) {
-            MGPipeApplier().DrawProgram = kMGPipeNullHandle;
-            cleared = true;
-        }
-        if (MGPipeApplier().DispatchProgram == handle.Handle) {
-            MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
-            cleared = true;
-        }
-        if (cleared) ++MGPipeApplier().ProgramBindingSerial;
-    }
-
-    // TWO CALLS AND NOT ONE, because the frontend has two joins and two PipeInputs slots: a
-    // draw resolves GetProgramForDraw and a dispatch resolves GetProgramForDispatch, and a
-    // pipeline object flattened into a composite is the first of those and never the second.
-    void MGPipeApplySetDrawProgram(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "set_draw_program on kind %u",
-                        handle.Kind);
-        if (NoP4aConsumer()) return; // P4a's belt, for MGPipeApplyBindShaderState's reason.
-        if (MGPipeHandleIsNull(handle.Handle)) {
-            MGPipeApplier().DrawProgram = kMGPipeNullHandle;
-            ++MGPipeApplier().ProgramBindingSerial;
-            return;
-        }
-        const MGPipeShaderCsoRecord* record = ResolveShaderCso("set_draw_program", handle.Handle);
-        if (record == nullptr) return;
-        MGPipeApplier().DrawProgram = handle.Handle;
-        ++MGPipeApplier().ProgramBindingSerial;
-    }
-
-    void MGPipeApplySetDispatchProgram(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "set_dispatch_program on kind %u",
-                        handle.Kind);
-        if (NoP4aConsumer()) return; // P4a's belt, for MGPipeApplyBindShaderState's reason.
-        if (MGPipeHandleIsNull(handle.Handle)) {
-            MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
-            ++MGPipeApplier().ProgramBindingSerial;
-            return;
-        }
-        const MGPipeShaderCsoRecord* record = ResolveShaderCso("set_dispatch_program", handle.Handle);
-        if (record == nullptr) return;
-        MGPipeApplier().DispatchProgram = handle.Handle;
-        ++MGPipeApplier().ProgramBindingSerial;
-    }
-
-    void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes) {
-        // ON THE PROGRAM'S RECORD, not in the working state, and that is what makes it survive a
-        // make-current: the block is (ShaderCso, Version) keyed and belongs to the program, not
-        // to the context that last uploaded it.
-        //
-        // P4a's belt goes in front of the resolution for set_texture_params' reason, and it is
-        // in front of the fault block too because THIS call's bounds come out of the resolved
-        // program's own GlobalUboSize - there is nothing to validate against until the record
-        // is in hand.
-        if (NoP4aConsumer()) return;
-        MGPipeShaderCsoRecord* stored = ResolveShaderCso("set_global_constants", record.ShaderCso);
-        if (stored == nullptr) return;
-
-        // THE LENGTH IS THE PROGRAM'S OWN GlobalUboSize, which arrived on the create and was
-        // bounded there - so this call can only ever allocate what the create already declared,
-        // and the blob rule has a real field to cross-check against for once.
-        const Uint32 size = stored->Desc.GlobalUboSize;
-        // A span (MGPGlobalConstants::Range) lands on the block the record already holds.
-        const Uint32 spanOffset = record.Range >> 16;
-        const Uint32 spanLength = record.Range & 0xffffu;
-        const char* fault = nullptr;
-        if (record.Version == ~Uint32{0}) {
-            fault = "the version is the backends' never-uploaded sentinel, which no record may carry";
-        } else if (record.Range != 0 && (spanLength == 0 || spanOffset + spanLength > size)) {
-            fault = "the span runs outside the program's default uniform block";
-        } else if (record.Range != 0 && stored->GlobalConstants.size() != size) {
-            fault = "a span arrived for a block the record does not hold";
-        } else if (record.Range != 0 && record.Blob.Size != 0 && record.Blob.Size != spanLength) {
-            fault = "the declared blob length is not the span's length";
-        } else if (record.Range != 0 && bytes == nullptr) {
-            fault = "a span carries no bytes";
-        } else if (record.Range == 0 && record.Blob.Size != 0 && record.Blob.Size != size) {
-            fault = "the declared blob length is not the program's own default uniform block size";
-        } else if (size > kMGPipeMaxGlobalConstantsBytes) {
-            fault = "the program's default uniform block is larger than any program may declare";
-        } else if (size != 0 && bytes == nullptr) {
-            fault = "a non-empty block carries no bytes";
-        }
-        if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " set_global_constants {slot=%u, gen=%u}: %s (version=%u, the program "
-                                          "declares %u bytes, the blob declares %llu)",
-                record.ShaderCso.Slot, record.ShaderCso.Gen, fault, record.Version, size,
-                static_cast<unsigned long long>(record.Blob.Size));
-            return;
-        }
-
-        if (record.Range != 0) {
-            std::memcpy(stored->GlobalConstants.data() + spanOffset, bytes, spanLength);
-        } else if (size == 0) {
-            stored->GlobalConstants.clear();
-        } else {
-            const Uint8* image = static_cast<const Uint8*>(bytes);
-            stored->GlobalConstants.assign(image, image + size);
-        }
-        stored->GlobalConstantsVersion = record.Version;
-        // Its OWN serial, beside the record's: a block upload is not a relink, and a twin that
-        // memoises "which block image have I staged" must not be told the program moved.
-        ++stored->GlobalConstantsSerial;
-    }
-
     // MGPipeUnmigratedEmulation, below: a backend emulation that reads or writes client memory
     // names itself with a literal. In process it is a no-op and the emulation runs; under a
     // transport the server has no client memory, so it aborts with Fatal{UnmigratedEmulation}

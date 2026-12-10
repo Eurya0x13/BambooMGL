@@ -21,9 +21,6 @@
 //                                        address and never a GL name, so an ABA on either
 //                                        cannot reproduce a handle. This is the ABA
 //                                        HandleRecycleScenario reproduces end to end.
-//   CompositeShaderBandIsNeverHandedOut- the top 1/16 of the ShaderCso slot space belongs to
-//                                        the program-pipeline composite resolver.
-//
 // Needs the push sources (SlotAllocator.cpp is compiled only under MOBILEGL_PIPE_PUSH), so
 // every case is a visible SKIP in a pull build rather than a vanishing test, and the five
 // names are the same five in every build.
@@ -261,44 +258,4 @@ namespace {
         EXPECT_TRUE(sharp.IsLive(MGPipeKind::Framebuffer, second));
     }
 
-    TEST(SlotAllocator, CompositeShaderBandIsNeverHandedOut) {
-        MGPipeSlotAllocator allocator;
-        // Ordinary programs walk the low slots and never enter the band.
-        for (int i = 0; i < 8; ++i) {
-            const MGPipeHandle handle = allocator.Allocate(MGPipeKind::ShaderCso);
-            EXPECT_FALSE(MGPipeIsCompositeShaderSlot(handle.Slot));
-        }
-
-        // Every other kind is unaffected: the band is a ShaderCso rule, not a global one.
-        {
-            MGPipeSlotAllocator plain;
-            for (Uint32 i = 0; i < 4; ++i) {
-                const MGPipeHandle handle = plain.Allocate(MGPipeKind::Renderbuffer);
-                EXPECT_EQ(handle.Slot, kMGPipeFirstAllocatableSlot + i);
-            }
-        }
-
-        // ONLY THE EXHAUSTION ARM needs the DEBUG skip, and it is placed here so the two arms
-        // above run in every build. Walking the ShaderCso slot space up to the band is what
-        // proves the band is held back, and reaching the band's edge trips the allocator's
-        // own "slot space is exhausted" MOBILEGL_ASSERT - which is live, and correctly so, in
-        // a DEBUG build. The claim is checked in the INFO builds every gate runs.
-#if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG
-        GTEST_SKIP() << "asserts are live in a DEBUG build and only the exhaustion arm trips one on purpose";
-#else
-        // Walk the whole space up to the band. The last handout below the base must be the
-        // slot immediately under it, and the next call must refuse rather than step in - a
-        // composite handle minted by the ordinary allocator would collide with one the
-        // program-pipeline resolver mints for a different object entirely.
-        MGPipeHandle last = kMGPipeNullHandle;
-        while (allocator.HighWater(MGPipeKind::ShaderCso) < kMGPipeShaderCsoCompositeSlotBase) {
-            last = allocator.Allocate(MGPipeKind::ShaderCso);
-            ASSERT_FALSE(MGPipeIsCompositeShaderSlot(last.Slot))
-                << "the ordinary allocator entered the composite band at slot " << last.Slot;
-        }
-        EXPECT_EQ(last.Slot, kMGPipeShaderCsoCompositeSlotBase - 1);
-        EXPECT_TRUE(MGPipeHandleIsNull(allocator.Allocate(MGPipeKind::ShaderCso)))
-            << "the allocator handed out a composite-band slot instead of refusing";
-#endif // the DEBUG guard on the exhaustion arm
-    }
 } // namespace

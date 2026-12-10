@@ -13,7 +13,6 @@
 //   bit  9  kMGPipeSubsystemFramebuffer       set_framebuffer_state
 //   bit 10  kMGPipeSubsystemTextureResources  texture + renderbuffer resource_*, set_texture_params
 //   bit 11  kMGPipeSubsystemSamplers          sampler CSO, sampler view, the three unit sets
-//   bit 12  kMGPipeSubsystemPrograms          shader CSO, draw/dispatch program, global constants
 //
 // so the push build's default mask becomes kMGPipeSubsystemsMigratedAtP4a = 0x1fff, and P3a's
 // 0x1ff survives as the control that clears exactly those four - MGPipe.h's rule that every phase's
@@ -603,7 +602,7 @@ void main() { oColor = texture(uTex, vUv); }
                                     "MobileGL/MG_Backend/"
                                  << backend
                                  << " names any of kMGPipeSubsystem{Framebuffer, TextureResources, "
-                                    "Samplers, Programs}, so this backend does not honor P4a's mask "
+                                    "Samplers}, so this backend does not honor P4a's mask "
                                     "and cannot refuse a dependency inside it. D-K2's refusal lives "
                                     "in ResolveSamplersSubsystemArm() beside the bit-8-requires-bit-7 "
                                     "one ResolveVertexInputSubsystemArm made (since removed), in "
@@ -717,7 +716,7 @@ void main() { oColor = texture(uTex, vUv); }
                                     "MobileGL/MG_Backend/"
                                  << backend
                                  << " names any of kMGPipeSubsystem{Framebuffer, TextureResources, "
-                                    "Samplers, Programs}, so this backend does not honor P4a's mask "
+                                    "Samplers}, so this backend does not honor P4a's mask "
                                     "and cannot refuse a dependency inside it. D-K2's fourth row "
                                     "(bit 10 requires bit 11, ID-15) lives in the texture family's "
                                     "Resolve*SubsystemArm beside the bit-11-requires-bit-10 and "

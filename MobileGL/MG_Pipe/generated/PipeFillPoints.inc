@@ -272,7 +272,7 @@ inline constexpr MGPipeVerbClass kMGPipeVerbClass[kMGPipeVerbCount] = {
     MGPipeVerbClass::kQuery, // GetGpuTimestampNs
 };
 
-// One bit per MGPipeInputField. The 7 sticky fields are OR'ed into every class.
+// One bit per MGPipeInputField. The 5 sticky fields are OR'ed into every class.
 struct MGPipeFieldMask {
     Uint64 Words[2];
 };
@@ -283,24 +283,24 @@ inline constexpr Bool MGPipeFieldMaskHas(const MGPipeFieldMask& mask, MGPipeInpu
 }
 
 inline constexpr MGPipeFieldMask kMGPipeClassFieldMask[kMGPipeVerbClassCount] = {
-    // kDraw: 50 fields (43 own + 7 sticky)
-    {{0x7ffbfff7bfffc10eull, 0x0000000000000000ull}},
-    // kDispatch: 19 fields (12 own + 7 sticky)
-    {{0x5c40f2281d300100ull, 0x0000000000000000ull}},
-    // kClear: 25 fields (18 own + 7 sticky)
-    {{0x5c50ffa001347900ull, 0x0000000000000000ull}},
-    // kBlitOrCopy: 28 fields (21 own + 7 sticky)
-    {{0x5f70ffe0013c4101ull, 0x0000000000000000ull}},
-    // kTextureOp: 16 fields (9 own + 7 sticky)
-    {{0x5c40f22001300101ull, 0x0000000000000000ull}},
-    // kReadback: 23 fields (16 own + 7 sticky)
-    {{0x5f50f3a041300501ull, 0x0000000000000000ull}},
-    // kXfbSpan: 13 fields (6 own + 7 sticky)
-    {{0x7f0b402000000100ull, 0x0000000000000000ull}},
-    // kProgramOp: 18 fields (11 own + 7 sticky)
-    {{0x5c50f3a001300100ull, 0x0000000000000000ull}},
-    // kQuery: 8 fields (1 own + 7 sticky)
-    {{0x5c04402000000100ull, 0x0000000000000000ull}},
+    // kDraw: 46 fields (41 own + 5 sticky)
+    {{0x03ff7fffbfffc10eull, 0x0000000000000000ull}},
+    // kDispatch: 16 fields (11 own + 5 sticky)
+    {{0x02c41e401d300100ull, 0x0000000000000000ull}},
+    // kClear: 23 fields (18 own + 5 sticky)
+    {{0x02c51ff001347900ull, 0x0000000000000000ull}},
+    // kBlitOrCopy: 26 fields (21 own + 5 sticky)
+    {{0x02f71ff8013c4101ull, 0x0000000000000000ull}},
+    // kTextureOp: 14 fields (9 own + 5 sticky)
+    {{0x02c41e4001300101ull, 0x0000000000000000ull}},
+    // kReadback: 21 fields (16 own + 5 sticky)
+    {{0x02f51e7041300501ull, 0x0000000000000000ull}},
+    // kXfbSpan: 10 fields (5 own + 5 sticky)
+    {{0x03f0680000000100ull, 0x0000000000000000ull}},
+    // kProgramOp: 16 fields (11 own + 5 sticky)
+    {{0x02c51e7001300100ull, 0x0000000000000000ull}},
+    // kQuery: 6 fields (1 own + 5 sticky)
+    {{0x02c0880000000100ull, 0x0000000000000000ull}},
 };
 
 static_assert(kMGPipeInputFieldCount <= 2 * 64, "MGPipeFieldMask needs another word");

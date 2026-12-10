@@ -1643,12 +1643,12 @@ def self_test(scanned, bits, publishers, movers, moved, outside=None, undecided_
             and verdicts[("SetNamedTransformFeedbackBinding", "NEW_VERTEX_ELEMENTS")][0] != SUPPORTED,
             "6 (an object-class answer whose shutter the mutator never moves)")
     # 6b. the same family, on a mutator the analysis reads completely, so the red is the
-    #     verdict itself: a texture-bind bump moves nothing NEW_GLOBAL_CONSTANTS compares.
+    #     verdict itself: a sampling-resolution bump moves nothing NEW_SHADER_IMAGES compares.
     with_dead_object = dict(real)
-    with_dead_object["BumpTextureBindGeneration"] = "NEW_GLOBAL_CONSTANTS"
+    with_dead_object["BumpSamplingResolutionGeneration"] = "NEW_SHADER_IMAGES"
     problems = check_mapping(with_dead_object, real_duplicates, scanned, bits, publishers,
                              movers, moved, outside, real_marks)
-    tripped(any("UNDER-FIRING answer NEW_GLOBAL_CONSTANTS for BumpTextureBindGeneration" in p
+    tripped(any("UNDER-FIRING answer NEW_SHADER_IMAGES for BumpSamplingResolutionGeneration" in p
                 for p in problems),
             "6b (an object-class answer that is UNDER-FIRING outright)")
 

@@ -154,8 +154,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return RenderbufferImpl::g_backendRenderbufferObjects.ReleaseByHandle(handle);
         case MG_Pipe::MGPipeKind::SamplerCso:
             return SamplerImpl::g_backendSamplerObjects.ReleaseByHandle(handle);
-        case MG_Pipe::MGPipeKind::ShaderCso:
-            return PrgramImpl::g_backendProgramObjects.ReleaseByHandle(handle);
         case MG_Pipe::MGPipeKind::SamplerViewCso:
             // The notice arm's REDUNDANT SECOND PATH, keyed by the view's handle the same
             // way (CONTRACT-P5C.md §5.2): the client's delete_sampler_view may already have
@@ -708,28 +706,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt sampler family runs the %s arm", enabled ? "handle" : "legacy");
-        return enabled;
-    }
-
-    Bool ResolveProgramSubsystemArm() {
-        // Bit 12 depends on NOTHING, and that is said out loud rather than left as an absence:
-        // a ShaderCso handle names no texture and no buffer, the archive rides beside the
-        // record as a companion pointer, and the eight extra inputs the server still
-        // specializes on (D-H5) are read from state this backend already holds.
-        const Bool bitSet = (MG_Config::Features.PipePush & MG_Pipe::kMGPipeSubsystemPrograms) != 0;
-        const BufferImpl::PipeSubsystemArmVerdict verdict = BufferImpl::ClassifyPipeSubsystemArm(
-            bitSet, /*legacyMemosEnabled=*/true, /*legacyArmSurvivesLegacyMemos=*/false);
-        if (verdict == BufferImpl::PipeSubsystemArmVerdict::NoArm) {
-            BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemPrograms (bit 12) clear and "
-                "MOBILEGL_PIPE_LEGACY_MEMOS=0 disables g_programTwinLookupMemo");
-        }
-        if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            BufferImpl::StopOnArmlessPipeSubsystem(
-                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemPrograms (bit 12) clear (or refuses it)");
-        }
-        const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
-        MGLOG_D("MGPipe: Espryt program family runs the %s arm", enabled ? "handle" : "legacy");
         return enabled;
     }
 

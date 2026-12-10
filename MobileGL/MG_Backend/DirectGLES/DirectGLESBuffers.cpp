@@ -152,11 +152,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // application had put there - which is the whole point of the feature.
             void ScatterCapturedRecords(XfbObjectState& xfb) {
                 auto& g_scatterBufferId = xfb.serverScatterBuffer;
-                const XfbProgramSource program{xfb.scatterProgram, xfb.scatterArchive};
-                if (!program || xfb.targets.empty()) return;
+                const auto& layout = xfb.scatterLayout;
+                if (!layout || xfb.targets.empty()) return;
                 if (g_GLESFuncs.glMapBufferRange == nullptr || g_GLESFuncs.glUnmapBuffer == nullptr) return;
 
-                const SizeT packedStride = program->GetTransformFeedbackPackedStride();
+                const SizeT packedStride = layout->PackedStride;
                 const SizeT modeledVertices =
                     static_cast<SizeT>(MG_Pipe::gPipeInputs->GetTransformFeedbackCapturedVertices());
                 const SizeT vertices = std::min<SizeT>(modeledVertices, xfb.scatterCapacityVertices);
@@ -189,7 +189,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 for (SizeT targetIndex = 0; targetIndex < xfb.targets.size(); ++targetIndex) {
                     const auto& target = xfb.targets[targetIndex];
                     // By BUFFER index, not by position in the compacted list - see XfbCaptureTarget.
-                    const SizeT stride = program->GetTransformFeedbackStride(static_cast<Uint32>(target.bufferIndex));
+                    const SizeT stride = layout->Strides[target.bufferIndex];
                     if (stride == 0) continue;
                     const SizeT rangeBytes = target.end - target.start;
                     Vector<Uint8> staged(rangeBytes);
@@ -198,7 +198,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (!bytes) continue;
                     Memcpy(staged.data(), bytes + target.start, rangeBytes);
 
-                    for (const auto& varying : program->GetTransformFeedbackVaryings()) {
+                    for (const auto& varying : layout->Varyings) {
                         if (varying.bufferIndex != target.bufferIndex) continue;
                         for (SizeT v = 0; v < vertices; ++v) {
                             const SizeT dstOffset = v * stride + varying.offsetBytes;
@@ -242,6 +242,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
             xfb.started = false;
             xfb.paused = false;
             xfb.targets.clear();
+            const auto& program = MG_State::pGLContext->GetTransformFeedbackProgram();
+            xfb.captureBufferCount = program ? program->GetTransformFeedbackBufferCount() : 0;
+            xfb.scatterLayout.reset();
+            if (program && program->NeedsScatteredTransformFeedbackCapture()) {
+                // The scatter offsets describe this span's executable, even across a pause or
+                // a mutation of a shared program by another context.
+                auto& layout = xfb.scatterLayout.emplace();
+                layout.PackedStride = program->GetTransformFeedbackPackedStride();
+                layout.Varyings = program->GetTransformFeedbackVaryings();
+                layout.Strides.resize(xfb.captureBufferCount);
+                for (SizeT buffer = 0; buffer < xfb.captureBufferCount; ++buffer)
+                    layout.Strides[buffer] = program->GetTransformFeedbackStride(static_cast<Uint32>(buffer));
+            }
         }
 
         void EndTransformFeedback() {
@@ -250,6 +263,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             xfb.pending = false;
             xfb.paused = false;
             if (!xfb.started) {
+                xfb.scatterLayout.reset();
                 // A span that never drew is legal and captures nothing by definition; one that
                 // is STILL pending here drew nothing the backend saw, which for a span the
                 // application expected data from is the whole bug in one line.
@@ -267,8 +281,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (xfb.scattered) {
                 ScatterCapturedRecords(xfb);
                 xfb.scattered = false;
-                xfb.scatterProgram.reset();
-                xfb.scatterArchive.reset();
+                xfb.scatterLayout.reset();
             } else {
                 ReadbackCapturedRanges(xfb.targets);
             }

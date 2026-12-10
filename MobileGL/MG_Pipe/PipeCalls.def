@@ -15,7 +15,7 @@
 // WaitClass (MGPipeWaitClass) is what the client does after publishing under run-ahead;
 // kWaitReply goes with kReplySlot, which gen_pipe.py enforces (ARCHITECTURE.md §3.2.1).
 
-#define MGP_CALL_LIST_DOCUMENTED_COUNT 51
+#define MGP_CALL_LIST_DOCUMENTED_COUNT 44
 
 // clang-format off
 #define MGP_CALL_LIST(X)                                                                            \
@@ -66,21 +66,15 @@
     X(DeleteSamplerState,       MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
     X(CreateSamplerView,        MGPSamplerView,             kCtxCso,    kNone,                      kWaitNone)        \
     X(DeleteSamplerView,        MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
-    X(CreateShaderState,        MGPProgramDesc,             kCtxCso,    kHasBlob,                   kWaitNone)        \
-    X(BindShaderState,          MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
-    X(DeleteShaderState,        MGPHandleOnly,              kCtxCso,    kNone,                      kWaitNone)        \
     /* ---- context: set_* (plan 4.4.3) ---- */                                                     \
     X(SetDynamicState,          MGPDynamicState,            kCtxState,  kHasBlob,                   kWaitNone)        \
     X(SetFramebufferState,      MGPFramebufferState,        kCtxState,  kNone,                      kWaitNone)        \
     X(SetSamplerViews,          MGPSamplerViews,            kCtxState,  kVarTail,                   kWaitNone)        \
     X(BindSamplerStates,        MGPSamplerStates,           kCtxState,  kVarTail,                   kWaitNone)        \
     X(SetShaderImages,          MGPShaderImages,            kCtxState,  kVarTail,                   kWaitNone)        \
-    X(SetGlobalConstants,       MGPGlobalConstants,         kCtxState,  kHasBlob,                   kWaitNone)        \
     X(SetVertexAttribDefaults,  MGPVertexAttribDefaults,    kCtxState,  kVarTail,                   kWaitNone)        \
     X(SetPixelPackState,        MGPPixelPackState,          kCtxState,  kNone,                      kWaitNone)        \
     X(SetPatchState,            MGPPatchState,              kCtxState,  kNone,                      kWaitNone)        \
-    X(SetDrawProgram,           MGPHandleOnly,              kCtxState,  kNone,                      kWaitNone)        \
-    X(SetDispatchProgram,       MGPHandleOnly,              kCtxState,  kNone,                      kWaitNone)        \
     /* RETIRED (P13 W3c): the migration-only Track V carrier. ResidualValueBlock is deleted; */      \
     /* the row keeps its opcode (46), no client emits it and every decoder declines it.     */      \
     X(SetResidualValueState,    MGPResidualValueState,      kCtxState,  kHasBlob,                   kWaitNone)        \
@@ -136,19 +130,6 @@
     /* ---- (PipeFill.cpp gates both the emission and the residual-fill skip on it): under       ---- */ \
     /* ---- monolith there is no producer and the fields keep being pulled, byte for byte (G1). ---- */ \
     X(SetContextValues,         MGPContextValues,           kCtxState,  kNone,                      kWaitNone)        \
-    /* ---- P5e (docs/archive/contracts/CONTRACT-P5E.md §1), opcode 80: the post-link binding record. ------ */ \
-    /* ---- THREE POST-LINK MUTABLE REFLECTION FIELDS LIVE INSIDE THE FRONTEND'S LinkArtifacts  ---- */ \
-    /* ---- and therefore inside the archive create_shader_state carries - but glUniformBlock-  ---- */ \
-    /* ---- Binding, glUniform1i on a sampler and glShaderStorageBlockBinding all move one      ---- */ \
-    /* ---- AFTER the link. So an archive snapshot alone answers a draw with the bindings the   ---- */ \
-    /* ---- program was LINKED with rather than the ones it is BOUND with, and the server's     ---- */ \
-    /* ---- twin rebuilds against the wrong uniform-block points. Three tails, three index      ---- */ \
-    /* ---- spaces (dense block index, sparse uniform location, and a NAME span for the storage ---- */ \
-    /* ---- override map, which is name-keyed by design). Emitted BEFORE create_shader_state at ---- */ \
-    /* ---- the same validate point: a rebuild inside the verb must already see the bindings.   ---- */ \
-    /* ---- kWaitNone: nothing about it is read back, and under run-ahead a kCtxState row that  ---- */ \
-    /* ---- names only handles and values is exactly what rule F admits.                        ---- */ \
-    X(SetProgramBindings,       MGPProgramBindings,         kCtxState,  kVarTail|kHostSpan,         kWaitNone)        \
     /* ---- APPENDED BY P14 S1 (docs/Disaggregated/design/11-state-ownership.md), opcode 84:  ---- */ \
     /* ---- the in-band context binding. THE WHOLE RECORD IS ONE Uint64: the client's current   ---- */ \
     /* ---- context token, 0 meaning "no context" (a release). It is emitted at the make-current ---- */ \

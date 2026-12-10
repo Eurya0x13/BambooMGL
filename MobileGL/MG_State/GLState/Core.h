@@ -244,8 +244,12 @@ namespace MobileGL {
                 const SharedPtr<ProgramPipelineObject>& MaterializeProgramPipelineObject(Uint index);
                 void MarkProgramPipelineForDeletion(Uint index);
                 const SharedPtr<ProgramPipelineObject>& GetProgramPipelineObject(Uint index) const;
-                Uint GetBoundProgramPipelineName() const { return m_boundProgramPipeline; }
-                const SharedPtr<ProgramPipelineObject>& GetBoundProgramPipeline() const;
+                Uint GetBoundProgramPipelineName() const {
+                    return m_boundProgramPipeline ? m_boundProgramPipeline->GetExternalIndex() : 0;
+                }
+                const SharedPtr<ProgramPipelineObject>& GetBoundProgramPipeline() const {
+                    return m_boundProgramPipeline;
+                }
 
                 // ---- the aggregate generations (P2 brief D4) ----
                 //
@@ -724,7 +728,7 @@ namespace MobileGL {
                 // bound. ProgramPipelineObject::everBound carries the Is* answer.
                 UnorderedMap<Uint, SharedPtr<ProgramPipelineObject>> m_programPipelines;
                 IndexGenerator<Uint> m_programPipelineNames;
-                Uint m_boundProgramPipeline = 0;
+                SharedPtr<ProgramPipelineObject> m_boundProgramPipeline;
                 TextureState m_textureState;
                 // The program this context has in use. Program STATE (the objects) belongs to
                 // the share group; which of them is current does not.

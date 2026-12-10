@@ -530,7 +530,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool ResolveFramebufferSubsystemArm();
     Bool ResolveTextureResourceSubsystemArm();
     Bool ResolveSamplerSubsystemArm();
-    Bool ResolveProgramSubsystemArm();
     // P13 W6: every family runs the record arm - the frontend arms these resolvers used to choose
     // between are gone, so no draw-path site asks them any more (the integration peeks still read
     // the latches). The one refusal a running process can still meet - a driver whose color-
@@ -545,29 +544,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         static const Bool enabled = ResolveSamplerSubsystemArm();
         return enabled;
     }
-    inline Bool ProgramSubsystemEnabled() {
-        static const Bool enabled = ResolveProgramSubsystemArm();
-        return enabled;
-    }
-
-    // P5e (pg), CONTRACT-P5E.md §5.8 / ruling 1 (ID-81): THE HANDLE ARM'S SELECTOR for the
-    // program family. Transport AND the family bit, in that order and both required:
-    //
-    //   * `Transport != Monolith` because the push-MONOLITH build keeps its frontend arms token
-    //     for token - the verify comparator needs them, and it is what makes
-    //     MOBILEGL_IPC_RUN_AHEAD=0 a pure wait-rule A/B on identical server code rather than a
-    //     comparison of two different backends;
-    //   * the family bit because the A/B that switches this family off has to switch off the
-    //     arm too, not only the emission - a server reading records nobody sends would draw
-    //     with no program at all.
-    //
-    // NOT LATCHED, unlike the four above: Transport is configuration read once at bring-up and
-    // ProgramSubsystemEnabled() already latches, so this is one load and one test, and a latch
-    // here would only hide which half answered.
-    inline Bool ProgramHandleArm() {
-        return ProgramSubsystemEnabled();
-    }
-
     // ---- P4a: what the twins read INSTEAD of the frontend object ----
     //
     // One reader per record kind, all const, all null-on-miss, and all bounds-checked against
@@ -590,12 +566,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     const MG_Pipe::MGPipeResourceRecord* PipeRenderbufferRecordForHandle(MG_Pipe::MGPipeHandle res);
     const MG_Pipe::MGPipeSamplerCsoRecord* PipeSamplerCsoRecordForHandle(MG_Pipe::MGPipeHandle cso);
     const MG_Pipe::MGPipeSamplerViewRecord* PipeSamplerViewRecordForHandle(MG_Pipe::MGPipeHandle view);
-    // ShaderCso is the one kind whose slot space is split in two on the CLIENT side - the
-    // composite band lives in its own dense table so a single program-pipeline composite does
-    // not grow a 983040-entry vector (contract D13). The server never learns a handle is a
-    // composite: this reader hides the split behind one lookup, exactly as the wire does.
-    const MG_Pipe::MGPipeShaderCsoRecord* PipeShaderCsoRecordForHandle(MG_Pipe::MGPipeHandle cso);
-
     // P3b/P4b (wave 2-D, package D3): THE STORAGE RECORD BEHIND A TEXTURE RECORD - the record of
     // the texture it views for a glTextureView, and itself for every other texture.
     //
@@ -2202,160 +2172,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Defined further down, next to CollectImageFormatBakeInputs; only referenced here.
         struct ImageFormatBakeInputs;
 
-        // ---- P5e (pg), CONTRACT-P5E.md §5.5: THE ONE SOURCE A PROGRAM BUILD READS ----------
-        //
-        // WHY THIS TYPE EXISTS AT ALL. Building a driver program asks the frontend
-        // ProgramObject sixteen distinct questions and asks its reflection tables thousands of
-        // times, and EVERY ONE OF THEM used to be a read of client-owned memory on the apply
-        // thread. Under run-ahead that is not a race to be careful about, it is wrong by
-        // construction: ProgramObject::Link() REPLACES m_artifacts and m_spirv in place, and by
-        // the time the server builds, the client may be several links past the one the record
-        // describes. So the build reads THIS instead, and the two arms differ only in where it
-        // points.
-        //
-        // AND IT IS DELIBERATELY NOT A SECOND ProgramObject. Nothing here constructs a frontend
-        // object on the apply thread - ID-102's lesson, learned by id: a ProgramObject's own
-        // constructor mints a lifetime id, so an "object" built server-side would trip the very
-        // guards this phase installs and would make a red-once falsely green.
-        //
-        // THE OVERLAY IS THE OTHER HALF. Three reflection fields - the block-to-point map, the
-        // sampler unit per uniform LOCATION and the name-keyed storage-block override set - are
-        // members of LinkArtifacts that glUniformBlockBinding, glUniform1i and
-        // glShaderStorageBlockBinding move AFTER the link that produced the archive, without
-        // relinking. On the handle arm the record's set_program_bindings tails are the whole
-        // truth for all three (whole-set replacement, not a merge) and the archive's link-time
-        // values are shadowed; on the monolith arm there is no overlay because the "archive"
-        // IS the frontend's live table.
-        //
-        // THE ACCESSORS BELOW MIRROR ProgramObject's, one for one, and that duplication is
-        // deliberate rather than lazy: MG_Backend includes nothing from MG_State's program
-        // internals beyond the archive structs themselves, and ProgramObject's own forms are
-        // non-static members over Artifacts(). The three that ARE already static over
-        // LinkArtifacts (IsValidUniformLocation, UniformAtIn, GetUniformArraySizeByTIndex) are
-        // called rather than copied, which is where the boundary sits.
-        struct ProgramArchiveSource {
-            using LinkArtifacts = MG_State::GLState::LinkArtifacts;
-            using SpirvArtifacts = MG_State::GLState::SpirvArtifacts;
-            using UniformReflection = MG_State::GLState::ResourceReflection;
-            using TypeFacts = MG_State::GLState::TypeFacts;
-            using XfbVarying = MG_State::GLState::XfbVarying;
+        using MG_State::GLState::ProgramObject;
 
-            // The build only borrows artifacts owned by its record.
-            const LinkArtifacts* Link = nullptr;
-            const SpirvArtifacts* Spirv = nullptr;
-
-            // The program's diagnostic identity, either a frontend GL name or a CSO slot.
-            Uint Identity = 0;
-            // True when Identity is a handle slot rather than a GL name, so a message can say
-            // which it printed instead of leaving a reader to guess.
-            Bool IdentityIsHandleSlot = false;
-
-            Bool Linked = false;
-            Bool SpirvUsable = false;
-            Bool SpirvValidationEnabled = false;
-            Bool PointSizeWasDemoted = false;
-            Uint GlobalUboSize = 0;
-
-            // One entry per Spirv->generatedSpirv module, at the same index. Owned rather than
-            // referenced because the monolith arm builds it (GetLinkedShaderStages() returns by
-            // value) and the handle arm converts the frame's Uint32 words.
-            Vector<ShaderStage> LinkedStages;
-
-            // The post-link overlay. Governs iff OverlayGoverns; see the type comment.
-            Bool OverlayGoverns = false;
-            const Vector<Int32>* BlockBindingOverlay = nullptr;
-            const Vector<MG_Pipe::MGPProgramSamplerUnit>* SamplerUnitOverlay = nullptr;
-            // Built once per build from whichever side owns it, because TranspileSpirvToEssl
-            // takes the map by const reference and the record carries a vector.
-            UnorderedMap<String, Int> StorageOverrides;
-            // The client's commutative hash on the handle arm, ComputeShaderStorageBlockBinding-
-            // Signature's on the monolith one. Same function, computed on whichever side owns
-            // the map (MG_Impl/Pipe/ProgramEmit.h names its twin).
-            Uint64 StorageOverrideSignature = 0;
-
-            // ---- the archive's own answers ----
-            //
-            // EVERY NAME HERE IS ProgramObject's NAME, and that is load-bearing rather than
-            // tidy: the build body below is written once against `src`, whose TYPE is the
-            // build's (ProgramBuildSource), so the pull build compiles the very same text
-            // against a ProgramObject and G1's byte identity survives.
-            Uint GetExternalIndex() const { return Identity; }
-            // GL_OVR_multiview's num_views of the vertex stage, 0 without one.
-            Int GetVertexNumViews() const { return Link ? Link->vsNumViews : 0; }
-            Bool GetLinkStatus() const { return Linked; }
-            Bool GetSpirvStatus() const { return SpirvUsable; }
-            Bool GetSpirvValidationEnabled() const { return SpirvValidationEnabled; }
-            Bool PointSizeDemoted() const { return PointSizeWasDemoted; }
-            Uint GetUBOSize() const { return GlobalUboSize; }
-            const Vector<ShaderStage>& GetLinkedShaderStages() const { return LinkedStages; }
-            const UnorderedMap<String, Int>& GetShaderStorageBlockBindingOverrides() const { return StorageOverrides; }
-            // THE DEBUG LOG IS DELETED ON THIS ARM (CONTRACT-P5E §5.5). The snapshot is
-            // GL-thread-owned ShaderObject SharedPtrs - the exact shape rule C forbids an
-            // applier entry point to reach - and its one consumer in the build is an MGLOG_D
-            // dump of each stage's original GLSL, which the server does not have and does not
-            // need. An empty list makes that loop a no-op rather than a special case.
-            const Vector<MG_State::GLState::ProgramObject::LinkedShaderRef>& GetLinkedShaderSnapshot() const {
-                static const Vector<MG_State::GLState::ProgramObject::LinkedShaderRef> kNone;
-                return kNone;
-            }
-
-            Uint GetMaxUniformLocation() const { return Link->maxUniformLocation; }
-            Bool IsValidUniformLocation(Int location) const {
-                return MG_State::GLState::ProgramObject::IsValidUniformLocation(*Link, location);
-            }
-            const UniformReflection& UniformAt(Int tIndex) const {
-                return MG_State::GLState::ProgramObject::UniformAtIn(*Link, tIndex);
-            }
-            // Bounds-checked, exactly as ProgramObject::GetUniformName is not: the frontend's
-            // form indexes uniformIndexInTProgram raw because every caller there has already
-            // walked a legal location, and this one is reached from a handle arm where the
-            // location space comes off a record.
-            const String& GetUniformName(Uint location) const {
-                static const String kEmpty;
-                if (location >= Link->uniformIndexInTProgram.size()) return kEmpty;
-                return UniformAt(Link->uniformIndexInTProgram[location]).name;
-            }
-            GLenum GetUniformType(Uint location) const {
-                if (location >= Link->uniformIndexInTProgram.size()) return 0;
-                return UniformAt(Link->uniformIndexInTProgram[location]).glDefineType;
-            }
-            const TypeFacts& GetUniformTypeFacts(Uint location) const {
-                static const TypeFacts kEmpty{};
-                if (location >= Link->uniformIndexInTProgram.size()) return kEmpty;
-                return UniformAt(Link->uniformIndexInTProgram[location]).type;
-            }
-            Bool UniformLocationsAliasSameUniform(Int a, Int b) const {
-                if (!IsValidUniformLocation(a) || !IsValidUniformLocation(b)) return false;
-                return Link->uniformIndexInTProgram[a] == Link->uniformIndexInTProgram[b];
-            }
-            // ProgramObject::GetUniformLocation, reproduced over the archive. The array rules
-            // are the whole body: reflection keys an array under "arr[0]" at its base location,
-            // a bare "arr" resolves to that, an "arr[k]" resolves to base + k, and an array of
-            // arrays is keyed by its full "[0]"-terminated spelling - which is why the
-            // suffixed lookup is tried before the trailing subscript is read as an index.
-            Int GetUniformLocation(const String& name) const;
-            Int GetActiveUniformBlocksCount() const { return static_cast<Int>(Link->glBlockIndexToTProgram.size()); }
-            const String& GetUniformBlockName(Uint index) const;
-
-            GLenum GetTransformFeedbackBufferMode() const { return Link->xfbBufferMode; }
-            SizeT GetTransformFeedbackVaryingCount() const { return Link->xfbVaryings.size(); }
-            const Vector<XfbVarying>& GetTransformFeedbackVaryings() const { return Link->xfbVaryings; }
-            const Vector<Vector<unsigned>>& GetGeneratedSpirv() const { return Spirv->generatedSpirv; }
-
-            // ---- the three the overlay governs ----
-            Uint GetUniformBlockBinding(Uint index) const;
-            Int GetUniformSamplerOrImageUnitIndex(Uint location) const;
-
-            // The handle arm: the record's own archive, with its three tails overlaid.
-            static ProgramArchiveSource FromRecord(MG_Pipe::MGPipeHandle cso,
-                                                   const MG_Pipe::MGPipeShaderCsoRecord& record);
-        };
-
-        // THE BUILD'S SOURCE TYPE, per build. This alias is what lets the program build have one
-        // body: in a push build it is the record-or-frontend view above, in a pull build it is
-        // the frontend object the body always read, spelled through the same name so the text
-        // does not move (G1).
-        using ProgramBuildSource = ProgramArchiveSource;
+        class BackendProgramObjectImpl;
+        BackendProgramObjectImpl* FindProgramTwin(const ProgramObject* program);
+        BackendProgramObjectImpl* EnsureProgramTwin(const ProgramObject& program);
+        void OnShareGroupDestroyed(TwinKey key);
 
         class BackendProgramObjectImpl {
         public:
@@ -2420,12 +2242,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             BackendProgramObjectImpl();
             ~BackendProgramObjectImpl();
-            // P5e (pg), CONTRACT-P5E.md §5.5: the same sync keyed on the ShaderCso HANDLE and
-            // answered from the record - the archive the create carries and the three binding
-            // tails set_program_bindings carries. It is an OVERLOAD beside the frontend one,
-            // which stays as the monolith-glue half, so the pull build's mangled names do not
-            // move (ruling 1 / ID-81: two overloads, not an #if inside one body).
-            void SyncToBackendByHandle(MG_Pipe::MGPipeHandle cso);
+            void Sync(const ProgramObject& program);
+            Bool OwnsCurrentNamespace() const;
+            const TwinKey& Owner() const { return m_owner; }
+            void AbandonDriverObjects();
+            Uint32 GetSyncedStorageBindingVersion() const { return m_syncedStorageBindingVersion; }
             void Use();
             void SetBaseInstance(Uint32 baseInstance) const;
             void SetBaseInstanceWordIndex(Int32 wordIndex) const;
@@ -2454,6 +2275,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // shader failed to transpile or compile, or the link itself failed). Use()
             // must not leave the previously bound program current in that case.
             Bool IsBackendProgramUsable() const { return m_backendProgramUsable; }
+            const NarrowIntegerSeedState& NarrowIntegerSeeds() const { return m_narrowIntegerSeeds; }
             NarrowIntegerSeedState& NarrowIntegerSeeds() { return m_narrowIntegerSeeds; }
             Uint GetBackendGlobalUBOId() const { return m_backendGlobalUBOId; }
             Uint32 GetSnormFallbackClampOutputMask() const { return m_snormFallbackClampOutputMask; }
@@ -2463,7 +2285,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // transpiled against (ES can only express a storage-block binding as the declared
             // qualifier, so the overrides are baked into the source). A mismatch means the
             // program is stale exactly like the clamp masks above.
-            Uint64 GetShaderStorageBlockBindingSignature() const { return m_shaderStorageBlockBindingSignature; }
             // GL atomic-counter binding points the transpiled stages declare (sorted, unique),
             // and the top of the reserved shader-storage range their counter blocks were
             // transpiled against - the slot for GL binding N is `top - N`. Empty for every
@@ -2507,27 +2328,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // stale as one built before a relink - while the sampler half, which really is
             // re-issued per draw, needs nothing of the sort.
             Uint32 GetSyncedImageUnitVersion() const { return m_syncedImageUnitVersion; }
-            // P4a (D-B3, D-H5): the ShaderCso record's Serial this backend program was built
-            // from. It is what the draw path's nine-clause rebuild condition reads on the handle
-            // arm INSTEAD OF the two frontend versions above - one server-owned counter that
-            // moves on every create_shader_state the applier applies to this handle, including a
-            // RE-create on the same handle, which is how a relink travels (Gen moves only on slot
-            // reuse, never on a respecify).
-            //
-            // THE CLAUSE COUNT DOES NOT SHRINK, and a brief that treated create_shader_state as
-            // self-contained would produce a per-draw rebuild: the other eight inputs - the draw
-            // FBO's snorm/unorm clamp masks, the fragColor broadcast count, the storage-block
-            // binding signature, the atomic-counter set, the live image formats and the patch
-            // parameters - are all still specialized at the verb, from state this backend holds.
-            // 0 means "never stamped", which is a guaranteed miss (applier serials start at 1).
-            Uint64 GetSyncedShaderCsoSerial() const { return m_syncedShaderCsoSerial; }
-            // P5e (pg): the SECOND server-owned key, and it replaces GetImageUnitVersion() on
-            // the handle arm rather than duplicating the one above. A glUniform1i on an IMAGE
-            // uniform is BAKED into the generated ESSL (ES forbids the call outright), so the
-            // record that carries the new unit has to force a rebuild; BindingsSerial moves on
-            // every applied set_program_bindings, which is exactly when one can have changed.
-            // 0 means "never stamped", a guaranteed miss, because applier serials start at 1.
-            Uint64 GetSyncedBindingsSerial() const { return m_syncedBindingsSerial; }
             // Whether the (unit, bound format) pairs this program's FORMAT-LESS image uniforms
             // resolve to are still the ones its ESSL was generated against.
             //
@@ -2554,15 +2354,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         private:
             // The one body both public heads feed; see its definition for why it is a worker in
             // a push build and IS SyncToBackend in a pull build.
-            void SyncToBackendFromSource(const ProgramBuildSource& src);
-            void CacheResourceLocations(const ProgramBuildSource& src);
+            void SyncToBackendFromSource(const ProgramObject& src);
+            void CacheResourceLocations(const ProgramObject& src);
 
             // Builds, compiles and attaches the pass-through tessellation control stage GL 4.6
             // core 11.2.2 describes, for a program that has an evaluation stage and none of its
             // own - which ES 3.2 rejects outright. Called from SyncToBackend after every real
             // stage has been attached and before the link; see the definition for why it cannot
             // regress a program that works today.
-            void AttachPassthroughTessControlStage(const ProgramBuildSource& src, Int tessEvalShaderIndex,
+            void AttachPassthroughTessControlStage(const ProgramObject& src, Int tessEvalShaderIndex,
                                                    const Vector<Vector<unsigned int>>& shaderSpirvs,
                                                    const String& vertexStageEssl, const String& tessEvalStageEssl);
 
@@ -2601,7 +2401,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // PrgramImpl::BroadcastLegacyFragColor); 1 keeps the plain single-output shader.
             Uint m_fragColorBroadcastCount = 1;
             // 0 is the signature of an empty override set, i.e. what almost every program has.
-            Uint64 m_shaderStorageBlockBindingSignature = 0;
             Vector<Int> m_atomicCounterGlBindings;
             Int m_atomicCounterEsslBindingTop = -1;
             // -1 for every program that has a tessellation control stage of its own (or none at
@@ -2628,9 +2427,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BufferImpl::UboRingAllocation m_globalUboRingAllocation;
             Uint32 m_syncedLinkVersion = ~0u;
             Uint32 m_syncedImageUnitVersion = ~0u;
-            // P4a's replacement for the two above on the handle arm; see GetSyncedShaderCsoSerial.
-            Uint64 m_syncedShaderCsoSerial = 0;
-            Uint64 m_syncedBindingsSerial = 0;
+            Uint32 m_syncedStorageBindingVersion = ~0u;
+            TwinKey m_owner{};
+            Uint m_contextGeneration = 0;
             // Image units addressed by the program's FORMAT-LESS image uniforms, and the digest
             // of the (unit, format) pairs the generated ESSL baked. Empty/0 for every program
             // that declares a format on all of its images, which is the overwhelming majority -
@@ -2651,23 +2450,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // skip redundant rebinds. Reset to 0 wherever glUseProgram(0) is issued or the
         // ES context is recreated.
         extern Uint g_lastUsedBackendProgramId;
-        extern TwinRegistry<MG_State::GLState::ProgramObject, BackendProgramObjectImpl, MG_Pipe::MGPipeKind::ShaderCso>
-            g_backendProgramObjects;
-
-        // P5e (id), CONTRACT-P5E §4.1 / §4.2: THE PROGRAM TWIN BY HANDLE - `st.DrawProgram` at
-        // a draw, `st.DispatchProgram` at a dispatch, `st.BoundShaderCso` at a bind - never
-        // `Find(currentProgram.get())` and never the raw-pointer stash. Same shape and the same
-        // three absences as the VAO and texture resolvers beside it: record first, no frontend
-        // touch, no allocator probe, no sync (the nine-clause clean condition and what feeds it
-        // are the pg package's).
-        //
-        // THE BAND IS WHY THIS ONE MATTERS MOST. A program-pipeline composite's ShaderCso slot
-        // is >= kMGPipeShaderCsoCompositeSlotBase, and before P5e the by-handle path would have
-        // grown g_backendProgramObjects to ~983k entries to reach it. SlotTables.h's m_band
-        // lands in this package for exactly that reason - the rekey makes the composite the
-        // ordinary path, so the band is a prerequisite and not a follow-up. The record reader
-        // (PipeShaderCsoRecordForHandle) has been band-aware since P4a.
-        BackendProgramObjectImpl* ResolveProgramTwin(MG_Pipe::MGPipeHandle cso);
 
         // Points one shader storage block of an ALREADY-LINKED backend program at
         // `binding`. `blockName` is the frontend interface-query spelling; the real
@@ -2687,13 +2469,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // program that was just built - best effort, on the same "only where the driver has
         // the entry point" terms as ApplyShaderStorageBlockBinding above. Mirrors
         // DirectVulkan's reseed-on-rebuild in BuildProgramResourceCache.
-        void ReseedShaderStorageBlockBindings(Uint backendProgramId, const ProgramBuildSource& src);
-        // Order-independent digest of the program's glShaderStorageBlockBinding overrides.
-        // The generated ESSL carries them (ES has no way to move a storage block's binding
-        // after link), so a program built against a different set is stale and the draw path
-        // has to rebuild it. Computed from the values, so re-setting a block to the binding it
-        // already has costs nothing. 0 when nothing was ever rebound.
-        Uint64 ComputeShaderStorageBlockBindingSignature(const ProgramBuildSource& src);
+        void ReseedShaderStorageBlockBindings(Uint backendProgramId, const ProgramObject& src);
         // Everything the image-format bake needs from one walk of a program's uniform
         // reflection. GLSL ES requires a format layout qualifier on every image uniform;
         // desktop GLSL lets a writeonly (or readonly) declaration omit one, and the only
@@ -2733,34 +2509,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // keeps the module it already had.
             Bool declaresWidenableImageFormat = false;
         };
-        ImageFormatBakeInputs CollectImageFormatBakeInputs(const ProgramBuildSource& src);
+        ImageFormatBakeInputs CollectImageFormatBakeInputs(const ProgramObject& src);
 
-        // ---- P5e SEAM (the contract §4.2, §5.5; declared by c0e, bodied by
-        // id/pg) ---------------------------------------------------------------------------
-        //
-        // THE PROGRAM TWIN, RESOLVED FROM MGPipeApplierState::DrawProgram / DispatchProgram /
-        // BoundShaderCso instead of from GetProgramForDraw()'s frontend SharedPtr - the second
-        // unconditional pointer read of every draw, and one of the two rows whose retirement is
-        // what P5e is for. Composite pipeline programs resolve through the same call: their
-        // slots come out of the allocator's composite band, which the server's slot table gains
-        // a band for so the ordinary table does not grow to a million entries.
-        //
-        // Null, loudly, when the handle names no record or cannot be adopted - the shape
-        // ResolveSamplerCsoTwin set - and null silently for the null handle, which is the legal
-        // "nothing bound".
-        BackendProgramObjectImpl* ResolveProgramTwin(MG_Pipe::MGPipeHandle cso);
-
-        // P5e (pg): the two PER-DRAW reads of set_program_bindings' tails, as free functions
-        // rather than through a ProgramArchiveSource - building a source per draw would copy the
-        // override map for a question that is one indexed read. Both answer exactly what their
-        // frontend twins do when the record carries no bindings yet: the archive's own link-time
-        // value, which for an untouched program IS the right answer.
-        //
-        // The block binding is dense in the BLOCK index space; the sampler unit is sparse and
-        // ascending by LOCATION, so it is a binary search (a program has thousands of locations
-        // and a handful of samplers, and a linear scan per sampler would be quadratic).
-        Uint ProgramBlockBindingFromRecord(const MG_Pipe::MGPipeShaderCsoRecord& record, Int blockIndex);
-        Int ProgramSamplerUnitFromRecord(const MG_Pipe::MGPipeShaderCsoRecord& record, Uint location);
     } // namespace PrgramImpl
 
     namespace SamplerImpl {

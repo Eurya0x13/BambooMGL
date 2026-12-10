@@ -36,14 +36,7 @@ namespace MobileGL::MG_Pipe {
         NewPixelPack,            // PixelStoreParameters (pack)         -> set_pixel_pack_state
         NewPatchState,           // the patch trio, NaN legal           -> set_patch_state
         NewVertexAttribDefaults, // glVertexAttrib* defaults            -> set_vertex_attrib_defaults
-        // ---- value class: NEW_VERTEX_ELEMENTS is emitted from P3a and the other three from
-        // P4a - the program family, one subsystem, three bits because the frontend moves them
-        // as three separate events ----
-        NewVertexElements,  // the bound VAO's attribute configuration -> create/bind_vertex_elements
-        NewShader,          // the current program's link version -> create/bind_shader_state,
-                            //    set_draw_program, set_dispatch_program (P4a)
-        NewShaderBindings,  // image units, block bindings, uniform write set (P4a)
-        NewGlobalConstants, // the default-uniform-block image -> set_global_constants (P4a)
+        NewVertexElements,
         // ---- object class. THE FIRST TWO ARE P3a's, not P3b/P4b's: the roadmap puts
         // set_vertex_buffers and set_index_buffer in the same phase as the vertex-elements
         // trio, and this comment said otherwise until the commit that wired them. THE NEXT
@@ -80,20 +73,11 @@ namespace MobileGL::MG_Pipe {
         kMGPipeDirtyEmittedAtP2 | MGPipeDirtyBit(MGPipeDirty::NewVertexElements) |
         MGPipeDirtyBit(MGPipeDirty::NewVertexBuffers) | MGPipeDirtyBit(MGPipeDirty::NewIndexBuffer);
 
-    // The SEVEN P4a adds, across FOUR subsystems: bits 6/7/8 are the program family, 11 the
-    // framebuffer, and 12/13/14 the sampler-view / sampler-state / image-unit sets. Added
-    // rather than edited into the two above, for the reason those two exist: each phase's
-    // constant survives as the next phase's A/B control and as what a test compares the
-    // subsystem map against.
-    //
-    // EVERY ONE OF THESE SHUTTERS WAS ALREADY COMPUTED, LATCHED AND COUNTED before P4a; what
-    // P4a adds is an emitter for them. That is why this is a one-line constant and not seven
-    // new shutters - and it is also why the two narrowings below are stated as requirements.
+    // Framebuffer and texture/image unit state still use the pipe.
     inline constexpr Uint32 kMGPipeDirtyEmittedAtP4a =
-        kMGPipeDirtyEmittedAtP3a | MGPipeDirtyBit(MGPipeDirty::NewShader) |
-        MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) | MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants) |
-        MGPipeDirtyBit(MGPipeDirty::NewFramebuffer) | MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) |
-        MGPipeDirtyBit(MGPipeDirty::NewSamplers) | MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
+        kMGPipeDirtyEmittedAtP3a | MGPipeDirtyBit(MGPipeDirty::NewFramebuffer) |
+        MGPipeDirtyBit(MGPipeDirty::NewSamplerViews) | MGPipeDirtyBit(MGPipeDirty::NewSamplers) |
+        MGPipeDirtyBit(MGPipeDirty::NewShaderImages);
 
     // The THREE P5e adds, all one subsystem (kMGPipeSubsystemBufferBindings): the indexed
     // buffer binding points, whose three bits have been computed and counted since P2 and have
@@ -109,11 +93,21 @@ namespace MobileGL::MG_Pipe {
         MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) | MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
 
     inline constexpr const char* kMGPipeDirtyNames[kMGPipeDirtyCount] = {
-        "NEW_RENDER_STATE",           "NEW_PIPELINE_STATE",  "NEW_PIXEL_PACK",    "NEW_PATCH_STATE",
-        "NEW_VERTEX_ATTRIB_DEFAULTS", "NEW_VERTEX_ELEMENTS", "NEW_SHADER",        "NEW_SHADER_BINDINGS",
-        "NEW_GLOBAL_CONSTANTS",       "NEW_VERTEX_BUFFERS",  "NEW_INDEX_BUFFER",  "NEW_FRAMEBUFFER",
-        "NEW_SAMPLER_VIEWS",          "NEW_SAMPLERS",        "NEW_SHADER_IMAGES", "NEW_CONST_BUFFERS",
-        "NEW_SHADER_BUFFERS",         "NEW_SO_TARGETS",
+        "NEW_RENDER_STATE",
+        "NEW_PIPELINE_STATE",
+        "NEW_PIXEL_PACK",
+        "NEW_PATCH_STATE",
+        "NEW_VERTEX_ATTRIB_DEFAULTS",
+        "NEW_VERTEX_ELEMENTS",
+        "NEW_VERTEX_BUFFERS",
+        "NEW_INDEX_BUFFER",
+        "NEW_FRAMEBUFFER",
+        "NEW_SAMPLER_VIEWS",
+        "NEW_SAMPLERS",
+        "NEW_SHADER_IMAGES",
+        "NEW_CONST_BUFFERS",
+        "NEW_SHADER_BUFFERS",
+        "NEW_SO_TARGETS",
     };
 
     // Which runtime MOBILEGL_PIPE_PUSH subsystem bit gates a dirty bit's emission. Zero for
@@ -138,19 +132,6 @@ namespace MobileGL::MG_Pipe {
         case MGPipeDirty::NewVertexBuffers:
         case MGPipeDirty::NewIndexBuffer:
             return kMGPipeSubsystemVertexInput;
-        // P4a's seven, across four subsystems. FOUR AND NOT ONE for P3a's reason one level
-        // out: a framebuffer path that regressed, a texture path that regressed, a sampler
-        // path that regressed and a program path that regressed are four different findings.
-        //
-        // The program family is three bits because the frontend moves them separately - a
-        // relink, a binding change and a uniform write are three events - but one subsystem,
-        // because an operator switching programs off has to get the whole family's legacy arm.
-        // Same for the three unit sets: create_sampler_state, create_sampler_view and the
-        // three kVarTail sets are one family, and half of it is not a control.
-        case MGPipeDirty::NewShader:
-        case MGPipeDirty::NewShaderBindings:
-        case MGPipeDirty::NewGlobalConstants:
-            return kMGPipeSubsystemPrograms;
         case MGPipeDirty::NewFramebuffer:
             return kMGPipeSubsystemFramebuffer;
         case MGPipeDirty::NewSamplerViews:
@@ -279,107 +260,29 @@ namespace MobileGL::MG_Pipe {
                 m_lastAttribDefGen = attribDefGen;
             }
 
-
+            Bool opaqueUnitsChanged = !m_primed;
+            Bool programImagesChanged = !m_primed;
+            const auto trackUnits = [&](OpaqueUnitsStamp& previous, const MG_State::GLState::ProgramObject* program) {
+                const OpaqueUnitsStamp current =
+                    program ? OpaqueUnitsStamp{program->GetLifetimeId(), program->GetLinkVersion(),
+                                               program->GetBackendStateVersion(), program->GetImageUnitVersion()}
+                            : OpaqueUnitsStamp{};
+                const Bool replacement = previous.Lifetime != current.Lifetime || previous.Link != current.Link;
+                opaqueUnitsChanged |= replacement || previous.Sampler != current.Sampler;
+                programImagesChanged |= replacement || previous.Image != current.Image;
+                previous = current;
+            };
             const auto& program = ctx.GetCurrentProgram();
-            Bool shaderChanged = false;
-            Bool opaqueUnitsChanged = false;
-            Bool programImagesChanged = false;
-            if (program) {
-                const Uint64 progId = program->GetLifetimeId();
-                const Uint64 progLink = program->GetLinkVersion();
-                const Uint64 progImage = program->GetImageUnitVersion();
-                const Uint64 progBackend = program->GetBackendStateVersion();
-                const Uint64 progBlock = program->GetBlockBindingVersion();
-                const Uint64 progWrite = program->GetUniformWriteSetVersion();
-                const Uint64 progUbo = program->GetUBOContentVersion();
-                if (!m_primed || !m_lastProgramValid || progId != m_lastProgId || progLink != m_lastProgLink) {
-                    shaderChanged = true;
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
-                    opaqueUnitsChanged = true;
-                    programImagesChanged = true;
-                }
-                if (!m_primed || !m_lastProgramValid || progImage != m_lastProgImage ||
-                    progBackend != m_lastProgBackend || progBlock != m_lastProgBlock || progWrite != m_lastProgWrite) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBindings);
-                    if (progBackend != m_lastProgBackend) opaqueUnitsChanged = true;
-                    if (progImage != m_lastProgImage) programImagesChanged = true;
-                }
-                if (!m_primed || !m_lastProgramValid || progId != m_lastProgId || progUbo != m_lastProgUbo) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-                }
-                if (!m_lastProgramValid || shaderChanged || progImage != m_lastProgImage ||
-                    progBackend != m_lastProgBackend || progBlock != m_lastProgBlock || progWrite != m_lastProgWrite ||
-                    progUbo != m_lastProgUbo) {
-                    m_lastProgramValid = true;
-                    m_lastProgId = progId;
-                    m_lastProgLink = progLink;
-                    m_lastProgImage = progImage;
-                    m_lastProgBackend = progBackend;
-                    m_lastProgBlock = progBlock;
-                    m_lastProgWrite = progWrite;
-                    m_lastProgUbo = progUbo;
-                }
-            } else if (const auto& pipeline = ctx.GetBoundProgramPipeline(); pipeline) {
-                using Pipeline = MG_State::GLState::ProgramPipelineObject;
-                static_assert(sizeof(Pipeline::DrawProgramSignature) ==
-                                  2 * Pipeline::kGraphicsStageCount * sizeof(Uint64),
-                              "bit 6 reads the {lifetimeId, linkVersion} pair per graphics "
-                              "stage that ComputeDrawProgramSignature packs");
-                static_assert(sizeof(Pipeline::UniformMirrorVersions) ==
-                                  2 * Pipeline::kGraphicsStageCount * sizeof(Uint64),
-                              "bits 7 and 8 read the four counters per graphics stage that "
-                              "ComputeUniformMirrorVersions packs");
-                Uint64 stageLinks = static_cast<Uint64>(ctx.GetBoundProgramPipelineName());
-                Uint64 stageState = 0;
-                Uint64 stageImages = 0;
-                Uint64 stageOpaque = 0;
-                for (SizeT stage = 0; stage < Pipeline::kGraphicsStageCount; ++stage) {
-                    const auto& staged = pipeline->GetStageProgram(static_cast<ShaderStage>(stage));
-                    if (!staged) continue;
-                    stageLinks = MGPipeMixShutter(MGPipeMixShutter(stageLinks, staged->GetLifetimeId()),
-                                                  staged->GetLinkVersion());
-                    stageState = MGPipeMixShutter(
-                        MGPipeMixShutter(
-                            MGPipeMixShutter(stageState, staged->GetBackendStateVersion()),
-                            MGPipeMixShutter(staged->GetUBOContentVersion(), staged->GetBlockBindingVersion())),
-                        staged->GetUniformWriteSetVersion());
-                    stageImages = MGPipeMixShutter(stageImages, staged->GetImageUnitVersion());
-                    stageOpaque = MGPipeMixShutter(stageOpaque, staged->GetBackendStateVersion());
-                }
-                stageState = MGPipeMixShutter(stageLinks, stageState);
-                const Uint64 pipeBindings = MGPipeMixShutter(stageState, stageImages);
-                const Uint64 pipeProgImages = MGPipeMixShutter(stageLinks, stageImages);
-                const Uint64 pipeOpaque = MGPipeMixShutter(stageLinks, stageOpaque);
-                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || stageLinks != m_lastShader) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader);
-                }
-                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeBindings != m_lastBindings) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShaderBindings);
-                }
-                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || stageState != m_lastConstants) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-                }
-                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeProgImages != m_lastProgramImages) {
-                    programImagesChanged = true;
-                }
-                if (!m_primed || m_lastProgramValid || !m_lastPipelineValid || pipeOpaque != m_lastOpaqueUnits) {
-                    opaqueUnitsChanged = true;
-                }
-                m_lastProgramValid = false;
-                m_lastPipelineValid = true;
-                m_lastShader = stageLinks;
-                m_lastBindings = pipeBindings;
-                m_lastConstants = stageState;
-                m_lastProgramImages = pipeProgImages;
-                m_lastOpaqueUnits = pipeOpaque;
-            } else {
-                if (!m_primed || m_lastProgramValid || m_lastPipelineValid) {
-                    dirty |= MGPipeDirtyBit(MGPipeDirty::NewShader) | MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) |
-                             MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-                    opaqueUnitsChanged = true;
-                    programImagesChanged = true;
-                    m_lastProgramValid = false;
-                    m_lastPipelineValid = false;
+            if (program || m_lastOpaqueProgram.Lifetime) trackUnits(m_lastOpaqueProgram, program.get());
+            if (!program) {
+                const auto& pipeline = ctx.GetBoundProgramPipeline();
+                if (pipeline || m_hadOpaquePipeline) {
+                    for (SizeT stage = 0; stage < m_lastPipelineUnits.size(); ++stage) {
+                        trackUnits(m_lastPipelineUnits[stage],
+                                   pipeline ? pipeline->GetStageProgram(static_cast<ShaderStage>(stage)).get()
+                                            : nullptr);
+                    }
+                    m_hadOpaquePipeline = static_cast<Bool>(pipeline);
                 }
             }
 
@@ -485,31 +388,6 @@ namespace MobileGL::MG_Pipe {
             return dirty;
         }
 
-        // The caller has proved that only vertex bindings and ordinary vec3 uniforms
-        // could change. Check program versions too, including first writes and relinks.
-        Bool IndexedDrawProgramMatches(const GLContext& ctx, const MG_State::GLState::ProgramObject& program) const {
-            if (!m_primed || m_contextId != ctx.GetTextureContextId() || !m_lastProgramValid) return false;
-            return program.GetLifetimeId() == m_lastProgId && program.GetLinkVersion() == m_lastProgLink &&
-                   program.GetImageUnitVersion() == m_lastProgImage &&
-                   program.GetBackendStateVersion() == m_lastProgBackend &&
-                   program.GetBlockBindingVersion() == m_lastProgBlock &&
-                   program.GetUniformWriteSetVersion() == m_lastProgWrite;
-        }
-
-        Bool UpdateIndexedDraw(GLContext& ctx) {
-            const auto* program = ctx.GetCurrentProgram().get();
-            if (!program || !IndexedDrawProgramMatches(ctx, *program)) return false;
-
-            m_lastDirty = 0;
-            m_freshlyPrimed = false;
-            const Uint64 constants = program->GetUBOContentVersion();
-            if (constants != m_lastProgUbo) {
-                m_lastProgUbo = constants;
-                m_lastDirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-            }
-            return true;
-        }
-
         // Context teardown, server reset, a unit test's fixture. The next Update returns
         // every bit set, which is what makes the first verb on a fresh context publish a
         // complete state rather than an increment. Deliberately does NOT clear the fire
@@ -519,8 +397,6 @@ namespace MobileGL::MG_Pipe {
             m_lastRenderVer = 0;
             m_lastPipeVer = 0;
             m_lastAttribDefGen = 0;
-            m_lastProgramValid = false;
-            m_lastPipelineValid = false;
             m_lastPackVersion = ~Uint64{0};
             m_lastMaxTextureUnit = -1;
             m_lastSharedClocks = SharedClocks{};
@@ -601,12 +477,15 @@ namespace MobileGL::MG_Pipe {
         Uint64 m_lastRenderVer = 0;
         Uint64 m_lastPipeVer = 0;
         Uint64 m_lastAttribDefGen = 0;
-        Bool m_lastProgramValid = false;
-        Bool m_lastPipelineValid = false;
-        Uint64 m_lastProgId = 0, m_lastProgLink = 0, m_lastProgImage = 0, m_lastProgBackend = 0;
-        Uint64 m_lastProgBlock = 0, m_lastProgWrite = 0, m_lastProgUbo = 0;
-        Uint64 m_lastShader = 0, m_lastBindings = 0, m_lastConstants = 0;
-        Uint64 m_lastProgramImages = 0, m_lastOpaqueUnits = 0;
+        struct OpaqueUnitsStamp {
+            Uint64 Lifetime = 0;
+            Uint32 Link = 0;
+            Uint32 Sampler = 0;
+            Uint32 Image = 0;
+        };
+        OpaqueUnitsStamp m_lastOpaqueProgram;
+        Array<OpaqueUnitsStamp, MG_State::GLState::ProgramPipelineObject::kGraphicsStageCount> m_lastPipelineUnits{};
+        Bool m_hadOpaquePipeline = false;
         Uint64 m_lastFbAttach = 0, m_lastFbDraw = 0, m_lastFbRead = 0;
         Uint64 m_lastTexContent = 0, m_lastTexParams = 0, m_lastTexBind = 0, m_lastSamplingRes = 0;
         Uint64 m_lastPackVersion = ~Uint64{0};

@@ -60,23 +60,10 @@ namespace MobileGL::MG_Pipe {
     // A hand-written third table, installed with the generated pair. Each row keeps the applier's
     // signature because the monolith arm passes what the wire record does not carry:
     // ResourceRespecify's `initialBytes` and ResourceFlushRange's `bytes` (sent as resource_subdata
-    // records instead), MapPersistent's `size`, `seedBytes` and void* result, CreateShaderState's
-    // seven SPIR-V/reflection blobs (monolith never serializes them), SetProgramBindings' tails.
+    // records instead).
     struct MGPipeRouteEscapes {
         Bool (*ResourceRespecify)(const MGPResourceDesc* desc, const void* initialBytes,
                                   const MGPRespecifiedLevel* level);
-        // P5e (pg) grew this row by the STAGE LIST, and it belongs on the route rather than in
-        // the two structs: `SpirvArtifacts::generatedSpirv` is one module per shader object and
-        // the stage of each lives in `ProgramObject::m_linkedShaderSnapshot`, which is GL-thread
-        // state and not an artifact. The client arm frames it in front of the archive; the
-        // monolith arm ignores it, because its twin reads the snapshot directly.
-        void (*CreateShaderState)(const MGPProgramDesc* desc, const MG_State::GLState::LinkArtifacts* link,
-                                  const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,
-                                  Uint32 linkedStageCount);
-        void (*SetProgramBindings)(const MGPProgramBindings* hdr, const Int32* blockBindings,
-                                   const MGPProgramSamplerUnit* samplerUnits,
-                                   const MGPProgramStorageOverride* storageOverrides,
-                                   const char* const* storageOverrideNames);
     };
     inline MGPipeRouteEscapes gMGPipeRouteEscapes{};
 
@@ -123,7 +110,7 @@ namespace MobileGL::MG_Pipe {
     // ---------------------------------------------------------------------------------
     // Each takes the applier's signature by reference, so converting a call site is a rename and a
     // site passing a temporary needs no named local. Three also take a byte count the record does
-    // not declare and only the call site knows: SetGlobalConstants (GetUBOSize()), the texture half
+    // not declare and only the call site knows: the texture half
     // of ResourceSubData, and BufferSubDataResident. The count has no default, so a site cannot
     // forget it and upload short.
 
@@ -223,37 +210,4 @@ namespace MobileGL::MG_Pipe {
     // kCapNeedsHostUboBytes is 0 for the whole of P5 - so this wrapper states one tail, and the
     // codec's honesty pass is the guard that says so out loud if a backend ever asks for the
     // other one.
-    // ---- programs ----------------------------------------------------------------------
-    inline void MGPipeRouteCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
-                                             const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,
-                                             Uint32 linkedStageCount) {
-        gMGPipeRouteEscapes.CreateShaderState(&desc, link, spirv, linkedStages, linkedStageCount);
-    }
-    inline void MGPipeRouteBindShaderState(const MGPHandleOnly& handle) {
-        MGP_BindShaderState(&handle);
-    }
-    inline void MGPipeRouteDeleteShaderState(const MGPHandleOnly& handle) {
-        MGP_DeleteShaderState(&handle);
-    }
-    inline void MGPipeRouteSetDrawProgram(const MGPHandleOnly& handle) {
-        MGP_SetDrawProgram(&handle);
-    }
-    inline void MGPipeRouteSetDispatchProgram(const MGPHandleOnly& handle) {
-        MGP_SetDispatchProgram(&handle);
-    }
-    inline void MGPipeRouteSetGlobalConstants(const MGPGlobalConstants& record, const void* bytes, Uint64 byteCount) {
-        MGP_SetGlobalConstants(&record, bytes, byteCount);
-    }
-    // P5e (pg), opcode 80. The fifth escape; see MGPipeRouteEscapes above for why this row has
-    // no generated shape. `storageOverrideNames` is index-aligned with `storageOverrides` and
-    // is what the applier copies into the record - the MGHostSpan inside each override element
-    // describes where the name lives on the WIRE and is resolved by the decoder, never here.
-    inline void MGPipeRouteSetProgramBindings(const MGPProgramBindings& hdr, const Int32* blockBindings,
-                                              const MGPProgramSamplerUnit* samplerUnits,
-                                              const MGPProgramStorageOverride* storageOverrides,
-                                              const char* const* storageOverrideNames) {
-        gMGPipeRouteEscapes.SetProgramBindings(&hdr, blockBindings, samplerUnits, storageOverrides,
-                                               storageOverrideNames);
-    }
-
 } // namespace MobileGL::MG_Pipe

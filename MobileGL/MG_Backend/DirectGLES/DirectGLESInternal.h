@@ -25,11 +25,6 @@
 #include <MG_Pipe/PipeApply.h>
 // P5c ev: the surface-changed event's producer callback, installed by the server session.
 #include <MG_Pipe/MGPipeCallbacks.h>
-// P5e (pa): MGPipeShaderCsoRecord::Archive is a SharedPtr<const ProgramArchive> and PipeApply.h
-// deliberately only forward-declares the type (its own note at :46 says to come here for it).
-// The draw path's attribute-values sync reads Archive->Link, so this TU needs it complete -
-// Managers.cpp already includes it for ProgramArchiveSource, which is the same reason.
-#include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
 // P5c (tx): §1's server-side per-level extent derivation, for GenerateMipmap's shape reads.
 #include <MG_Backend/Record/StagedTextureStore.h>
 // The record arm's deaths and latches (MGPipeRecordFail / MGPipeRecordLatch), in every build.
@@ -76,7 +71,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // dependency directions, so that a half-running mask was refused in the meantime too.
     // Package D has landed, so every consult below calls D's PUBLIC WRAPPERS instead -
     // FramebufferSubsystemEnabled() / TextureResourceSubsystemEnabled() /
-    // SamplerSubsystemEnabled() / ProgramSubsystemEnabled() (Managers.h, beside the four
+    // SamplerSubsystemEnabled() (Managers.h, beside the
     // Resolve<Family>SubsystemArm() resolvers; the WRAPPER holds the `static const` latch, so
     // the resolver is never the thing to call) - which additionally LOG each dependency
     // refusal naming both bits and reach Fatal{PipeLegacyMemosDisabled} under
@@ -163,32 +158,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             SizeT bufferIndex = 0;
         };
 
-        struct XfbProgramSource {
-            SharedPtr<MG_State::GLState::ProgramObject> Frontend;
-            SharedPtr<const MG_State::GLState::ProgramArchive> Archive;
-            explicit operator Bool() const { return Frontend || Archive; }
-            const XfbProgramSource* operator->() const { return this; }
-            SizeT GetTransformFeedbackBufferCount() const {
-                return Archive ? Archive->Link.xfbStrides.size() : Frontend->GetTransformFeedbackBufferCount();
-            }
-            Uint32 GetTransformFeedbackStride(Uint32 index) const {
-                return Archive ? (index < Archive->Link.xfbStrides.size() ? Archive->Link.xfbStrides[index] : 0)
-                               : Frontend->GetTransformFeedbackStride(index);
-            }
-            Bool NeedsScatteredTransformFeedbackCapture() const {
-                return Archive ? Archive->Link.xfbNeedsScatteredCapture
-                               : Frontend->NeedsScatteredTransformFeedbackCapture();
-            }
-            Uint32 GetTransformFeedbackPackedStride() const {
-                return Archive ? Archive->Link.xfbPackedStride : Frontend->GetTransformFeedbackPackedStride();
-            }
-            GLenum GetTransformFeedbackBufferMode() const {
-                return Archive ? Archive->Link.xfbBufferMode : Frontend->GetTransformFeedbackBufferMode();
-            }
-            const auto& GetTransformFeedbackVaryings() const {
-                return Archive ? Archive->Link.xfbVaryings : Frontend->GetTransformFeedbackVaryings();
-            }
-        };
         // Per frontend transform feedback object. The default object (name 0) maps to
         // the driver's default object (id 0) and is always present.
         struct XfbObjectState {
@@ -202,8 +171,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // the driver captures gap-free records into the scratch buffer below and
             // End scatters them into `targets`.
             Bool scattered = false;
-            SharedPtr<MG_State::GLState::ProgramObject> scatterProgram;
-            SharedPtr<const MG_State::GLState::ProgramArchive> scatterArchive;
+            SizeT captureBufferCount = 0;
+            struct ScatterLayout {
+                Uint32 PackedStride = 0;
+                Vector<Uint32> Strides;
+                Vector<MG_State::GLState::ProgramObject::XfbVarying> Varyings;
+            };
+            std::optional<ScatterLayout> scatterLayout;
             // Paused spans in different served contexts may coexist. Their captured
             // bytes must not share the monolith's one reusable scratch buffer.
             GLuint serverScatterBuffer = 0;
@@ -358,22 +332,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace RenderStateImpl
 
     namespace PrgramImpl {
-        extern BackendProgramObjectImpl* g_currentDrawBackendProgram;
-
-        extern MG_Pipe::MGPipeHandle g_currentDrawProgramHandle;
+        extern thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram;
 
         extern Bool g_broadcastMemoValid;
 
         extern Bool g_broadcastMemoHandleValid;
 
-        const MG_Pipe::MGPipeShaderCsoRecord* FindShaderCsoRecord(MG_Pipe::MGPipeHandle handle);
-
-        const MG_Pipe::MGPipeShaderCsoRecord* ResolveGlobalConstantsRecordForHandle(MG_Pipe::MGPipeHandle handle,
-                                                                                    Uint uboSize);
-
-        // Returns the validated record for resource binding in the same draw or dispatch.
-        const MG_Pipe::MGPipeShaderCsoRecord* SyncCurrentProgramByHandle(MG_Pipe::MGPipeHandle cso, Bool forDraw,
-                                                                         const IntegerAttributePlan* plan = nullptr);
+        BackendProgramObjectImpl* SyncCurrentProgram(MG_State::GLState::ProgramObject* program, Bool forDraw,
+                                                     const IntegerAttributePlan* plan = nullptr);
     } // namespace PrgramImpl
 
     // Defined with the surface registry, below.
@@ -381,9 +347,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void BindCurrentFBO(FramebufferTarget target);
 
-    void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
-                                         const MG_Pipe::MGPipeShaderCsoRecord* programRecord);
-    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys);
+    void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys,
+                                         const MG_State::GLState::ProgramObject& frontendProgram,
+                                         PrgramImpl::BackendProgramObjectImpl& backendProgram);
+    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
+                             const MG_State::GLState::ProgramObject* program);
 
     void PrepareForDraw(DrawSyncFlags syncBit);
     Bool TryPrepareIndexedDraw();
@@ -408,9 +376,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool valid = false;
         Int maxTouchedUnit = -1;
         Uint contextGeneration = 0;
-        MG_Pipe::MGPipeHandle drawProgram = MG_Pipe::kMGPipeNullHandle;
-        Uint64 shaderCsoSerial = 0;
-        Uint64 bindingsSerial = 0;
+        Uint64 programLifetime = 0;
+        Uint32 programLinkVersion = 0;
+        Uint32 programBindingVersion = 0;
         Uint64 samplerViewsSerial = 0;
         Uint64 contextSerial = 0;
         decltype(TextureImpl::g_boundTexturesCache) boundTextures{};

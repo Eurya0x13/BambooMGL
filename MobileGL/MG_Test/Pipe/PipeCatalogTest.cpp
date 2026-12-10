@@ -106,9 +106,6 @@ TEST(PipeCatalog, HandleIsEightBytes) {
     // allocates out of.
     EXPECT_TRUE(MGPipeHandleIsNull(kMGPipeNullHandle));
     EXPECT_FALSE(MGPipeHandleIsNull(kMGPipeDefaultFramebuffer));
-    EXPECT_FALSE(MGPipeIsCompositeShaderSlot(kMGPipeFirstAllocatableSlot));
-    EXPECT_TRUE(MGPipeIsCompositeShaderSlot(kMGPipeShaderCsoCompositeSlotBase));
-    EXPECT_FALSE(MGPipeIsCompositeShaderSlot(kMGPipeShaderCsoSlotLimit));
 }
 
 // The catalog, the number documented in its header, and the two generated tables are one
@@ -143,8 +140,8 @@ TEST(PipeCatalog, GeneratedTablesHoldTheWholeCatalog) {
     // whole-session edge, not a context-family verb.
     EXPECT_EQ(ClassCount<kScreen>(), 12u); // + shared_image (opcode 85), a kScreen table row
     EXPECT_EQ(ClassCount<kCtxQuery>(), 8u);
-    EXPECT_EQ(ClassCount<kCtxCso>(), 10u);
-    EXPECT_EQ(ClassCount<kCtxState>(), 14u);
+    EXPECT_EQ(ClassCount<kCtxCso>(), 7u);
+    EXPECT_EQ(ClassCount<kCtxState>(), 10u);
     // + P9's get_texture_image_to_buffer (§1), beside get_texture_image.
     EXPECT_EQ(ClassCount<kCtxObject>(), 4u);
     EXPECT_EQ(ClassCount<kCtxVerb>(), 3u);
@@ -192,10 +189,6 @@ TEST(PipeCatalog, UninstalledTablesAreAllNull) {
     EXPECT_EQ(gMGPipeScreen.FenceCreate, nullptr);
     EXPECT_EQ(gMGPipeScreen.ApplierReset, nullptr);
     EXPECT_EQ(gMGPipeContext.ObjectDeath, nullptr);
-    // P5e's opcode 80 joins them: the row is cataloged, its codec layout is written and its
-    // tails are validated, but there is no MGPipeApplySetProgramBindings and no route - package
-    // pg installs both. A null here is the contract, not an omission.
-    EXPECT_EQ(gMGPipeContext.SetProgramBindings, nullptr);
     (void)screen;
     (void)context;
 }
@@ -227,39 +220,16 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     }
     EXPECT_EQ(installed + nulls, static_cast<SizeT>(kMGPipeCallCount));
 
-    // 35 + 5 = 40, and the split is the honest shape of R-17 rather than an implementation
-    // detail: 40 is the number of MGPipeApply* entry points PipeApply.h declares WITH A BODY
-    // (37 at P5, P5c rv's set_context_values was the 38th, P5e sb's set_shader_buffers is the
-    // 39th and P5e pg's set_program_bindings the 40th - the two landed in parallel packages,
-    // each of which read 38 as its base and wrote 39; this is the merge saying so), 35 of them
-    // fit a GENERATED row and go in the two tables, and FIVE cannot be
-    // expressed by any generated signature and go in the hand-written escape table beside them
-    // (ResourceRespecify's uncarried initialBytes, ResourceFlushRange's likewise,
-    // MapPersistent's size + seedBytes + void* return, CreateShaderState's seven blobrefs and
-    // two typed pointers - each one a CONTRACT-P5 ruling, see MG_Pipe/PipeRoute.h).
-    //
-    // set_program_bindings (opcode 80) HAS its body since package pg, and it is the fifth
-    // escape rather than a generated row; its `gMGPipeContext` slot therefore stays null and is
-    // pinned null below, which is what an escaped row looks like here.
-    //
-    // BOTH NUMBERS ARE ASSERTED. If the escape table were left out of this case, moving a row
-    // out of the generated tables and forgetting to install its escape would read as a smaller
-    // "installed" count and nothing else - and the call site would take a null.
-    EXPECT_EQ(installed, 26u) << "the routed rows and the applier's entry points disagree";
-    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 26u);
+    EXPECT_EQ(installed, 21u) << "the routed rows and the applier's entry points disagree";
+    EXPECT_EQ(nulls, static_cast<SizeT>(kMGPipeCallCount) - 21u);
     const void* const* escapes = reinterpret_cast<const void* const*>(&gMGPipeRouteEscapes);
     SizeT escapesInstalled = 0;
     for (SizeT i = 0; i < sizeof(MGPipeRouteEscapes) / sizeof(void*); ++i) {
         if (escapes[i] != nullptr) ++escapesInstalled;
     }
-    // P5e (pg) MADE IT FIVE: set_program_bindings carries three tails in three index spaces
-    // plus a parallel name array, which no generated (payload, varTail, varTailCount) row can
-    // express - so opcode 80's `gMGPipeContext` slot stays null (pinned below, unchanged) and
-    // its adapter lives in the escape table beside create_shader_state's. The applier's entry
-    // points are 40 with it and with sb's generated row.
-    EXPECT_EQ(escapesInstalled, 3u) << "an escape row is null; its call site would take a null "
+    EXPECT_EQ(escapesInstalled, 1u) << "an escape row is null; its call site would take a null "
                                        "pointer rather than fall back to anything";
-    EXPECT_EQ(installed + escapesInstalled, 29u)
+    EXPECT_EQ(installed + escapesInstalled, 22u)
         << "the two tables plus the escapes must be exactly PipeApply.h's bodied entry points";
 
     // And the rows that MUST still be null, named rather than counted: these are calls with no
@@ -278,9 +248,6 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
     // notice's mailbox are the producers, byte for byte as before (G1/G2).
     EXPECT_EQ(gMGPipeScreen.ApplierReset, nullptr);
     EXPECT_EQ(gMGPipeContext.ObjectDeath, nullptr);
-    // P5e's set_program_bindings (CONTRACT-P5E.md §1): cataloged with a null route until pg
-    // installs the applier entry point and the adapter beside it.
-    EXPECT_EQ(gMGPipeContext.SetProgramBindings, nullptr);
 }
 
 // The retirement ratchet of the migration carrier (section 6.3) reached its end in P13 W3c:
@@ -289,7 +256,7 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
 // RETIRED ROW: op 46 keeps its number, because opcodes only ever grow, and its record keeps its
 // layout so a decoder can bounds-check what it then declines.
 TEST(PipeCatalog, ResidualBlockSizeIsPinned) {
-    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 36u);
+    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 30u);
     EXPECT_EQ(sizeof(MGPResidualValueState), 32u);
 }
 
@@ -478,7 +445,7 @@ TEST(PipeCatalog, CoverageAccountsForEveryInventoryRow) {
 // G5's field ids come from the same accessor list as the coverage table, and every field
 // starts un-filled: reading one before its verb fills it is the poison's whole job.
 TEST(PipeCatalog, PipeInputFieldsStartUnfilled) {
-    EXPECT_EQ(kMGPipeInputFieldCount, 63u);
+    EXPECT_EQ(kMGPipeInputFieldCount, 58u);
     MGPipeFilledState state{};
     // Before the first fill the serial is 0 as well: 0 == 0 must not read as fresh, on the
     // sticky branch either (the window D6 names "<Field>@<none>").
@@ -527,10 +494,9 @@ TEST(PipeCatalog, VerbTableIsTheFunctionTable) {
 
 // The sticky set is exactly the seven forwarded, argument-keyed accessors (P1 brief D6); no
 // version or generation accessor is among them.
-TEST(PipeCatalog, StickyFieldsAreExactlyTheSeven) {
-    const char* const expected[] = {
-        "GetBufferBindingPointCount", "GetProgramObject",    "GetTextureObject", "HasOpenTransformFeedbackSpan",
-        "InvalidateCompileEnv",       "ValidateProgramName", "RecordError"};
+TEST(PipeCatalog, StickyFieldsMatchTheLocalForwards) {
+    const char* const expected[] = {"GetBufferBindingPointCount", "GetTextureObject", "HasOpenTransformFeedbackSpan",
+                                    "InvalidateCompileEnv", "RecordError"};
     SizeT count = 0;
     for (SizeT f = 0; f < kMGPipeInputFieldCount; ++f) {
         Bool listed = false;
@@ -540,8 +506,8 @@ TEST(PipeCatalog, StickyFieldsAreExactlyTheSeven) {
         EXPECT_EQ(kMGPipeInputFieldSticky[f], listed) << kMGPipeInputFieldNames[f];
         if (kMGPipeInputFieldSticky[f]) ++count;
     }
-    EXPECT_EQ(count, 7u);
-    EXPECT_EQ(kMGPipeInputStickyFieldCount, 7u);
+    EXPECT_EQ(count, 5u);
+    EXPECT_EQ(kMGPipeInputStickyFieldCount, 5u);
     EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetTextureContextId)]);
     EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetSamplingResolutionGeneration)]);
     EXPECT_FALSE(kMGPipeInputFieldSticky[static_cast<SizeT>(MGPipeInputField::GetPipelineStateVersion)]);
@@ -699,61 +665,4 @@ TEST(PipeCatalog, EveryUnmigratedEmulationIsNamedOnce) {
     const char* const kNames[] = {nullptr};
     EXPECT_EQ(std::size(kNames), 1u);
     EXPECT_EQ(kNames[0], nullptr);
-}
-
-// THE ShaderCso COMPOSITE BAND IS A SECOND SPACE, AND THE ALLOCATOR REPORTS IT SEPARATELY.
-//
-// The band's base is 983040, so a composite handle passes every bound an ordinary one does and
-// a slot-indexed table that forgets the band allocates ~983k entries for one program pipeline.
-// That is why the allocator keeps two dense tables - and it is also why the two must be
-// COUNTED apart: a high-water mark that folded them would be pinned at ~983k from the first
-// composite mint onward, and every "the high-water mark did not move over N churn rounds"
-// assertion about ORDINARY ShaderCso slots - the shape that catches a dense table that never
-// shrinks, i.e. the ~1.3 KB-per-record leak the P3a final review found - would be vacuously
-// true for the rest of the process. One merged number is one real assertion and one that
-// cannot go red; two numbers are two real assertions, which is what the per-kind leak cases
-// need.
-//
-// This case pins both halves: a leaked COMPOSITE moves the band's marks and not the ordinary
-// one, and an ordinary leak still moves the ordinary mark with a composite outstanding.
-TEST(PipeCatalog, TheCompositeShaderBandIsCountedApartFromTheOrdinarySpace) {
-    MGPipeSlotAllocator slots;
-
-    const Uint32 ordinaryBefore = slots.HighWater(MGPipeKind::ShaderCso);
-    EXPECT_EQ(slots.CompositeHighWater(), kMGPipeShaderCsoCompositeSlotBase)
-        << "the band's high-water mark starts at its base, so it is monotone from the first mint";
-    EXPECT_EQ(slots.CompositeLiveCount(), 0u);
-    EXPECT_EQ(slots.CompositeFreeCount(), 0u);
-
-    // A COMPOSITE MOVES THE BAND'S MARKS AND ONLY THOSE.
-    const MGPipeHandle composite = slots.AllocateComposite(9001);
-    ASSERT_FALSE(MGPipeHandleIsNull(composite));
-    ASSERT_TRUE(MGPipeIsCompositeShaderSlot(composite.Slot));
-    EXPECT_EQ(slots.HighWater(MGPipeKind::ShaderCso), ordinaryBefore)
-        << "a composite mint moved the ORDINARY high-water mark, so the ordinary space's leak "
-           "assertion is vacuous from here on";
-    EXPECT_EQ(slots.CompositeHighWater(), kMGPipeShaderCsoCompositeSlotBase + 1u);
-    EXPECT_EQ(slots.CompositeLiveCount(), 1u);
-    // A live composite IS a live ShaderCso: the merged count is deliberate and stays.
-    EXPECT_EQ(slots.LiveCount(MGPipeKind::ShaderCso), 1u);
-
-    // AND THE ORDINARY MARK STILL MOVES WITH A COMPOSITE OUTSTANDING - the half that stopped
-    // existing when one number carried both spaces.
-    const MGPipeHandle ordinary = slots.Allocate(MGPipeKind::ShaderCso);
-    ASSERT_FALSE(MGPipeHandleIsNull(ordinary));
-    EXPECT_FALSE(MGPipeIsCompositeShaderSlot(ordinary.Slot));
-    EXPECT_GT(slots.HighWater(MGPipeKind::ShaderCso), ordinaryBefore);
-    EXPECT_EQ(slots.CompositeHighWater(), kMGPipeShaderCsoCompositeSlotBase + 1u)
-        << "an ordinary mint moved the BAND's high-water mark";
-
-    // The slot goes back to the BAND's free list, and the high-water marks do not come back
-    // down - which is exactly what makes them a leak witness rather than a live count.
-    const Uint32 ordinaryHighWater = slots.HighWater(MGPipeKind::ShaderCso);
-    slots.Free(MGPipeKind::ShaderCso, composite);
-    EXPECT_EQ(slots.CompositeLiveCount(), 0u);
-    EXPECT_EQ(slots.CompositeFreeCount(), 1u);
-    EXPECT_EQ(slots.FreeCount(MGPipeKind::ShaderCso), 1u);
-    EXPECT_EQ(slots.CompositeHighWater(), kMGPipeShaderCsoCompositeSlotBase + 1u);
-    EXPECT_EQ(slots.HighWater(MGPipeKind::ShaderCso), ordinaryHighWater);
-    EXPECT_EQ(slots.LiveCount(MGPipeKind::ShaderCso), 1u);
 }

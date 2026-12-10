@@ -1574,12 +1574,11 @@ namespace MobileGL::MG_Impl::GLImpl {
             if constexpr (ItemCount == 3 && std::is_same_v<std::remove_cv_t<T>, GLfloat>) {
                 if (!programObject.TracksUniformWrites() && byteOffsetInsideUniform == 0 &&
                     programObject.GetUniformType(location) == GL_FLOAT_VEC3)
-                    programObject.RememberFloat3Uniform(static_cast<Int>(location), pUBO + offset, offset);
+                    programObject.RememberFloat3Uniform(static_cast<Int>(location), pUBO + offset);
             }
             if (std::memcmp(pUBO + offset + byteOffsetInsideUniform, value, writeSize) == 0) return;
             Memcpy(pUBO + offset + byteOffsetInsideUniform, value, writeSize);
-            programObject.MarkUBOContentDirtyRange(static_cast<Uint>(offset + byteOffsetInsideUniform),
-                                                   static_cast<Uint>(writeSize));
+            programObject.MarkUBOContentDirty();
         } else {
             const auto& ttype = programObject.GetUniformTypeFacts(location);
             if (!ttype.isTexture && !ttype.isImage) return;

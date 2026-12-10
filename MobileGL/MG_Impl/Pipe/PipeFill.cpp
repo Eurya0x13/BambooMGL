@@ -27,7 +27,6 @@
 #include <MG_Impl/Pipe/FramebufferEmit.h>
 #include <MG_Impl/Pipe/ImageEmit.h>
 #include <MG_Impl/Pipe/PipeFill.h>
-#include <MG_Impl/Pipe/ProgramEmit.h>
 #include <MG_Impl/Pipe/SamplerEmit.h>
 #include <MG_Impl/Pipe/SetHashSuppressor.h>
 #include <MG_Impl/Pipe/TextureEmit.h>
@@ -79,9 +78,6 @@ namespace MobileGL::MG_Pipe {
         // pointer rows (the binding-slot bases) are borrowed from a live GLContext and own
         // nothing, so releasing them would buy no lifetime and lose the monolith's arms.
         static void ReleaseObjectPins(PipeInputs& inputs) {
-            inputs.m_programForDispatch.reset();
-            inputs.m_programForDraw.reset();
-            inputs.m_transformFeedbackProgram.reset();
         }
 
         static void CopyField(PipeInputs& dst, GLContext& ctx, MGPipeInputField field) {
@@ -201,17 +197,6 @@ namespace MobileGL::MG_Pipe {
             case F::GetPrimitiveRestartIndex:
                 dst.m_primitiveRestartIndex = ctx.GetPrimitiveRestartIndex();
                 break;
-            case F::GetProgramForDispatch: {
-                const auto& prog = ctx.GetProgramForDispatch();
-                if (dst.m_programForDispatch != prog) dst.m_programForDispatch = prog;
-                break;
-            }
-            case F::GetProgramForDraw: {
-                const auto& cur = ctx.GetCurrentProgram();
-                const auto& prog = (cur && !cur->IsSpirvPending()) ? cur : ctx.GetProgramForDraw();
-                if (dst.m_programForDraw != prog) dst.m_programForDraw = prog;
-                break;
-            }
             case F::GetProvokingVertexMode:
                 dst.m_provokingVertexMode = ctx.GetProvokingVertexMode();
                 break;
@@ -250,11 +235,6 @@ namespace MobileGL::MG_Pipe {
             case F::GetTransformFeedbackPausedPrimitiveCounter:
                 dst.m_transformFeedbackPausedPrimitiveCounter = ctx.GetTransformFeedbackPausedPrimitiveCounter();
                 break;
-            case F::GetTransformFeedbackProgram: {
-                const auto& prog = ctx.GetTransformFeedbackProgram();
-                if (dst.m_transformFeedbackProgram != prog) dst.m_transformFeedbackProgram = prog;
-                break;
-            }
             case F::GetViewport:
                 dst.m_viewport = ctx.GetViewport();
                 break;
@@ -291,11 +271,9 @@ namespace MobileGL::MG_Pipe {
                 break;
             // The seven forwarded fields: nothing to copy.
             case F::GetBufferBindingPointCount:
-            case F::GetProgramObject:
             case F::GetTextureObject:
             case F::HasOpenTransformFeedbackSpan:
             case F::InvalidateCompileEnv:
-            case F::ValidateProgramName:
             case F::RecordError:
             case F::kFieldCount:
                 break;
@@ -304,16 +282,6 @@ namespace MobileGL::MG_Pipe {
 
         static inline void CopyFastDynamicFields(PipeInputs& dst, GLContext& ctx, Uint8 fastMask, Uint32 dirty,
                                                  Uint8 forceBits) {
-            if ((fastMask & (1u << 1)) != 0) {
-                const auto& cur = ctx.GetCurrentProgram();
-                if ((forceBits & (1u << 1)) != 0 ||
-                    (dirty & (MGPipeDirtyBit(MGPipeDirty::NewShader) | MGPipeDirtyBit(MGPipeDirty::NewShaderBindings) |
-                              MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants))) != 0 ||
-                    !cur) {
-                    const auto& prog = (cur && !cur->IsSpirvPending()) ? cur : ctx.GetProgramForDraw();
-                    if (dst.m_programForDraw != prog) dst.m_programForDraw = prog;
-                }
-            }
             if ((fastMask & (1u << 2)) != 0 &&
                 ((forceBits & (1u << 2)) != 0 || (dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplers)) != 0)) {
                 dst.m_samplingResolutionGeneration = ctx.GetSamplingResolutionGeneration();
@@ -332,10 +300,6 @@ namespace MobileGL::MG_Pipe {
                 const Uint64 paused = ctx.GetTransformFeedbackPausedPrimitiveCounter();
                 if (dst.m_transformFeedbackPausedPrimitiveCounter != paused)
                     dst.m_transformFeedbackPausedPrimitiveCounter = paused;
-            }
-            if ((fastMask & (1u << 6)) != 0) {
-                const auto& tfProg = ctx.GetTransformFeedbackProgram();
-                if (dst.m_transformFeedbackProgram.get() != tfProg.get()) dst.m_transformFeedbackProgram = tfProg;
             }
         }
 
@@ -437,7 +401,6 @@ namespace MobileGL::MG_Pipe {
     namespace {
         using MG_State::GLState::FramebufferObject;
         using MG_State::GLState::ITextureObject;
-        using MG_State::GLState::ProgramObject;
         using MG_State::GLState::RenderbufferObject;
         using MG_State::GLState::SamplerObject;
 
@@ -445,9 +408,8 @@ namespace MobileGL::MG_Pipe {
         // once instead of four times. It is deliberately NOT kMGPipeSubsystemsMigratedAtP4a
         // (which is 0x1fff, every bit through P4a): the rule belongs to the families this
         // phase adds and to no earlier one.
-        inline constexpr Uint64 kMGPipeP4aFamilySubsystems = kMGPipeSubsystemFramebuffer |
-                                                             kMGPipeSubsystemTextureResources |
-                                                             kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms;
+        inline constexpr Uint64 kMGPipeP4aFamilySubsystems =
+            kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers;
 
         // A handle family (framebuffer, texture resources, samplers, programs) emits only when
         // something consumes its records; otherwise it emits nothing and the legacy path runs. An
@@ -488,7 +450,6 @@ namespace MobileGL::MG_Pipe {
                       "bit 10 requires bit 7 and bit 11");
         static_assert(P4aFamilyDependencyBits(kMGPipeSubsystemSamplers) == kMGPipeSubsystemTextureResources,
                       "bit 11 requires bit 10");
-        static_assert(P4aFamilyDependencyBits(kMGPipeSubsystemPrograms) == 0, "bit 12 depends on nothing");
         // No family may depend on itself: a row that did would be unfalsifiable (its own bit is
         // set by the time the conjunct is evaluated) and would read as a dependency nobody has.
         static_assert((P4aFamilyDependencyBits(kMGPipeSubsystemFramebuffer) & kMGPipeSubsystemFramebuffer) == 0 &&
@@ -569,9 +530,7 @@ namespace MobileGL::MG_Pipe {
         // MGPipeSlots().Acquire at object birth and whenever an emitter names an object, whether
         // or not a create was emitted, and the applier refuses (verify builds assert on) a delete
         // for a handle it never saw. Keyed by {kind, slot, gen}, so a recycled slot does not
-        // inherit its predecessor's answer. Composite ShaderCso slots (base 983040) get their own
-        // table, or a slot-indexed vector would grow that large; code that indexes a ShaderCso
-        // slot must test MGPipeIsCompositeShaderSlot first.
+        // inherit its predecessor's answer.
         class MGPipePublicationLatch {
         public:
             void NotePublished(MGPipeKind kind, MGPipeHandle handle) {
@@ -596,7 +555,6 @@ namespace MobileGL::MG_Pipe {
             void ForgetAll() {
                 for (Vector<Entry>& table : m_kinds)
                     table.clear();
-                m_band.clear();
             }
 
         private:
@@ -607,18 +565,9 @@ namespace MobileGL::MG_Pipe {
 
             static constexpr SizeT kKindCount = static_cast<SizeT>(MGPipeKind::KindCount);
 
-            Bool IsBand(MGPipeKind kind, Uint32 slot) const {
-                return kind == MGPipeKind::ShaderCso && MGPipeIsCompositeShaderSlot(slot);
-            }
-
             Entry* Grow(MGPipeKind kind, Uint32 slot) {
                 const SizeT index = static_cast<SizeT>(kind);
                 if (index >= kKindCount) return nullptr;
-                if (IsBand(kind, slot)) {
-                    const SizeT banded = slot - kMGPipeShaderCsoCompositeSlotBase;
-                    if (banded >= m_band.size()) m_band.resize(banded + 1);
-                    return &m_band[banded];
-                }
                 Vector<Entry>& table = m_kinds[index];
                 if (slot >= table.size()) table.resize(static_cast<SizeT>(slot) + 1);
                 return &table[slot];
@@ -627,16 +576,11 @@ namespace MobileGL::MG_Pipe {
             const Entry* Find(MGPipeKind kind, Uint32 slot) const {
                 const SizeT index = static_cast<SizeT>(kind);
                 if (index >= kKindCount) return nullptr;
-                if (IsBand(kind, slot)) {
-                    const SizeT banded = slot - kMGPipeShaderCsoCompositeSlotBase;
-                    return banded < m_band.size() ? &m_band[banded] : nullptr;
-                }
                 const Vector<Entry>& table = m_kinds[index];
                 return slot < table.size() ? &table[slot] : nullptr;
             }
 
             Array<Vector<Entry>, kKindCount> m_kinds{};
-            Vector<Entry> m_band{};
         };
 
         MGPipePublicationLatch& PublicationLatch() {
@@ -685,10 +629,6 @@ namespace MobileGL::MG_Pipe {
 
     void MGPipeMintFramebufferHandle(FramebufferObject& framebuffer) {
         MGPipeSlots().Acquire(MGPipeKind::Framebuffer, framebuffer.GetLifetimeId());
-    }
-
-    void MGPipeMintShaderCsoHandle(ProgramObject& program) {
-        MGPipeSlots().Acquire(MGPipeKind::ShaderCso, program.GetLifetimeId());
     }
 
     void MGPipeEmitTextureResourceCreate(ITextureObject& texture) {
@@ -755,12 +695,6 @@ namespace MobileGL::MG_Pipe {
         if (!FamilyIsLive(kMGPipeSubsystemSamplers, kMGPipeWiredSamplerSubsystem)) return;
         ForwardWhenWired<kMGPipeWiredSamplerSubsystem>(MGPipeSamplerEmitterInstance(),
                                                        [&](auto& emitter) { emitter.EmitSamplerView(texture); });
-    }
-
-    void MGPipeEmitShaderCsoCreate(ProgramObject& program) {
-        if (!FamilyIsLive(kMGPipeSubsystemPrograms, kMGPipeWiredProgramSubsystem)) return;
-        ForwardWhenWired<kMGPipeWiredProgramSubsystem>(MGPipeProgramEmitterInstance(),
-                                                       [&](auto& emitter) { emitter.EmitShaderCso(program); });
     }
 
     // ---- Client-side death helpers, one per handle kind minted above ----
@@ -896,23 +830,6 @@ namespace MobileGL::MG_Pipe {
         return published;
     }
 
-    Bool MGPipeEmitShaderCsoDestroyAndFree(Uint64 lifetimeId) {
-        // ORDINARY PROGRAMS AND PIPELINE COMPOSITES TAKE THE SAME PATH, deliberately: the
-        // server never learns a composite is a composite, and the only difference on this side
-        // is which band the slot came out of. A composite's slot has TWO independent release
-        // paths - the pipeline cache's LRU eviction and the composite ProgramObject's own
-        // destructor - and the second is a proven no-op, because MGPipeSlotAllocator::Free
-        // refuses a slot that is not live at that generation and bumps no generation of its
-        // own (the bump rides the next handout).
-        const MGPipeHandle handle = MGPipeSlots().FindByLifetimeId(MGPipeKind::ShaderCso, lifetimeId);
-        const Bool published = EmitDeleteIfPublished(MGPipeKind::ShaderCso, handle, &MGPipeRouteDeleteShaderState);
-        ForwardWhenWired<kMGPipeWiredProgramSubsystem>(MGPipeProgramEmitterInstance(),
-                                                       [&](auto& emitter) { emitter.NoteRecordDestroyed(handle); });
-        NotifyAndFree(MGPipeKind::ShaderCso, lifetimeId, handle);
-        return published;
-    }
-
-
     // ---- liveness ----
     Bool PipeInputs::IsLive() const {
         return LiveContext() != nullptr;
@@ -922,11 +839,6 @@ namespace MobileGL::MG_Pipe {
     SizeT PipeInputs::GetBufferBindingPointCount(BufferTarget target) const {
         const auto* ctx = LiveContext();
         return ctx != nullptr ? ctx->GetBufferBindingPointCount(target) : 0;
-    }
-
-    const SharedPtr<PipeInputs::ProgramObject>& PipeInputs::GetProgramObject(Uint index) {
-        auto* ctx = LiveContext();
-        return ctx != nullptr ? ctx->GetProgramObject(index) : NullShared<ProgramObject>();
     }
 
     const SharedPtr<PipeInputs::ITextureObject>& PipeInputs::GetTextureObject(Uint index) {
@@ -951,11 +863,6 @@ namespace MobileGL::MG_Pipe {
 
     void PipeInputs::InvalidateCompileEnv() {
         if (auto* ctx = LiveContext()) ctx->InvalidateCompileEnv();
-    }
-
-    Bool PipeInputs::ValidateProgramName(Uint index) const {
-        const auto* ctx = LiveContext();
-        return ctx != nullptr && ctx->ValidateProgramName(index);
     }
 
     void PipeInputs::RecordError(ErrorCode code, UniquePtr<ErrorInfo> info) {
@@ -1027,9 +934,6 @@ namespace MobileGL::MG_Pipe {
             case MGPipeFieldEmitter::SetSamplerViews:
             case MGPipeFieldEmitter::SetShaderImages:
                 return kMGPipeSubsystemSamplers;
-            case MGPipeFieldEmitter::SetDrawProgram:
-            case MGPipeFieldEmitter::SetDispatchProgram:
-                return kMGPipeSubsystemPrograms;
             // P5c rv (CONTRACT-P5C.md §5.3): the residual-value record rides the residual
             // subsystem - the one family with no dirty bit of its own, which is why its
             // emission gate is the subsystem bit plus the whole-record hash and nothing else.
@@ -1100,8 +1004,7 @@ namespace MobileGL::MG_Pipe {
         // assertion while the emission gate and the residual-fill skip had begun to disagree.
         //
         // One emitter row stands for each family: set_framebuffer_state for the framebuffer,
-        // set_sampler_views for the sampler family (set_shader_images is the same subsystem
-        // and is pinned to it below), and set_draw_program for the program family.
+        // set_sampler_views and set_shader_images for the sampler family.
         static_assert(MGPipeSubsystemForDirty(MGPipeDirty::NewFramebuffer) ==
                           SubsystemForEmitter(MGPipeFieldEmitter::SetFramebufferState),
                       "set_framebuffer_state and NEW_FRAMEBUFFER must name one subsystem");
@@ -1114,21 +1017,6 @@ namespace MobileGL::MG_Pipe {
         static_assert(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderImages) ==
                           SubsystemForEmitter(MGPipeFieldEmitter::SetShaderImages),
                       "set_shader_images and NEW_SHADER_IMAGES must name one subsystem");
-        static_assert(MGPipeSubsystemForDirty(MGPipeDirty::NewShader) ==
-                          SubsystemForEmitter(MGPipeFieldEmitter::SetDrawProgram),
-                      "create/bind_shader_state and NEW_SHADER must name one subsystem");
-        static_assert(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderBindings) ==
-                          SubsystemForEmitter(MGPipeFieldEmitter::SetDrawProgram),
-                      "the program family and NEW_SHADER_BINDINGS must name one subsystem");
-        static_assert(MGPipeSubsystemForDirty(MGPipeDirty::NewGlobalConstants) ==
-                          SubsystemForEmitter(MGPipeFieldEmitter::SetDispatchProgram),
-                      "set_global_constants and NEW_GLOBAL_CONSTANTS must name one subsystem");
-        // And the two program emitters really are one subsystem, which is what makes the two
-        // assertions above a statement about the family rather than about one call.
-        static_assert(SubsystemForEmitter(MGPipeFieldEmitter::SetDrawProgram) ==
-                          SubsystemForEmitter(MGPipeFieldEmitter::SetDispatchProgram),
-                      "set_draw_program and set_dispatch_program are one family and one A/B");
-
         // P5e's pairing, in the same shape and for the same reason as P4a's seven: the two maps
         // answer different questions - one takes a field's EMITTER, the other a dirty BIT - and
         // the emission is gated on one while the residual-fill skip is gated on the other, so a
@@ -1179,10 +1067,10 @@ namespace MobileGL::MG_Pipe {
         // own emit header; the sampler one covers SamplerEmit.h and ImageEmit.h. The residual
         // subsystem is here for set_context_values, which has no dirty bit, so the residual-fill
         // skip reads this mask for its eight fields.
-        constexpr Uint64 kMGPipeWiredSubsystems =
-            kMGPipeSubsystemRenderState | kMGPipeSubsystemPixelPack | kMGPipeSubsystemPatchState |
-            kMGPipeSubsystemVertexAttribDefaults | kMGPipeSubsystemResidualValues | kMGPipeWiredFramebufferSubsystem |
-            kMGPipeWiredTextureSubsystem | kMGPipeWiredSamplerSubsystem | kMGPipeWiredProgramSubsystem;
+        constexpr Uint64 kMGPipeWiredSubsystems = kMGPipeSubsystemRenderState | kMGPipeSubsystemPixelPack |
+                                                  kMGPipeSubsystemPatchState | kMGPipeSubsystemVertexAttribDefaults |
+                                                  kMGPipeSubsystemResidualValues | kMGPipeWiredFramebufferSubsystem |
+                                                  kMGPipeWiredTextureSubsystem | kMGPipeWiredSamplerSubsystem;
 
         // P15: the dirty bits whose family this build, push mask and consumer emit - every
         // condition of the per-bit gate in MGPipeValidateForVerb except the dirty bit itself.
@@ -1228,8 +1116,6 @@ namespace MobileGL::MG_Pipe {
                       "TextureEmit.h's wired constant must be 0 or the texture-resource bit");
         static_assert(kMGPipeWiredSamplerSubsystem == 0 || kMGPipeWiredSamplerSubsystem == kMGPipeSubsystemSamplers,
                       "SamplerEmit.h's wired constant must be 0 or the sampler bit");
-        static_assert(kMGPipeWiredProgramSubsystem == 0 || kMGPipeWiredProgramSubsystem == kMGPipeSubsystemPrograms,
-                      "ProgramEmit.h's wired constant must be 0 or the program bit");
 
         // Does the record supply this exact getter's representation? P5f consumers now
         // read handle/range records directly, while the old pointer getters are FATAL on
@@ -1244,8 +1130,6 @@ namespace MobileGL::MG_Pipe {
             case MGPipeInputField::GetFramebufferBindingSlot:
             case MGPipeInputField::GetImageTextureBinding:
             case MGPipeInputField::GetTextureUnitObject:
-            case MGPipeInputField::GetProgramForDraw:
-            case MGPipeInputField::GetProgramForDispatch:
             // Indexed binding points also have a different representation: ranges on
             // the server, raw client table bases in the legacy getter.
             case MGPipeInputField::GetBufferBindingPoint:
@@ -1343,7 +1227,7 @@ namespace MobileGL::MG_Pipe {
                       "memo can now answer differently for the consumer signal, so that key input "
                       "needs the unit case the paragraph above names");
 
-        // ---- the same check for all seven pointer-backed rows ----
+        // ---- the same check for all five pointer-backed rows ----
         // The assertion above sees only the handle-family rows; this one also covers
         // GetBoundVertexArray and GetBufferBindingPoint. Each row stores a frontend heap reference
         // no payload can carry, so the residual fill is the only writer of that mirror, and
@@ -1353,11 +1237,10 @@ namespace MobileGL::MG_Pipe {
         constexpr MGPipeInputField kMGPipePointerBackedResidualRows[] = {
             MGPipeInputField::GetBoundVertexArray,       MGPipeInputField::GetBufferBindingPoint,
             MGPipeInputField::GetFramebufferBindingSlot, MGPipeInputField::GetImageTextureBinding,
-            MGPipeInputField::GetTextureUnitObject,      MGPipeInputField::GetProgramForDraw,
-            MGPipeInputField::GetProgramForDispatch,
+            MGPipeInputField::GetTextureUnitObject,
         };
-        static_assert(sizeof(kMGPipePointerBackedResidualRows) / sizeof(MGPipeInputField) == 7,
-                      "ID-112 names SEVEN pointer-backed residual rows; this list is the whole of "
+        static_assert(sizeof(kMGPipePointerBackedResidualRows) / sizeof(MGPipeInputField) == 5,
+                      "ID-112 names FIVE pointer-backed residual rows; this list is the whole of "
                       "them and a row removed from it is a row with no trip wire");
         constexpr Bool NoPointerBackedRowIsWhollySupplied() {
             for (const MGPipeInputField field : kMGPipePointerBackedResidualRows) {
@@ -1388,8 +1271,6 @@ namespace MobileGL::MG_Pipe {
 
         constexpr Uint8 FastDynamicResidualBit(MGPipeInputField field) {
             switch (field) {
-            case MGPipeInputField::GetProgramForDraw:
-                return 1u << 1;
             case MGPipeInputField::GetSamplingResolutionGeneration:
                 return 1u << 2;
             case MGPipeInputField::GetTextureBindGeneration:
@@ -1398,8 +1279,6 @@ namespace MobileGL::MG_Pipe {
                 return 1u << 4;
             case MGPipeInputField::GetTransformFeedbackPausedPrimitiveCounter:
                 return 1u << 5;
-            case MGPipeInputField::GetTransformFeedbackProgram:
-                return 1u << 6;
             default:
                 return 0u;
             }
@@ -1830,14 +1709,6 @@ namespace MobileGL::MG_Pipe {
             return MGPipeFramebufferEmitterInstance().EmitFramebufferState(ctx);
         }
 
-        Uint64 EmitShaderState(GLContext& ctx) {
-            return MGPipeProgramEmitterInstance().EmitShaderState(ctx);
-        }
-
-        Uint64 EmitGlobalConstants(GLContext& ctx) {
-            return MGPipeProgramEmitterInstance().EmitGlobalConstants(ctx);
-        }
-
         Uint64 EmitSamplerViews(GLContext& ctx) {
             return MGPipeSamplerEmitterInstance().EmitSamplerViews(ctx);
         }
@@ -1923,11 +1794,6 @@ namespace MobileGL::MG_Pipe {
             const auto* vao = ctx->GetBoundVertexArray().get();
             if (!vao || !vao->GetIndexBufferBindingSlot().GetBoundObject() || vao->UsesClientAttributes()) return false;
 
-            auto& tracker = MGPipeTrackerInstance();
-            if (!tracker.UpdateIndexedDraw(*ctx)) return false;
-            const Uint32 dirty = tracker.LastDirty();
-            if (dirty & MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants)) EmitGlobalConstants(*ctx);
-
             // Both indexed entry points use the draw field set and its existing stamps.
             MGPipeFillAccess::SetVerb(inputs, verb);
             indexedDraw.reuseBindings = true;
@@ -1942,7 +1808,7 @@ namespace MobileGL::MG_Pipe {
         using namespace BambooMGL_Backend::IndexedDrawBatch;
         indexedDraw.reuseBindings = false;
         indexedDraw.canRememberBindings = false;
-        if (!indexedDraw.deferredApplierResync && TryReuseIndexedDrawFill(verb, inputs)) return;
+        if (TryReuseIndexedDrawFill(verb, inputs)) return;
         g_indexedDrawFill = {};
         const Uint64 drawEpoch = indexedDraw.commandEpoch;
         // During run-ahead an unbarriered command emits records without writing the server's inputs.
@@ -1970,9 +1836,6 @@ namespace MobileGL::MG_Pipe {
 
         MGPipeTracker& tracker = MGPipeTrackerInstance();
         Uint32 dirty = tracker.Update(*ctx, verbClass);
-        if (std::exchange(indexedDraw.deferredApplierResync, false)) {
-            dirty |= MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants);
-        }
 
         // Emit dirty families whose backend and dependency gates are satisfied.
         const Uint64 pushMask = MG_Config::Features.PipePush;
@@ -1984,29 +1847,17 @@ namespace MobileGL::MG_Pipe {
         // Reset every emitter and the applier together when the current context changes.
         if (tracker.FreshlyPrimed()) {
             MGPipeCsoCacheInstance().Reset();
-                MGPipeApplierReset();
+            MGPipeApplierReset();
             MGPipeSetHashSuppressorInstance().InvalidateAll();
-            // P4a's five, and ONLY their latches: MGPipeApplierReset clears the framebuffer
-            // records, the three unit sets and the three program handles, so the emitters'
-            // mirrors of those must go with them or the first emission after a make-current
-            // would be suppressed as unchanged and the server would draw with the previous
-            // context's bindings. What must NOT reset is the RECORD half - the applier keeps
-            // its texture, sampler, view and shader-CSO records across a make-current, because
-            // a GL object lives in a share group, and re-publishing one would move its Serial
-            // for nothing.
             MGPipeFramebufferEmitterInstance().Reset();
             MGPipeTextureEmitterInstance().Reset();
             MGPipeSamplerEmitterInstance().Reset();
             MGPipeImageEmitterInstance().Reset();
-            MGPipeProgramEmitterInstance().Reset();
         }
 
         if (liveDirty != 0) {
             if (wants(MGPipeDirty::NewFramebuffer)) {
                 payloadBytes += EmitFramebufferState(*ctx);
-            }
-            if (wants(MGPipeDirty::NewShader) || wants(MGPipeDirty::NewShaderBindings)) {
-                payloadBytes += EmitShaderState(*ctx);
             }
         }
         if (MGPipeTextureEmitterInstance().HasPendingDrain() && (pushMask & kMGPipeSubsystemTextureResources) != 0 &&
@@ -2024,9 +1875,6 @@ namespace MobileGL::MG_Pipe {
             }
             if (wants(MGPipeDirty::NewShaderImages)) {
                 payloadBytes += EmitShaderImages(*ctx);
-            }
-            if (wants(MGPipeDirty::NewGlobalConstants)) {
-                payloadBytes += EmitGlobalConstants(*ctx);
             }
             if (wants(MGPipeDirty::NewPipelineState) || wants(MGPipeDirty::NewRenderState)) {
                 payloadBytes += EmitRenderState(*ctx, dirty, tracker.FreshlyPrimed());

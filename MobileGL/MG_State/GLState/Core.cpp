@@ -609,7 +609,7 @@ namespace MobileGL::MG_State {
                         continue;
                     }
                     Memcpy(destinationUbo + destinationOffset, sourceUbo + sourceOffset, span);
-                    destination.MarkUBOContentDirtyRange(destinationOffset, static_cast<Uint>(span));
+                    destination.MarkUBOContentDirty();
                 }
             }
         }
@@ -703,7 +703,6 @@ namespace MobileGL::MG_State {
                 currentProgram->JoinLinkAndSpirv();
                 return currentProgram;
             }
-            if (m_boundProgramPipeline == 0) return nullProgram;
             const auto& pipeline = GetBoundProgramPipeline();
             if (!pipeline) return nullProgram;
 
@@ -847,7 +846,6 @@ namespace MobileGL::MG_State {
                 currentProgram->JoinLinkAndSpirv();
                 return currentProgram;
             }
-            if (m_boundProgramPipeline == 0) return nullProgram;
             const auto& pipeline = GetBoundProgramPipeline();
             if (!pipeline) return nullProgram;
             // No compositing and no cache: GL 4.6 core 7.4 makes a compute program exclusive of
@@ -865,7 +863,6 @@ namespace MobileGL::MG_State {
             const auto& currentProgram = GetCurrentProgram();
             if (currentProgram) return currentProgram;
             static const SharedPtr<ProgramObject> nullProgram = nullptr;
-            if (m_boundProgramPipeline == 0) return nullProgram;
             const auto& pipeline = GetBoundProgramPipeline();
             if (!pipeline) return nullProgram;
             return pipeline->GetActiveProgram();
@@ -1510,12 +1507,8 @@ namespace MobileGL::MG_State {
         }
 
         void GLContext::BindProgramPipelineObject(Uint index) {
-            if (index != 0) {
-                if (const auto& object = MaterializeProgramPipelineObject(index)) {
-                    object->MarkEverBound();
-                }
-            }
-            m_boundProgramPipeline = index;
+            m_boundProgramPipeline = MaterializeProgramPipelineObject(index);
+            if (m_boundProgramPipeline) m_boundProgramPipeline->MarkEverBound();
         }
 
         // Binding is not the only thing that turns a reserved name into an object. GL 4.6 core
@@ -1534,8 +1527,8 @@ namespace MobileGL::MG_State {
 
         void GLContext::MarkProgramPipelineForDeletion(Uint index) {
             if (index == 0 || !m_programPipelineNames.IsValid(index)) return;
-            if (index == m_boundProgramPipeline) {
-                m_boundProgramPipeline = 0;
+            if (index == GetBoundProgramPipelineName()) {
+                m_boundProgramPipeline.reset();
             }
             m_programPipelines.erase(index);
             m_programPipelineNames.Delete(index);
@@ -1545,10 +1538,6 @@ namespace MobileGL::MG_State {
             static const SharedPtr<ProgramPipelineObject> kNone;
             const auto it = m_programPipelines.find(index);
             return it == m_programPipelines.end() ? kNone : it->second;
-        }
-
-        const SharedPtr<ProgramPipelineObject>& GLContext::GetBoundProgramPipeline() const {
-            return GetProgramPipelineObject(m_boundProgramPipeline);
         }
 
         Bool GLContext::ValidateTransformFeedbackName(Uint index) const {

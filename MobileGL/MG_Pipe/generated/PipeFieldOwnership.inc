@@ -69,9 +69,6 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kRecordSupplied, // GetPolygonOffsetFactor
     MGPipeFieldOwnership::kRecordSupplied, // GetPolygonOffsetUnits
     MGPipeFieldOwnership::kRecordSupplied, // GetPrimitiveRestartIndex
-    MGPipeFieldOwnership::kFatal, // GetProgramForDispatch
-    MGPipeFieldOwnership::kFatal, // GetProgramForDraw
-    MGPipeFieldOwnership::kFatal, // GetProgramObject
     MGPipeFieldOwnership::kRecordSupplied, // GetProvokingVertexMode
     MGPipeFieldOwnership::kRecordSupplied, // GetRenderStateParameters
     MGPipeFieldOwnership::kRecordSupplied, // GetRenderStateParametersVersion
@@ -85,7 +82,6 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kRecordSupplied, // GetTransformFeedbackCapturedVertices
     MGPipeFieldOwnership::kRecordSupplied, // GetTransformFeedbackGeneration
     MGPipeFieldOwnership::kFatal, // GetTransformFeedbackPausedPrimitiveCounter
-    MGPipeFieldOwnership::kFatal, // GetTransformFeedbackProgram
     MGPipeFieldOwnership::kRecordSupplied, // GetViewport
     MGPipeFieldOwnership::kRecordSupplied, // GetViewportIndexed
     MGPipeFieldOwnership::kRecordSupplied, // IsCapabilityEnabled
@@ -93,7 +89,6 @@ inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnership[kMGPipeInputFieldCou
     MGPipeFieldOwnership::kRecordSupplied, // IsTransformFeedbackActive
     MGPipeFieldOwnership::kRecordSupplied, // IsTransformFeedbackPaused
     MGPipeFieldOwnership::kFatal, // InvalidateCompileEnv
-    MGPipeFieldOwnership::kFatal, // ValidateProgramName
     MGPipeFieldOwnership::kFatal, // RecordError
     MGPipeFieldOwnership::kRecordSupplied, // GetBoundTransformFeedbackLifetimeId
     MGPipeFieldOwnership::kApplierDerived, // HasOpenTransformFeedbackSpan
@@ -136,9 +131,6 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
     "-", // GetPolygonOffsetFactor
     "-", // GetPolygonOffsetUnits
     "-", // GetPrimitiveRestartIndex
-    "-", // GetProgramForDispatch
-    "-", // GetProgramForDraw
-    "-", // GetProgramObject
     "-", // GetProvokingVertexMode
     "-", // GetRenderStateParameters
     "-", // GetRenderStateParametersVersion
@@ -152,7 +144,6 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
     "-", // GetTransformFeedbackCapturedVertices
     "-", // GetTransformFeedbackGeneration
     "-", // GetTransformFeedbackPausedPrimitiveCounter
-    "-", // GetTransformFeedbackProgram
     "-", // GetViewport
     "-", // GetViewportIndexed
     "-", // IsCapabilityEnabled
@@ -160,50 +151,43 @@ inline constexpr const char* kMGPipeFieldRetiringPhase[kMGPipeInputFieldCount] =
     "-", // IsTransformFeedbackActive
     "-", // IsTransformFeedbackPaused
     "-", // InvalidateCompileEnv
-    "-", // ValidateProgramName
     "-", // RecordError
     "-", // GetBoundTransformFeedbackLifetimeId
     "-", // HasOpenTransformFeedbackSpan
 };
 
-// The seven sticky forwards, which are among the 63 above and need a row of their own:
+// The five sticky forwards, which are among the 58 above and need a row of their own:
 // they are the ones that hand the server a raw frontend object or write into the
 // frontend, so the exit gate is structurally blind on them without one.
-inline constexpr SizeT kMGPipeFieldOwnershipForwardCount = 7;
+inline constexpr SizeT kMGPipeFieldOwnershipForwardCount = 5;
 static_assert(kMGPipeFieldOwnershipForwardCount == kMGPipeInputStickyFieldCount,
               "the forward rows and Coverage.def's sticky set are the same seven");
 inline constexpr MGPipeInputField kMGPipeFieldOwnershipForwardField[kMGPipeFieldOwnershipForwardCount] = {
     MGPipeInputField::GetBufferBindingPointCount,
-    MGPipeInputField::GetProgramObject,
     MGPipeInputField::GetTextureObject,
     MGPipeInputField::HasOpenTransformFeedbackSpan,
-    MGPipeInputField::ValidateProgramName,
     MGPipeInputField::InvalidateCompileEnv,
     MGPipeInputField::RecordError,
 };
 inline constexpr MGPipeFieldOwnership kMGPipeFieldOwnershipForward[kMGPipeFieldOwnershipForwardCount] = {
     MGPipeFieldOwnership::kApplierDerived, // GetBufferBindingPointCount
-    MGPipeFieldOwnership::kFatal, // GetProgramObject
     MGPipeFieldOwnership::kFatal, // GetTextureObject
     MGPipeFieldOwnership::kApplierDerived, // HasOpenTransformFeedbackSpan
-    MGPipeFieldOwnership::kFatal, // ValidateProgramName
     MGPipeFieldOwnership::kFatal, // InvalidateCompileEnv
     MGPipeFieldOwnership::kFatal, // RecordError
 };
 inline constexpr const char* kMGPipeFieldOwnershipForwardMechanism[kMGPipeFieldOwnershipForwardCount] = {
     "fixed indexed binding-point capacity; no client lookup", // GetBufferBindingPointCount, retires in -
-    "program identity is resolved on the client and crosses as a shader-CSO handle", // GetProgramObject, retires in -
     "texture identity crosses as a handle; no server GL-name lookup into the client", // GetTextureObject, retires in -
     "server Begin/End snapshot table keyed by XFB lifetime id", // HasOpenTransformFeedbackSpan, retires in -
-    "validation belongs to the client; the server validates the carried handle", // ValidateProgramName, retires in -
     "transport caps republication replaces direct frontend invalidation", // InvalidateCompileEnv, retires in -
     "transport OnGlError posts an event before the legacy frontend-error-queue arm", // RecordError, retires in -
 };
 
-// CONTRACT-P5.md section 3: "70 rows, each in exactly one class".
+// One ownership row per field and one per sticky forward.
 inline constexpr SizeT kMGPipeFieldOwnershipRowCount =
     kMGPipeInputFieldCount + kMGPipeFieldOwnershipForwardCount;
-static_assert(kMGPipeFieldOwnershipRowCount == 70, "table 2's row count moved");
+static_assert(kMGPipeFieldOwnershipRowCount == 63, "table 2's row count moved");
 
 // An ARGUMENT-KEYED narrowing of one field. The field keeps its single row above; this
 // says that one argument value of it belongs to a different class. Coverage.def's comment on the
@@ -421,5 +405,5 @@ static_assert(MGPipeEveryAdmittedPullIsADebtOfItsVerbsClass(),
 inline constexpr SizeT kMGPipeRecordSuppliedFieldCount = 40;
 inline constexpr SizeT kMGPipeApplierDerivedFieldCount = 6;
 inline constexpr SizeT kMGPipeBarrierPulledFieldCount = 0;
-inline constexpr SizeT kMGPipeFatalFieldCount = 17;
+inline constexpr SizeT kMGPipeFatalFieldCount = 12;
 static_assert(kMGPipeRecordSuppliedFieldCount + kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount == kMGPipeInputFieldCount, "the four class sizes do not partition the field set");

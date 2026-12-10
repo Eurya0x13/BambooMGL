@@ -8,6 +8,8 @@
 // End of Source File Header
 
 #pragma once
+
+#include <unordered_set>
 #include <Includes.h>
 #include <atomic>
 
@@ -27,9 +29,6 @@
 // MG_Backend): entry points take artifacts by pointer and a record holds its archive by
 // SharedPtr, whose deleter is captured where it is built; users include ProgramArtifactsCodec.h.
 namespace MobileGL::MG_State::GLState {
-    struct LinkArtifacts;
-    struct SpirvArtifacts;
-    struct ProgramArchive;
 } // namespace MobileGL::MG_State::GLState
 
 namespace MobileGL::MG_Pipe {
@@ -91,13 +90,6 @@ namespace MobileGL::MG_Pipe {
     // A sampler VIEW is identity-addressed one per ITextureObject (P4a D-F2), so its
     // population tracks the texture population exactly and it takes the texture bound.
     inline constexpr Uint32 kMGPipeMaxSamplerViewSlots = 1u << 20;
-    // The shader-CSO bound is the SLOT LIMIT ITSELF, because the composite band lives inside
-    // that space (MGPipeHandles.h): a bound below it would refuse the very slots
-    // AllocateComposite is allowed to hand out.
-    inline constexpr Uint32 kMGPipeMaxShaderCsoSlots = kMGPipeShaderCsoSlotLimit;
-    static_assert(kMGPipeMaxShaderCsoSlots > kMGPipeShaderCsoCompositeSlotBase,
-                  "the ShaderCso bound must contain the composite band, or a composite handle "
-                  "is refused as out of range on arrival");
     // ID-19(b): the framebuffer record is now PER OBJECT and its table is slot-indexed like the
     // five above, so it takes a bound on the same terms. A framebuffer record is 304 bytes and
     // an FBO is a CONTAINER object - not shared between contexts, minted a few dozen at a time
@@ -155,13 +147,6 @@ namespace MobileGL::MG_Pipe {
     // than the ordinary one. 4096 regions of 40 bytes is a 160 KiB tail, a small fraction of
     // the half of SEG_CMD one record may take.
     inline constexpr Uint32 kMGPipeMaxPendingUploadRegions = 4096;
-
-    // The default uniform block's image, the one allocation P4a adds per program. The size
-    // comes from the program's own MGPProgramDesc::GlobalUboSize, so it is checked ONCE at
-    // create_shader_state and the set_global_constants that follows can only allocate what the
-    // create already declared. 16 MiB is four orders of magnitude above any default uniform
-    // block a real program links and still turns a corrupt Uint32 into a refusal.
-    inline constexpr Uint32 kMGPipeMaxGlobalConstantsBytes = 16u << 20;
 
     // One record per live resource, indexed by MGPipeHandle::Slot, kind Buffer; slot 0 is the
     // reserved null handle and is never live.
@@ -261,94 +246,6 @@ namespace MobileGL::MG_Pipe {
         Uint64 Serial = 0;
     };
 
-    // create/bind/delete_shader_state, plus set_global_constants' per-program half. The record
-    // stores the descriptor and adopts the link's artifacts as Archive (see
-    // MGPipeApplyCreateShaderState). GlobalConstants is bounded by Desc.GlobalUboSize and written
-    // at most once per program per frame, keyed by (ShaderCso, Version).
-    // MGPipeProgramStorageOverride is one entry of set_program_bindings' storage-override tail as
-    // the record keeps it: the block name is copied because its wire span into SEG_STAGE retires
-    // with the record that named it, while the bindings are rebuilt at a later bind.
-    struct MGPipeProgramStorageOverride {
-        String Name;
-        Int32 Binding = 0;
-    };
-
-    struct MGPipeShaderCsoRecord {
-        Uint32 Gen = 0;
-        Bool Live = false;
-        MGPProgramDesc Desc{};
-        // GetUBOContentVersion() as last received. ~0u is the backends' "never uploaded"
-        // sentinel and the client must never emit it, so it is also what this starts at.
-        Uint32 GlobalConstantsVersion = ~Uint32{0};
-        Vector<Uint8> GlobalConstants;
-        Uint64 GlobalConstantsSerial = 0;
-        Uint64 Serial = 0;
-
-        // ---- The program archive the record owns -----------------------------------------
-        // A snapshot of this link's artifacts, so every reflection read by the program twin is
-        // of memory the record owns: ProgramObject::Link() replaces the frontend's artifacts in
-        // place, and a client running ahead may already have relinked. Under a transport the
-        // decoder deserializes it from SEG_STAGE; in one process PipeRoute copies it without the
-        // codec. A SharedPtr because a program-pipeline composite and its stage programs share
-        // one link's artifacts and the twin holds it across a build. Every create replaces it.
-        SharedPtr<const MG_State::GLState::ProgramArchive> Archive;
-
-        // ---- P5e's set_program_bindings tails (CONTRACT-P5E.md §1, §5.5) -------------------
-        //
-        // DECLARED BY c0e, FILLED BY PACKAGE pg. THE THREE POST-LINK MUTABLE REFLECTION FIELDS
-        // the archive cannot answer: glUniformBlockBinding, glUniform1i on a sampler uniform and
-        // glShaderStorageBlockBinding all move a binding INSIDE the frontend's LinkArtifacts
-        // after the link, so a twin that answered a draw from the archive alone would bind the
-        // uniform blocks the program was LINKED with rather than the ones it is BOUND with.
-        //
-        // A RE-ISSUED create_shader_state CLEARS ALL OF THEM, for the reason it clears
-        // GlobalConstants: a relink replaces the archive these index into, so a surviving tail
-        // would name block indices and uniform locations of a program that no longer exists.
-        // The client re-emits set_program_bindings before the create that describes the relink.
-        Vector<Int32> BlockBindings;                           // dense, GL uniform-block index order
-        Vector<MGPProgramSamplerUnit> SamplerUnits;            // sparse, ascending Location
-        Vector<MGPipeProgramStorageOverride> StorageOverrides; // name-keyed by design
-        // The client's commutative hash of the override MAP, so the twin's "must I rebuild the
-        // storage-block bindings" clause is one Uint64 compare and the name tail is touched only
-        // on a rebuild. 0 is "no overrides", which is what an untouched program has.
-        Uint64 Signature = 0;
-        // Server-owned MGGen, ++ on every applied set_program_bindings for this record. It is
-        // what the program twin's clean condition and both texture-unit memos key on (ruling 6),
-        // so it obeys VertexBuffersSerial's rule: ADVANCED, never returned to a value it has
-        // already handed out.
-        Uint64 BindingsSerial = 0;
-
-        // P14: the backend program factory's content hash of THIS record's program, one entry per
-        // compile variant (the factory's own memo key). The hash reads the archive's SPIR-V, the
-        // block-binding tail and the variant, so an entry is valid exactly while Serial (a relink)
-        // and BindingsSerial (set_program_bindings) still hold the values it was taken at. It
-        // lives in the record so it dies with it: a recycled slot starts from a fresh record and
-        // no other record can ever answer from it. Nothing in MG_Pipe reads it.
-        struct BackendHashMemoEntry {
-            Uint64 Serial = 0;
-            Uint64 BindingsSerial = 0;
-            Uint64 Hash = 0;
-            // The hash of the variant of this program the factory last handed out for this key:
-            // Hash itself, or a variant keyed on draw-time vertex data. Derived from Hash, so it
-            // is valid exactly as long.
-            Uint64 LastVariantHash = 0;
-            Uint32 Key = 0;
-            Bool Valid = false;
-        };
-        mutable Array<BackendHashMemoEntry, 4> BackendHashMemo{};
-        mutable Uint32 BackendHashMemoNext = 0;
-        // A backend's own derivation from the archive: the locations of its 32-bit int and uint
-        // vertex inputs, valid while Serial holds the value it was taken at. It dies with the
-        // record like the memo above, and nothing in MG_Pipe reads it.
-        struct BackendIntegerInputsMemo {
-            Uint64 Serial = 0;
-            Uint32 SignedInputs = 0;
-            Uint32 UnsignedInputs = 0;
-            Bool Valid = false;
-        };
-        mutable BackendIntegerInputsMemo BackendIntegerInputs{};
-    };
-
     // The vertex-elements CSO as the applier holds it: the unpacked blob, both views, plus
     // the serial the backend's per-VAO twin compares against instead of a wrapping Uint16
     // configuration version plus an identity patch.
@@ -405,15 +302,6 @@ namespace MobileGL::MG_Pipe {
         Vector<MGPipeResourceRecord> RenderbufferResources;
         Vector<MGPipeSamplerCsoRecord> SamplerCsos;
         Vector<MGPipeSamplerViewRecord> SamplerViewCsos;
-        Vector<MGPipeShaderCsoRecord> ShaderCsos;
-        // The ShaderCso COMPOSITE band's records, indexed by (slot - the band's base), for the
-        // same reason MGPipeSlotAllocator keeps the band in a table of its own: the band
-        // starts at 983040, so one program-pipeline composite in the slot-indexed vector above
-        // would grow it to ~983k records of ~240 bytes each. THE SERVER STILL NEVER LEARNS IT
-        // IS A COMPOSITE - the split is an indexing detail on this side of the wire, the
-        // handle is an ordinary ShaderCso handle, and create/bind/delete_shader_state name it
-        // exactly as they name any other program.
-        Vector<MGPipeShaderCsoRecord> CompositeShaderCsos;
         // Framebuffer records, keyed by the framebuffer handle's slot (see
         // MGPipeFramebufferRecord), so a framebuffer bound to neither binding - the target of a
         // DSA blit or clear - still has one. MGPipeApplierReset keeps this table: on a fresh
@@ -425,10 +313,6 @@ namespace MobileGL::MG_Pipe {
 
     // The per-context half. Everything here is cleared by MGPipeApplierReset, EXCEPT the serials,
     // which only ever advance (see there).
-    struct StreamOutputSpan {
-        MGPipeHandle CaptureProgram = kMGPipeNullHandle;
-    };
-
     struct MGPipeWorkingState {
         // Indexed by slot; slot 0 is the reserved null handle and is never live
         // (MGPipeHandles.h kMGPipeFirstAllocatableSlot).
@@ -534,14 +418,6 @@ namespace MobileGL::MG_Pipe {
         Uint32 ShaderImageCount = 0;
         Uint64 ShaderImagesSerial = 0;
 
-        // set_draw_program / set_dispatch_program are two calls because the frontend has two
-        // joins and two PipeInputs slots; bind_shader_state is the third, and a null handle is
-        // legal in all three and means "nothing bound".
-        MGPipeHandle DrawProgram = kMGPipeNullHandle;
-        MGPipeHandle DispatchProgram = kMGPipeNullHandle;
-        MGPipeHandle BoundShaderCso = kMGPipeNullHandle;
-        Uint64 ProgramBindingSerial = 0;
-
         // ---- P5e: the applied value the barriered predicate's XFB escalation reads ---------
         //
         // MGPContextValues::IsTransformFeedbackActive as set_context_values last delivered it.
@@ -565,10 +441,9 @@ namespace MobileGL::MG_Pipe {
         //
         // Handles for operations on explicitly named objects.
         MGPipeHandle VerbCopyTexDst = kMGPipeNullHandle;
-        MGPipeHandle VerbStorageBlockProgram = kMGPipeNullHandle;
         Uint64 BoundStreamOutputLifetimeId = 0;
         Uint64 VerbDeleteStreamOutputLifetimeId = 0;
-        UnorderedMap<Uint64, StreamOutputSpan> StreamOutputSpans;
+        std::unordered_set<Uint64> StreamOutputSpans;
         // generate_mipmap's texture (MGPMipPlan::Res).
         MGPipeHandle VerbMipRes = kMGPipeNullHandle;
         Uint16 VerbMipBaseLevel = 0;
@@ -625,18 +500,15 @@ namespace MobileGL::MG_Pipe {
         Vector<MGPipeResourceRecord>& RenderbufferResources;
         Vector<MGPipeSamplerCsoRecord>& SamplerCsos;
         Vector<MGPipeSamplerViewRecord>& SamplerViewCsos;
-        Vector<MGPipeShaderCsoRecord>& ShaderCsos;
-        Vector<MGPipeShaderCsoRecord>& CompositeShaderCsos;
         Vector<MGPipeFramebufferRecord>& FramebufferRecords;
 
         explicit MGPipeApplierState(MGPipeObjectRecords& objects)
             : Objects(objects), TextureResources(objects.TextureResources),
               RenderbufferResources(objects.RenderbufferResources), SamplerCsos(objects.SamplerCsos),
-              SamplerViewCsos(objects.SamplerViewCsos), ShaderCsos(objects.ShaderCsos),
-              CompositeShaderCsos(objects.CompositeShaderCsos), FramebufferRecords(objects.FramebufferRecords) {
+              SamplerViewCsos(objects.SamplerViewCsos), FramebufferRecords(objects.FramebufferRecords) {
             const Uint64 base = MGPipeNextApplierSerialBase();
             FramebufferSerial = SamplerViewsSerial = base;
-            SamplerStatesSerial = ShaderImagesSerial = ProgramBindingSerial = base;
+            SamplerStatesSerial = ShaderImagesSerial = base;
             TextureShutterSerial = ContextSerial = base;
         }
 
@@ -986,40 +858,6 @@ namespace MobileGL::MG_Pipe {
     // Fatal{ProtocolCorruption, "SetShaderBuffers.Class"} / "SetShaderBuffers.Count". Entries
     // outside the declared window are NOT cleared - the record is "the last set as received",
     // exactly as set_vertex_buffers is.
-
-    // set_program_bindings. The three tails in the order the record declares them, plus the
-    // RESOLVED block names for the override tail: the names ride SEG_STAGE as host spans and
-    // SEG_STAGE retires with the record that named them, so the applier must copy them into the
-    // record before this call returns (rule C) and the decoder hands over pointers that are
-    // valid only for the duration of the call. `storageOverrideNames[i]` belongs to
-    // `storageOverrides[i]`, NUL-terminated, exactly as set_storage_block_binding's single name
-    // is. Any of the four pointers may be null when its count is 0.
-    void MGPipeApplySetProgramBindings(const MGPProgramBindings& hdr, const Int32* blockBindings,
-                                       const MGPProgramSamplerUnit* samplerUnits,
-                                       const MGPProgramStorageOverride* storageOverrides,
-                                       const char* const* storageOverrideNames);
-
-    // create_shader_state. `link` and `spirv` are the program's artifacts and `archive` is the
-    // snapshot the record adopts (a null clears the previous one); desc's blob refs are not
-    // read. Under a transport the decoder passes its deserialized archive and pointers into it;
-    // in one process PipeRoute copies the frontend's artifacts into a new archive without the
-    // codec. The verify build round-trips the artifacts through the codec before storing, and a
-    // mismatch is Fatal{PipeVerifyDiffer, "program-archive"}. `archive` has no default so that a
-    // caller holding one cannot silently omit it.
-    void MGPipeApplyCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
-                                      const MG_State::GLState::SpirvArtifacts* spirv,
-                                      SharedPtr<const MG_State::GLState::ProgramArchive> archive);
-    void MGPipeApplyBindShaderState(const MGPHandleOnly& handle);
-    void MGPipeApplyDeleteShaderState(const MGPHandleOnly& handle);
-    void MGPipeApplySetDrawProgram(const MGPHandleOnly& handle);
-    void MGPipeApplySetDispatchProgram(const MGPHandleOnly& handle);
-
-    // set_global_constants: the DEFAULT UNIFORM BLOCK only. Keyed (ShaderCso, Version) and
-    // emitted at most once per program per frame; `bytes` is MapUBO()'s image, GetUBOSize()
-    // long, handed over as a companion pointer with Blob.Size 0. record.Version is
-    // GetUBOContentVersion() and may never be ~0u, which is the backends' "never uploaded"
-    // sentinel.
-    void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes);
 
     // ---------------------------------------------------------------------------------
     // P4a: the named, greppable unmigrated emulations (D-M)

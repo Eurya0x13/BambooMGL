@@ -44,7 +44,7 @@ namespace MobileGL::MG_Pipe {
 #define MGP_INPUT_CHECK(Field) ((void)0)
 #endif
 
-    // The V/O storage of every field that has storage, by field id. The seven F-class
+    // The V/O storage of every field that has storage, by field id. The five F-class
     // (forwarded) fields have none. PipeInputs::VisitStorage dispatches on this list, which
     // is what keeps the comparator and the corruption injector one function each instead of
     // two sixty-way switches.
@@ -80,8 +80,6 @@ namespace MobileGL::MG_Pipe {
     X(GetPolygonOffsetFactor,                      m_polygonOffsetFactor)            \
     X(GetPolygonOffsetUnits,                       m_polygonOffsetUnits)             \
     X(GetPrimitiveRestartIndex,                    m_primitiveRestartIndex)          \
-    X(GetProgramForDispatch,                       m_programForDispatch)             \
-    X(GetProgramForDraw,                           m_programForDraw)                 \
     X(GetProvokingVertexMode,                      m_provokingVertexMode)            \
     X(GetRenderStateParameters,                    m_renderState)                    \
     X(GetRenderStateParametersVersion,             m_renderStateParametersVersion)   \
@@ -94,7 +92,6 @@ namespace MobileGL::MG_Pipe {
     X(GetTransformFeedbackCapturedVertices,        m_transformFeedbackCapturedVertices) \
     X(GetTransformFeedbackGeneration,              m_transformFeedbackGeneration)    \
     X(GetTransformFeedbackPausedPrimitiveCounter,  m_transformFeedbackPausedPrimitiveCounter) \
-    X(GetTransformFeedbackProgram,                 m_transformFeedbackProgram)       \
     X(GetViewport,                                 m_viewport)                       \
     X(GetViewportIndexed,                          m_viewportIndexed)                \
     X(IsCapabilityEnabled,                         m_capability)                     \
@@ -104,12 +101,12 @@ namespace MobileGL::MG_Pipe {
     X(GetBoundTransformFeedbackLifetimeId,         m_boundTransformFeedbackLifetimeId)
     // clang-format on
 
-    // The seven F-class fields, for the arithmetic below and for the sticky table's proof.
-    // The forwarded set IS the sticky set (PipeFields.def marks the same seven rows F and
-    // sticky), so an eighth sticky row without a forwarder is refused here, not by a test.
-    inline constexpr SizeT kMGPipeForwardedFieldCount = 7;
+    // The five F-class fields, for the arithmetic below and for the sticky table's proof.
+    // The forwarded set IS the sticky set (PipeFields.def marks the same five rows F and
+    // sticky), so a sixth sticky row without a forwarder is refused here, not by a test.
+    inline constexpr SizeT kMGPipeForwardedFieldCount = 5;
     static_assert(kMGPipeForwardedFieldCount == kMGPipeInputStickyFieldCount,
-                  "the forwarded (F-class) fields and the sticky fields of PipeFields.def are the same seven rows");
+                  "the forwarded (F-class) fields and the sticky fields of PipeFields.def are the same five rows");
 
     // The block the backends read instead of GLContext (ARCHITECTURE.md §9.2). Each accessor
     // keeps the name, parameters and return type of its GLContext counterpart (Core.h).
@@ -126,7 +123,6 @@ namespace MobileGL::MG_Pipe {
         using FramebufferObject = MG_State::GLState::FramebufferObject;
         using FramebufferTarget = ::MobileGL::FramebufferTarget;
         using VertexArrayObject = MG_State::GLState::VertexArrayObject;
-        using ProgramObject = MG_State::GLState::ProgramObject;
         using ITextureObject = MG_State::GLState::ITextureObject;
         using TextureUnit = MG_State::GLState::TextureUnit;
         using ImageTextureBinding = MG_State::GLState::ImageTextureBinding;
@@ -422,18 +418,6 @@ namespace MobileGL::MG_Pipe {
             }
             return m_imageTextureBindingBase[unit];
         }
-        const SharedPtr<ProgramObject>& GetProgramForDispatch() {
-            MGP_INPUT_CHECK(MGPipeInputField::GetProgramForDispatch);
-            return m_programForDispatch;
-        }
-        const SharedPtr<ProgramObject>& GetProgramForDraw() {
-            MGP_INPUT_CHECK(MGPipeInputField::GetProgramForDraw);
-            return m_programForDraw;
-        }
-        const SharedPtr<ProgramObject>& GetTransformFeedbackProgram() const {
-            MGP_INPUT_CHECK(MGPipeInputField::GetTransformFeedbackProgram);
-            return m_transformFeedbackProgram;
-        }
         TextureUnit& GetTextureUnitObject(Int unit) {
             MGP_INPUT_CHECK(MGPipeInputField::GetTextureUnitObject);
             if (m_textureUnitBase == nullptr) {
@@ -454,11 +438,9 @@ namespace MobileGL::MG_Pipe {
         // is therefore consulted by no accessor; the tests pin it through
         // MGPipeInputFieldIsFresh directly.
         SizeT GetBufferBindingPointCount(BufferTarget target) const;
-        const SharedPtr<ProgramObject>& GetProgramObject(Uint index);
         const SharedPtr<ITextureObject>& GetTextureObject(Uint index);
         Bool HasOpenTransformFeedbackSpan(Uint64 lifetimeId) const;
         void InvalidateCompileEnv();
-        Bool ValidateProgramName(Uint index) const;
         // Dropped with an MGLOG_E_ONCE when no context is live; today's guarded sites never
         // reach it without one.
         void RecordError(ErrorCode code, UniquePtr<ErrorInfo> info);
@@ -568,9 +550,6 @@ namespace MobileGL::MG_Pipe {
         // ---- O ----
         BindingSlot<FramebufferObject>* m_framebufferBindingSlot[kFramebufferTargetCount]{};
         ImageTextureBinding* m_imageTextureBindingBase = nullptr;
-        SharedPtr<ProgramObject> m_programForDispatch;
-        SharedPtr<ProgramObject> m_programForDraw;
-        SharedPtr<ProgramObject> m_transformFeedbackProgram;
         TextureUnit* m_textureUnitBase = nullptr;
     };
 

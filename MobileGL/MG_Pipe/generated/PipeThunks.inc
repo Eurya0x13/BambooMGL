@@ -101,18 +101,6 @@ inline void MGP_DeleteSamplerView(const MGPHandleOnly* payload) {
     gMGPipeContext.DeleteSamplerView(payload);
 }
 
-inline void MGP_CreateShaderState(const MGPProgramDesc* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.CreateShaderState(payload, blobBytes, blobByteCount);
-}
-
-inline void MGP_BindShaderState(const MGPHandleOnly* payload) {
-    gMGPipeContext.BindShaderState(payload);
-}
-
-inline void MGP_DeleteShaderState(const MGPHandleOnly* payload) {
-    gMGPipeContext.DeleteShaderState(payload);
-}
-
 inline void MGP_SetDynamicState(const MGPDynamicState* payload, const void* blobBytes, Uint64 blobByteCount) {
     gMGPipeContext.SetDynamicState(payload, blobBytes, blobByteCount);
 }
@@ -133,10 +121,6 @@ inline void MGP_SetShaderImages(const MGPShaderImages* payload, const void* varT
     gMGPipeContext.SetShaderImages(payload, varTail, varTailCount);
 }
 
-inline void MGP_SetGlobalConstants(const MGPGlobalConstants* payload, const void* blobBytes, Uint64 blobByteCount) {
-    gMGPipeContext.SetGlobalConstants(payload, blobBytes, blobByteCount);
-}
-
 inline void MGP_SetVertexAttribDefaults(const MGPVertexAttribDefaults* payload, const void* varTail, Uint32 varTailCount) {
     gMGPipeContext.SetVertexAttribDefaults(payload, varTail, varTailCount);
 }
@@ -147,14 +131,6 @@ inline void MGP_SetPixelPackState(const MGPPixelPackState* payload) {
 
 inline void MGP_SetPatchState(const MGPPatchState* payload) {
     gMGPipeContext.SetPatchState(payload);
-}
-
-inline void MGP_SetDrawProgram(const MGPHandleOnly* payload) {
-    gMGPipeContext.SetDrawProgram(payload);
-}
-
-inline void MGP_SetDispatchProgram(const MGPHandleOnly* payload) {
-    gMGPipeContext.SetDispatchProgram(payload);
 }
 
 inline void MGP_SetResidualValueState(const MGPResidualValueState* payload, const void* blobBytes, Uint64 blobByteCount) {
@@ -207,10 +183,6 @@ inline void MGP_ObjectDeath(const MGPHandleOnly* payload) {
 
 inline void MGP_SetContextValues(const MGPContextValues* payload) {
     gMGPipeContext.SetContextValues(payload);
-}
-
-inline void MGP_SetProgramBindings(const MGPProgramBindings* payload, const void* varTail, Uint32 varTailCount) {
-    gMGPipeContext.SetProgramBindings(payload, varTail, varTailCount);
 }
 
 inline void MGP_BindContext(const MGPBindContext* payload) {

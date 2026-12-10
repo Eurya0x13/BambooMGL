@@ -154,7 +154,7 @@ TEST_F(FieldOwnershipTest, EveryFieldAndForwardIsInExactlyOneClass) {
         EXPECT_NE(kMGPipeFieldOwnershipForward[i], MGPipeFieldOwnership::kUnclassified)
             << "sticky forward " << i << " is in none of the four ownership classes";
     }
-    EXPECT_EQ(kMGPipeFieldOwnershipRowCount, SizeT{70});
+    EXPECT_EQ(kMGPipeFieldOwnershipRowCount, SizeT{63});
 }
 
 TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
@@ -168,7 +168,7 @@ TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kFatal)], kMGPipeFatalFieldCount);
     // Direct buffer and VAO lookups have no record-backed fields.
     EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{40});
-    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{23});
+    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{18});
 }
 
 TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
@@ -188,13 +188,15 @@ TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
 TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     // Historical name retained for G14. These are retired legacy getters, not records.
     const MGPipeInputField retired[] = {
-        MGPipeInputField::GetBoundVertexArray,       MGPipeInputField::GetBufferBindingSlot,
-        MGPipeInputField::GetBufferBindingPoint,     MGPipeInputField::GetTouchedBufferBindingPointCount,
-        MGPipeInputField::GetFramebufferBindingSlot, MGPipeInputField::GetImageTextureBinding,
-        MGPipeInputField::GetTextureUnitObject,      MGPipeInputField::GetProgramForDraw,
-        MGPipeInputField::GetProgramForDispatch,     MGPipeInputField::GetTransformFeedbackProgram,
-        MGPipeInputField::GetProgramObject,          MGPipeInputField::GetTextureObject,
-        MGPipeInputField::ValidateProgramName,       MGPipeInputField::RecordError,
+        MGPipeInputField::GetBoundVertexArray,
+        MGPipeInputField::GetBufferBindingSlot,
+        MGPipeInputField::GetBufferBindingPoint,
+        MGPipeInputField::GetTouchedBufferBindingPointCount,
+        MGPipeInputField::GetFramebufferBindingSlot,
+        MGPipeInputField::GetImageTextureBinding,
+        MGPipeInputField::GetTextureUnitObject,
+        MGPipeInputField::GetTextureObject,
+        MGPipeInputField::RecordError,
     };
     for (const auto field : retired)
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kFatal)

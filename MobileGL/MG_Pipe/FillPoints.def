@@ -100,7 +100,6 @@
 // Derived from the verified reachability of every backend read (both backends, union), P1 brief D7.
 #define MGP_FILL_FIELD_LIST(X)                                         \
     /* kDraw: every draw entry of both backends */                     \
-    X(kDraw,        GetProgramForDraw)                                 \
     X(kDraw,        GetTextureUnitObject)                              \
     X(kDraw,        GetTextureContextId)                               \
     X(kDraw,        GetTextureBindGeneration)                          \
@@ -139,13 +138,11 @@
     X(kDraw,        GetFramebufferBindingSlot)                         \
     X(kDraw,        IsTransformFeedbackActive)                         \
     X(kDraw,        IsTransformFeedbackPaused)                         \
-    X(kDraw,        GetTransformFeedbackProgram)                       \
     X(kDraw,        GetTransformFeedbackGeneration)                    \
     X(kDraw,        GetBoundTransformFeedbackLifetimeId)               \
     X(kDraw,        GetTransformFeedbackCapturedVertices)              \
     /* kDispatch: the patch fields are Espryt's SyncCurrentProgram ->  */ \
     /* AttachPassthroughTessControlStage (Managers.cpp)                */ \
-    X(kDispatch,    GetProgramForDispatch)                             \
     X(kDispatch,    GetTextureUnitObject)                              \
     X(kDispatch,    GetTextureContextId)                               \
     X(kDispatch,    GetTextureBindGeneration)                          \
@@ -245,7 +242,6 @@
     X(kReadback,    IsTransformFeedbackActive)                         \
     X(kReadback,    IsTransformFeedbackPaused)                         \
     /* kXfbSpan */                                                     \
-    X(kXfbSpan,     GetTransformFeedbackProgram)                       \
     X(kXfbSpan,     GetTransformFeedbackCapturedVertices)              \
     X(kXfbSpan,     IsTransformFeedbackActive)                         \
     X(kXfbSpan,     IsTransformFeedbackPaused)                         \

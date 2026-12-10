@@ -63,9 +63,9 @@ inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
     {"GetPolygonOffsetFactor", "SetDynamicState", 1},
     {"GetPolygonOffsetUnits", "SetDynamicState", 1},
     {"GetPrimitiveRestartIndex", "SetDynamicState", 3},
-    {"GetProgramForDispatch", "SetDispatchProgram", 3},
-    {"GetProgramForDraw", "SetDrawProgram", 7},
-    {"GetProgramObject", "CreateShaderState", 3},
+    {"GetProgramForDispatch", "kClientResolved", 3},
+    {"GetProgramForDraw", "kClientResolved", 7},
+    {"GetProgramObject", "kClientResolved", 3},
     {"GetProvokingVertexMode", "CreateRenderState", 1},
     {"GetRenderStateParameters", "CreateRenderState", 11},
     {"GetRenderStateParametersVersion", "BindRenderState", 2},
@@ -95,8 +95,8 @@ inline constexpr MGPipeCoverageEntry kMGPipeCoverage[] = {
 
 inline constexpr SizeT kMGPipeCoverageEntryCount = 63;
 inline constexpr Uint32 kMGPipeInventoryReadPoints = 477;
-inline constexpr Uint32 kMGPipeInventoryMappedToCall = 212;
-inline constexpr Uint32 kMGPipeInventoryClientResolved = 92;
+inline constexpr Uint32 kMGPipeInventoryMappedToCall = 199;
+inline constexpr Uint32 kMGPipeInventoryClientResolved = 105;
 inline constexpr Uint32 kMGPipeInventoryReverseChannel = 6;
 inline constexpr Uint32 kMGPipeInventoryStructuralHandle = 167;
 inline constexpr Uint32 kMGPipeInventoryUnmapped = 0;

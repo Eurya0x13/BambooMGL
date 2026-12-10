@@ -154,12 +154,6 @@ namespace MobileGL::MG_Pipe {
     // DeleteSamplerView. Called by the texture helper above; a sampler view has no frontend
     // object of its own, so this is the only path there is.
     Bool MGPipeEmitSamplerViewCsoDestroyAndFree(Uint64 lifetimeId);
-    // DeleteShaderState, for an ordinary program AND for a program-pipeline COMPOSITE, whose
-    // slot has two independent release paths - the pipeline cache's LRU eviction and the
-    // composite ProgramObject's own destructor. One helper for both, and the second call is a
-    // proven no-op.
-    Bool MGPipeEmitShaderCsoDestroyAndFree(Uint64 lifetimeId);
-
     // P13 W5: without a transport nothing applies off the GL thread, so no destroy is ever
     // deferred to the next verb hook (the record arm's BeforeReadOnlyVerb still calls this).
     inline void MGPipeDrainDeferredDestroys() {}
@@ -209,11 +203,6 @@ namespace MobileGL::MG_Pipe {
     // call that names one, and there is no create or destroy for the kind. The mint is still
     // the object's, so the identity exists before the first validate point that pushes it.
     void MGPipeMintFramebufferHandle(MG_State::GLState::FramebufferObject& framebuffer);
-    // Ordinary programs only. A program-pipeline COMPOSITE is minted by the composite resolver
-    // out of the reserved band through MGPipeSlotAllocator::AllocateComposite, which is the one
-    // door into it, and it is not a frontend construction event.
-    void MGPipeMintShaderCsoHandle(MG_State::GLState::ProgramObject& program);
-
     // ---- textures and renderbuffers: MG_Impl/Pipe/TextureEmit.h ----
     //
     // resource_create from the ITextureObject and RenderbufferObject constructors,
@@ -305,19 +294,6 @@ namespace MobileGL::MG_Pipe {
     void MGPipeEmitSamplerCsoCreate(MG_State::GLState::SamplerObject& sampler);
     void MGPipeEmitSamplerViewCreate(MG_State::GLState::ITextureObject& texture);
 
-    // ---- programs: MG_Impl/Pipe/ProgramEmit.h, package C ----
-    //
-    // Entry point MGPipeProgramEmitter must provide, returning void:
-    //   EmitShaderCso(ProgramObject&)
-    //
-    // Re-issued on the SAME handle whenever the link version moves, exactly as
-    // create_vertex_elements is (Gen moves only on slot reuse). D-H4 keeps the TRACKER out of
-    // it - bit 6's shutter reads GetCurrentProgram() and deliberately not GetProgramForDraw(),
-    // because the tracker must not force a compile to answer "did the shader move" - so the
-    // ordinary emission is the validate point's, from the join the verb was going to make
-    // anyway. This hook exists for the paths that are NOT a draw: a link that completes off
-    // the draw path still owns its own publication.
-    void MGPipeEmitShaderCsoCreate(MG_State::GLState::ProgramObject& program);
 } // namespace MobileGL::MG_Pipe
 #define MGP_NOTE_MUTATION(Field)                                                                                       \
     ::MobileGL::MG_Pipe::MGPipeNoteFrontendMutation(::MobileGL::MG_Pipe::MGPipeInputField::Field)

@@ -30,7 +30,6 @@ namespace MobileGL::MG_Pipe {
         RenderStateCso,
         SamplerCso,
         SamplerViewCso,
-        ShaderCso,
         Fence,
         Query,
         Context,
@@ -78,22 +77,4 @@ namespace MobileGL::MG_Pipe {
     // Framebuffer), so a real allocation starts at 1.
     inline constexpr Uint32 kMGPipeFirstAllocatableSlot = 1;
 
-    // ShaderCso slot space. The top 1/16 is reserved for program pipeline composites
-    // (ARCHITECTURE.md §5.6): a composite is minted client-side from a pipeline object's stage
-    // programs and is just another ShaderCso to the server. A band rather than a flag keeps the
-    // composite resolver's lifetime bookkeeping out of the ordinary program slot allocator. The
-    // only way in is MGPipeSlotAllocator::AllocateComposite (MG_Impl/Pipe/SlotAllocator.h);
-    // Allocate refuses the band for ShaderCso, and the band has its own exhaustion check. A
-    // composite slot has two release paths (pipeline cache LRU eviction, the composite
-    // ProgramObject's destructor), both through MGPipeEmitShaderCsoDestroyAndFree (idempotent).
-    inline constexpr Uint32 kMGPipeShaderCsoSlotLimit = 1u << 20;
-    inline constexpr Uint32 kMGPipeShaderCsoCompositeSlotBase =
-        kMGPipeShaderCsoSlotLimit - (kMGPipeShaderCsoSlotLimit >> 4);
-
-    inline constexpr Bool MGPipeIsCompositeShaderSlot(Uint32 slot) {
-        return slot >= kMGPipeShaderCsoCompositeSlotBase && slot < kMGPipeShaderCsoSlotLimit;
-    }
-
-    static_assert(kMGPipeShaderCsoCompositeSlotBase > kMGPipeFirstAllocatableSlot,
-                  "the composite band must not swallow the ordinary program slots");
 } // namespace MobileGL::MG_Pipe

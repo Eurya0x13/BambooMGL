@@ -87,21 +87,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (storageWritesUnordered) barriers |= GL_SHADER_STORAGE_BARRIER_BIT;
             if (barriers != 0 && g_GLESFuncs.glMemoryBarrier) g_GLESFuncs.glMemoryBarrier(barriers);
         }
-        // P5e (pg), kimi row 92: the DISPATCH half of the same retirement -
-        // MGPipeApplier().DispatchProgram, which set_dispatch_program carried. A compute-only
-        // pipeline has no draw program at all, which is why the two applier fields are separate.
-        const MG_Pipe::MGPipeHandle dispatchCso = MG_Pipe::MGPipeApplier().DispatchProgram;
-        const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(dispatchCso, false);
-        if (programRecord == nullptr) return;
+        auto* frontendProgram = MG_State::pGLContext->GetProgramForDispatch().get();
+        auto* program = PrgramImpl::SyncCurrentProgram(frontendProgram, false);
+        if (!program) return;
 
         // Compute shaders sample textures through the same unit bindings as draws
         // (e.g. Flywheel's depth-pyramid downsample reads the depth attachment on
         // unit 0), so re-establish unit bindings after the content syncs above.
-        BindCurrentTextures(textureKeys);
+        BindCurrentTextures(textureKeys, frontendProgram);
         // Compute programs need the same per-program resource sync as draws:
         // uniform-block bindings and sampler units only exist through the API
         // because layout(binding) is stripped from the transpiled ESSL.
-        BindCurrentProgramWithResources(textureKeys, dispatchCso, programRecord);
+        BindCurrentProgramWithResources(textureKeys, *frontendProgram, *program);
     }
 
     Bool UpdateTextureBindingAtTarget(GLenum target) {
@@ -1622,13 +1619,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // effect by the block's next use.
     void ShaderStorageBlockBinding(GLuint program, const GLchar* storageBlockName, GLuint storageBlockBinding) {
         if (!storageBlockName) return;
-        const auto handle = MG_Pipe::MGPipeApplier().VerbStorageBlockProgram;
-        auto* slot = PrgramImpl::g_backendProgramObjects.FindByHandle(handle);
-        if (slot && *slot && (*slot)->GetBackendProgramId()) {
-            PrgramImpl::ApplyShaderStorageBlockBinding((*slot)->GetBackendProgramId(), storageBlockName,
+        const auto* frontend = MG_State::pGLContext->GetProgramObject(program).get();
+        auto* twin = PrgramImpl::FindProgramTwin(frontend);
+        if (twin && twin->GetBackendProgramId()) {
+            PrgramImpl::ApplyShaderStorageBlockBinding(twin->GetBackendProgramId(), storageBlockName,
                                                        storageBlockBinding);
         }
-        return;
     }
 
     void ClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {

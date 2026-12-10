@@ -67,13 +67,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // layout(binding) reflected at link time, or whatever glUniform1i stored afterwards.
     // Rewrite every image uniform declaration to that unit so imageLoad/Store hits the
     // unit the app bound with glBindImageTexture.
-    String RebindImageUniformsToFrontendUnits(String source, const PrgramImpl::ProgramBuildSource& src) {
-        // P5e (pg): the SOURCE, not the frontend object. The two reads below - the uniform's
-        // location and the unit glUniform1i put there - are exactly the pair the record's
-        // set_program_bindings tail carries, so on the handle arm this bakes the unit the client
-        // observed rather than one it would have had to dereference a live ProgramObject for.
-        // The null test the SharedPtr form carried moved to the caller, which returned early on
-        // a null program long before it reached here.
+    String RebindImageUniformsToFrontendUnits(String source, const PrgramImpl::ProgramObject& src) {
         if (source.find("image") == String::npos) {
             return source;
         }
@@ -122,21 +116,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return result;
     }
 
-    const MG_Pipe::MGPipeShaderCsoRecord* PipeShaderCsoRecordForHandle(MG_Pipe::MGPipeHandle cso) {
-        // The composite band is a CLIENT-side indexing detail (contract D13) and the server
-        // must not learn about it: one reader, one answer, and the band's own table is indexed
-        // by (slot - base) exactly as the allocator's is.
-        if (MG_Pipe::MGPipeIsCompositeShaderSlot(cso.Slot)) {
-            const auto& band = MG_Pipe::MGPipeApplier().CompositeShaderCsos;
-            const Uint32 index = cso.Slot - MG_Pipe::kMGPipeShaderCsoCompositeSlotBase;
-            if (index >= band.size()) return nullptr;
-            const auto& record = band[index];
-            if (!record.Live || record.Gen != cso.Gen) return nullptr;
-            return &record;
-        }
-        return PipeRecordAt(MG_Pipe::MGPipeApplier().ShaderCsos, cso);
-    }
-
     namespace PrgramImpl {
         Uint32 g_snormFallbackClampOutputMask = 0;
         Uint g_fragColorBroadcastCount = 1;
@@ -146,212 +125,90 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // context never answers GL_NO_ERROR, and the build runs on the thread that would
         // then spin forever.
         constexpr Int kMaxDrainedProgramErrors = 32;
-        TwinRegistry<MG_State::GLState::ProgramObject, BackendProgramObjectImpl, MG_Pipe::MGPipeKind::ShaderCso>
-            g_backendProgramObjects;
+        namespace {
+            struct RetiredProgram {
+                TwinKey owner;
+                Uint generation;
+                Uint program;
+                Uint ubo;
+            };
 
-        // ---- P5e (pg): the source, both ways round ---------------------------------------
+            struct ProgramObjects {
+                std::mutex mutex;
+                Vector<BackendProgramObjectImpl*> live;
+                Vector<RetiredProgram> retired;
+            };
 
-        Int ProgramArchiveSource::GetUniformLocation(const String& name) const {
-            // ProgramObject::GetUniformLocation over the archive. Reproduced rather than called
-            // because the frontend's form is a non-static member over Artifacts() and this arm
-            // has no ProgramObject to call it on; the ARRAY RULES are the whole body and they
-            // are the part a paraphrase would get wrong, so they are transcribed exactly.
-            const auto it = Link->uniformLocations.find(name);
-            if (it != Link->uniformLocations.end()) return static_cast<Int>(it->second);
-            if (name.empty()) return -1;
-            // Reflection stores GL-style names: an array uniform is keyed "arr[0]" at its base
-            // location, so a bare "arr" resolves to that entry.
-            if (name.back() != ']') {
-                const auto suffixed = Link->uniformLocations.find(name + "[0]");
-                if (suffixed != Link->uniformLocations.end()) return static_cast<Int>(suffixed->second);
-                return -1;
+            ProgramObjects& Objects() {
+                static auto* objects = new ProgramObjects;
+                return *objects;
             }
-            if (name.length() < 4) return -1;
-            // An ARRAY OF ARRAYS is keyed by its full "[0]"-terminated spelling ("a[2][1][0]"),
-            // so a query that already ends in a subscript may still be the NAME of an array
-            // rather than an element of one. That reading is tried FIRST; only then is the
-            // trailing subscript read as an element index.
+
+            TwinKey CurrentProgramOwner() {
+                TwinKey owner{};
+                CurrentTwinKey(&owner);
+                return owner;
+            }
+
+            void DeleteDriverObjects(const RetiredProgram& objects) {
+                if (objects.program) {
+                    g_GLESFuncs.glDeleteProgram(objects.program);
+                }
+                if (objects.ubo) {
+                    BufferImpl::NoteBufferIdDeleted(objects.ubo);
+                    g_GLESFuncs.glDeleteBuffers(1, &objects.ubo);
+                }
+            }
+
+            std::atomic<Bool> g_hasRetiredPrograms = false;
+
+            void DrainRetiredPrograms() {
+                if (!g_hasRetiredPrograms.load(std::memory_order_acquire)) return;
+                const auto owner = CurrentProgramOwner();
+                auto& objects = Objects();
+                const std::lock_guard lock(objects.mutex);
+                std::erase_if(objects.retired, [&](const auto& entry) {
+                    if (entry.generation != g_backendContextGeneration) return true;
+                    if (entry.owner != owner) return false;
+                    DeleteDriverObjects(entry);
+                    return true;
+                });
+                g_hasRetiredPrograms.store(!objects.retired.empty(), std::memory_order_release);
+            }
+        } // namespace
+
+        BackendProgramObjectImpl* FindProgramTwin(const ProgramObject* program) {
+            if (!program) return nullptr;
+            auto* twin = static_cast<BackendProgramObjectImpl*>(program->BackendProgram().get());
+            return twin && twin->OwnsCurrentNamespace() ? twin : nullptr;
+        }
+
+        BackendProgramObjectImpl* EnsureProgramTwin(const ProgramObject& program) {
+            DrainRetiredPrograms();
+            if (auto* twin = FindProgramTwin(&program)) return twin;
+            auto twin = MakeShared<BackendProgramObjectImpl>();
+            auto* result = twin.get();
+            program.BackendProgram() = std::move(twin);
+            return result;
+        }
+
+        void OnShareGroupDestroyed(TwinKey key) {
+            auto& objects = Objects();
+            const std::lock_guard lock(objects.mutex);
+            for (auto* twin : objects.live) {
+                if (twin->Owner() == key) twin->AbandonDriverObjects();
+            }
+            std::erase_if(objects.retired, [&](const auto& entry) { return entry.owner == key; });
+            g_hasRetiredPrograms.store(!objects.retired.empty(), std::memory_order_release);
+        }
+
+        BackendProgramObjectImpl::BackendProgramObjectImpl()
+            : m_owner(CurrentProgramOwner()), m_contextGeneration(g_backendContextGeneration) {
             {
-                const auto arrayOfArrays = Link->uniformLocations.find(name + "[0]");
-                if (arrayOfArrays != Link->uniformLocations.end()) {
-                    return static_cast<Int>(arrayOfArrays->second);
-                }
+                auto& objects = Objects();
+                const std::lock_guard lock(objects.mutex);
+                objects.live.push_back(this);
             }
-            const SizeT bracket = name.rfind('[');
-            if (bracket == String::npos || bracket + 1 >= name.length() - 1) return -1;
-            Uint element = 0;
-            for (SizeT i = bracket + 1; i < name.length() - 1; ++i) {
-                if (name[i] < '0' || name[i] > '9') return -1;
-                element = element * 10 + static_cast<Uint>(name[i] - '0');
-                if (element > 0x0FFFFFFFu) return -1;
-            }
-            auto base = Link->uniformLocations.find(name.substr(0, bracket) + "[0]");
-            if (base == Link->uniformLocations.end()) {
-                base = Link->uniformLocations.find(name.substr(0, bracket));
-                if (base == Link->uniformLocations.end()) return -1;
-            }
-            const Int baseLocation = static_cast<Int>(base->second);
-            if (!IsValidUniformLocation(baseLocation)) return -1;
-            const Int index = Link->uniformIndexInTProgram[baseLocation];
-            if (!UniformAt(index).type.isArray) return -1;
-            if (static_cast<GLint>(element) >=
-                MG_State::GLState::ProgramObject::GetUniformArraySizeByTIndex(*Link, index)) {
-                return -1;
-            }
-            const Int location = baseLocation + static_cast<Int>(element);
-            if (!UniformLocationsAliasSameUniform(baseLocation, location)) return -1;
-            return location;
-        }
-
-        const String& ProgramArchiveSource::GetUniformBlockName(Uint index) const {
-            static const String kEmpty;
-            if (index >= Link->glBlockIndexToTProgram.size()) return kEmpty;
-            const Int tBlockIndex = Link->glBlockIndexToTProgram[index];
-            if (tBlockIndex < 0 || static_cast<SizeT>(tBlockIndex) >= Link->blockReflection.size()) {
-                return kEmpty;
-            }
-            return Link->blockReflection[tBlockIndex].name;
-        }
-
-        Uint ProgramArchiveSource::GetUniformBlockBinding(Uint index) const {
-            // THE OVERLAY WINS WHEN THERE IS ONE, and the archive's link-time value stands when
-            // there is not. glUniformBlockBinding moves this AFTER the link that produced the
-            // archive, so a twin answering from the archive alone would bind the program's
-            // blocks to the points it was LINKED with rather than the ones it is BOUND with.
-            if (OverlayGoverns && BlockBindingOverlay != nullptr) {
-                if (index < BlockBindingOverlay->size()) {
-                    return static_cast<Uint>((*BlockBindingOverlay)[index]);
-                }
-                // A block past the tail the record declared. The tail is dense over
-                // GetActiveUniformBlocksCount(), so this is a record and an archive that
-                // disagree about how many blocks the program has - which can only happen if a
-                // create and a bindings record crossed. 0 is GL's own default and is the safe
-                // answer; the mismatch is the emitter's to fix, not this read's to hide.
-                return 0;
-            }
-            if (index >= Link->uniformBlockBinding.size()) return 0;
-            return static_cast<Uint>(Link->uniformBlockBinding[index]);
-        }
-
-        Int ProgramArchiveSource::GetUniformSamplerOrImageUnitIndex(Uint location) const {
-            if (OverlayGoverns) {
-                // THE TAIL IS THE WHOLE SET, so a location it does not name has no unit - NOT
-                // whatever the archive's link-time snapshot said. The client emits every
-                // assigned unit it can see, including the ones the link seeded from
-                // layout(binding=N), so "absent" really does mean -1.
-                //
-                // Sparse and ASCENDING BY LOCATION on the wire (CONTRACT-P5E §1), which is what
-                // lets this be a binary search: the build walks every location from 0 to
-                // maxUniformLocation, and a linear scan per location would be quadratic on a
-                // program with a thousand locations and a handful of samplers.
-                if (SamplerUnitOverlay == nullptr) return -1;
-                const auto it = std::lower_bound(
-                    SamplerUnitOverlay->begin(), SamplerUnitOverlay->end(), location,
-                    [](const MG_Pipe::MGPProgramSamplerUnit& entry, Uint value) { return entry.Location < value; });
-                if (it == SamplerUnitOverlay->end() || it->Location != location) return -1;
-                return static_cast<Int>(it->Unit);
-            }
-            if (location >= Link->uniformSamplerOrImageUnitIndex.size()) return -1;
-            return Link->uniformSamplerOrImageUnitIndex[location];
-        }
-
-        ProgramArchiveSource ProgramArchiveSource::FromRecord(MG_Pipe::MGPipeHandle cso,
-                                                              const MG_Pipe::MGPipeShaderCsoRecord& record) {
-            // THE HANDLE ARM. Every field below is server-owned: the archive the create adopted,
-            // the descriptor the create stored, and the three tails set_program_bindings
-            // carried. Nothing here touches a ProgramObject, which is the property the strict
-            // lane measures.
-            ProgramArchiveSource source;
-            source.Link = &record.Archive->Link;
-            source.Spirv = &record.Archive->Spirv;
-            source.Identity = cso.Slot;
-            source.IdentityIsHandleSlot = true;
-            // LinkStatus IS A FIELD NOW, and that is the whole point of c0e adding it: before
-            // P5e "linked" was only implied by the create existing, which is a different
-            // statement - create_shader_state is re-issued at every link that moves the link
-            // version, and a FAILED relink of a bound program moves it too (ID-88).
-            source.Linked = record.Desc.LinkStatus != 0;
-            source.SpirvUsable = record.Desc.SpirvStatus != 0;
-            source.SpirvValidationEnabled = record.Desc.EnableSpirvValidation != 0;
-            source.PointSizeWasDemoted = record.Desc.PointSizeDemoted != 0;
-            source.GlobalUboSize = record.Desc.GlobalUboSize;
-            source.LinkedStages.reserve(record.Archive->LinkedStages.size());
-            for (const Uint32 stage : record.Archive->LinkedStages) {
-                source.LinkedStages.push_back(static_cast<ShaderStage>(stage));
-            }
-            // "HAS A BINDINGS RECORD EVER BEEN APPLIED TO THIS RECORD" - not "is the tail
-            // non-empty". A program with no uniform blocks, no sampler and no override emits a
-            // record with three empty tails, and that record is the statement that the archive's
-            // link-time values are no longer the answer.
-            source.OverlayGoverns = record.BindingsSerial != 0;
-            source.BlockBindingOverlay = &record.BlockBindings;
-            source.SamplerUnitOverlay = &record.SamplerUnits;
-            if (source.OverlayGoverns) {
-                source.StorageOverrides.reserve(record.StorageOverrides.size());
-                for (const auto& entry : record.StorageOverrides) {
-                    source.StorageOverrides[entry.Name] = entry.Binding;
-                }
-            } else {
-                source.StorageOverrides = record.Archive->Link.shaderStorageBlockBinding;
-            }
-            // THE RECORD'S NUMBER EITHER WAY, and deliberately not a recomputation when the
-            // overlay is absent. This is the value the twin STAMPS and the draw path's clean
-            // clause COMPARES (CONTRACT-P5E §5.5 names record.Signature as the input), so the
-            // two have to be the same field or every draw of a program with an override
-            // rebuilds. A record with no bindings applied carries 0 while the archive may hold
-            // a link-time override map - the next set_program_bindings then produces a non-zero
-            // signature and forces exactly one rebuild, which is correct and, since the emitter
-            // sends the bindings in the same breath as the create, not a state a draw reaches.
-            source.StorageOverrideSignature = record.Signature;
-            return source;
-        }
-
-        Uint ProgramBlockBindingFromRecord(const MG_Pipe::MGPipeShaderCsoRecord& record, Int blockIndex) {
-            if (blockIndex < 0) return 0;
-            const SizeT index = static_cast<SizeT>(blockIndex);
-            if (record.BindingsSerial != 0) {
-                // The tail is the whole set; a block past it is a record and an archive that
-                // disagree about the block count, and GL's own default of 0 is the safe answer.
-                return index < record.BlockBindings.size() ? static_cast<Uint>(record.BlockBindings[index]) : 0;
-            }
-            if (!record.Archive || index >= record.Archive->Link.uniformBlockBinding.size()) return 0;
-            return static_cast<Uint>(record.Archive->Link.uniformBlockBinding[index]);
-        }
-
-        Int ProgramSamplerUnitFromRecord(const MG_Pipe::MGPipeShaderCsoRecord& record, Uint location) {
-            if (record.BindingsSerial != 0) {
-                const auto it = std::lower_bound(
-                    record.SamplerUnits.begin(), record.SamplerUnits.end(), location,
-                    [](const MG_Pipe::MGPProgramSamplerUnit& entry, Uint value) { return entry.Location < value; });
-                if (it == record.SamplerUnits.end() || it->Location != location) return -1;
-                return static_cast<Int>(it->Unit);
-            }
-            if (!record.Archive || location >= record.Archive->Link.uniformSamplerOrImageUnitIndex.size()) {
-                return -1;
-            }
-            return record.Archive->Link.uniformSamplerOrImageUnitIndex[location];
-        }
-
-        // P5e (id), CONTRACT-P5E §4.1. See Managers.h for the contract - in particular why the
-        // composite band had to land in the same package as this function.
-        BackendProgramObjectImpl* ResolveProgramTwin(MG_Pipe::MGPipeHandle cso) {
-            if (MG_Pipe::MGPipeHandleIsNull(cso)) return nullptr;
-            // THE RECORD FIRST, and through the BAND-AWARE reader: a composite pipeline's CSO
-            // lives in the applier's CompositeShaderCsos table, and asking the ordinary one for
-            // it would answer null for a program that is perfectly live.
-            if (PipeShaderCsoRecordForHandle(cso) == nullptr) {
-                MGLOG_E_ONCE("MGPipe: shader CSO {%u, %u} has no applier record on the handle arm, so "
-                             "no driver program can be built for it and the draw keeps what is bound",
-                             cso.Slot, cso.Gen);
-                return nullptr;
-            }
-            auto* slot = AdoptTwinByHandle(g_backendProgramObjects, cso, "shader CSO");
-            if (slot == nullptr) return nullptr;
-            if (!*slot) *slot = MakeShared<BackendProgramObjectImpl>();
-            return slot->get();
-        }
-
-        BackendProgramObjectImpl::BackendProgramObjectImpl() {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -365,22 +222,30 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
+        Bool BackendProgramObjectImpl::OwnsCurrentNamespace() const {
+            return m_contextGeneration == g_backendContextGeneration && m_owner == CurrentProgramOwner();
+        }
+
+        void BackendProgramObjectImpl::AbandonDriverObjects() {
+            m_backendProgramId = 0;
+            m_backendGlobalUBOId = 0;
+            m_contextGeneration = 0;
+        }
+
         BackendProgramObjectImpl::~BackendProgramObjectImpl() {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            if (InProcessTeardown()) {
-                return; // see InProcessTeardown(): the driver may be unloaded already
+            auto& objects = Objects();
+            const std::lock_guard lock(objects.mutex);
+            std::erase(objects.live, this);
+            if (InProcessTeardown() || m_contextGeneration != g_backendContextGeneration ||
+                (!m_backendProgramId && !m_backendGlobalUBOId))
+                return;
+            const RetiredProgram entry{m_owner, m_contextGeneration, m_backendProgramId, m_backendGlobalUBOId};
+            if (IsBackendContextCurrentOnThisThread() && m_owner == CurrentProgramOwner()) {
+                DeleteDriverObjects(entry);
+                return;
             }
-            if (m_backendProgramId != 0) {
-                MGLOG_D("Deleting backend program object with ID: %u", m_backendProgramId);
-                g_GLESFuncs.glDeleteProgram(m_backendProgramId);
-                // The driver may recycle this GL name for a future program; a stale
-                // guard entry would then wrongly skip the glUseProgram for it.
-                if (g_lastUsedBackendProgramId == m_backendProgramId) {
-                    g_lastUsedBackendProgramId = 0;
-                }
-            }
+            objects.retired.push_back(entry);
+            g_hasRetiredPrograms.store(true, std::memory_order_release);
         }
 
         Bool ApplyShaderStorageBlockBinding(Uint backendProgramId, const String& blockName, Uint binding) {
@@ -401,26 +266,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        void ReseedShaderStorageBlockBindings(Uint backendProgramId, const ProgramBuildSource& src) {
+        void ReseedShaderStorageBlockBindings(Uint backendProgramId, const ProgramObject& src) {
             const auto& overrides = src.GetShaderStorageBlockBindingOverrides();
             if (overrides.empty()) return; // the overwhelming majority of programs
             for (const auto& [blockName, binding] : overrides) {
                 if (binding < 0) continue;
                 ApplyShaderStorageBlockBinding(backendProgramId, blockName, static_cast<Uint>(binding));
             }
-        }
-
-        // P5e (pg). ON A PUSH BUILD THE SIGNATURE IS THE SOURCE'S, TAKEN VERBATIM, and it is not
-        // recomputed here for a reason worth stating: on the handle arm the number the DRAW PATH
-        // compares against is MGPipeShaderCsoRecord::Signature - the CLIENT's commutative hash,
-        // computed in MG_Impl/Pipe/ProgramEmit.h. If the server recomputed its own from the
-        // record's override tail, the two formulas would have to stay bit-identical for ever or
-        // every draw of every program with an override would rebuild. Taking the client's number
-        // verbatim removes that coupling: there is one authority, and the twin's stamp and the
-        // clean clause read the same field. The monolith arm's source carries the answer of the
-        // function this replaces, computed from the frontend map, so its behavior is unchanged.
-        Uint64 ComputeShaderStorageBlockBindingSignature(const ProgramBuildSource& src) {
-            return src.StorageOverrideSignature;
         }
 
         namespace {
@@ -639,7 +491,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // reflection: which image uniforms declared NO format (the only ones a bake may touch -
         // a declared format is authoritative and stays), what the units they address currently
         // hold, and whether any format in play - declared or baked - is outside the ES core set.
-        ImageFormatBakeInputs CollectImageFormatBakeInputs(const ProgramBuildSource& src) {
+        ImageFormatBakeInputs CollectImageFormatBakeInputs(const ProgramObject& src) {
             ImageFormatBakeInputs inputs;
             // A format GLSL ES cannot spell on a driver with no GL_NV_image_formats to spell it
             // with. There is no legal ESSL for such a shader at all, so the stage will not
@@ -807,7 +659,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // so there is nothing to fix at the API end and the emitted text has to carry it
         // (RemapImageArrayElementUnits). Empty for every program that does not do this, which is
         // very nearly all of them - one walk of the reflection and no allocation in that case.
-        Vector<ImageArrayUnitPlan> CollectNonConsecutiveImageArrayPlans(const ProgramBuildSource& src) {
+        Vector<ImageArrayUnitPlan> CollectNonConsecutiveImageArrayPlans(const ProgramObject& src) {
             Vector<ImageArrayUnitPlan> plans;
             const Uint maxUniformLoc = src.GetMaxUniformLocation();
             for (Uint loc = 0; loc <= maxUniformLoc; ++loc) {
@@ -1480,9 +1332,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // the program exactly as dead as it already was - but with a driver log that says why,
         // where today there is an empty one.
         void BackendProgramObjectImpl::AttachPassthroughTessControlStage(
-            const ProgramBuildSource& src, const Int tessEvalShaderIndex,
-            const Vector<Vector<unsigned int>>& shaderSpirvs, const String& vertexStageEssl,
-            const String& tessEvalStageEssl) {
+            const ProgramObject& src, const Int tessEvalShaderIndex, const Vector<Vector<unsigned int>>& shaderSpirvs,
+            const String& vertexStageEssl, const String& tessEvalStageEssl) {
             // PATCH_VERTICES is dynamic state, and it decides the synthesized stage's output
             // patch size - so a program built for one value is stale for another. Recorded here
             // and compared on the draw path (SyncCurrentProgram), the same shape as the
@@ -1599,17 +1450,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ---- THE PROGRAM BUILD, AND THE ONE SOURCE IT READS (P5e pg) ----------------------
         //
         // ONE BODY, TWO HEADS, AND THE PULL BUILD'S HEAD IS THE ORIGINAL ONE. In the pull build
-        // `ProgramBuildSource` IS `MG_State::GLState::ProgramObject`, this function keeps its
-        // name, its signature and its null guard, and `src` is a reference to the object it was
-        // already dereferencing on every line - so the pull build compiles the same reads
-        // through the same accessors and G1's byte identity survives a rename and nothing else.
-        //
-        // In a PUSH build the body is a private worker that the two public overloads feed:
-        // SyncToBackend(program) - the monolith-glue half, ruling 1 - wraps the frontend's own
-        // archive, and SyncToBackendByHandle(cso) wraps the RECORD's. That is the whole of this
-        // family's rule F: after this, nothing in a program build dereferences a frontend
-        // object, and the forty accessor calls below read memory the server owns.
-        void BackendProgramObjectImpl::SyncToBackendFromSource(const ProgramBuildSource& src) {
+        void BackendProgramObjectImpl::SyncToBackendFromSource(const ProgramObject& src) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -1642,9 +1483,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_fragColorBroadcastCount = g_fragColorBroadcastCount;
             // The generated ESSL bakes these in (see the SetShaderStorageBlockBinding call in the
             // transpile loop below), so the set they were generated against is part of what makes
-            // this build current - the draw path compares the signature and rebuilds on a change.
+            // this build current - the draw path checks the binding version and rebuilds on a change.
             const auto& storageBlockBindingOverrides = src.GetShaderStorageBlockBindingOverrides();
-            m_shaderStorageBlockBindingSignature = ComputeShaderStorageBlockBindingSignature(src);
             // Rebuilt by the transpile loop below, one entry per atomic-counter block; the top is
             // snapshotted so every stage and the draw path resolve one slot per GL binding.
             m_atomicCounterGlBindings.clear();
@@ -2165,7 +2005,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     source.find("gl_ViewportIndex") != String::npos;
                 source = RequestViewportArrayExtension(std::move(source), needsViewportArrayExtension);
                 // GL_OVR_multiview's directive and num_views, which the memoized ESSL leaves out.
-                source = RequestMultiviewExtension(std::move(source), glShaderType, src.GetVertexNumViews(),
+                source = RequestMultiviewExtension(std::move(source), glShaderType, src.GetLinkReflection().vsNumViews,
                                                    g_GLESCapabilities.SupportsMultiview2);
 
                 // The fourth header-level rewrite, and the same shape as the third: ESSL has no
@@ -2607,16 +2447,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             }
 
-            // Create global UBO
-            if (src.GetUBOSize() > 0) {
-                g_GLESFuncs.glGenBuffers(1, &m_backendGlobalUBOId);
-                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, m_backendGlobalUBOId);
-                g_GLESFuncs.glBufferData(GL_UNIFORM_BUFFER, src.GetUBOSize(), nullptr, GL_STREAM_DRAW);
-                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
-            } else {
-                m_backendGlobalUBOId = 0;
-            }
-
             CacheResourceLocations(src);
             // NOT the mechanism that makes a rebinding work - the transpiled qualifier above is.
             // glShaderStorageBlockBinding is a GL 4.3 entry point that no real ES driver exposes,
@@ -2630,48 +2460,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_D("Program sync completed. backend ID %u", m_backendProgramId);
         }
 
-        // P5e (pg), CONTRACT-P5E §5.5: THE BUILD THAT NAMES NO CLIENT MEMORY. Everything it
-        // reads is the record: the archive create_shader_state carried, the three binding tails
-        // set_program_bindings carried, and the descriptor. Nothing here resolves a frontend
-        // identity, probes the client allocator or holds a SharedPtr to a frontend object - the
-        // three absences rule F is made of.
-        void BackendProgramObjectImpl::SyncToBackendByHandle(MG_Pipe::MGPipeHandle cso) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            const auto* record = PipeShaderCsoRecordForHandle(cso);
-            if (record == nullptr) {
-                MGLOG_E_ONCE("MGPipe: shader CSO {%u, %u} has no applier record, so no driver "
-                             "program can be built for it",
-                             cso.Slot, cso.Gen);
-                return;
-            }
-            // THE ARCHIVE IS THE RECORD'S OR THE BUILD DOES NOT HAPPEN. A record with no archive
-            // is one the transport arm never filled - a monolith create that reached a handle
-            // arm - and building from an empty reflection would produce a program with no
-            // uniforms and no modules, i.e. a black screen with no marker anywhere. The
-            // create's own trip wire already refuses a record that declares no blobs AND
-            // carries no artifacts (PipeApply.cpp); this is the same statement one level later,
-            // where the twin can name the handle.
-            if (!record->Archive) {
-                MGLOG_E_ONCE("MGPipe: shader CSO {%u, %u} carries no server-owned archive; its "
-                             "create_shader_state was emitted by the monolith arm and this is "
-                             "the handle arm, so there is nothing to build from",
-                             cso.Slot, cso.Gen);
-                m_backendProgramUsable = false;
-                return;
-            }
-            // A capture program with integer inputs is armed at its first build, so arming never
-            // relinks a program in the middle of a capture (NarrowIntegerSeeds.h).
-            PrepareNarrowIntegerSeedBuild(m_narrowIntegerSeeds, *record);
-            SyncToBackendFromSource(ProgramArchiveSource::FromRecord(cso, *record));
-            // The two server-owned keys the draw path's clean condition reads instead of
-            // GetLinkVersion()/GetImageUnitVersion(). BindingsSerial is the second because a
-            // glUniform1i on an IMAGE uniform is baked into the generated ESSL rather than
-            // re-issued per draw - the record that carries it must therefore force a rebuild,
-            // exactly as m_imageUnitVersion used to.
-            m_syncedShaderCsoSerial = record->Serial;
-            m_syncedBindingsSerial = record->BindingsSerial;
+        void BackendProgramObjectImpl::Sync(const ProgramObject& program) {
+            PrepareNarrowIntegerSeedBuild(m_narrowIntegerSeeds, program);
+            SyncToBackendFromSource(program);
+            m_syncedLinkVersion = program.GetLinkVersion();
+            m_syncedImageUnitVersion = program.GetImageUnitVersion();
+            m_syncedStorageBindingVersion = program.GetStorageBlockBindingVersion();
         }
 
         namespace {
@@ -2681,8 +2475,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // repeatedly; this turns it back into "goku[k]". Anything that is not an array
             // (or whose base location cannot be resolved) comes back unchanged, so the only
             // behavior that moves is the array case.
-            String SubscriptUniformNameForElement(const ProgramBuildSource& program, const String& name,
-                                                  Uint location) {
+            String SubscriptUniformNameForElement(const ProgramObject& program, const String& name, Uint location) {
                 if (name.size() < 3 || name.compare(name.size() - 3, 3, "[0]") != 0) return name;
                 const Int base = program.GetUniformLocation(name);
                 if (base < 0 || static_cast<Uint>(base) > location) return name;
@@ -2696,7 +2489,20 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // (BindCurrentProgramWithResources) never issues glGetUniformBlockIndex /
         // glGetUniformLocation string queries; block-to-binding-point assignments are
         // program state and only need to be established here.
-        void BackendProgramObjectImpl::CacheResourceLocations(const ProgramBuildSource& src) {
+        void BackendProgramObjectImpl::CacheResourceLocations(const ProgramObject& src) {
+            // Replace the fallback buffer retained by this program.
+            if (m_backendGlobalUBOId) {
+                BufferImpl::NoteBufferIdDeleted(m_backendGlobalUBOId);
+                g_GLESFuncs.glDeleteBuffers(1, &m_backendGlobalUBOId);
+                m_backendGlobalUBOId = 0;
+            }
+            if (src.GetUBOSize() > 0) {
+                g_GLESFuncs.glGenBuffers(1, &m_backendGlobalUBOId);
+                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, m_backendGlobalUBOId);
+                g_GLESFuncs.glBufferData(GL_UNIFORM_BUFFER, src.GetUBOSize(), nullptr, GL_STREAM_DRAW);
+                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
+
             m_globalUboBackendBlockIndex = -1;
             m_globalUboBackendBlockSize = 0;
             m_lastUploadedGlobalUboVersion = ~0u;

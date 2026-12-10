@@ -24,14 +24,9 @@
     X(GetFramebufferBindingSlot, FATAL, "-", "server reads framebuffer records; never a client BindingSlot") \
     X(GetImageTextureBinding, FATAL, "-", "server reads shader-image records; never the client image-unit array") \
     X(GetTextureUnitObject, FATAL, "-", "server reads sampler/view records or verb texture handles; never a client TextureUnit") \
-    X(GetProgramForDraw, FATAL, "-", "server reads draw-program handles and its owned ProgramArchive") \
-    X(GetProgramForDispatch, FATAL, "-", "server reads dispatch-program handles and its owned ProgramArchive") \
-    X(GetTransformFeedbackProgram, FATAL, "-", "server reads the capture-program archive retained by the Begin snapshot") \
     X(GetBoundTransformFeedbackName, FATAL, "-", "no backend reader; XFB identity crosses as a lifetime value") \
     X(GetTransformFeedbackPausedPrimitiveCounter, FATAL, "-", "query-only legacy accessor; transport entry is a named class-C refusal") \
-    X(GetProgramObject, FATAL, "-", "program identity is resolved on the client and crosses as a shader-CSO handle") \
     X(GetTextureObject, FATAL, "-", "texture identity crosses as a handle; no server GL-name lookup into the client") \
-    X(ValidateProgramName, FATAL, "-", "validation belongs to the client; the server validates the carried handle") \
     X(InvalidateCompileEnv, FATAL, "-", "transport caps republication replaces direct frontend invalidation") \
     X(RecordError, FATAL, "-", "transport OnGlError posts an event before the legacy frontend-error-queue arm") \
     X(GetPixelStoreParameters, APPLIER_DERIVED, "-", "set_pixel_pack_state writes the pack half; unpack is forbidden below") \
@@ -44,10 +39,8 @@
 // The seven sticky forwards carry the same verdict as their field rows.
 #define MGP_FIELD_OWNERSHIP_FORWARD_LIST(X) \
     X(GetBufferBindingPointCount, APPLIER_DERIVED, "-", "fixed indexed binding-point capacity; no client lookup") \
-    X(GetProgramObject, FATAL, "-", "program identity is resolved on the client and crosses as a shader-CSO handle") \
     X(GetTextureObject, FATAL, "-", "texture identity crosses as a handle; no server GL-name lookup into the client") \
     X(HasOpenTransformFeedbackSpan, APPLIER_DERIVED, "-", "server Begin/End snapshot table keyed by XFB lifetime id") \
-    X(ValidateProgramName, FATAL, "-", "validation belongs to the client; the server validates the carried handle") \
     X(InvalidateCompileEnv, FATAL, "-", "transport caps republication replaces direct frontend invalidation") \
     X(RecordError, FATAL, "-", "transport OnGlError posts an event before the legacy frontend-error-queue arm")
 

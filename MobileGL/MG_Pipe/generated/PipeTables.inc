@@ -29,7 +29,7 @@ struct MGPipeScreen {
     void (*SharedImage)(const MGPSharedImageOp* payload, MGPReplySlot* reply);
 };
 
-// context: 39 calls. A null entry means the backend does not implement this
+// context: 32 calls. A null entry means the backend does not implement this
 // call and the frontend keeps its own path (plan B section 4.1).
 struct MGPipeContext {
     void (*QueryCreate)(const MGPQueryDesc* payload);
@@ -45,20 +45,14 @@ struct MGPipeContext {
     void (*DeleteSamplerState)(const MGPHandleOnly* payload);
     void (*CreateSamplerView)(const MGPSamplerView* payload);
     void (*DeleteSamplerView)(const MGPHandleOnly* payload);
-    void (*CreateShaderState)(const MGPProgramDesc* payload, const void* blobBytes, Uint64 blobByteCount);
-    void (*BindShaderState)(const MGPHandleOnly* payload);
-    void (*DeleteShaderState)(const MGPHandleOnly* payload);
     void (*SetDynamicState)(const MGPDynamicState* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetFramebufferState)(const MGPFramebufferState* payload);
     void (*SetSamplerViews)(const MGPSamplerViews* payload, const void* varTail, Uint32 varTailCount);
     void (*BindSamplerStates)(const MGPSamplerStates* payload, const void* varTail, Uint32 varTailCount);
     void (*SetShaderImages)(const MGPShaderImages* payload, const void* varTail, Uint32 varTailCount);
-    void (*SetGlobalConstants)(const MGPGlobalConstants* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetVertexAttribDefaults)(const MGPVertexAttribDefaults* payload, const void* varTail, Uint32 varTailCount);
     void (*SetPixelPackState)(const MGPPixelPackState* payload);
     void (*SetPatchState)(const MGPPatchState* payload);
-    void (*SetDrawProgram)(const MGPHandleOnly* payload);
-    void (*SetDispatchProgram)(const MGPHandleOnly* payload);
     void (*SetResidualValueState)(const MGPResidualValueState* payload, const void* blobBytes, Uint64 blobByteCount);
     void (*SetTextureParams)(const MGPTextureParams* payload, MGPReplySlot* reply);
     void (*ResourceSubData)(const MGPSubData* payload, const void* blobBytes, Uint64 blobByteCount, const void* varTail, Uint32 varTailCount, MGPReplySlot* reply);
@@ -70,12 +64,11 @@ struct MGPipeContext {
     void (*QueryCounter)(const MGPQueryDesc* payload);
     void (*ObjectDeath)(const MGPHandleOnly* payload);
     void (*SetContextValues)(const MGPContextValues* payload);
-    void (*SetProgramBindings)(const MGPProgramBindings* payload, const void* varTail, Uint32 varTailCount);
 };
 
 inline constexpr SizeT kMGPipeScreenCallCount = 12;
-inline constexpr SizeT kMGPipeContextCallCount = 39;
-inline constexpr SizeT kMGPipeCallCount = 51;
+inline constexpr SizeT kMGPipeContextCallCount = 32;
+inline constexpr SizeT kMGPipeCallCount = 44;
 
 // A table that is not exactly its call count of function pointers has grown a
 // member that no generator knows about.

@@ -17,55 +17,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         using MG_Util::ShaderTranspiler::kNarrowIntegerWidths16GlobalName;
         using MG_Util::ShaderTranspiler::kNarrowIntegerWidths8GlobalName;
 
-        // The twin a handle already has, without creating one: a program that was never built has
-        // no seeds to refuse.
-        PrgramImpl::BackendProgramObjectImpl* ExistingProgramTwin(MG_Pipe::MGPipeHandle program) {
-            auto* slot = PrgramImpl::g_backendProgramObjects.FindByHandle(program);
-            return slot != nullptr ? slot->get() : nullptr;
-        }
-
-        // Whether the program's build for `record`'s link refused the seeds; a link not built yet
-        // is presumed to take them.
-        Bool SeedsRefused(MG_Pipe::MGPipeHandle program, const MG_Pipe::MGPipeShaderCsoRecord& record) {
-            auto* twin = ExistingProgramTwin(program);
-            return twin != nullptr && twin->NarrowIntegerSeeds().RefusedAt(record.Serial);
-        }
-
         String UniformDeclaration(const char* name) {
             return String("uniform highp uint ") + name + ";";
         }
     } // namespace
 
-    IntegerVertexInputMasks IntegerVertexInputsOf(const MG_Pipe::MGPipeShaderCsoRecord& record) {
-        auto& memo = record.BackendIntegerInputs;
-        if (!memo.Valid || memo.Serial != record.Serial) {
-            IntegerVertexInputMasks inputs;
-            if (record.Archive) {
-                // Indexed by location, an empty name being no active input: the same reading
-                // SyncCurrentVertexAttributeValues makes of these two vectors.
-                const auto& link = record.Archive->Link;
-                const SizeT count = std::min<SizeT>(std::min(link.attribs.size(), link.attribTypes.size()), 32);
-                for (SizeT location = 0; location < count; ++location) {
-                    if (!link.attribs[location].empty())
-                        inputs.Note(static_cast<Uint32>(location), link.attribTypes[location]);
-                }
-            }
-            memo.SignedInputs = inputs.signedInputs;
-            memo.UnsignedInputs = inputs.unsignedInputs;
-            memo.Serial = record.Serial;
-            memo.Valid = true;
-        }
-        IntegerVertexInputMasks inputs;
-        inputs.signedInputs = memo.SignedInputs;
-        inputs.unsignedInputs = memo.UnsignedInputs;
-        return inputs;
-    }
-
-    IntegerAttributePlan ResolveIntegerAttributePlanForDraw(MG_Pipe::MGPipeHandle program) {
-        if (MG_Pipe::MGPipeHandleIsNull(program)) return {};
-        const MG_Pipe::MGPipeShaderCsoRecord* const record = PipeShaderCsoRecordForHandle(program);
-        if (record == nullptr || !record->Archive) return {};
-        const IntegerVertexInputMasks inputs = IntegerVertexInputsOf(*record);
+    IntegerAttributePlan ResolveIntegerAttributePlanForDraw(const MG_State::GLState::ProgramObject* program) {
+        if (!program) return {};
+        const auto& masks = program->GetVertexInputMasks();
+        const IntegerVertexInputMasks inputs{masks.Signed, masks.Unsigned};
         Uint32 remaining = inputs.signedInputs | inputs.unsignedInputs;
         if (remaining == 0) return {};
         const auto* elements = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
@@ -79,30 +39,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         // The twin is looked up only for a plan that needs seeds; most integer draws need none.
         const IntegerAttributePlan plan = ResolveIntegerAttributePlan(inputs, data, true);
-        return plan.NeedsSeeds() && SeedsRefused(program, *record) ? plan.WithoutSeeds() : plan;
+        const auto* twin = plan.NeedsSeeds() ? PrgramImpl::FindProgramTwin(program) : nullptr;
+        return twin && twin->NarrowIntegerSeeds().RefusedAt(program->GetLinkVersion()) ? plan.WithoutSeeds() : plan;
     }
 
-    Bool DropRefusedNarrowIntegerSeeds(IntegerAttributePlan& plan, MG_Pipe::MGPipeHandle program) {
-        if (!plan.NeedsSeeds()) return false;
-        const MG_Pipe::MGPipeShaderCsoRecord* const record = PipeShaderCsoRecordForHandle(program);
-        if (record == nullptr || !SeedsRefused(program, *record)) return false;
+    Bool DropRefusedNarrowIntegerSeeds(IntegerAttributePlan& plan, const MG_State::GLState::ProgramObject* program,
+                                       const PrgramImpl::BackendProgramObjectImpl* twin) {
+        if (!plan.NeedsSeeds() || !twin || !twin->NarrowIntegerSeeds().RefusedAt(program->GetLinkVersion()))
+            return false;
         plan = plan.WithoutSeeds();
         return true;
     }
 
-    void PrepareNarrowIntegerSeedBuild(NarrowIntegerSeedState& state, const MG_Pipe::MGPipeShaderCsoRecord& record) {
-        const IntegerVertexInputMasks inputs = IntegerVertexInputsOf(record);
-        state.PrepareBuild(record.Serial, (inputs.signedInputs | inputs.unsignedInputs) != 0,
-                           record.Archive && !record.Archive->Link.xfbVaryings.empty());
+    void PrepareNarrowIntegerSeedBuild(NarrowIntegerSeedState& state, const MG_State::GLState::ProgramObject& program) {
+        const auto& masks = program.GetVertexInputMasks();
+        state.PrepareBuild(program.GetLinkVersion(), (masks.Signed | masks.Unsigned) != 0,
+                           program.GetTransformFeedbackVaryingCount() != 0);
     }
 
-    void PushNarrowIntegerWidthsForDraw(const IntegerAttributePlan& plan, MG_Pipe::MGPipeHandle program) {
-        // Only the twin this draw's sync stashed, and only while it is the program Use() bound: a
-        // uniform call with program 0, or on another program, is an error or a wrong write.
-        if (PrgramImpl::g_currentDrawProgramHandle != program) return;
-        auto* twin = PrgramImpl::g_currentDrawBackendProgram;
-        if (twin == nullptr || !twin->IsBackendProgramUsable() ||
-            PrgramImpl::g_lastUsedBackendProgramId != twin->GetBackendProgramId())
+    void PushNarrowIntegerWidthsForDraw(const IntegerAttributePlan& plan, PrgramImpl::BackendProgramObjectImpl* twin) {
+        if (!twin->IsBackendProgramUsable() || PrgramImpl::g_lastUsedBackendProgramId != twin->GetBackendProgramId())
             return;
         NarrowIntegerSeedState& state = twin->NarrowIntegerSeeds();
         if (!state.available) return;

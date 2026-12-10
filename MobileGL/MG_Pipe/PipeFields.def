@@ -89,10 +89,6 @@
     F(Res) F(BuiltinSampler) F(BaseLevel) F(MaxLevel) F(Swizzle) F(DepthStencilMode) F(ForceResync) \
     F(SamplerResync) F(MinLod) F(MaxLod) F(LodBias)
 
-#define MGP_FIELDS_MGPProgramDesc(F) \
-    F(Cso) F(StageMask) F(GlobalUboSize) F(ReservedNumSamplesOffset) F(SpirvStatus) F(NativeFloat64) \
-    F(PointSizeDemoted) F(EnableSpirvValidation) F(LinkStatus) F(Spirv) F(Reflection)
-
 // P4a, ID-12 / esprytobj DV-5: Pad0 became Uint16 TextureTarget. Same trip wire as
 // MGPFramebufferState's Target below - PADDING_MEMBER_RE only excludes a member still NAMED
 // Pad<n>, so the rename without this row is a pipe-gates failure, and the row without the
@@ -125,26 +121,6 @@
 
 #define MGP_FIELDS_MGPShaderImages(F) \
     F(Start) F(Count) F(ContentHash)
-
-
-
-
-// P5e (docs/archive/contracts/CONTRACT-P5E.md §1): set_program_bindings and its two tail element types. The
-// third tail's element embeds an MGHostSpan, which has a list of its own below, so the
-// comparator sees the NAME SPAN's four members rather than memcmp'ing a struct with a pointer
-// and a pad word in it - the exact false-difference MGPSamplerDesc's blob used to produce.
-#define MGP_FIELDS_MGPProgramBindings(F) \
-    F(Cso) F(Signature) F(BlockBindingCount) F(SamplerUnitCount) F(StorageOverrideCount)
-
-#define MGP_FIELDS_MGPProgramSamplerUnit(F) \
-    F(Location) F(Unit)
-
-#define MGP_FIELDS_MGPProgramStorageOverride(F) \
-    F(Name) F(Binding)
-
-#define MGP_FIELDS_MGPGlobalConstants(F) \
-    F(ShaderCso) F(Version) F(Range) F(Blob)
-
 #define MGP_FIELDS_MGPAttribValue(F) \
     F(Location) F(ValueClass) F(FloatView) F(IntView) F(UintView)
 
@@ -335,16 +311,15 @@
     P(MGPBlobRef) P(MGPRange) P(MGPBox) P(MGPReplySlot) P(MGPStateChunk) P(MGPHandleOnly) P(MGPCaps) \
     P(MGPResourceDesc) P(MGPFenceWait) P(MGPQueryDesc) P(MGPQueryResultRequest) P(MGPTimestampRequest) P(MGPRenderStateDesc) \
     P(MGPBindRenderState) P(MGPDynamicState) P(MGPSamplerDesc) P(MGPSamplerView) \
-    P(MGPTextureParams) P(MGPProgramDesc) P(MGPSurface) P(MGPFramebufferState) \
+    P(MGPTextureParams) P(MGPSurface) P(MGPFramebufferState) \
     P(MGPBoundView) P(MGPSamplerViews) \
     P(MGPSamplerStates) P(MGPImageView) P(MGPShaderImages) \
-    P(MGPGlobalConstants) P(MGPAttribValue) P(MGPVertexAttribDefaults) \
+    P(MGPAttribValue) P(MGPVertexAttribDefaults) \
     P(MGPPixelPackState) P(MGPPatchState) P(MGPResidualValueState) \
     P(MGPSubRegion) P(MGPSubData) P(MGPSubDataComplete) \
     P(MGPFlush) P(MGPPresent) P(MGPSwapInterval) \
     P(MGPSurfaceInfo) \
     P(MGPApplierReset) P(MGPBindContext) P(MGPSharedImageOp) P(MGPContextValues) \
-    P(MGPProgramBindings) P(MGPProgramSamplerUnit) P(MGPProgramStorageOverride) \
     P(RenderStateParameters) P(PixelStoreParameters) P(SamplerParameters) P(PerBufferBlendState) \
     P(StencilFaceState) \
     P(DynamicBackendParameters) P(MGHostSpan)

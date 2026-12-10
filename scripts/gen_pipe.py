@@ -478,6 +478,11 @@ ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs|pGLContext)\s*->\s*(\w+)")
 SCAN_EXEMPT_ACCESSORS = {
     "CurrentVerb",  # Diagnostic metadata for the local fill.
     "IsLive",       # Whether the caller has a live context.
+    "GetProgramForDraw",       # Direct frontend program and pipeline resolution.
+    "GetProgramForDispatch",
+    "GetProgramObject",
+    "ValidateProgramName",
+    "GetTransformFeedbackProgram",
 }
 
 
@@ -1000,6 +1005,10 @@ def gen_coverage(accessors, deltas, rows, calls):
     call_names = set(c.Name for c in calls)
     pseudo = {"kClientResolved", "kReverseChannel", "kStructuralHandle"}
     accessor_map = dict(accessors)
+    # The historical inventory includes reads that now go directly to frontend state.
+    accessor_map.update(dict.fromkeys(("GetProgramForDraw", "GetProgramForDispatch",
+                                       "GetTransformFeedbackProgram", "GetProgramObject",
+                                       "ValidateProgramName"), "kClientResolved"))
     delta_map = dict(deltas)
     for _, call in accessors + deltas:
         if call not in call_names and call not in pseudo:

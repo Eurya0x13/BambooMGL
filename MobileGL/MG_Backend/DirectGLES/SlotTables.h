@@ -324,9 +324,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BackendPtr ReleaseByHandle(MG_Pipe::MGPipeHandle handle) { return ForCallingThread().ReleaseByHandle(handle); }
         static Uint32 HolderCount() { return Table::HolderCount(); }
         Uint32 LiveCount() const { return ForCallingThread().LiveCount(); }
-        Uint32 CompositeLiveCount() const { return ForCallingThread().CompositeLiveCount(); }
         SizeT OrdinaryCapacityForTest() const { return ForCallingThread().OrdinaryCapacityForTest(); }
-        SizeT CompositeCapacityForTest() const { return ForCallingThread().CompositeCapacityForTest(); }
 
         // ---- the bucket index's own controls, for the two tables that ARE a registry --------
         //
@@ -363,25 +361,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // is letting a corrupt 32-bit slot decide a vector resize. See GetOrCreate(MGPipeHandle).
         static constexpr Uint32 kMaxHandleSlot = 1u << 20;
 
-        // P5e (id), CONTRACT-P5E §4.3: THE COMPOSITE BAND, and it is a P5e PREREQUISITE rather
-        // than a follow-up. ShaderCso's top 1/16 of slot space (from
-        // kMGPipeShaderCsoCompositeSlotBase = 983040) is the program-pipeline composites'
-        // (MGPipeHandles.h); EntryAt below indexes m_slots BY SLOT and resizes to it, so a
-        // single composite used to grow g_backendProgramObjects to ~983k entries of ~40 B -
-        // ~40 MB for one program pipeline. Today that is reachable only through
-        // GetOrCreate(StatePtr) for a composite program; after the rekey the by-handle
-        // resolution IS the ordinary path, so every composite bind would pay it.
-        //
-        // A SECOND VECTOR RATHER THAN MORE OF THE FIRST, exactly as the allocator
-        // (SlotAllocator.h's KindState::BandSlots) and the applier (PipeApply.h's
-        // CompositeShaderCsos) already do, and for the same reason: both spaces stay dense
-        // against their own high-water mark, which is the property that lets the server index
-        // rather than hash. The band is EMPTY for every kind but ShaderCso and costs those
-        // kinds one empty Vector per table.
-        static constexpr Bool kHasCompositeBand = (kKind == MG_Pipe::MGPipeKind::ShaderCso);
-        static constexpr SizeT kMaxBandSlots =
-            MG_Pipe::kMGPipeShaderCsoSlotLimit - MG_Pipe::kMGPipeShaderCsoCompositeSlotBase;
-
         struct Entry {
             BackendPtr backend;
             // The generation this entry's twin was built for. An entry whose Gen no longer
@@ -396,21 +375,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // ENTRIES; the links are the table's own and are never copied.
         BackendSlotTable() { LinkHolder(); }
         BackendSlotTable(const BackendSlotTable& other)
-            : m_ownerSession(other.m_ownerSession), m_slots(other.m_slots), m_band(other.m_band),
-              m_nullTwin(other.m_nullTwin) {
+            : m_ownerSession(other.m_ownerSession), m_slots(other.m_slots), m_nullTwin(other.m_nullTwin) {
             LinkHolder();
         }
         BackendSlotTable(BackendSlotTable&& other) noexcept
-            : m_ownerSession(other.m_ownerSession), m_slots(std::move(other.m_slots)), m_band(std::move(other.m_band)),
+            : m_ownerSession(other.m_ownerSession), m_slots(std::move(other.m_slots)),
               m_nullTwin(std::move(other.m_nullTwin)) {
             other.m_slots.clear();
-            other.m_band.clear();
             LinkHolder();
         }
         BackendSlotTable& operator=(const BackendSlotTable& other) {
             if (this != &other) {
                 m_slots = other.m_slots;
-                m_band = other.m_band;
                 m_nullTwin = other.m_nullTwin;
             }
             return *this;
@@ -418,10 +394,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BackendSlotTable& operator=(BackendSlotTable&& other) noexcept {
             if (this != &other) {
                 m_slots = std::move(other.m_slots);
-                m_band = std::move(other.m_band);
                 m_nullTwin = std::move(other.m_nullTwin);
                 other.m_slots.clear();
-                other.m_band.clear();
             }
             return *this;
         }
@@ -574,9 +548,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // it must not have - and replaces P3a's own fn(StatePtr, BackendPtr), which handed a
         // frontend SharedPtr OUT OF SERVER MEMORY on every step.
         //
-        // The handle is the entry's own {slot, gen}, band-aware: a composite ShaderCso's slot
-        // is reported as kMGPipeShaderCsoCompositeSlotBase + its band index, i.e. the slot the
-        // client minted, never the index into m_band.
         template <typename Fn>
         void ForEachLive(Fn&& fn) const {
             // Index loop and a COPIED twin, not a range-for over references: fn is arbitrary
@@ -590,14 +561,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const BackendPtr twin = entry.backend;
                 fn(MG_Pipe::MGPipeHandle{static_cast<Uint32>(index), entry.Gen}, twin);
             }
-            for (SizeT index = 0; index < m_band.size(); ++index) {
-                const Entry& entry = m_band[index];
-                if (!entry.Live || !entry.backend) continue;
-                const BackendPtr twin = entry.backend;
-                fn(MG_Pipe::MGPipeHandle{static_cast<Uint32>(index) + MG_Pipe::kMGPipeShaderCsoCompositeSlotBase,
-                                         entry.Gen},
-                   twin);
-            }
         }
 
         // Empty this table, releasing every twin it holds. THE SPACES ARE MOVED OUT FIRST and
@@ -610,10 +573,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // This is what `table = {}` used to mean, spelled so a caller cannot miss the ordering.
         void Reset() {
             Vector<Entry> slots = std::move(m_slots);
-            Vector<Entry> band = std::move(m_band);
             BackendPtr nullTwin = std::move(m_nullTwin);
             slots.clear();
-            band.clear();
             nullTwin.reset();
         }
 
@@ -622,28 +583,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (const Entry& entry : m_slots) {
                 if (entry.Live) ++count;
             }
-            for (const Entry& entry : m_band) {
-                if (entry.Live) ++count;
-            }
             return count;
         }
 
-        // The band's own live count, so a case can tell "the composite is twinned" from "the
-        // ordinary table grew to reach it" - which is the whole assertion the band exists for
-        // and is untestable from LiveCount alone.
-        Uint32 CompositeLiveCount() const {
-            Uint32 count = 0;
-            for (const Entry& entry : m_band) {
-                if (entry.Live) ++count;
-            }
-            return count;
-        }
-
-        // How many entries each space has ALLOCATED, live or not. A leak case asserts on these
-        // rather than on LiveCount: growth is what the band prevents, and a dense table that
-        // never shrinks is invisible to a liveness count.
         SizeT OrdinaryCapacityForTest() const { return m_slots.size(); }
-        SizeT CompositeCapacityForTest() const { return m_band.size(); }
 
     private:
         // Drop the twin at `handle` if THIS table holds it. Frees nothing: the slot belongs to
@@ -665,40 +608,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        // ---- P5e (id): the two slot spaces, resolved in ONE place ---------------------------
-        //
-        // Every reader and writer below goes through these three, so a caller that forgot the
-        // band cannot exist - the shape MGPipeSlotAllocator::EntryOf already uses one level
-        // out. kHasCompositeBand folds to `false` at compile time for the five non-ShaderCso
-        // instantiations, so their band is dead code and an empty Vector.
-        static constexpr Bool SlotIsBanded(Uint32 slot) {
-            return kHasCompositeBand && MG_Pipe::MGPipeIsCompositeShaderSlot(slot);
-        }
-        static constexpr SizeT IndexOfSlot(Uint32 slot) {
-            return SlotIsBanded(slot) ? static_cast<SizeT>(slot - MG_Pipe::kMGPipeShaderCsoCompositeSlotBase)
-                                      : static_cast<SizeT>(slot);
-        }
-
-        // The entry a slot names, or null when its space has never grown that far. NEVER grows:
-        // a lookup that resized would turn every miss into an allocation, which is the hazard
-        // Find documents.
-        Entry* EntryOrNull(Uint32 slot) {
-            Vector<Entry>& table = SlotIsBanded(slot) ? m_band : m_slots;
-            const SizeT index = IndexOfSlot(slot);
-            if (index >= table.size()) return nullptr;
-            return &table[index];
-        }
+        Entry* EntryOrNull(Uint32 slot) { return slot < m_slots.size() ? &m_slots[slot] : nullptr; }
         const Entry* EntryOrNull(Uint32 slot) const { return const_cast<BackendSlotTable*>(this)->EntryOrNull(slot); }
 
-        // Grows the right space to hold `slot`. Every caller bounds `slot` first - against
-        // kMaxHandleSlot - because this is the one place a client-supplied number decides an
-        // allocation size. A composite slot grows m_band by (slot - base) + 1, so the ordinary
-        // table never learns the band exists.
         Entry& EntryAt(Uint32 slot) {
-            Vector<Entry>& table = SlotIsBanded(slot) ? m_band : m_slots;
-            const SizeT index = IndexOfSlot(slot);
-            if (index >= table.size()) table.resize(index + 1);
-            return table[index];
+            if (slot >= m_slots.size()) m_slots.resize(static_cast<SizeT>(slot) + 1);
+            return m_slots[slot];
         }
 
         // The holder list: intrusive and doubly linked, so registering and unregistering are
@@ -731,10 +646,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         // Indexed by MGPipeHandle::Slot; [0] is the reserved slot and is never live.
         Vector<Entry> m_slots;
-        // P5e (id): the ShaderCso COMPOSITE band, indexed by (slot -
-        // kMGPipeShaderCsoCompositeSlotBase) and EMPTY for every other kind. See
-        // kHasCompositeBand above for why it is a second vector and not more of the first.
-        Vector<Entry> m_band;
         // Handed back by GetOrCreate for a null state object. Never live, never handed a handle.
         BackendPtr m_nullTwin;
     };

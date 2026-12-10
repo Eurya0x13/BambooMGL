@@ -124,8 +124,7 @@ endif()
 # suites' are: their CONTENTS belong to two later packages each, and neither of them should
 # have to come back to this file to add a case.
 #
-# P4a's six are FramebufferEmitTest, TextureEmitTest, SamplerEmitTest, ImageEmitTest,
-# ProgramEmitTest and CompositeResolverTest; P5e's one is ShaderBufferEmitTest (package sb, the
+# The remaining emitters cover framebuffers, textures, samplers and images.
 # indexed buffer binding points), which takes the same shape because it has the same needs - a
 # live frontend context, a route that reaches the applier, and refusals that are a log line in
 # a shipped push build. Each lands from the contract commit with one case
@@ -138,9 +137,7 @@ endif()
 # in a shipped push build and std::abort() in a poison or verify one, so a case that drives
 # one reads the line back out of a file the process names before anything logs. Deciding that
 # HERE is what keeps the later packages out of this file.
-foreach(pipeTest
-                 FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
-                 ProgramEmitTest CompositeResolverTest)
+foreach(pipeTest FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest)
         add_executable(${pipeTest} ${pipeTest}.cpp)
 
         target_include_directories(${pipeTest} PRIVATE
@@ -209,9 +206,7 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
     "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogSourceRoot.cmake")
 
 gtest_discover_tests(FieldOwnershipTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
-foreach(pipeTest
-                 FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
-                 ProgramEmitTest CompositeResolverTest)
+foreach(pipeTest FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest)
         gtest_discover_tests(${pipeTest} DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 endforeach()
 gtest_discover_tests(PipeInputsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)

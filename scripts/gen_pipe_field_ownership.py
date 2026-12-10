@@ -10,15 +10,15 @@
 
 CONTRACT-P5.md section 3 / BRIEF-P5 R-7. Reads
 
-    MobileGL/MG_Pipe/Coverage.def          the 63 accessors, the 7 sticky, the 40 emitted
+    MobileGL/MG_Pipe/Coverage.def          the 58 accessors, the 5 sticky, the 40 emitted
     MobileGL/MG_Impl/Pipe/PipeFill.cpp     EmittedCallSuppliesTheWholeField's refusals
     MobileGL/MG_Pipe/FieldOwnership.def    the hand-maintained half
 
 and writes MobileGL/MG_Pipe/generated/PipeFieldOwnership.inc. The output is COMMITTED; CI
 regenerates it and fails on a diff, exactly as gen_pipe.py's seven outputs do.
 
-ONE CLASS PER ROW, AND THE BUILD FAILS OTHERWISE. 63 field rows + the 7 sticky forwards =
-70, each in exactly one of RECORD_SUPPLIED / APPLIER_DERIVED / BARRIER_PULLED / FATAL. A
+ONE CLASS PER ROW, AND THE BUILD FAILS OTHERWISE. 58 field rows + the 5 sticky forwards =
+63, each in exactly one of RECORD_SUPPLIED / APPLIER_DERIVED / BARRIER_PULLED / FATAL. A
 field in none of them stops this script, so the committed header can never contain an
 unclassified row and --check is what catches a stale one. RECORD_SUPPLIED is DERIVED rather
 than listed - it is Coverage.def's emitted list minus PipeFill.cpp's refusals - so the
@@ -133,7 +133,7 @@ def macro_block(text, name):
 
 
 def parse_coverage(text=None):
-    """The ordered 63 accessors, the 7 sticky and the 40 emitted, out of Coverage.def."""
+    """The ordered 58 accessors, the 5 sticky and the 40 emitted, out of Coverage.def."""
     text = read(COVERAGE_DEF) if text is None else text
     accessors = re.findall(r"X\(\s*(\w+)\s*,\s*\w+\s*\)",
                            macro_block(text, "MGP_COVERAGE_ACCESSOR_LIST"))
@@ -470,7 +470,7 @@ def build(accessors, sticky, emitted, refused, rows, forwards, args):
         sys.exit("gen_pipe_field_ownership: %d field(s) in NO class, which is a build failure "
                  "(R-7.1): %s" % (len(missing), ", ".join(missing)))
 
-    # The seven sticky forwards' own rows. They are the seven that hand the server a frontend
+    # The five sticky forwards' own rows. They are the five that hand the server a frontend
     # object or write into the frontend, so the gate is structurally blind on them without a
     # row of their own - and the row has to agree with the field row, or the two halves of the
     # same accessor would be documented as different things.
@@ -540,7 +540,7 @@ inline constexpr const char* kMGPipeFieldOwnershipNames[] = {
         add("    \"%s\", // %s" % (phase[field], field))
     add("};\n")
 
-    add("// The seven sticky forwards, which are among the 63 above and need a row of their own:")
+    add("// The five sticky forwards, which are among the 58 above and need a row of their own:")
     add("// they are the ones that hand the server a raw frontend object or write into the")
     add("// frontend, so the exit gate is structurally blind on them without one.")
     add("inline constexpr SizeT kMGPipeFieldOwnershipForwardCount = %d;" % len(sticky))
@@ -559,10 +559,10 @@ inline constexpr const char* kMGPipeFieldOwnershipNames[] = {
         add("    \"%s\", // %s, retires in %s" % (forward_map[field][2], field, forward_map[field][1]))
     add("};\n")
 
-    add("// CONTRACT-P5.md section 3: \"70 rows, each in exactly one class\".")
+    add("// One ownership row per field and one per sticky forward.")
     add("inline constexpr SizeT kMGPipeFieldOwnershipRowCount =")
     add("    kMGPipeInputFieldCount + kMGPipeFieldOwnershipForwardCount;")
-    add("static_assert(kMGPipeFieldOwnershipRowCount == 70, \"table 2's row count moved\");\n")
+    add("static_assert(kMGPipeFieldOwnershipRowCount == 63, \"table 2's row count moved\");\n")
 
     add("""// An ARGUMENT-KEYED narrowing of one field. The field keeps its single row above; this
 // says that one argument value of it belongs to a different class. Coverage.def's comment on the
@@ -784,11 +784,8 @@ def self_test():
         "GetFramebufferBindingSlot": "P5e (Espryt unbarriered), P7 (Magma)",
         "GetImageTextureBinding": "P5e (Espryt unbarriered), P7 (Magma)",
         "GetTextureUnitObject": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetProgramForDraw": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetProgramForDispatch": "P5e (Espryt unbarriered), P7 (Magma)",
-        "GetTransformFeedbackProgram": "P3b/P4b (Espryt), P7 (Magma)",
-        "GetProgramObject": "P9", "GetTextureObject": "P7",
-        "ValidateProgramName": "P9", "RecordError": "P9",
+        "GetTextureObject": "P7",
+        "RecordError": "P9",
     }
     for field, phase in fixture_phases.items():
         pattern = r'(X\(\s*' + field + r'\s*,)\s*FATAL,\s*"-",'
@@ -1020,17 +1017,17 @@ def self_test():
     if total != len(accessors):
         sys.exit("gen_pipe_field_ownership: self-test: the positive control does not partition "
                  "the field set (%d of %d)" % (total, len(accessors)))
-    if len(sticky) != 7:
-        sys.exit("gen_pipe_field_ownership: self-test: Coverage.def no longer has seven sticky fields")
+    if len(sticky) != 5:
+        sys.exit("gen_pipe_field_ownership: self-test: Coverage.def no longer has five sticky fields")
     # EIGHT SINCE P5e (5.6): GetBufferBindingPoint joined the seven
     # when set_shader_buffers got its Coverage.def emitted row. The number is pinned rather
     # than merely derived because it is the SIZE OF THE SHAPE-ONLY SET - the rows where an
     # emitted call exists and still does not supply the field - and a row that quietly left
     # that set would flip to RECORD_SUPPLIED and let the residual fill skip a pull nothing
     # replaces. Every addition to it is a phase's deliberate act, so it is spelled here.
-    if len(refused) != 8:
+    if len(refused) != 6:
         sys.exit("gen_pipe_field_ownership: self-test: EmittedCallSuppliesTheWholeField refuses %d "
-                 "fields, not the eight the contract's derivation is written against" % len(refused))
+                 "fields, not the six the contract's derivation is written against" % len(refused))
     # ---- THE ADMISSION DERIVATION, MOVED AND READ BACK (P5e gl, ID-116) ------------------
     #
     # Controls 16-18 prove the three sources are READ. These prove the three CONJUNCTS are
@@ -1060,16 +1057,10 @@ def self_test():
     # Disjunct 2's three. Each is a debt some LATER phase owes, on a verb this phase does not
     # barrier - and CONTRACT-P5E §5.7 rules transform feedback out of P5e entirely, so the
     # static rule alone would have failed the lane on a row no package here may touch.
-    expect("GetTransformFeedbackProgram@DrawArrays is admitted by disjunct 2 (retires P3b/P4b)",
-           "GetTransformFeedbackProgram@DrawArrays" in derived)
     expect("GetTextureObject@CopyImageSubData is admitted (retires P7)",
            "GetTextureObject@CopyImageSubData" in derived)
-    expect("ValidateProgramName@ShaderStorageBlockBinding is admitted (retires P9)",
-           "ValidateProgramName@ShaderStorageBlockBinding" in derived)
     # ... and the two rows this phase OWES are still rejected: both are P5e rows on an
     # unbarriered verb, which is exactly the debt pa and mv are retiring.
-    expect("GetProgramForDraw@DrawArrays is REJECTED (a P5e row on an unbarriered verb)",
-           "GetProgramForDraw@DrawArrays" not in derived)
     expect("GetBoundVertexArray@DrawArrays is REJECTED (a P5e row on an unbarriered verb)",
            "GetBoundVertexArray@DrawArrays" not in derived)
 
@@ -1122,15 +1113,11 @@ def self_test():
            "GetTextureObject@CopyImageSubData" in admitted_pairs_for(wire_text=uncopied)
            and "GetTextureObject@CopyImageSubData" in derived)
 
-    # ID-125's DISJUNCT 2, MOVED: make the transform-feedback row this phase's debt and it must
-    # leave the allowlist on the unbarriered draw verb. Without this the second disjunct could
-    # be a constant `true` and every control above would still hold.
-    owed_now = edit(r"X\(GetTransformFeedbackProgram," + GAP + r"BARRIER_PULLED," + GAP
-                    + r"\"[^\"]*\",",
-                    "X(GetTransformFeedbackProgram, BARRIER_PULLED, \"P5e (moved by the control)\",",
-                    "make GetTransformFeedbackProgram this phase's debt")
-    expect("a row whose retiring phase becomes P5e leaves the unbarriered verb's allowlist",
-           "GetTransformFeedbackProgram@DrawArrays" not in admitted_pairs_for(own_text=owed_now))
+    owed_now = edit(r"X\(GetTextureObject," + GAP + r"BARRIER_PULLED," + GAP + r'"[^"]*",',
+                    'X(GetTextureObject, BARRIER_PULLED, "P5e (moved by the control)",',
+                    "move the texture lookup into the current phase")
+    expect("a current-phase row leaves the unbarriered verb's allowlist",
+           "GetTextureObject@CopyImageSubData" not in admitted_pairs_for(own_text=owed_now, wire_text=uncopied))
 
     # Conjunct 1, the ownership row: a field that stops being a debt stops being admitted.
     not_a_debt = edit(r"X\(GetFramebufferBindingSlot," + GAP + r"BARRIER_PULLED," + GAP
@@ -1172,7 +1159,7 @@ def self_test():
                  % (len(controls) - trips, len(controls)))
     print("gen_pipe_field_ownership: self-test: %d negative-control trip(s), each asserted against "
           "its OWN message; harness control OK; positive control OK "
-          "(%d fields partitioned, 7 sticky forwards, 8 refusals)" % (trips, total))
+          "(%d fields partitioned, 5 sticky forwards, 6 refusals)" % (trips, total))
     print("gen_pipe_field_ownership: self-test: %d admission-derivation control(s) held; the "
           "synthetic legacy allowlist is %d pair(s); production has zero debt"
           % (len(derivation), len(derived)))

@@ -2530,15 +2530,6 @@ namespace {
     using FakeSharedKindSlotTable =
         MobileGL::MG_Backend::DirectGLES::BackendSlotTable<FakeStateObject, FakeBackendObject,
                                                            MobileGL::MG_Pipe::MGPipeKind::Fence>;
-    // P5e (id): ShaderCso is the ONE kind with a composite band, so the band case needs a table
-    // of that kind. It never touches MGPipeSlots() - the whole case runs through the by-handle
-    // overloads - and the holder list is per TABLE TYPE, so this instantiation shares nothing
-    // with the real g_backendProgramObjects.
-    using FakeShaderCsoSlotTable =
-        MobileGL::MG_Backend::DirectGLES::BackendSlotTable<FakeStateObject, FakeBackendObject,
-                                                           MobileGL::MG_Pipe::MGPipeKind::ShaderCso>;
-
-
     // A log file path no other process and no other case can be writing to: the pid keeps two
     // SanityTest processes on one host apart, the counter keeps two cases in one process apart.
     std::filesystem::path UniqueScratchLogPath(const char* stem) {
@@ -2916,13 +2907,11 @@ TEST(DirectGLESSlotTable, EveryReKeyedObjectClassAnnouncesItsOwnDeath) {
 
     Vector<std::pair<MG_Pipe::MGPipeKind, Uint64>> expected;
     {
-        auto program = MakeShared<MG_State::GLState::ProgramObject>(0u);
         auto renderbuffer = MakeShared<MG_State::GLState::RenderbufferObject>(0u);
         auto texture = MakeShared<MG_State::GLState::TextureObject2D>(0u);
         auto framebuffer = MakeShared<MG_State::GLState::FramebufferObject>(1u);
         auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
 
-        expected.emplace_back(MG_Pipe::MGPipeKind::ShaderCso, program->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId());
         expected.emplace_back(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId());
@@ -3071,8 +3060,6 @@ TEST(DirectGLESSlotTable, EverySwitchedOverKindResolvesItsTwinThroughTheHandleAr
     ExpectTheHandleArmDrivesThisKind("SamplerCso", MG_Pipe::MGPipeKind::SamplerCso,
                                      SamplerImpl::g_backendSamplerObjects,
                                      [] { return MakeShared<SamplerObject>(0u); });
-    ExpectTheHandleArmDrivesThisKind("ShaderCso", MG_Pipe::MGPipeKind::ShaderCso, PrgramImpl::g_backendProgramObjects,
-                                     [] { return MakeShared<ProgramObject>(0u); });
     // P4a: the EIGHTH table and the SIXTH kind - the sampler view, which is the only kind in
     // the phase with no frontend object at all. MobileGL has no sampler-view class: GL binds a
     // texture to a unit and the sampler uniform's type plus the two completeness predicates
@@ -3241,7 +3228,6 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
         auto renderbuffer = MakeShared<RenderbufferObject>(0u);
         auto framebuffer = MakeShared<FramebufferObject>(1u);
         auto sampler = MakeShared<SamplerObject>(0u);
-        auto program = MakeShared<ProgramObject>(0u);
 
         // The client's mint, then the backend's adoption by that handle.
         const auto handleFor = [](MG_Pipe::MGPipeKind kind, Uint64 lifetimeId) {
@@ -3255,8 +3241,6 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
             handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId()));
         (void)SamplerImpl::g_backendSamplerObjects.GetOrCreateByHandle(
             handleFor(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId()));
-        (void)PrgramImpl::g_backendProgramObjects.GetOrCreateByHandle(
-            handleFor(MG_Pipe::MGPipeKind::ShaderCso, program->GetLifetimeId()));
         cases.push_back({"Texture", MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId(),
                          handleFor(MG_Pipe::MGPipeKind::Texture, texture->GetLifetimeId())});
         cases.push_back({"Renderbuffer", MG_Pipe::MGPipeKind::Renderbuffer, renderbuffer->GetLifetimeId(),
@@ -3265,8 +3249,6 @@ TEST(DirectGLESSlotTable, ADeathNoticeForEveryP4aKindIsIdempotent) {
                          handleFor(MG_Pipe::MGPipeKind::Framebuffer, framebuffer->GetLifetimeId())});
         cases.push_back({"SamplerCso", MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId(),
                          handleFor(MG_Pipe::MGPipeKind::SamplerCso, sampler->GetLifetimeId())});
-        cases.push_back({"ShaderCso", MG_Pipe::MGPipeKind::ShaderCso, program->GetLifetimeId(),
-                         handleFor(MG_Pipe::MGPipeKind::ShaderCso, program->GetLifetimeId())});
 
         for (const auto& one : cases) {
             EXPECT_FALSE(MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeSlots().FindByLifetimeId(one.kind, one.lifetimeId)))
@@ -3421,71 +3403,6 @@ TEST(DirectGLESSlotTable, AGenerationBehindTheLiveTwinIsRefusedRatherThanAdopted
     auto& absurd = table.GetOrCreate(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u});
     EXPECT_EQ(absurd, nullptr) << "an unbounded client slot decided a vector resize";
     EXPECT_EQ(table.FindByHandle(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u}), nullptr);
-}
-
-// P5e (id), CONTRACT-P5E §4.3's last paragraph: THE COMPOSITE BAND, and why it is a P5e
-// prerequisite rather than a follow-up.
-//
-// A program-pipeline composite's ShaderCso slot comes out of the reserved top 1/16 of the slot
-// space (kMGPipeShaderCsoCompositeSlotBase = 983040). EntryAt indexes BY SLOT and resizes to
-// it, so before the band a single composite grew g_backendProgramObjects to ~983k entries of
-// ~40 B - ~40 MB for one glBindProgramPipeline. That was reachable only through
-// GetOrCreate(StatePtr) for a composite program; after id's rekey the by-handle resolution IS
-// the ordinary path (ResolveProgramTwin), so every composite bind would pay it.
-//
-// THE RED: make EntryAt index m_slots unconditionally again (drop the SlotIsBanded branch) and
-// the first assertion below goes from 0 to 983044. LiveCount alone could not see that - the
-// table would hold exactly one live entry either way - which is why the case asserts on the
-// two spaces' CAPACITIES and not on liveness.
-TEST(DirectGLESSlotTable, ACompositeHandleDoesNotGrowTheOrdinaryTable) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-
-    FakeShaderCsoSlotTable table;
-    const MG_Pipe::MGPipeHandle composite{MG_Pipe::kMGPipeShaderCsoCompositeSlotBase + 3u, 1u};
-    ASSERT_TRUE(MG_Pipe::MGPipeIsCompositeShaderSlot(composite.Slot));
-
-    auto& twin = table.GetOrCreate(composite);
-    twin = MakeShared<FakeBackendObject>();
-    twin->marker = 0x5A;
-
-    EXPECT_EQ(table.OrdinaryCapacityForTest(), 0u)
-        << "a composite slot grew the ORDINARY table - one program pipeline is ~40 MB of twin "
-           "entries for a single live program";
-    EXPECT_EQ(table.CompositeCapacityForTest(), 4u)
-        << "the band is indexed by (slot - base), so slot base+3 needs exactly four entries";
-    EXPECT_EQ(table.LiveCount(), 1u);
-    EXPECT_EQ(table.CompositeLiveCount(), 1u) << "the live composite was counted in the wrong space";
-
-    auto* const found = table.FindByHandle(composite);
-    ASSERT_NE(found, nullptr) << "the band entry is invisible to the lookup that has to find it";
-    EXPECT_EQ((*found)->marker, 0x5A);
-
-    // An ordinary ShaderCso lands in the ordinary space and disturbs neither the band's
-    // contents nor its size: the two are dense against their OWN high-water marks.
-    auto& ordinary = table.GetOrCreate(MG_Pipe::MGPipeHandle{5u, 1u});
-    ordinary = MakeShared<FakeBackendObject>();
-    EXPECT_EQ(table.OrdinaryCapacityForTest(), 6u);
-    EXPECT_EQ(table.CompositeCapacityForTest(), 4u);
-    EXPECT_EQ(table.CompositeLiveCount(), 1u);
-
-    // ForEachLive reports the composite at THE SLOT THE CLIENT MINTED, never the band index -
-    // the handle it hands over is the one a caller turns straight back into a record lookup.
-    Vector<Uint32> walked;
-    table.ForEachLive(
-        [&](MG_Pipe::MGPipeHandle handle, const SharedPtr<FakeBackendObject>&) { walked.push_back(handle.Slot); });
-    ASSERT_EQ(walked.size(), 2u);
-    EXPECT_EQ(walked[0], 5u) << "the ordinary space is walked first, at its own slot";
-    EXPECT_EQ(walked[1], composite.Slot)
-        << "the band was reported at its INDEX rather than at the client's slot, so a caller "
-           "resolving the record for it would read another program's";
-
-    // §4.3's recycle answer holds inside the band exactly as it does outside it.
-    auto& recycled = table.GetOrCreate(MG_Pipe::MGPipeHandle{composite.Slot, 2u});
-    EXPECT_EQ(recycled, nullptr) << "a successor at a recycled composite slot inherited its "
-                                    "predecessor's driver program";
-    EXPECT_EQ(table.FindByHandle(composite), nullptr) << "the predecessor's handle still resolves";
-    EXPECT_EQ(table.CompositeCapacityForTest(), 4u) << "the recycle re-grew the band";
 }
 
 // ==========================================================================================

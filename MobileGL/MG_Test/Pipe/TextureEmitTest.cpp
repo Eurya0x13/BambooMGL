@@ -910,7 +910,6 @@ TEST(TextureEmit, WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheA
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemTextureResources, kMGPipeWiredTextureSubsystem));
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemFramebuffer, kMGPipeSubsystemFramebuffer));
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemSamplers, kMGPipeSubsystemSamplers));
-        EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemPrograms, kMGPipeSubsystemPrograms));
         // And the P2/P3a families are NOT narrowed by it - their bits are outside
         // kMGPipeP4aFamilySubsystems, which is what makes "nothing that emits today changes"
         // checkable rather than asserted. The bit is set here because TextureScope sets only
@@ -1050,21 +1049,19 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
     TextureScope scope;
     const auto emits = [](Uint64 family) { return MGPipeP4aFamilyEmits(family, family); };
     const Uint64 kAll = kMGPipeSubsystemResources | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
-                        kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms;
+                        kMGPipeSubsystemSamplers;
 
     // ---- every dependency satisfied: all four families live ----
     MG_Config::Features.PipePush = kAll;
     EXPECT_TRUE(emits(kMGPipeSubsystemFramebuffer));
     EXPECT_TRUE(emits(kMGPipeSubsystemTextureResources));
     EXPECT_TRUE(emits(kMGPipeSubsystemSamplers));
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
     // ---- ROW 1: bit 9 requires bit 10 (MGPSurface::Res names a texture or renderbuffer) ----
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemTextureResources;
     EXPECT_FALSE(emits(kMGPipeSubsystemFramebuffer)) << "bit 9 set, bit 10 clear";
     // ROW 3 falls out of the same mask: bit 11 requires bit 10.
     EXPECT_FALSE(emits(kMGPipeSubsystemSamplers)) << "bit 11 set, bit 10 clear";
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms)) << "bit 12 depends on nothing";
 
     // ---- ROW 2a: bit 10 requires bit 11 - the 0x7ff shape ----
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemSamplers;
@@ -1072,17 +1069,11 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
     EXPECT_TRUE(emits(kMGPipeSubsystemFramebuffer))
         << "bit 9's row names bit 10 and bit 10 IS set at this mask - the rows are non-transitive "
            "because Espryt's ResolveFramebufferSubsystemArm is";
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
     // Texture publication works independently of buffer state.
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemResources;
     EXPECT_TRUE(emits(kMGPipeSubsystemTextureResources));
     EXPECT_TRUE(emits(kMGPipeSubsystemSamplers)) << "bit 11's only row is bit 10, which is set";
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
-
-    // ---- ROW 4: bit 12 depends on NOTHING, so it is live entirely on its own ----
-    MG_Config::Features.PipePush = kMGPipeSubsystemPrograms;
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
     // ---- THE MIRROR PAIRS, said out loud: an unreachable branch that says something different
     //      is how the reachable one drifts (words Managers.cpp's arm resolvers once used) ----
@@ -1090,14 +1081,12 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemFramebuffer;
     EXPECT_TRUE(emits(kMGPipeSubsystemTextureResources));
     EXPECT_TRUE(emits(kMGPipeSubsystemSamplers));
-    EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
     // bit 7 without bit 10: FINE, and it is P3a's shipped configuration - no P4a family is live
     // because none of their own bits is set, and that is the ONLY reason.
     MG_Config::Features.PipePush = kMGPipeSubsystemResources;
     EXPECT_FALSE(emits(kMGPipeSubsystemFramebuffer));
     EXPECT_FALSE(emits(kMGPipeSubsystemTextureResources));
     EXPECT_FALSE(emits(kMGPipeSubsystemSamplers));
-    EXPECT_FALSE(emits(kMGPipeSubsystemPrograms));
 
     // ---- AND THE P2/P3a FAMILIES ARE NOT NARROWED BY ANY OF IT: their bits are outside
     //      kMGPipeP4aFamilySubsystems, so they have no dependency row and no consumer conjunct.

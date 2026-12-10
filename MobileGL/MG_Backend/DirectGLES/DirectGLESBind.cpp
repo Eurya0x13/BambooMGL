@@ -132,33 +132,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // not captured, and opening the span would also subject it to the capture
             // primitive-mode rule the paused draw is exempt from.
             if (!xfb.pending || xfb.paused) return;
-            XfbProgramSource program;
-            const MG_Pipe::StreamOutputSpan* span = nullptr;
-            const auto& state = MG_Pipe::MGPipeApplier();
-            const auto found = state.StreamOutputSpans.find(state.BoundStreamOutputLifetimeId);
-            if (found != state.StreamOutputSpans.end()) {
-                span = &found->second;
-                const auto* record = PipeShaderCsoRecordForHandle(span->CaptureProgram);
-                if (record) program.Archive = record->Archive;
-            }
-            if (!program) {
-                // The pending flag is deliberately NOT consumed here. It used to be cleared
-                // before this check, so a single draw that could not see the capture program
-                // retired the span permanently: every later draw of the same span found
-                // pending==false, the driver Begin never happened, and End found started==false
-                // and skipped the readback - a whole capture lost with no GL error anywhere.
-                // The frontend only reaches a draw with an active span after glBeginTransformFeedback
-                // stored a program, so this is a "cannot happen" that must stay recoverable.
-                MGLOG_E_ONCE("StartPendingTransformFeedback: an active capture span has no capture program; the "
-                             "driver span stays closed and this draw is not captured");
-                return;
-            }
             xfb.pending = false;
 
             // Snapshot what the driver is about to capture into. GL forbids rebinding the
             // capture buffers while the span is open, so this stays valid until End, and
             // recording it here keeps End independent of the frontend capture state.
-            const SizeT bufferCount = program->GetTransformFeedbackBufferCount();
+            const SizeT bufferCount = xfb.captureBufferCount;
             for (SizeT i = 0; i < bufferCount; ++i) {
                 const auto& point = MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::TransformFeedback, i);
                 const auto& buffer = point.GetBoundObject();
@@ -177,25 +156,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // A layout with holes or several interleaved buffers is not expressible on ES:
             // capture gap-free into scratch storage and place the records at End instead.
             xfb.scattered = false;
-            xfb.scatterProgram.reset();
-            xfb.scatterArchive.reset();
             xfb.scatterCapacityVertices = 0;
-            if (program->NeedsScatteredTransformFeedbackCapture()) {
+            if (const auto& layout = xfb.scatterLayout) {
                 SizeT capacityVertices = ~SizeT(0);
                 for (const auto& target : xfb.targets) {
                     // By BUFFER index. Reading the stride at the target's POSITION made a
                     // capture list beginning with gl_NextBuffer - buffer 0 has stride 0 and
                     // nothing bound, so target 0 describes buffer 1 - read stride 0, skip every
                     // target, and leave the capacity at zero.
-                    const SizeT stride = program->GetTransformFeedbackStride(static_cast<Uint32>(target.bufferIndex));
+                    const SizeT stride = layout->Strides[target.bufferIndex];
                     if (stride == 0) continue;
                     capacityVertices = std::min<SizeT>(capacityVertices, (target.end - target.start) / stride);
                 }
                 if (capacityVertices == ~SizeT(0)) capacityVertices = 0;
-                if (BindScatterCaptureBuffer(program->GetTransformFeedbackPackedStride(), capacityVertices)) {
+                if (BindScatterCaptureBuffer(static_cast<SizeT>(layout->PackedStride), capacityVertices)) {
                     xfb.scattered = true;
-                    xfb.scatterProgram = program.Frontend;
-                    xfb.scatterArchive = program.Archive;
                     xfb.scatterCapacityVertices = capacityVertices;
                 } else {
                     // NO SPAN RATHER THAN A SPAN THAT WRITES SOMEWHERE ELSE. The ES program for a
@@ -217,7 +192,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     MGLOG_E_ONCE("StartPendingTransformFeedback: no scratch storage for a scattered capture "
                                  "(packed stride %zu, capacity %zu vertices); leaving the driver span CLOSED so the "
                                  "capture cannot land in a stale binding. Nothing will be captured.",
-                                 program->GetTransformFeedbackPackedStride(), capacityVertices);
+                                 static_cast<SizeT>(layout->PackedStride), capacityVertices);
                     xfb.targets.clear();
                     return;
                 }
@@ -245,12 +220,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // not have to know that.
                 MGLOG_E_ONCE("StartPendingTransformFeedback: the ES driver REJECTED "
                              "glBeginTransformFeedback(%s / 0x%04x) with %s - nothing will be captured. Backend "
-                             "program %u, %zu capture buffer(s), %zu target(s), mode=%s.",
+                             "program %u, %zu capture buffer(s), %zu target(s).",
                              MG_Util::ConvertGLEnumToString(xfb.primitiveMode).c_str(),
                              static_cast<unsigned>(xfb.primitiveMode),
                              MG_Util::ConvertGLEnumToString(beginError).c_str(), PrgramImpl::g_lastUsedBackendProgramId,
-                             bufferCount, xfb.targets.size(),
-                             MG_Util::ConvertGLEnumToString(program->GetTransformFeedbackBufferMode()).c_str());
+                             bufferCount, xfb.targets.size());
             }
             xfb.started = true;
         }
@@ -260,26 +234,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // SyncToBackend has already issued glDisableVertexAttribArray for these locations, so the ES
         // current value is what the shader will actually read.
         void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin,
-                                              const SharedPtr<MG_State::GLState::ProgramObject>& program) {
+                                              const MG_State::GLState::ProgramObject* program) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
             if (!program) return;
             if (!vaoTwin) return;
 
-            // P5e (vi), CONTRACT-P5E §5.1: the bound-VAO row is retired here. On the record arm
-            // the twin IS the bound vertex-elements CSO (the caller resolved it from
-            // st.the bound VAO), so "is a VAO bound" is already answered by vaoTwin being
-            // non-null and GetBoundVertexArray() has nothing left to add.
-            //
-            // WHAT IS NOT RETIRED HERE, and it is S4/pg's not vi's: the two program reads below
-            // (GetActiveAttributeLocationMask, GetAttribType). They are frontend object rows of
-            // the PROGRAM family and stay until pg carries the attribute mask and types in the
-            // ShaderCso record. Until then this function is still a frontend reader on the
-            // apply thread - a BARRIERED one, which is legal (§4.4 / ruling 4) and is why vi
-            // does its half now rather than waiting: the VAO half is what this package owns and
-            // leaving it would keep GetBoundVertexArray alive for a reason that is not the
-            // program's.
             const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
             if (!vao) return;
             const Uint32 configVersion = vao->GetConfigVersion();
@@ -347,137 +308,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        // P5e (pa), CONTRACT-P5E §5.5 / §5.8 (ruling ID-81): THE SAME SYNC, OFF THE RECORD.
-        //
-        // The overload above is the MONOLITH GLUE and keeps its text token for token; this one is
-        // what the handle arm calls, and it answers the note vi left inside it - "the two program
-        // reads below (GetActiveAttributeLocationMask, GetAttribType) ... stay until pg carries
-        // the attribute mask and types in the ShaderCso record". pg's archive carries both:
-        // `attribs` and `attribTypes` are members of LinkArtifacts, the record ADOPTS the whole of
-        // it at create_shader_state, and neither is one of the three post-link mutable fields the
-        // bindings tails exist for (glUniformBlockBinding / glUniform1i on a sampler /
-        // glShaderStorageBlockBinding move those, and nothing moves these without a relink, which
-        // re-issues the create). So this arm adds NOTHING to the wire and changes no record - it
-        // reads rows that already arrived.
-        //
-        // WHY A SECOND FUNCTION rather than an `#if` inside the body above: §5.8's idiom, and G1 -
-        // the frontend overload's preprocessed text does not move, so the pull build gains no
-        // symbol and no byte. The price is that vi's memo arm is COPIED rather than shared; a
-        // shared tail would have rewritten the pull build's one, which G1 measures at 0/0/0/0.
-        void SyncCurrentVertexAttributeValues(BackendVertexArrayObject* vaoTwin, MG_Pipe::MGPipeHandle cso) {
-#ifdef TRACY_ENABLE
-            ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
-#endif
-            // THE SAME THREE-PART TEST SyncCurrentProgramByHandle MAKES, from the descriptor, and
-            // it is this arm's spelling of `if (!program) return;` above rather than a weaker one.
-            // LinkStatus is a FIELD and not an implication (ID-88): create_shader_state is
-            // re-issued at every link that moves the link version and a FAILED relink of a bound
-            // program moves it too, so "a record exists" and "the program linked" are different
-            // statements. A program that did not link, or whose SPIR-V never arrived, is one the
-            // same Prepare has just bound program 0 for - there is no shader to feed a current
-            // generic attribute to, which is what the frontend arm gets from an unlinked
-            // program's empty `attribs`.
-            const MG_Pipe::MGPipeShaderCsoRecord* const record = PipeShaderCsoRecordForHandle(cso);
-            if (record == nullptr || record->Desc.LinkStatus == 0 || record->Desc.SpirvStatus == 0) {
-                return;
-            }
-            // A NULL ARCHIVE ON THIS ARM IS A NAMED REFUSAL, NEVER A FALL-BACK TO THE FRONTEND -
-            // the shape of RefuseNullFrontendTextureOffTheHandleArm / MGB_TEXTURE_RECORD_ARM_-
-            // SELECTED (Managers.cpp, ID-110). This function is reached from ProgramHandleArm()
-            // only, i.e. Transport != Monolith AND the program subsystem bit, and under a
-            // transport pg fills Archive at every create_shader_state; so a LIVE record with a
-            // LINKED descriptor and no archive is a seam defect and not a state a draw may run
-            // in. Reaching back for GetProgramForDraw() here would answer the two rows out of the
-            // client's own live LinkArtifacts - the memory Link() replaces in place, i.e. exactly
-            // the read this package retires - and would do it behind a picture that still looks
-            // right, which is what the subsystem A/B exists to expose.
-            if (!record->Archive) {
-                MGLOG_F("MGPipe: Fatal{RoleViolation, \"program-handle-arm\"} - "
-                        "SyncCurrentVertexAttributeValues needs the active-attribute mask and the "
-                        "attribute types of ShaderCso {%u, %u} and that record carries no "
-                        "server-owned archive. The arm is selected by Transport != Monolith AND "
-                        "the program subsystem bit (CONTRACT-P5E §5.8, ID-81), so this record's "
-                        "create_shader_state was applied under a transport and must have adopted "
-                        "one; the frontend ProgramObject is not a fall-back here, it IS the client "
-                        "memory this row retires",
-                        cso.Slot, cso.Gen);
-                std::abort();
-            }
-            const MG_State::GLState::LinkArtifacts& link = record->Archive->Link;
-            if (!vaoTwin) return;
-
-            // vi's half, unchanged in meaning and copied rather than shared (see above). The two
-            // family bits are independent A/Bs, so a program on the handle arm says nothing about
-            // whether the vertex-input family is - this arm has to carry both of vi's.
-            const auto* vao = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
-            if (!vao) return;
-            const Uint32 configVersion = vao->GetConfigVersion();
-
-            // ProgramObject::GetActiveAttributeLocationMask, over the archive's own `attribs`:
-            // the same 32-location bound and the same "an empty name is not an active attribute"
-            // rule, computed where the names live instead of through an accessor MG_Backend
-            // cannot reach without a frontend object.
-            Uint32 activeAttribMask = 0;
-            {
-                const SizeT attribCount = std::min<SizeT>(link.attribs.size(), 32);
-                for (SizeT index = 0; index < attribCount; ++index) {
-                    if (!link.attribs[index].empty()) activeAttribMask |= (1u << index);
-                }
-            }
-            if (activeAttribMask == 0) return;
-
-            auto& memo = vaoTwin->GetPendingAttribValueMaskMemo();
-            if (!memo.valid || memo.configVersion != configVersion || activeAttribMask != memo.activeMask) {
-                Uint32 pending = 0;
-                for (Uint32 remaining = activeAttribMask; remaining != 0; remaining &= remaining - 1) {
-                    const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
-                    if (location >= MG_Pipe::kMGPipeMaxVertexAttribs || !vao->IsAttributeEnabled(location)) {
-                        pending |= (1u << location);
-                    }
-                }
-                memo.configVersion = configVersion;
-                memo.activeMask = activeAttribMask;
-                memo.pendingMask = pending;
-                memo.valid = true;
-            }
-            // Plus the enabled arrays the walk had to disable (Managers.h, GetDisabledEnabledAttribMask).
-            const Uint32 unavailable = vaoTwin->GetDisabledEnabledAttribMask();
-            const Uint32 pendingMask = memo.pendingMask | (unavailable & memo.activeMask);
-            if (pendingMask == 0) return;
-
-            for (Uint32 remaining = pendingMask; remaining != 0; remaining &= remaining - 1) {
-                const Uint32 location = static_cast<Uint32>(std::countr_zero(remaining));
-
-                // BOUNDS-CHECKED, exactly as ProgramObject::GetAttribType is not: the frontend's
-                // form indexes attribTypes raw because the mask it walked came off the same
-                // artifacts instance, and here the two vectors arrived over a wire. A short tail
-                // is an archive whose halves disagree; 0 classifies as Unsupported and says so
-                // below rather than reading past the end.
-                const GLenum attribType = location < link.attribTypes.size() ? link.attribTypes[location] : 0;
-                const auto& currentValue = MG_Pipe::gPipeInputs->GetCurrentVertexAttribute(location);
-                const auto typeInfo = MG_State::GLState::ClassifyVertexAttribType(attribType);
-                switch (typeInfo.baseType) {
-                case MG_State::GLState::VertexAttribBaseType::Float:
-                    g_GLESFuncs.glVertexAttrib4fv(location, currentValue.floatValue.data());
-                    break;
-                case MG_State::GLState::VertexAttribBaseType::Int:
-                    g_GLESFuncs.glVertexAttribI4iv(location, currentValue.intValue.data());
-                    break;
-                case MG_State::GLState::VertexAttribBaseType::Uint:
-                    g_GLESFuncs.glVertexAttribI4uiv(location, currentValue.uintValue.data());
-                    break;
-                case MG_State::GLState::VertexAttribBaseType::Unsupported:
-                    // THE HANDLE, NOT A GL NAME: the server does not know the client's program
-                    // names and must not learn them (ProgramArchiveSource::Identity states the
-                    // same rule for the twin's log lines).
-                    MGLOG_E_ONCE("SyncCurrentVertexAttributeValues: ShaderCso {%u, %u} location=%u has no "
-                                 "enabled array and its shader input type 0x%x is not supported as a current "
-                                 "generic vertex attribute",
-                                 cso.Slot, cso.Gen, location, attribType);
-                    break;
-                }
-            }
-        }
     } // namespace VertexArrayImpl
 
     namespace TextureImpl {
@@ -676,7 +506,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return;
     }
 
-    static void RememberIndexedDrawPreparation(VertexArrayImpl::BackendVertexArrayObject* vao);
+    static void RememberIndexedDrawPreparation(VertexArrayImpl::BackendVertexArrayObject* vao,
+                                               MG_State::GLState::ProgramObject* frontendProgram);
 
     void PrepareForDraw(DrawSyncFlags syncBit) {
 #ifdef TRACY_ENABLE
@@ -694,8 +525,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         BufferImpl::SyncDrawBuffers(vaoTwin, vao, indexed, Bool(syncBit & DrawSyncBit::IndirectBuffer));
         // The draw's integer arrays and the program's narrow-integer seeds (NarrowIntegerSeeds.h).
-        const MG_Pipe::MGPipeHandle programCso = MG_Pipe::MGPipeApplier().DrawProgram;
-        IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(programCso);
+        auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
+        IntegerAttributePlan integerPlan = ResolveIntegerAttributePlanForDraw(frontendProgram);
         if (vaoTwin) vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
         TextureImpl::SyncNeccessaryTextures(textureKeys);
         // A draw reads and writes through its image units too, so the unit bindings have to be
@@ -704,8 +535,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // moved under them.
         TextureImpl::SyncImageTextureBindingsForDraw(textureKeys);
         FramebufferImpl::SyncCurrentFBO();
-        const auto* programRecord = PrgramImpl::SyncCurrentProgramByHandle(programCso, true, &integerPlan);
-        if (DropRefusedNarrowIntegerSeeds(integerPlan, programCso) && vaoTwin)
+        auto* program = PrgramImpl::SyncCurrentProgram(frontendProgram, true, &integerPlan);
+        if (DropRefusedNarrowIntegerSeeds(integerPlan, frontendProgram, program) && vaoTwin)
             vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());
         RenderStateImpl::SyncRenderState();
 
@@ -722,16 +553,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, programCso);
+        if (program) VertexArrayImpl::SyncCurrentVertexAttributeValues(vaoTwin, frontendProgram);
 
-        BindCurrentTextures(textureKeys);
-        BindCurrentProgramWithResources(textureKeys, programCso, programRecord);
-        PushNarrowIntegerWidthsForDraw(integerPlan, programCso);
+        BindCurrentTextures(textureKeys, frontendProgram);
+        if (program) {
+            BindCurrentProgramWithResources(textureKeys, *frontendProgram, *program);
+            PushNarrowIntegerWidthsForDraw(integerPlan, program);
+        }
 
         // Last: opening the capture span needs the program current and the capture
         // buffers bound, and ES rejects most binding changes once it is open.
         XfbImpl::StartPendingTransformFeedback();
-        if (syncBit & DrawSyncBit::IndexBuffer) RememberIndexedDrawPreparation(vaoTwin);
+        if (syncBit & DrawSyncBit::IndexBuffer) RememberIndexedDrawPreparation(vaoTwin, frontendProgram);
     }
 
     // Resolves every frontend texture unit's textures onto the backend context. Returns
@@ -999,33 +832,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // pyramid downsample reading a stale unit-0 binding instead of the depth
     // attachment).
     //
-    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys) {
+    void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
+                             const MG_State::GLState::ProgramObject* program) {
 #ifdef TRACY_ENABLE
         ZoneScopedNC("BindCurrentTextures", TRACY_ZONECOLOR_BACKEND);
 #endif
         // Units past the frontend's high-water mark have provably-empty slots.
         const Int maxTouchedUnit = keys.maxTouchedUnit;
 
-        // P5e (tx2) / ruling 6: on the handle arm the key is the applier's rows and nothing
-        // frontend - INCLUDING the entry selection, which used the frontend program's address.
-        // maxTouchedUnit stays in it because the unbind sweep this memo replays is bounded by it.
-        MG_Pipe::MGPipeHandle drawProgram = MG_Pipe::kMGPipeNullHandle;
-        Uint64 shaderCsoSerial = 0;
-        Uint64 bindingsSerial = 0;
-        Uint64 samplerViewsSerial = 0;
-        Uint64 contextSerial = 0;
-        const auto& st = MG_Pipe::MGPipeApplier();
-        drawProgram = st.DrawProgram;
-        samplerViewsSerial = st.SamplerViewsSerial;
-        contextSerial = st.ContextSerial;
-        if (const auto* cso = PipeShaderCsoRecordForHandle(drawProgram)) {
-            shaderCsoSerial = cso->Serial;
-            bindingsSerial = cso->BindingsSerial;
-        }
+        const Uint64 programLifetime = program ? program->GetLifetimeId() : 0;
+        const Uint32 programLinkVersion = program ? program->GetLinkVersion() : 0;
+        const Uint32 programBindingVersion = program ? program->GetBackendStateVersion() : 0;
+        const auto& state = MG_Pipe::MGPipeApplier();
+        const Uint64 samplerViewsSerial = state.SamplerViewsSerial;
+        const Uint64 contextSerial = state.ContextSerial;
         ResolvedTextureBindingMemo* memoSlot = nullptr;
         for (auto& candidate : g_resolvedTextureBindingMemos) {
-            if (candidate.valid && candidate.drawProgram.Slot == drawProgram.Slot &&
-                candidate.drawProgram.Gen == drawProgram.Gen) {
+            if (candidate.valid && candidate.programLifetime == programLifetime) {
                 memoSlot = &candidate;
                 break;
             }
@@ -1040,9 +863,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const SizeT shadowBytes = static_cast<SizeT>(maxTouchedUnit + 1) * sizeof(TextureImpl::g_boundTexturesCache[0]);
         const Bool keysMatch =
             (memo.valid && memo.maxTouchedUnit == maxTouchedUnit && memo.contextSerial == contextSerial &&
-             memo.samplerViewsSerial == samplerViewsSerial && memo.drawProgram.Slot == drawProgram.Slot &&
-             memo.drawProgram.Gen == drawProgram.Gen && memo.shaderCsoSerial == shaderCsoSerial &&
-             memo.bindingsSerial == bindingsSerial && memo.contextGeneration == g_backendContextGeneration);
+             memo.samplerViewsSerial == samplerViewsSerial && memo.programLifetime == programLifetime &&
+             memo.programLinkVersion == programLinkVersion && memo.programBindingVersion == programBindingVersion &&
+             memo.contextGeneration == g_backendContextGeneration);
         // Short-circuited: the shadow compare is only meaningful once the key (and with it the
         // snapshotted row count) matches.
         if (!keysMatch ||
@@ -1051,9 +874,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (ResolveAndBindUnitTextures(maxTouchedUnit)) {
                 memo.maxTouchedUnit = maxTouchedUnit;
                 memo.contextGeneration = g_backendContextGeneration;
-                memo.drawProgram = drawProgram;
-                memo.shaderCsoSerial = shaderCsoSerial;
-                memo.bindingsSerial = bindingsSerial;
+                memo.programLifetime = programLifetime;
+                memo.programLinkVersion = programLinkVersion;
+                memo.programBindingVersion = programBindingVersion;
                 memo.samplerViewsSerial = samplerViewsSerial;
                 memo.contextSerial = contextSerial;
                 std::memcpy(memo.boundTextures.data(), TextureImpl::g_boundTexturesCache.data(), shadowBytes);
@@ -1065,7 +888,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void BindCurrentTextures() {
-        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys());
+        BindCurrentTextures(TextureImpl::CaptureDrawTextureSyncKeys(), MG_State::pGLContext->GetProgramForDraw().get());
     }
 
     template <Bool usePreparedRing = false>
@@ -1107,23 +930,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, 0, id);
     }
 
-    static void SyncDrawGlobalConstants(PrgramImpl::BackendProgramObjectImpl& program, MG_Pipe::MGPipeHandle cso,
-                                        const MG_Pipe::MGPipeShaderCsoRecord& record) {
-        const Uint size = record.Desc.GlobalUboSize;
+    static void SyncDrawGlobalConstants(PrgramImpl::BackendProgramObjectImpl& program,
+                                        const MG_State::GLState::ProgramObject& frontend) {
+        const Uint size = frontend.GetUBOSize();
         if (size == 0 || !program.HasGlobalUboBlock()) return;
-
-        const auto* constants = PrgramImpl::ResolveGlobalConstantsRecordForHandle(cso, size);
-        if (!constants) {
-            MGLOG_F("MGPipe: Fatal{UnmigratedVerb, \"set_global_constants\"} - the "
-                    "ShaderCso record {%u, %u} does not answer the default uniform "
-                    "block for a draw of a program that declares %u bytes of it, and "
-                    "MapUBO() is the client's live scratch array",
-                    cso.Slot, cso.Gen, size);
-            std::abort();
-        }
         const SizeT bindSize = std::max<SizeT>(size, program.GetGlobalUboBackendBlockSize());
-        UploadDrawGlobalConstants(program, constants->GlobalConstants.data(), size, constants->GlobalConstantsVersion,
-                                  bindSize, CurrentFrameSerial());
+        UploadDrawGlobalConstants(program, frontend.GetUBOData(), size, frontend.GetUBOContentVersion(), bindSize,
+                                  CurrentFrameSerial());
     }
 
     namespace {
@@ -1136,8 +949,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint64 vaoLifetime = 0;
             Uint32 vaoConfig = 0;
             Uint64 indexLifetime = 0;
-            Uint64 constants = 0;
-            MG_Pipe::MGPipeHandle program{};
             Uint contextGeneration = 0;
             MG_State::GLState::GLContext* frontendContext = nullptr;
             MG_State::GLState::ProgramObject* frontendProgram = nullptr;
@@ -1267,7 +1078,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             } else {
                 g_GLESFuncs.glDrawElements(mode, count, type, indices);
             }
-            indexedDraw.deferredApplierResync = true;
             return true;
         }
 
@@ -1292,19 +1102,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     } // namespace
 
-    static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao) {
+    static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao,
+                                               MG_State::GLState::ProgramObject* frontendProgram) {
         indexedDraw.nativeBindingsReady = false;
         indexedDraw.tryNativeDraw = nullptr;
         if (!std::exchange(indexedDraw.canRememberBindings, false)) return;
         const auto& state = MG_Pipe::MGPipeApplier();
         auto* program = GetCurrentBackendProgram();
-        const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
         constexpr Uint32 stages =
             (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
-        if (!program || !record || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
-            (record->Desc.StageMask & ~stages) || state.IsTransformFeedbackActive || state.ShaderImageCount != 0 ||
-            !VertexArrayImpl::BoundIndexBuffer() || !DrawFramebufferReady(FramebufferTarget::Draw) ||
-            !DrawFramebufferReady(FramebufferTarget::Read))
+        if (!program || !frontendProgram || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
+            (frontendProgram->GetLinkedStageMask() & ~stages) || state.IsTransformFeedbackActive ||
+            state.ShaderImageCount != 0 || !VertexArrayImpl::BoundIndexBuffer() ||
+            !DrawFramebufferReady(FramebufferTarget::Draw) || !DrawFramebufferReady(FramebufferTarget::Read))
             return;
         if (program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16) return;
         const Uint32 end = state.SamplerViewStart + state.SamplerViewCount;
@@ -1321,30 +1131,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                  .vaoLifetime = frontendVao->GetLifetimeId(),
                                  .vaoConfig = frontendVao->GetConfigVersion(),
                                  .indexLifetime = index->GetLifetimeId(),
-                                 .constants = record->GlobalConstantsSerial,
-                                 .program = state.DrawProgram,
-                                 .contextGeneration = g_backendContextGeneration};
-        auto* frontendProgram = context ? context->GetCurrentProgram().get() : nullptr;
-        if (frontendProgram && !context->GetShareGroup()->HasSeveralContexts() &&
+                                 .contextGeneration = g_backendContextGeneration,
+                                 .frontendProgram = frontendProgram,
+                                 .backendProgram = program,
+                                 .frontendProgramLifetime = frontendProgram->GetLifetimeId(),
+                                 .frontendLinkVersion = frontendProgram->GetLinkVersion(),
+                                 .uboVersion = frontendProgram->GetUBOContentVersion()};
+        if (context->GetCurrentProgram().get() == frontendProgram && !context->GetShareGroup()->HasSeveralContexts() &&
             !context->ConditionalRenderDiscardsCommands() && !context->IsTransformFeedbackActive() &&
             !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) &&
-            !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex) &&
-            frontendProgram->GetUBOSize() == record->Desc.GlobalUboSize) {
+            !context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
             auto& prepared = g_preparedIndexedDraw;
             auto& mapTracker = MG_Record::PersistentMapTracker::Instance();
             prepared.frontendContext = context;
-            prepared.frontendProgram = frontendProgram;
-            prepared.backendProgram = program;
             prepared.persistentMaps = mapTracker.MemberCount() ? &mapTracker : nullptr;
-            prepared.frontendProgramLifetime = frontendProgram->GetLifetimeId();
-            prepared.frontendLinkVersion = frontendProgram->GetLinkVersion();
             prepared.uniformWriteSetVersion = frontendProgram->GetUniformWriteSetVersion();
             prepared.uboData = frontendProgram->GetUBOData();
-            prepared.globalUboSize = program->HasGlobalUboBlock() ? record->Desc.GlobalUboSize : 0;
+            prepared.globalUboSize = program->HasGlobalUboBlock() ? frontendProgram->GetUBOSize() : 0;
             prepared.globalUboBindSize =
                 std::max<SizeT>(prepared.globalUboSize, program->GetGlobalUboBackendBlockSize());
             if (prepared.globalUboSize > 0) prepared.globalUboRing = BufferImpl::PrepareIndexedDrawUboRing();
-            prepared.uboVersion = record->GlobalConstantsVersion;
             prepared.hasGpuWriteTargets = context->GetTouchedBufferBindingPointCount(BufferTarget::ShaderStorage) ||
                                           context->GetTouchedBufferBindingPointCount(BufferTarget::AtomicCounter) ||
                                           context->GetMaxTouchedImageUnit() >= 0;
@@ -1358,16 +1164,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Bool TryPrepareIndexedDraw() {
         if (!indexedDraw.reuseBindings || !indexedDraw.nativeBindingsReady) return false;
-        const auto& state = MG_Pipe::MGPipeApplier();
         auto& prepared = g_preparedIndexedDraw;
         if (prepared.context != CurrentNativeContextSerial() ||
             prepared.contextGeneration != g_backendContextGeneration || prepared.frame != CurrentFrameSerial() ||
-            prepared.buffers != BufferImpl::CurrentBufferMutationEpoch() || prepared.program != state.DrawProgram)
+            prepared.buffers != BufferImpl::CurrentBufferMutationEpoch())
             return false;
 
         auto* program = GetCurrentBackendProgram();
-        const auto* record = PipeShaderCsoRecordForHandle(state.DrawProgram);
-        if (!program || !record || program->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId)
+        const auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
+        if (!frontendProgram || frontendProgram != prepared.frontendProgram ||
+            frontendProgram->GetLifetimeId() != prepared.frontendProgramLifetime ||
+            frontendProgram->GetLinkVersion() != prepared.frontendLinkVersion || !program ||
+            program->GetBackendProgramId() != PrgramImpl::g_lastUsedBackendProgramId)
             return false;
         const auto* frontend = (*MG_State::pGLContext).GetBoundVertexArrayRaw();
         auto* index = VertexArrayImpl::BoundIndexBuffer();
@@ -1376,23 +1184,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
             prepared.indexLifetime != index->GetLifetimeId()) {
             auto* vao = VertexArrayImpl::GetVaoTwin(frontend);
             if (!vao) return false;
-            const auto plan = ResolveIntegerAttributePlanForDraw(state.DrawProgram);
+            const auto plan = ResolveIntegerAttributePlanForDraw(frontendProgram);
             if (plan.NeedsSeeds() || program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16)
                 return false;
             BufferImpl::SyncDrawBuffers(vao, frontend, true, false);
             if (prepared.buffers != BufferImpl::CurrentBufferMutationEpoch()) return false;
             vao->Sync(*frontend, plan, 0, index);
             vao->Bind();
-            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram);
+            VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, frontendProgram);
             RememberNativeIndexedVao(vao);
             prepared.vaoLifetime = frontend->GetLifetimeId();
             prepared.vaoConfig = frontend->GetConfigVersion();
             prepared.indexLifetime = index->GetLifetimeId();
         }
-        if (prepared.constants != record->GlobalConstantsSerial) {
-            SyncDrawGlobalConstants(*program, state.DrawProgram, *record);
-            prepared.constants = record->GlobalConstantsSerial;
-            prepared.uboVersion = record->GlobalConstantsVersion;
+        const Uint32 version = frontendProgram->GetUBOContentVersion();
+        if (prepared.uboVersion != version) {
+            SyncDrawGlobalConstants(*program, *frontendProgram);
+            prepared.uboVersion = version;
         }
         return true;
     }
@@ -1403,307 +1211,249 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // association must be rebuilt through the API). Compute dispatches depend on
     // this as much as draws do — e.g. Flywheel's cull shader reads the
     // _FlwFrameUniforms block and the _flw_depthPyramid sampler.
-    void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
-                                         const MG_Pipe::MGPipeShaderCsoRecord* programRecord) {
-        if (programRecord != nullptr) {
+    void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys,
+                                         const MG_State::GLState::ProgramObject& frontendProgram,
+                                         PrgramImpl::BackendProgramObjectImpl& backendProgram) {
 #ifdef TRACY_ENABLE
-            ZoneScopedNC("BindCurrentProgram", TRACY_ZONECOLOR_BACKEND);
+        ZoneScopedNC("BindCurrentProgram", TRACY_ZONECOLOR_BACKEND);
 #endif
-            PrgramImpl::BackendProgramObjectImpl* twin = nullptr;
-            // THE STASH, KEYED ON THE HANDLE (CONTRACT-P5E §5.5). SyncCurrentProgramByHandle
-            // wrote it a few lines ago in the same Prepare; the fallback is the by-handle
-            // resolver, which is record-first and touches no frontend identity - so unlike
-            // the frontend fallback below it is not a registry probe at all.
-            twin = PrgramImpl::g_currentDrawProgramHandle == programCso ? PrgramImpl::g_currentDrawBackendProgram
-                                                                        : nullptr;
-            if (!twin) twin = PrgramImpl::ResolveProgramTwin(programCso);
-            if (twin) {
-                auto& backendProgram = *twin;
-                backendProgram.Use();
+        backendProgram.Use();
+        SyncDrawGlobalConstants(backendProgram, frontendProgram);
 
-                SyncDrawGlobalConstants(backendProgram, programCso, *programRecord);
-
-                {
+        {
 #ifdef TRACY_ENABLE
-                    ZoneScopedNC("UpdateUBO", TRACY_ZONECOLOR_BACKEND);
+            ZoneScopedNC("UpdateUBO", TRACY_ZONECOLOR_BACKEND);
 #endif
-                    // Normal UBOs: backend block indices and glUniformBlockBinding
-                    // assignments are cached at link time; per draw only the buffer
-                    // bindings are re-established (they follow frontend binding points).
-                    const auto& blockBackendIndices = backendProgram.GetUniformBlockBackendIndices();
-                    const auto uboCount = static_cast<Int>(blockBackendIndices.size());
-                    // Pre-loop epoch read; the per-resource drawCleanEpoch stamps below
-                    // follow the same stamp-the-pre-read-value rule as the VAO memo
-                    // (Managers.h documents the contract and the mutation-site list).
-                    const Uint64 bufferEpoch = uboCount > 0 ? BufferImpl::CurrentUniformBufferMutationEpoch() : 0;
-                    Uint lastUBOBinding = 0; // binding 0 is reserved for the global UBO
-                    for (Int i = 0; i < uboCount; ++i) {
-                        ++lastUBOBinding;
-                        if (blockBackendIndices[i] < 0) {
-                            continue;
-                        }
+            // Normal UBOs: backend block indices and glUniformBlockBinding
+            // assignments are cached at link time; per draw only the buffer
+            // bindings are re-established (they follow frontend binding points).
+            const auto& blockBackendIndices = backendProgram.GetUniformBlockBackendIndices();
+            const auto uboCount = static_cast<Int>(blockBackendIndices.size());
+            // Pre-loop epoch read; the per-resource drawCleanEpoch stamps below
+            // follow the same stamp-the-pre-read-value rule as the VAO memo
+            // (Managers.h documents the contract and the mutation-site list).
+            const Uint64 bufferEpoch = uboCount > 0 ? BufferImpl::CurrentUniformBufferMutationEpoch() : 0;
+            Uint lastUBOBinding = 0; // binding 0 is reserved for the global UBO
+            for (Int i = 0; i < uboCount; ++i) {
+                ++lastUBOBinding;
+                if (blockBackendIndices[i] < 0) {
+                    continue;
+                }
 
-                        // Connect buffer to backend binding point.
-                        //
-                        // P5e (pg): glUniformBlockBinding MOVES THIS AFTER THE LINK, so it is
-                        // one of the three post-link mutable reflection fields the archive alone
-                        // cannot answer - set_program_bindings' first tail carries it, dense in
-                        // this very index space. The BINDING POINT it names is sb's row (the
-                        // GetBufferBindingPoint below); this line is the boundary S4 R5 named.
-                        auto binding = PrgramImpl::ProgramBlockBindingFromRecord(*programRecord, i);
-                        auto& ctx = *MG_State::pGLContext;
-                        if (binding >= ctx.GetTouchedBufferBindingPointCount(BufferTarget::Uniform)) continue;
-                        const auto& point = ctx.GetBufferBindingPoint(BufferTarget::Uniform, binding);
-                        auto* buffer = point.GetBoundObject().get();
-                        if (!buffer) continue;
-                        // The clean probe is the SAME five questions IsBufferDrawClean asks
-                        // the frontend object, asked by handle: the twin's identity, the
-                        // resource record's Serial against the twin's synced one, and the
-                        // pending-work sets - all server-owned (D-A4). The drawCleanEpoch
-                        // short-circuit is unchanged; it was never the point read.
-                        auto* backendResource = BufferImpl::FindBufferResource(buffer);
-                        if (!backendResource || backendResource->drawCleanEpoch != bufferEpoch) {
-                            if (backendResource && BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
-                                const Bool roleAdded =
-                                    BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
-                                backendResource->drawCleanEpoch = roleAdded ? 0 : bufferEpoch;
-                            } else {
-                                backendResource = BufferImpl::EnsureBufferResource(buffer);
-                                const Bool roleAdded =
-                                    BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
-                                if (backendResource && !roleAdded &&
-                                    BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
-                                    backendResource->drawCleanEpoch = bufferEpoch;
-                                }
-                            }
+                // Connect buffer to backend binding point.
+                //
+                const Uint binding = frontendProgram.GetUniformBlockBinding(i);
+                auto& ctx = *MG_State::pGLContext;
+                if (binding >= ctx.GetTouchedBufferBindingPointCount(BufferTarget::Uniform)) continue;
+                const auto& point = ctx.GetBufferBindingPoint(BufferTarget::Uniform, binding);
+                auto* buffer = point.GetBoundObject().get();
+                if (!buffer) continue;
+                // The clean probe is the SAME five questions IsBufferDrawClean asks
+                // the frontend object, asked by handle: the twin's identity, the
+                // resource record's Serial against the twin's synced one, and the
+                // pending-work sets - all server-owned (D-A4). The drawCleanEpoch
+                // short-circuit is unchanged; it was never the point read.
+                auto* backendResource = BufferImpl::FindBufferResource(buffer);
+                if (!backendResource || backendResource->drawCleanEpoch != bufferEpoch) {
+                    if (backendResource && BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
+                        const Bool roleAdded =
+                            BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
+                        backendResource->drawCleanEpoch = roleAdded ? 0 : bufferEpoch;
+                    } else {
+                        backendResource = BufferImpl::EnsureBufferResource(buffer);
+                        const Bool roleAdded =
+                            BufferImpl::MarkBufferDrawRole(backendResource, BufferImpl::kBufferDrawRoleUniform);
+                        if (backendResource && !roleAdded && BufferImpl::IsBufferDrawClean(buffer, backendResource)) {
+                            backendResource->drawCleanEpoch = bufferEpoch;
                         }
-                        if (backendResource && backendResource->id != 0) {
-                            // WHOLE-VS-RANGE IS THE RECORD's TEST, not `range.end == 0`: a
-                            // base binding travels as kMGPipeWholeBuffer precisely so the
-                            // extent is re-resolved HERE, against the storage this server
-                            // holds, rather than frozen at the client's emission.
-                            const auto range = point.GetRange();
-                            if (!point.HasExplicitRange()) {
-                                BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, lastUBOBinding,
-                                                                 backendResource->id);
-                            } else {
-                                const SizeT storage = backendResource->storageSize;
-                                const SizeT rangeStart = std::min<SizeT>(range.start, storage);
-                                const SizeT rangeEnd = std::min<SizeT>(range.end, storage);
-                                BufferImpl::BindBufferRangeCached(
-                                    GL_UNIFORM_BUFFER, lastUBOBinding, backendResource->id,
-                                    static_cast<GLintptr>(rangeStart), static_cast<GLsizeiptr>(rangeEnd - rangeStart));
-                            }
-                        } else {
-                            MGLOG_E_ONCE("No backend buffer found for UBO binding, cannot bind UBO.");
-                        }
-                        continue;
                     }
                 }
-
-                // Atomic counter buffers. Bound here rather than beside the storage-buffer sync
-                // in SyncNeccessaryBuffers because the reserved slot the transpiled ESSL reads
-                // them at is PROGRAM state: it is `top - GL binding` for the counter blocks THIS
-                // program declares, and no other program's blocks live there. Both the draw and
-                // the dispatch path reach this, which is what a compute-shader counter needs.
-                if (!backendProgram.GetAtomicCounterBindings().empty()) {
-                    BufferImpl::SyncAtomicCounterBuffers(backendProgram.GetAtomicCounterBindings(),
-                                                         backendProgram.GetAtomicCounterEsslBindingTop());
+                if (backendResource && backendResource->id != 0) {
+                    // WHOLE-VS-RANGE IS THE RECORD's TEST, not `range.end == 0`: a
+                    // base binding travels as kMGPipeWholeBuffer precisely so the
+                    // extent is re-resolved HERE, against the storage this server
+                    // holds, rather than frozen at the client's emission.
+                    const auto range = point.GetRange();
+                    if (!point.HasExplicitRange()) {
+                        BufferImpl::BindBufferBaseCached(GL_UNIFORM_BUFFER, lastUBOBinding, backendResource->id);
+                    } else {
+                        const SizeT storage = backendResource->storageSize;
+                        const SizeT rangeStart = std::min<SizeT>(range.start, storage);
+                        const SizeT rangeEnd = std::min<SizeT>(range.end, storage);
+                        BufferImpl::BindBufferRangeCached(GL_UNIFORM_BUFFER, lastUBOBinding, backendResource->id,
+                                                          static_cast<GLintptr>(rangeStart),
+                                                          static_cast<GLsizeiptr>(rangeEnd - rangeStart));
+                    }
+                } else {
+                    MGLOG_E_ONCE("No backend buffer found for UBO binding, cannot bind UBO.");
                 }
+                continue;
+            }
+        }
 
-                {
+        // Atomic counter buffers. Bound here rather than beside the storage-buffer sync
+        // in SyncNeccessaryBuffers because the reserved slot the transpiled ESSL reads
+        // them at is PROGRAM state: it is `top - GL binding` for the counter blocks THIS
+        // program declares, and no other program's blocks live there. Both the draw and
+        // the dispatch path reach this, which is what a compute-shader counter needs.
+        if (!backendProgram.GetAtomicCounterBindings().empty()) {
+            BufferImpl::SyncAtomicCounterBuffers(backendProgram.GetAtomicCounterBindings(),
+                                                 backendProgram.GetAtomicCounterEsslBindingTop());
+        }
+
+        {
 #ifdef TRACY_ENABLE
-                    ZoneScopedNC("BindSamplerUnit", TRACY_ZONECOLOR_BACKEND);
+            ZoneScopedNC("BindSamplerUnit", TRACY_ZONECOLOR_BACKEND);
 #endif
-                    // Sampler unit binding: backend locations are cached at link time;
-                    // glUniform1i is program state, so it is only re-issued when the
-                    // frontend-assigned unit differs from what this program last saw.
+            // Sampler unit binding: backend locations are cached at link time;
+            // glUniform1i is program state, so it is only re-issued when the
+            // frontend-assigned unit differs from what this program last saw.
+            //
+            // The whole pass sits behind the per-twin SamplerPassMemo (see its
+            // declaration for the invalidation enumeration): while the keys hold
+            // and every previously touched unit's sampler-shadow row is exactly
+            // what this pass last left there, re-running it is a provable no-op.
+            auto& samplerPassMemo = backendProgram.GetSamplerPassMemo();
+            const Uint32 programBackendStateVersion = frontendProgram.GetBackendStateVersion();
+            Bool samplerPassClean = samplerPassMemo.valid && samplerPassMemo.contextId == keys.contextId &&
+                                    samplerPassMemo.unitBindingsEpoch == keys.unitBindingsEpoch &&
+                                    samplerPassMemo.samplingGeneration == keys.samplingGeneration &&
+                                    samplerPassMemo.backendStateVersion == programBackendStateVersion &&
+                                    samplerPassMemo.textureContextGeneration == g_backendContextGeneration;
+            if (samplerPassClean) {
+                for (Uint i = 0; i < samplerPassMemo.count; ++i) {
+                    if (SamplerImpl::g_boundSamplersCache[samplerPassMemo.units[i]] != samplerPassMemo.rows[i]) {
+                        samplerPassClean = false;
+                        break;
+                    }
+                }
+            }
+            if (!samplerPassClean) {
+                constexpr SizeT kMaxMemoEntries = PrgramImpl::BackendProgramObjectImpl::SamplerPassMemo::kMaxEntries;
+                samplerPassMemo.valid = false;
+                samplerPassMemo.count = 0;
+                Bool memoisable = true;
+                for (auto& samplerBinding : backendProgram.GetSamplerUniformBindings()) {
+                    const Int unit = frontendProgram.GetUniformSamplerOrImageUnitIndex(samplerBinding.frontendLocation);
+                    if (unit == -1) continue;
+                    // Record the touched unit for the memo; a pass touching more
+                    // units than the memo can carry (or an out-of-range unit)
+                    // simply never memoises.
+                    if (memoisable && samplerPassMemo.count < kMaxMemoEntries && unit >= 0 &&
+                        unit < static_cast<Int>(SamplerImpl::g_boundSamplersCache.size())) {
+                        samplerPassMemo.units[samplerPassMemo.count++] = static_cast<Uint8>(unit);
+                    } else {
+                        memoisable = false;
+                    }
+                    if (samplerBinding.lastAssignedUnit != unit) {
+                        g_GLESFuncs.glUniform1i(samplerBinding.backendLocation, unit);
+                        samplerBinding.lastAssignedUnit = unit;
+                    }
+
+                    // P5e (tx2), CONTRACT-P5E §5.3. THE SAMPLER PASS, FROM RECORDS.
                     //
-                    // The whole pass sits behind the per-twin SamplerPassMemo (see its
-                    // declaration for the invalidation enumeration): while the keys hold
-                    // and every previously touched unit's sampler-shadow row is exactly
-                    // what this pass last left there, re-running it is a provable no-op.
-                    auto& samplerPassMemo = backendProgram.GetSamplerPassMemo();
-                    // P5e (pg), CONTRACT-P5E §5.5: THE SAMPLER PASS MEMO KEYS ON BindingsSerial
-                    // on the handle arm. m_backendStateVersion is a frontend counter read on
-                    // every draw (kimi row 105); what it is standing in for here is "has a
-                    // sampler uniform's unit moved", and that is exactly what an applied
-                    // set_program_bindings means. Truncated to the memo's Uint32 field, which is
-                    // safe for a memo key - it is a change detector, not an ordering - and the
-                    // record's serial would need four billion binding records to wrap.
-                    const Uint32 programBackendStateVersion = static_cast<Uint32>(programRecord->BindingsSerial);
-                    Bool samplerPassClean = samplerPassMemo.valid && samplerPassMemo.contextId == keys.contextId &&
-                                            samplerPassMemo.unitBindingsEpoch == keys.unitBindingsEpoch &&
-                                            samplerPassMemo.samplingGeneration == keys.samplingGeneration &&
-                                            samplerPassMemo.backendStateVersion == programBackendStateVersion &&
-                                            samplerPassMemo.textureContextGeneration == g_backendContextGeneration;
-                    if (samplerPassClean) {
-                        for (Uint i = 0; i < samplerPassMemo.count; ++i) {
-                            if (SamplerImpl::g_boundSamplersCache[samplerPassMemo.units[i]] !=
-                                samplerPassMemo.rows[i]) {
-                                samplerPassClean = false;
-                                break;
-                            }
+                    // Four frontend reads used to live in this loop body and every one of
+                    // them has a carrier: the unit's sampler object is
+                    // st.BoundSamplerStates[u] (null = the texture's built-in sampler, which
+                    // is TextureResources[view.Texture].Params.BuiltinSampler); its fifteen
+                    // values - lodBias among them - are the CSO record's
+                    // (MGPipeValueTypes.h); and the sampled texture's FORMAT, which decides
+                    // the raw-depth-fetch substitution, is
+                    // SamplerViewCsos[View].View.InternalFormat.
+                    //
+                    // THE SUBSTITUTION ITSELF STAYS ON THE SERVER (ARCHITECTURE.md §5.5
+                    // assigns it there by name); what moves is where its two inputs come
+                    // from.
+                    const auto& st = MG_Pipe::MGPipeApplier();
+                    const auto index = static_cast<Uint32>(unit);
+                    const Bool inViewWindow = index >= st.SamplerViewStart &&
+                                              index - st.SamplerViewStart < st.SamplerViewCount &&
+                                              index < st.BoundSamplerViews.size();
+                    const MG_Pipe::MGPBoundView view =
+                        inViewWindow ? st.BoundSamplerViews[index] : MG_Pipe::MGPBoundView{};
+                    const Bool inStateWindow = index >= st.SamplerStateStart &&
+                                               index - st.SamplerStateStart < st.SamplerStateCount &&
+                                               index < st.BoundSamplerStates.size();
+                    const MG_Pipe::MGPipeHandle unitSampler =
+                        inStateWindow ? st.BoundSamplerStates[index] : MG_Pipe::kMGPipeNullHandle;
+
+                    // The EFFECTIVE sampler of the unit: the bound CSO if there is one,
+                    // else the sampled texture's built-in sampler CSO - exactly the
+                    // override order GL states and the pre-handle body spells with
+                    // `samplerObject ? ... : texture->GetSamplerObject()`.
+                    MG_Pipe::MGPipeHandle effectiveCso = unitSampler;
+                    if (MG_Pipe::MGPipeHandleIsNull(effectiveCso) && !MG_Pipe::MGPipeHandleIsNull(view.Texture)) {
+                        if (const auto* texRecord = PipeTextureRecordForHandle(view.Texture)) {
+                            effectiveCso = texRecord->Params.BuiltinSampler;
                         }
                     }
-                    if (!samplerPassClean) {
-                        constexpr SizeT kMaxMemoEntries =
-                            PrgramImpl::BackendProgramObjectImpl::SamplerPassMemo::kMaxEntries;
-                        samplerPassMemo.valid = false;
-                        samplerPassMemo.count = 0;
-                        Bool memoisable = true;
-                        for (auto& samplerBinding : backendProgram.GetSamplerUniformBindings()) {
-                            // P5e (pg): the unit glUniform1i put on this sampler - the second
-                            // of the three post-link mutable fields, carried sparse and ascending
-                            // by location in set_program_bindings' second tail.
-                            const auto unit = PrgramImpl::ProgramSamplerUnitFromRecord(*programRecord,
-                                                                                       samplerBinding.frontendLocation);
-                            if (unit == -1) continue;
-                            // Record the touched unit for the memo; a pass touching more
-                            // units than the memo can carry (or an out-of-range unit)
-                            // simply never memoises.
-                            if (memoisable && samplerPassMemo.count < kMaxMemoEntries && unit >= 0 &&
-                                unit < static_cast<Int>(SamplerImpl::g_boundSamplersCache.size())) {
-                                samplerPassMemo.units[samplerPassMemo.count++] = static_cast<Uint8>(unit);
-                            } else {
-                                memoisable = false;
-                            }
-                            if (samplerBinding.lastAssignedUnit != unit) {
-                                g_GLESFuncs.glUniform1i(samplerBinding.backendLocation, unit);
-                                samplerBinding.lastAssignedUnit = unit;
-                            }
+                    const MG_Pipe::MGPipeSamplerCsoRecord* effectiveCsoRecord =
+                        PipeSamplerCsoRecordForHandle(effectiveCso);
 
-                            // P5e (tx2), CONTRACT-P5E §5.3. THE SAMPLER PASS, FROM RECORDS.
-                            //
-                            // Four frontend reads used to live in this loop body and every one of
-                            // them has a carrier: the unit's sampler object is
-                            // st.BoundSamplerStates[u] (null = the texture's built-in sampler, which
-                            // is TextureResources[view.Texture].Params.BuiltinSampler); its fifteen
-                            // values - lodBias among them - are the CSO record's
-                            // (MGPipeValueTypes.h); and the sampled texture's FORMAT, which decides
-                            // the raw-depth-fetch substitution, is
-                            // SamplerViewCsos[View].View.InternalFormat.
-                            //
-                            // THE SUBSTITUTION ITSELF STAYS ON THE SERVER (ARCHITECTURE.md §5.5
-                            // assigns it there by name); what moves is where its two inputs come
-                            // from.
-                            const auto& st = MG_Pipe::MGPipeApplier();
-                            const auto index = static_cast<Uint32>(unit);
-                            const Bool inViewWindow = index >= st.SamplerViewStart &&
-                                                      index - st.SamplerViewStart < st.SamplerViewCount &&
-                                                      index < st.BoundSamplerViews.size();
-                            const MG_Pipe::MGPBoundView view =
-                                inViewWindow ? st.BoundSamplerViews[index] : MG_Pipe::MGPBoundView{};
-                            const Bool inStateWindow = index >= st.SamplerStateStart &&
-                                                       index - st.SamplerStateStart < st.SamplerStateCount &&
-                                                       index < st.BoundSamplerStates.size();
-                            const MG_Pipe::MGPipeHandle unitSampler =
-                                inStateWindow ? st.BoundSamplerStates[index] : MG_Pipe::kMGPipeNullHandle;
-
-                            // The EFFECTIVE sampler of the unit: the bound CSO if there is one,
-                            // else the sampled texture's built-in sampler CSO - exactly the
-                            // override order GL states and the pre-handle body spells with
-                            // `samplerObject ? ... : texture->GetSamplerObject()`.
-                            MG_Pipe::MGPipeHandle effectiveCso = unitSampler;
-                            if (MG_Pipe::MGPipeHandleIsNull(effectiveCso) &&
-                                !MG_Pipe::MGPipeHandleIsNull(view.Texture)) {
-                                if (const auto* texRecord = PipeTextureRecordForHandle(view.Texture)) {
-                                    effectiveCso = texRecord->Params.BuiltinSampler;
-                                }
-                            }
-                            const MG_Pipe::MGPipeSamplerCsoRecord* effectiveCsoRecord =
-                                PipeSamplerCsoRecordForHandle(effectiveCso);
-
-                            if (samplerBinding.lodBiasLocation >= 0) {
-                                const Float lodBias =
-                                    effectiveCsoRecord != nullptr ? effectiveCsoRecord->Params.lodBias : 0.0f;
-                                if (lodBias != samplerBinding.lastAssignedLodBias) {
-                                    g_GLESFuncs.glUniform1f(samplerBinding.lodBiasLocation, lodBias);
-                                    samplerBinding.lastAssignedLodBias = lodBias;
-                                }
-                            }
-
-                            // The last sample a usampler2DMS fetch may name, from the texture
-                            // actually bound: a stencil texture's real count is not an integer
-                            // color texture's. Keyed like the bias above - a texture's storage or
-                            // a unit's binding moving is what invalidates this pass's memo.
-                            if (samplerBinding.msSampleMaxLocation >= 0) {
-                                const Int sampleMax =
-                                    std::max(PipeTextureBackendSampleCountForHandle(view.Texture), 1) - 1;
-                                if (sampleMax != samplerBinding.lastAssignedMsSampleMax) {
-                                    g_GLESFuncs.glUniform1i(samplerBinding.msSampleMaxLocation, sampleMax);
-                                    samplerBinding.lastAssignedMsSampleMax = sampleMax;
-                                }
-                            }
-
-                            const auto* viewRecord = PipeSamplerViewRecordForHandle(view.View);
-                            const Bool sampledIsTexture2D =
-                                viewRecord != nullptr &&
-                                static_cast<TextureTarget>(viewRecord->View.Target) == TextureTarget::Texture2D;
-                            if (samplerBinding.uniformType == GL_SAMPLER_2D && sampledIsTexture2D &&
-                                effectiveCsoRecord != nullptr &&
-                                NeedsRawDepthFetchSampler(
-                                    effectiveCsoRecord->Params,
-                                    static_cast<TextureInternalFormat>(viewRecord->View.InternalFormat))) {
-                                GetRawDepthFetchSampler()->Bind(unit);
-                                MGLOG_D("Using raw depth fetch sampler on unit %d.", unit);
-                            } else if (!MG_Pipe::MGPipeHandleIsNull(unitSampler)) {
-                                // THE MINT IS GONE (§4.2): the unit's sampler is the CSO's own
-                                // twin, the same one BindCurrentUnitSamplers binds, so the two
-                                // arms cannot hand a unit back and forth between two driver
-                                // samplers - and there is no arm left that creates a twin from a
-                                // frontend SamplerObject.
-                                if (auto* csoTwin = SamplerImpl::ResolveSamplerCsoTwin(unitSampler)) {
-                                    csoTwin->Bind(unit);
-                                }
-                            } else {
-                                SamplerImpl::UnbindSampler(unit);
-                            }
-                            continue;
-                        }
-                        if (memoisable) {
-                            // Snapshot the rows AFTER the pass: they are exactly what a
-                            // clean replay must find untouched.
-                            for (Uint i = 0; i < samplerPassMemo.count; ++i) {
-                                samplerPassMemo.rows[i] = SamplerImpl::g_boundSamplersCache[samplerPassMemo.units[i]];
-                            }
-                            samplerPassMemo.contextId = keys.contextId;
-                            samplerPassMemo.unitBindingsEpoch = keys.unitBindingsEpoch;
-                            samplerPassMemo.samplingGeneration = keys.samplingGeneration;
-                            samplerPassMemo.backendStateVersion = programBackendStateVersion;
-                            samplerPassMemo.textureContextGeneration = g_backendContextGeneration;
-                            samplerPassMemo.valid = true;
+                    if (samplerBinding.lodBiasLocation >= 0) {
+                        const Float lodBias = effectiveCsoRecord != nullptr ? effectiveCsoRecord->Params.lodBias : 0.0f;
+                        if (lodBias != samplerBinding.lastAssignedLodBias) {
+                            g_GLESFuncs.glUniform1f(samplerBinding.lodBiasLocation, lodBias);
+                            samplerBinding.lastAssignedLodBias = lodBias;
                         }
                     }
+
+                    // The last sample a usampler2DMS fetch may name, from the texture
+                    // actually bound: a stencil texture's real count is not an integer
+                    // color texture's. Keyed like the bias above - a texture's storage or
+                    // a unit's binding moving is what invalidates this pass's memo.
+                    if (samplerBinding.msSampleMaxLocation >= 0) {
+                        const Int sampleMax = std::max(PipeTextureBackendSampleCountForHandle(view.Texture), 1) - 1;
+                        if (sampleMax != samplerBinding.lastAssignedMsSampleMax) {
+                            g_GLESFuncs.glUniform1i(samplerBinding.msSampleMaxLocation, sampleMax);
+                            samplerBinding.lastAssignedMsSampleMax = sampleMax;
+                        }
+                    }
+
+                    const auto* viewRecord = PipeSamplerViewRecordForHandle(view.View);
+                    const Bool sampledIsTexture2D =
+                        viewRecord != nullptr &&
+                        static_cast<TextureTarget>(viewRecord->View.Target) == TextureTarget::Texture2D;
+                    if (samplerBinding.uniformType == GL_SAMPLER_2D && sampledIsTexture2D &&
+                        effectiveCsoRecord != nullptr &&
+                        NeedsRawDepthFetchSampler(effectiveCsoRecord->Params, static_cast<TextureInternalFormat>(
+                                                                                  viewRecord->View.InternalFormat))) {
+                        GetRawDepthFetchSampler()->Bind(unit);
+                        MGLOG_D("Using raw depth fetch sampler on unit %d.", unit);
+                    } else if (!MG_Pipe::MGPipeHandleIsNull(unitSampler)) {
+                        // THE MINT IS GONE (§4.2): the unit's sampler is the CSO's own
+                        // twin, the same one BindCurrentUnitSamplers binds, so the two
+                        // arms cannot hand a unit back and forth between two driver
+                        // samplers - and there is no arm left that creates a twin from a
+                        // frontend SamplerObject.
+                        if (auto* csoTwin = SamplerImpl::ResolveSamplerCsoTwin(unitSampler)) {
+                            csoTwin->Bind(unit);
+                        }
+                    } else {
+                        SamplerImpl::UnbindSampler(unit);
+                    }
+                    continue;
                 }
-            } else {
-                g_GLESFuncs.glUseProgram(0);
-                PrgramImpl::g_lastUsedBackendProgramId = 0;
-                MGLOG_E_ONCE("No backend program found (maybe not synced) for current program, cannot use program.");
+                if (memoisable) {
+                    // Snapshot the rows AFTER the pass: they are exactly what a
+                    // clean replay must find untouched.
+                    for (Uint i = 0; i < samplerPassMemo.count; ++i) {
+                        samplerPassMemo.rows[i] = SamplerImpl::g_boundSamplersCache[samplerPassMemo.units[i]];
+                    }
+                    samplerPassMemo.contextId = keys.contextId;
+                    samplerPassMemo.unitBindingsEpoch = keys.unitBindingsEpoch;
+                    samplerPassMemo.samplingGeneration = keys.samplingGeneration;
+                    samplerPassMemo.backendStateVersion = programBackendStateVersion;
+                    samplerPassMemo.textureContextGeneration = g_backendContextGeneration;
+                    samplerPassMemo.valid = true;
+                }
             }
         }
     }
 
-    // Raw pointer: only ever used inside one GL entry point after PrepareForDraw/
-    // PrepareForCompute, where the current program (and therefore its registry twin)
-    // is pinned for the duration. Prefers the per-draw stash those preparations wrote.
+    // Borrowed from the frontend program for the duration of the prepared command.
     PrgramImpl::BackendProgramObjectImpl* GetCurrentBackendProgram() {
-        // P5e (pg), kimi row 107: THE PER-SUB-DRAW ROW. This is reached once per indirect
-        // sub-draw for the gl_DrawID / gl_BaseVertex / gl_BaseInstance uniforms, and before P5e
-        // every one of those pulled GetProgramForDraw() and, on a stash miss, probed the client
-        // allocator. On the handle arm the stash key is the applier's own DrawProgram and the
-        // miss path is the by-handle resolver, which is record-first and names no frontend
-        // identity - so the whole entry point leaves the frontend.
-        const MG_Pipe::MGPipeHandle cso = MG_Pipe::MGPipeApplier().DrawProgram;
-        if (MG_Pipe::MGPipeHandleIsNull(cso)) return nullptr;
-        const auto* const record = PrgramImpl::FindShaderCsoRecord(cso);
-        if (record == nullptr || record->Desc.LinkStatus == 0 || record->Desc.SpirvStatus == 0) {
-            return nullptr;
-        }
-        if (PrgramImpl::g_currentDrawProgramHandle == cso) {
-            return PrgramImpl::g_currentDrawBackendProgram;
-        }
-        return PrgramImpl::ResolveProgramTwin(cso);
+        return PrgramImpl::g_currentDrawBackendProgram;
     }
 
     void SetCurrentBaseInstance(Uint32 baseInstance) {
@@ -1743,17 +1493,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // flattening a batch that turns out to need per-sub-draw values is unrecoverable -
     // so an unanswerable program counts as needing them.
     Bool CurrentProgramMayNeedPerSubDrawBuiltins(Bool batchCarriesBaseVertices) {
-        const auto program = GetCurrentBackendProgram();
-        if (program == nullptr) return true;
-        // P5e (pg), kimi row 108: the same "is this twin current" question, from the record's
-        // serial instead of the frontend's link version. The ANSWER TO AN UNANSWERABLE PROGRAM
-        // IS STILL `true` - a flattened batch that turns out to need per-sub-draw values is
-        // unrecoverable, so "not known yet" has to count as "may need them", and a missing
-        // record is the most not-known-yet a program can be.
-        const auto* const record = PrgramImpl::FindShaderCsoRecord(MG_Pipe::MGPipeApplier().DrawProgram);
-        if (record == nullptr || program->GetSyncedShaderCsoSerial() != record->Serial) {
-            return true;
-        }
+        const auto* frontendProgram = MG_State::pGLContext->GetProgramForDraw().get();
+        if (!frontendProgram) return true;
+        const auto* program = PrgramImpl::FindProgramTwin(frontendProgram);
+        if (!program || program->GetSyncedLinkVersion() != frontendProgram->GetLinkVersion()) return true;
         return program->ReadsDrawID() || (batchCarriesBaseVertices && program->ReadsBaseVertex());
     }
 } // namespace MobileGL::MG_Backend::DirectGLES

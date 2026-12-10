@@ -1091,28 +1091,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace RenderStateImpl
 
     namespace PrgramImpl {
-        // The twin SyncCurrentProgram resolved for the draw/dispatch being prepared,
-        // consumed by BindCurrentProgramWithResources and the post-draw draw-parameter
-        // updates in the same GL entry point — they all used to repeat the registry
-        // Find. Valid only while the keyed frontend program is the current draw
-        // program: every consumer compares the raw key against GetProgramForDraw()
-        // before trusting the twin, and SyncCurrentProgram rewrites the pair at the
-        // top of every PrepareForDraw/PrepareForCompute, so a recycled address can
-        // never be consumed (the stale pair is overwritten before any consumer runs).
-        static const MG_State::GLState::ProgramObject* g_currentDrawFrontendProgram = nullptr;
-        BackendProgramObjectImpl* g_currentDrawBackendProgram = nullptr;
-        // P5e (pg), CONTRACT-P5E.md §5.5: THE SAME STASH, KEYED ON THE HANDLE. The raw frontend
-        // pointer above is one of the five frontend-keyed reads this family retires: every
-        // consumer compared it against GetProgramForDraw().get(), which under run-ahead is a
-        // pointer to an object the client may already have relinked or freed. The handle arm
-        // compares against MGPipeApplier().DrawProgram instead - a {slot, gen} the record
-        // carried, which cannot be recycled behind the server's back because the gen moves with
-        // the slot.
-        //
-        // BOTH HALVES SURVIVE because the two arms do (ruling 1): the pointer is the monolith
-        // glue's key and the handle is the transport's, and SyncCurrentProgram* clears the one
-        // it does not use so a stale key can never be consumed.
-        MG_Pipe::MGPipeHandle g_currentDrawProgramHandle = MG_Pipe::kMGPipeNullHandle;
+        thread_local BackendProgramObjectImpl* g_currentDrawBackendProgram = nullptr;
 
         // Memo of the per-draw enabled-draw-buffers walk feeding g_fragColorBroadcastCount:
         // the answer is a pure function of WHICH FBO is bound and its draw-buffer edits, so
@@ -1149,188 +1128,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool g_broadcastMemoHandleValid = false;
         static Uint g_broadcastMemoHandleCount = 1;
 
-        // P4a e4 (D-H6, D-H7). The ShaderCso record behind a handle, WITH the composite band
-        // resolved: the band starts at kMGPipeShaderCsoCompositeSlotBase and the applier keeps
-        // it in a second dense table indexed by (slot - base), because one composite in the
-        // slot-indexed vector would grow it to ~983k records. The SERVER STILL NEVER LEARNS IT
-        // IS A COMPOSITE - a composite handle is an ordinary ShaderCso handle and every call
-        // names it as one; this is an indexing detail, and it lives in one place so that only
-        // one reader has to know it.
-        const MG_Pipe::MGPipeShaderCsoRecord* FindShaderCsoRecord(MG_Pipe::MGPipeHandle handle) {
-            if (MG_Pipe::MGPipeHandleIsNull(handle)) return nullptr;
-            const auto& st = MG_Pipe::MGPipeApplier();
-            const Vector<MG_Pipe::MGPipeShaderCsoRecord>* table = nullptr;
-            Uint32 index = 0;
-            if (MG_Pipe::MGPipeIsCompositeShaderSlot(handle.Slot)) {
-                table = &st.CompositeShaderCsos;
-                index = handle.Slot - MG_Pipe::kMGPipeShaderCsoCompositeSlotBase;
-            } else {
-                table = &st.ShaderCsos;
-                index = handle.Slot;
-            }
-            // P4a decline-site P2: S - FLIPPED AT THE VERIFICATION ROUND to loud-once, and it
-            //   TELLS THE TWO BANDS APART as the review requires. An out-of-range ORDINARY slot
-            //   means the create_shader_state for this program never arrived - a client seam.
-            //   An out-of-range COMPOSITE index is a different finding entirely: that table is
-            //   dense and its band base is a fixed contract constant, so a handle above its end
-            //   is a mis-decoded slot, i.e. a CONTRACT-side bug, and saying "the record has not
-            //   arrived" about it would send the reader to the wrong package.
-            if (index >= table->size()) {
-                if (MG_Pipe::MGPipeIsCompositeShaderSlot(handle.Slot)) {
-                    MGLOG_E_ONCE("A program record does not describe the binding it names: composite "
-                                 "ShaderCso {slot %u, gen %u} decodes to band index %u but the "
-                                 "composite table holds %llu - the band base or the decode is wrong, "
-                                 "not the emission; running the frontend's own uniform block.",
-                                 static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                                 static_cast<unsigned>(index), static_cast<unsigned long long>(table->size()));
-                } else {
-                    MGLOG_E_ONCE("A program record does not describe the binding it names: ShaderCso "
-                                 "{slot %u, gen %u} is above the applier's table of %llu record(s), so "
-                                 "no create_shader_state for it has been applied; running the "
-                                 "frontend's own uniform block.",
-                                 static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                                 static_cast<unsigned long long>(table->size()));
-                }
-                return nullptr;
-            }
-            const MG_Pipe::MGPipeShaderCsoRecord& record = (*table)[index];
-            // P4a decline-site P3: S - FLIPPED AT THE VERIFICATION ROUND to loud-once, and it
-            //   is ID-8's stale-generation refusal: every GetOrCreate(handle) in the phase owes
-            //   one. On this tree a bound program whose record is dead, or whose generation has
-            //   moved under the handle, is a death/recycle seam - the emitter kept handing out
-            //   a handle it had retired, or minted a successor at the slot and never described
-            //   it - and the two causes are named apart because they point at different halves
-            //   of the client.
-            if (!record.Live || record.Gen != handle.Gen) {
-                MGLOG_E_ONCE("A program record does not describe the binding it names: ShaderCso "
-                             "{slot %u, gen %u} finds a %s record (generation %u); running the "
-                             "frontend's own uniform block.",
-                             static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                             record.Live ? "live but differently-generationed" : "dead",
-                             static_cast<unsigned>(record.Gen));
-                return nullptr;
-            }
-            return &record;
-        }
-
-        // The record whose GLOBAL CONSTANTS may be uploaded for this program, or null.
-        //
-        // Four things have to hold before the default uniform block is taken off a record
-        // rather than off the frontend program, and each of them is a way the two could
-        // legitimately disagree on a tree whose client half is mid-landing:
-        //
-        //   * the program has a handle at all, and the record at it is live;
-        //   * the record's own Desc names that same handle - the identity check, and the seam
-        //     where a mis-keyed emission becomes visible instead of becoming a wrong upload;
-        //   * the version is not the ~0u NEVER-UPLOADED SENTINEL, which the client must never
-        //     emit and which is what the record starts at;
-        //   * the block image is at least as long as the program says the block is, because
-        //     the upload copies GetUBOSize() bytes and a short record would read past it.
-        //
-        // Anything else and the frontend's own MapUBO answers, exactly as it does today.
-        // P5e (pg): `uboSize` is what the block image is checked against, and it is a PARAMETER
-        // now rather than a `program->GetUBOSize()` read inside the body - on the handle arm the
-        // size is the record's own Desc.GlobalUboSize and there is no ProgramObject to ask.
-        // `program` is null on that arm and is used for nothing but the monolith identity
-        // resolution below.
-        const MG_Pipe::MGPipeShaderCsoRecord* ResolveGlobalConstantsRecordForHandle(MG_Pipe::MGPipeHandle handle,
-                                                                                    Uint uboSize) {
-            const MG_Pipe::MGPipeShaderCsoRecord* const record = FindShaderCsoRecord(handle);
-            // P4a decline-site P4: S - FOLDED INTO P2/P3 AT THE VERIFICATION ROUND, which is
-            //   what the review asked for and is why this one stays silent: both reasons
-            //   FindShaderCsoRecord can answer null have just spoken for themselves, with the
-            //   band and the generation named. A third line here would say less and fire on
-            //   every one of them.
-            if (record == nullptr) return nullptr;
-            // P4a decline-site P5: S - THE PROGRAM SEAM, loud (MAJOR-3) and in the same
-            //   words as the framebuffer and image seams, so one grep polices all three. No
-            //   further flip. Unlike the image seam this one has no eager funnel to be wrong
-            //   at: the only caller is the global-UBO upload at the draw validate point, where
-            //   the record for THIS draw has been applied, so a descriptor that names a
-            //   different handle than the slot it sits in is always a mis-keyed emission.
-            if (record->Desc.Cso != handle) {
-                MGLOG_E_ONCE("A program record does not describe the binding it names: the ShaderCso "
-                             "record at {slot %u, gen %u} names {slot %u, gen %u} in its own "
-                             "descriptor; running the frontend's own uniform block.",
-                             static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                             static_cast<unsigned>(record->Desc.Cso.Slot), static_cast<unsigned>(record->Desc.Cso.Gen));
-                return nullptr;
-            }
-            // P4a decline-site P6: M, then S - FLIPPED AT THE VERIFICATION ROUND, and the
-            //   condition the review names is already the CALLER'S, so the test is not repeated
-            //   here. The ~0u NEVER-UPLOADED SENTINEL is what the record starts at and is
-            //   legitimate before the first set_global_constants for a program. But the only
-            //   caller of this function is the global-UBO upload, which runs inside
-            //   `currentProgram->GetUBOSize() > 0 && backendProgram.HasGlobalUboBlock()` - so
-            //   reaching this line at all means bit 12 is on, this program HAS a default
-            //   uniform block, and it is being drawn with no global constants ever emitted for
-            //   it. That is the seam defect, and it says so.
-            if (record->GlobalConstantsVersion == ~Uint32{0}) {
-                MGLOG_E_ONCE("A program record does not describe the binding it names: ShaderCso "
-                             "{slot %u, gen %u} still carries the never-uploaded sentinel at a draw "
-                             "of a program with a %u-byte default uniform block; running the "
-                             "frontend's own uniform block.",
-                             static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                             static_cast<unsigned>(uboSize));
-                return nullptr;
-            }
-            // P4a decline-site P7: S, and LOUD (ID-19) - this one is not a missing record,
-            //   it is PROTOCOL CORRUPTION. The upload copies GetUBOSize() bytes out of
-            //   GlobalConstants, so a shorter block image is a read past the end of the
-            //   applier's own buffer; no correct emitter can produce it, and quietly handing
-            //   the draw back to MapUBO() would file a memory-safety bug as a perf regression.
-            //
-            //   THE VERDICT IS THE ONE THE CONTRACT ALREADY SPELLS, and deliberately not a new
-            //   one: PipeApply.cpp's "the verdict of every trip wire in this file, in one
-            //   place" says a poison or verify build STOPS and writes the Fatal{} marker G4
-            //   greps the retrace logs for, while a shipped push build logs at error level and
-            //   carries on from a defined state. So the gate lanes - which is where a seam
-            //   defect has to be caught - never reach MapUBO() at all, and a shipped build does
-            //   not abort a running game over a client-side bug. If the integrator wants the
-            //   stop on every arm, it is one #if away and this comment is where to say so.
-            if (record->GlobalConstants.size() < static_cast<SizeT>(uboSize)) {
-#if MOBILEGL_PIPE_POISON
-                MGLOG_F("MGPipe: Fatal{ProtocolCorruption} "
-                        "A program record does not describe the binding it names: the ShaderCso "
-                        "record {slot %u, gen %u} carries a %llu-byte global-constant block for a "
-                        "%llu-byte default uniform block.",
-                        static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                        static_cast<unsigned long long>(record->GlobalConstants.size()),
-                        static_cast<unsigned long long>(uboSize));
-                std::abort();
-#else
-                MGLOG_E_ONCE("A program record does not describe the binding it names: the ShaderCso "
-                             "record {slot %u, gen %u} carries a %llu-byte global-constant block for a "
-                             "%llu-byte default uniform block; running the frontend's own uniform block.",
-                             static_cast<unsigned>(handle.Slot), static_cast<unsigned>(handle.Gen),
-                             static_cast<unsigned long long>(record->GlobalConstants.size()),
-                             static_cast<unsigned long long>(uboSize));
-#endif
-                return nullptr;
-            }
-            return record;
-        }
-
-        // Read from the frontend rather than from the backend framebuffer sync, which
-        // only runs later in PrepareForDraw: a program compiled against a stale count
-        // would not be relinked until the draw after the one that needed it.
-        //
-        // P5e (pg): ITS OWN FUNCTION AND ITS OWN POLICY, because the three callers want three
-        // different answers when the record arm has nothing to say:
-        //
-        //   FrontendFallback - the monolith arm, unchanged: read the draw-FBO binding slot.
-        //   RefuseFallback   - the handle arm AT A DRAW. With a live wire that binding slot is a
-        //                      BARRIER_PULLED row the client may already have moved, so a count
-        //                      read from it would compile the program against a framebuffer that
-        //                      is not the one being drawn to - silently, and only sometimes.
-        //                      The record is the answer or there is no answer (rule F).
-        //   RecordOnly       - the handle arm AT A DISPATCH. A compute program has no fragment
-        //                      stage and a dispatch has no draw framebuffer, so this count is not
-        //                      an input to what is being built; PrepareForCompute also does not
-        //                      run SyncCurrentFBO, so the framebuffer records are legitimately
-        //                      untrusted here and a refusal would abort a correct program. The
-        //                      previous resolution stands, which is what the monolith arm
-        //                      effectively does too when nothing rebound between the two calls.
         enum class BroadcastCountPolicy {
             FrontendFallback,
             RefuseFallback,
@@ -1411,62 +1208,29 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        // P5e (pg), CONTRACT-P5E.md §5.5: THE SAME SYNC, FROM THE HANDLE THE RECORD CARRIED.
-        // Two overloads and not an `#if` inside one body (ruling 1 / ID-81): the frontend one
-        // above is visibly the monolith-glue half, this one names no frontend object at all.
-        //
-        // WHAT THE NINE-CLAUSE CONDITION BECOMES, and the clause COUNT does not shrink - its
-        // inputs move (D-H5, §5.5):
-        //   GetLinkVersion()            -> record.Serial       vs GetSyncedShaderCsoSerial()
-        //   GetImageUnitVersion()       -> record.BindingsSerial vs GetSyncedBindingsSerial()
-        //   ComputeShaderStorage...()   -> record.Signature
-        //   GetLinkStatus/SpirvStatus   -> Desc.LinkStatus / Desc.SpirvStatus, above
-        // and the clamp masks, the broadcast count, ImageUnitFormatsStillMatch and the three
-        // patch clauses are unchanged - they are backend globals, fb's row and VALUE rows of the
-        // residual block, none of which this family owns.
-        const MG_Pipe::MGPipeShaderCsoRecord* SyncCurrentProgramByHandle(MG_Pipe::MGPipeHandle cso, Bool forDraw,
-                                                                         const IntegerAttributePlan* plan) {
+        BackendProgramObjectImpl* SyncCurrentProgram(MG_State::GLState::ProgramObject* program, Bool forDraw,
+                                                     const IntegerAttributePlan* plan) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
-
-            g_currentDrawFrontendProgram = nullptr;
             g_currentDrawBackendProgram = nullptr;
-            g_currentDrawProgramHandle = MG_Pipe::kMGPipeNullHandle;
-
-            const MG_Pipe::MGPipeShaderCsoRecord* const record = FindShaderCsoRecord(cso);
-            // THE SAME THREE-PART TEST THE FRONTEND ARM MAKES, from the descriptor. LinkStatus
-            // is a field rather than an implication (ID-88): create_shader_state is re-issued at
-            // every link that moves the link version and a FAILED relink of a bound program
-            // moves it too, so "a record exists" and "the program linked" are different
-            // statements. A program the frontend reports unlinked draws nothing, which is
-            // exactly what the monolith arm does with GetLinkStatus() == false.
-            if (record == nullptr || record->Desc.LinkStatus == 0 || record->Desc.SpirvStatus == 0) {
+            if (!program || !program->GetLinkStatus() || !program->GetSpirvStatus()) {
                 g_GLESFuncs.glUseProgram(0);
                 g_lastUsedBackendProgramId = 0;
                 return nullptr;
             }
-            // REFUSED at a draw, record-only at a dispatch: see the policy's own note.
             ResolveFragColorBroadcastCount(forDraw ? BroadcastCountPolicy::RefuseFallback
                                                    : BroadcastCountPolicy::RecordOnly);
 
-            BackendProgramObjectImpl* const twin = ResolveProgramTwin(cso);
-            if (twin == nullptr) {
-                // ResolveProgramTwin has already named the handle. A draw with no twin binds
-                // nothing, which is the visible no-op Use() makes of an unusable program rather
-                // than a draw with somebody else's shader.
-                g_GLESFuncs.glUseProgram(0);
-                g_lastUsedBackendProgramId = 0;
-                return record;
-            }
-            // Sticky for the twin's lifetime: a draw that needs the seeds rebuilds the program once.
-            if (plan != nullptr && plan->NeedsSeeds()) twin->NarrowIntegerSeeds().wanted = true;
-            if (!twin->GetBackendProgramId() || twin->GetSyncedShaderCsoSerial() != record->Serial ||
-                twin->NarrowIntegerSeeds().Stale() || twin->GetSyncedBindingsSerial() != record->BindingsSerial ||
+            auto* twin = EnsureProgramTwin(*program);
+            if (plan && plan->NeedsSeeds()) twin->NarrowIntegerSeeds().wanted = true;
+            if (!twin->GetBackendProgramId() || twin->GetSyncedLinkVersion() != program->GetLinkVersion() ||
+                twin->NarrowIntegerSeeds().Stale() ||
+                twin->GetSyncedImageUnitVersion() != program->GetImageUnitVersion() ||
                 twin->GetSnormFallbackClampOutputMask() != g_snormFallbackClampOutputMask ||
                 twin->GetUnormFallbackClampOutputMask() != g_unormFallbackClampOutputMask ||
                 twin->GetFragColorBroadcastCount() != g_fragColorBroadcastCount ||
-                twin->GetShaderStorageBlockBindingSignature() != record->Signature ||
+                twin->GetSyncedStorageBindingVersion() != program->GetStorageBlockBindingVersion() ||
                 !twin->ImageUnitFormatsStillMatch() ||
                 (twin->GetPassthroughTessControlPatchVertices() >= 0 &&
                  (twin->GetPassthroughTessControlPatchVertices() !=
@@ -1475,11 +1239,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                 MG_Pipe::gPipeInputs->GetPatchDefaultOuterLevel()) ||
                   !BitwiseEqual(twin->GetPassthroughTessControlInnerLevel(),
                                 MG_Pipe::gPipeInputs->GetPatchDefaultInnerLevel())))) {
-                twin->SyncToBackendByHandle(cso);
+                twin->Sync(*program);
             }
-            g_currentDrawProgramHandle = cso;
             g_currentDrawBackendProgram = twin;
-            return record;
+            return twin;
         }
     } // namespace PrgramImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

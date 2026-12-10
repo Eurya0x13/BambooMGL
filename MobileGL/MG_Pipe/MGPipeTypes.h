@@ -591,39 +591,6 @@ namespace MobileGL::MG_Pipe {
     inline constexpr Uint8 kMGPipeDepthStencilModeDepth = 0;   // GL_DEPTH_COMPONENT
     inline constexpr Uint8 kMGPipeDepthStencilModeStencil = 1; // GL_STENCIL_INDEX
 
-    // create_shader_state. The reflection blob is the whole LinkArtifacts + SpirvArtifacts
-    // archive; P0.5 extracts those types out of ProgramObject.h so a server can
-    // deserialize into them without dragging in glslang (section 4.5.5).
-    struct MGPProgramDesc {
-        MGPipeHandle Cso;
-        Uint32 StageMask; // == GetLinkedShaderStages()
-        Uint32 GlobalUboSize;
-        Uint32 ReservedNumSamplesOffset;
-        Uint8 SpirvStatus;
-        Uint8 NativeFloat64;
-        Uint8 PointSizeDemoted;
-        Uint8 EnableSpirvValidation;
-        // P5e (CONTRACT-P5E.md §1). 1 = the link this record describes SUCCEEDED. Today
-        // "linked" is only implied by the create existing, which is not the same statement:
-        // create_shader_state is re-issued on the same handle at every link that moves
-        // GetLinkVersion, and a FAILED relink of a bound program moves it too. The server's
-        // clean condition needs the difference spelled, because a draw on a program the
-        // frontend reports unlinked DECLINES (the frontend raises INVALID_OPERATION) and a
-        // record that cannot say so leaves the twin rebuilding from empty artifacts.
-        //
-        // THE DESCRIPTOR GREW 192 -> 200 AND THE DRAFT'S "in the descriptor's existing pad"
-        // WAS WRONG: the four bytes above end at offset 24 and MGPBlobRef is 8-aligned, so
-        // there is no spare byte and a fifth one costs the alignment slack below. It is paid
-        // once, on a record that fires at most once per link, and it is confined to the push
-        // build (this payload is only ever instantiated under MOBILEGL_PIPE_PUSH), which is
-        // why G1 does not see it. PipeCatalogTest pins the new size.
-        Uint8 LinkStatus;
-        Uint8 Pad0[7];
-        MGPBlobRef Spirv[6]; // per stage
-        MGPBlobRef Reflection;
-    };
-    MGP_ASSERT_POD(MGPProgramDesc, 200);
-
     // ---------------------------------------------------------------------------------
     // set_*
     // ---------------------------------------------------------------------------------
@@ -874,64 +841,6 @@ namespace MobileGL::MG_Pipe {
     // second belt rather than the first.
 
     // Var-tail header: MGPBufferRange[Count] then Uint32 offsets[Count].
-
-    // ---- set_program_bindings ------------------------------------------------------------
-    // glUniformBlockBinding, glUniform1i on a sampler and glShaderStorageBlockBinding change
-    // bindings after link, and create_shader_state carries only the linked archive. Three tails,
-    // in this order, one per index space: Int32 BlockBindings[] (dense block index),
-    // MGPProgramSamplerUnit SamplerUnits[] (ascending Location), MGPProgramStorageOverride
-    // StorageOverrides[] (keyed by block name, staged whole). Emitted before create_shader_state
-    // at the same validate point so a rebuild inside the verb sees them; a re-issued create
-    // clears all three, because a relink replaces the archive they index into.
-    struct MGPProgramSamplerUnit {
-        Uint32 Location; // the frontend uniform location
-        Int32 Unit;      // the texture image unit glUniform1i put there
-    };
-    MGP_ASSERT_POD(MGPProgramSamplerUnit, 8);
-
-    struct MGPProgramStorageOverride {
-        MGHostSpan Name; // the block name, NUL included, staged whole
-        Int32 Binding;
-        Uint32 Pad0;
-    };
-    MGP_ASSERT_POD(MGPProgramStorageOverride, 40);
-
-    // The three declared bounds. A program that exceeds one is a COUNTED REFUSAL and never a
-    // truncation: a sampler array larger than 256 locations is a program this record cannot
-    // describe, and silently describing 256 of them is the class of bug the descriptors exist
-    // to close. The codec raises Fatal{ProtocolCorruption, "SetProgramBindings.<field>"}.
-    inline constexpr Uint32 kMGPipeMaxProgramBlockBindings = 64;
-    inline constexpr Uint32 kMGPipeMaxProgramSamplerUnits = 256;
-    inline constexpr Uint32 kMGPipeMaxProgramStorageOverrides = 64;
-
-    struct MGPProgramBindings {
-        MGPipeHandle Cso;
-        // The client's commutative hash of the override MAP, the same function the backend
-        // computes today (Managers.cpp's ComputeShaderStorageBlockBindingSignature), so the
-        // server's "do I have to rebuild" clause is one Uint64 compare and the name tail is
-        // touched only on a rebuild.
-        Uint64 Signature;
-        Uint32 BlockBindingCount;
-        Uint32 SamplerUnitCount;
-        Uint32 StorageOverrideCount;
-        Uint32 Pad0;
-    };
-    MGP_ASSERT_POD(MGPProgramBindings, 32);
-
-    // Covers the DEFAULT UNIFORM BLOCK only (D6).
-    //
-    // Range (P14, was Pad0 and the size did not move): 0 means the bytes are the whole block.
-    // Otherwise it is (offset << 16) | length, and the bytes are only that span of the block,
-    // written over the image the program's record already holds - which the client sends only
-    // while it knows the server holds its previous image for the same ShaderCso (the latch that
-    // suppresses an unchanged block). A Minecraft chunk draw moves one vec3 of a ~230-byte block.
-    struct MGPGlobalConstants {
-        MGPipeHandle ShaderCso;
-        Uint32 Version;
-        Uint32 Range;
-        MGPBlobRef Blob;
-    };
-    MGP_ASSERT_POD(MGPGlobalConstants, 40);
 
     // One attribute default, resolved on the CLIENT. P5c (rv, CONTRACT-P5C.md §5.3) AMENDED
     // the shape: a CurrentVertexAttributeValue is one value in THREE views and GLContext

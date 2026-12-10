@@ -61,9 +61,6 @@ enum class MGPipeInputField : Uint16 {
     GetPolygonOffsetFactor,
     GetPolygonOffsetUnits,
     GetPrimitiveRestartIndex,
-    GetProgramForDispatch,
-    GetProgramForDraw,
-    GetProgramObject,
     GetProvokingVertexMode,
     GetRenderStateParameters,
     GetRenderStateParametersVersion,
@@ -77,7 +74,6 @@ enum class MGPipeInputField : Uint16 {
     GetTransformFeedbackCapturedVertices,
     GetTransformFeedbackGeneration,
     GetTransformFeedbackPausedPrimitiveCounter,
-    GetTransformFeedbackProgram,
     GetViewport,
     GetViewportIndexed,
     IsCapabilityEnabled,
@@ -85,7 +81,6 @@ enum class MGPipeInputField : Uint16 {
     IsTransformFeedbackActive,
     IsTransformFeedbackPaused,
     InvalidateCompileEnv,
-    ValidateProgramName,
     RecordError,
     GetBoundTransformFeedbackLifetimeId,
     HasOpenTransformFeedbackSpan,
@@ -93,7 +88,7 @@ enum class MGPipeInputField : Uint16 {
 };
 
 inline constexpr SizeT kMGPipeInputFieldCount = static_cast<SizeT>(MGPipeInputField::kFieldCount);
-static_assert(kMGPipeInputFieldCount == 63, "the PipeInputs field set moved");
+static_assert(kMGPipeInputFieldCount == 58, "the PipeInputs field set moved");
 
 inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "GetActiveTextureUnit",
@@ -131,9 +126,6 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "GetPolygonOffsetFactor",
     "GetPolygonOffsetUnits",
     "GetPrimitiveRestartIndex",
-    "GetProgramForDispatch",
-    "GetProgramForDraw",
-    "GetProgramObject",
     "GetProvokingVertexMode",
     "GetRenderStateParameters",
     "GetRenderStateParametersVersion",
@@ -147,7 +139,6 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "GetTransformFeedbackCapturedVertices",
     "GetTransformFeedbackGeneration",
     "GetTransformFeedbackPausedPrimitiveCounter",
-    "GetTransformFeedbackProgram",
     "GetViewport",
     "GetViewportIndexed",
     "IsCapabilityEnabled",
@@ -155,7 +146,6 @@ inline constexpr const char* kMGPipeInputFieldNames[kMGPipeInputFieldCount] = {
     "IsTransformFeedbackActive",
     "IsTransformFeedbackPaused",
     "InvalidateCompileEnv",
-    "ValidateProgramName",
     "RecordError",
     "GetBoundTransformFeedbackLifetimeId",
     "HasOpenTransformFeedbackSpan",
@@ -200,9 +190,6 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // GetPolygonOffsetFactor
     false, // GetPolygonOffsetUnits
     false, // GetPrimitiveRestartIndex
-    false, // GetProgramForDispatch
-    false, // GetProgramForDraw
-    true,  // GetProgramObject: keyed by GL name: an object lookup, not verb state
     false, // GetProvokingVertexMode
     false, // GetRenderStateParameters
     false, // GetRenderStateParametersVersion
@@ -216,7 +203,6 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // GetTransformFeedbackCapturedVertices
     false, // GetTransformFeedbackGeneration
     false, // GetTransformFeedbackPausedPrimitiveCounter
-    false, // GetTransformFeedbackProgram
     false, // GetViewport
     false, // GetViewportIndexed
     false, // IsCapabilityEnabled
@@ -224,12 +210,11 @@ inline constexpr Bool kMGPipeInputFieldSticky[kMGPipeInputFieldCount] = {
     false, // IsTransformFeedbackActive
     false, // IsTransformFeedbackPaused
     true,  // InvalidateCompileEnv: reverse channel: a write into the frontend, not a state read
-    true,  // ValidateProgramName: keyed by GL name: a name-table lookup, not verb state
     true,  // RecordError: reverse channel: a write into the frontend, not a state read
     false, // GetBoundTransformFeedbackLifetimeId
     true,  // HasOpenTransformFeedbackSpan: keyed by lifetime id: an object lookup, not verb state
 };
-inline constexpr SizeT kMGPipeInputStickyFieldCount = 7;
+inline constexpr SizeT kMGPipeInputStickyFieldCount = 5;
 
 // Which call is expected to have filled a field by the time a verb reads it. Names
 // come from Coverage.def, so this table and the coverage table cannot disagree.
@@ -269,9 +254,6 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "SetDynamicState",
     "SetDynamicState",
     "SetDynamicState",
-    "SetDispatchProgram",
-    "SetDrawProgram",
-    "CreateShaderState",
     "CreateRenderState",
     "CreateRenderState",
     "BindRenderState",
@@ -285,14 +267,12 @@ inline constexpr const char* kMGPipeInputFieldFilledBy[kMGPipeInputFieldCount] =
     "SetContextValues",
     "kClientResolved", // pseudo-call: not filled by a forward record
     "SetContextValues",
-    "kClientResolved", // pseudo-call: not filled by a forward record
     "SetDynamicState",
     "SetDynamicState",
     "CreateRenderState",
     "CreateRenderState",
     "SetContextValues",
     "SetContextValues",
-    "kClientResolved", // pseudo-call: not filled by a forward record
     "kClientResolved", // pseudo-call: not filled by a forward record
     "kReverseChannel", // pseudo-call: not filled by a forward record
     "kClientResolved", // pseudo-call: not filled by a forward record
@@ -308,8 +288,6 @@ enum class MGPipeFieldEmitter : Uint8 {
     BindRenderState,
     CreateRenderState,
     SetContextValues,
-    SetDispatchProgram,
-    SetDrawProgram,
     SetDynamicState,
     SetFramebufferState,
     SetPatchState,
@@ -323,8 +301,6 @@ inline constexpr const char* kMGPipeFieldEmitterNames[] = {
     "BindRenderState",
     "CreateRenderState",
     "SetContextValues",
-    "SetDispatchProgram",
-    "SetDrawProgram",
     "SetDynamicState",
     "SetFramebufferState",
     "SetPatchState",
@@ -369,9 +345,6 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::SetDynamicState, // GetPolygonOffsetFactor
     MGPipeFieldEmitter::SetDynamicState, // GetPolygonOffsetUnits
     MGPipeFieldEmitter::SetDynamicState, // GetPrimitiveRestartIndex
-    MGPipeFieldEmitter::SetDispatchProgram, // GetProgramForDispatch
-    MGPipeFieldEmitter::SetDrawProgram, // GetProgramForDraw
-    MGPipeFieldEmitter::kNone, // GetProgramObject
     MGPipeFieldEmitter::CreateRenderState, // GetProvokingVertexMode
     MGPipeFieldEmitter::CreateRenderState, // GetRenderStateParameters
     MGPipeFieldEmitter::BindRenderState, // GetRenderStateParametersVersion
@@ -385,7 +358,6 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::SetContextValues, // GetTransformFeedbackCapturedVertices
     MGPipeFieldEmitter::SetContextValues, // GetTransformFeedbackGeneration
     MGPipeFieldEmitter::kNone, // GetTransformFeedbackPausedPrimitiveCounter
-    MGPipeFieldEmitter::kNone, // GetTransformFeedbackProgram
     MGPipeFieldEmitter::SetDynamicState, // GetViewport
     MGPipeFieldEmitter::SetDynamicState, // GetViewportIndexed
     MGPipeFieldEmitter::CreateRenderState, // IsCapabilityEnabled
@@ -393,12 +365,11 @@ inline constexpr MGPipeFieldEmitter kMGPipeFieldEmittedBy[kMGPipeInputFieldCount
     MGPipeFieldEmitter::SetContextValues, // IsTransformFeedbackActive
     MGPipeFieldEmitter::SetContextValues, // IsTransformFeedbackPaused
     MGPipeFieldEmitter::kNone, // InvalidateCompileEnv
-    MGPipeFieldEmitter::kNone, // ValidateProgramName
     MGPipeFieldEmitter::kNone, // RecordError
     MGPipeFieldEmitter::SetContextValues, // GetBoundTransformFeedbackLifetimeId
     MGPipeFieldEmitter::kNone, // HasOpenTransformFeedbackSpan
 };
-inline constexpr SizeT kMGPipeEmittedFieldCount = 45;
+inline constexpr SizeT kMGPipeEmittedFieldCount = 43;
 
 struct MGPipeFilledState {
     Uint64 CurrentVerbSerial;

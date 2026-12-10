@@ -12,19 +12,6 @@
 
 namespace MobileGL::MG_Pipe {
 
-    namespace {
-        // The ShaderCso band the ordinary allocator must never enter: the top 1/16 of the
-        // ShaderCso slot space is reserved for PROGRAM PIPELINE COMPOSITES, which are minted
-        // client-side out of the stage programs bound to a pipeline object. Reserving a band
-        // rather than a flag keeps the composite resolver's lifetime bookkeeping out of here
-        // (MGPipeHandles.h, ARCHITECTURE.md 5.6.3).
-        Bool SlotIsAllocatable(MGPipeKind kind, Uint32 slot) {
-            if (slot < kMGPipeFirstAllocatableSlot) return false;
-            if (kind != MGPipeKind::ShaderCso) return true;
-            return slot < kMGPipeShaderCsoCompositeSlotBase;
-        }
-    } // namespace
-
     MGPipeSlotAllocator::KindState& MGPipeSlotAllocator::StateOf(MGPipeKind kind) {
         const SizeT index = static_cast<SizeT>(kind);
         MOBILEGL_ASSERT(index < kKindCount, "MGPipeKind %zu out of range", index);
@@ -37,19 +24,13 @@ namespace MobileGL::MG_Pipe {
         return m_kinds[index < kKindCount ? index : 0];
     }
 
-    MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(KindState& state, MGPipeKind kind, Uint32 slot) {
-        if (kind == MGPipeKind::ShaderCso && MGPipeIsCompositeShaderSlot(slot)) {
-            const SizeT index = slot - kMGPipeShaderCsoCompositeSlotBase;
-            if (index >= state.BandSlots.size()) return nullptr;
-            return &state.BandSlots[index];
-        }
+    MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(KindState& state, Uint32 slot) {
         if (slot >= state.Slots.size()) return nullptr;
         return &state.Slots[slot];
     }
 
-    const MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(const KindState& state, MGPipeKind kind,
-                                                                       Uint32 slot) {
-        return EntryOf(const_cast<KindState&>(state), kind, slot);
+    const MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(const KindState& state, Uint32 slot) {
+        return EntryOf(const_cast<KindState&>(state), slot);
     }
 
     MGPipeHandle MGPipeSlotAllocator::Allocate(MGPipeKind kind) {
@@ -64,7 +45,7 @@ namespace MobileGL::MG_Pipe {
         while (!state.FreeList.empty()) {
             const Uint32 candidate = state.FreeList.back();
             state.FreeList.pop_back();
-            if (!SlotIsAllocatable(kind, candidate)) continue;
+            if (!(candidate >= kMGPipeFirstAllocatableSlot)) continue;
             slot = candidate;
             reused = true;
             break;
@@ -72,9 +53,9 @@ namespace MobileGL::MG_Pipe {
 
         if (!reused) {
             slot = static_cast<Uint32>(state.Slots.size());
-            MOBILEGL_ASSERT(SlotIsAllocatable(kind, slot), "MGPipe slot space of kind %u is exhausted at slot %u",
-                            static_cast<Uint32>(kind), slot);
-            if (!SlotIsAllocatable(kind, slot)) return kMGPipeNullHandle;
+            MOBILEGL_ASSERT((slot >= kMGPipeFirstAllocatableSlot),
+                            "MGPipe slot space of kind %u is exhausted at slot %u", static_cast<Uint32>(kind), slot);
+            if (!(slot >= kMGPipeFirstAllocatableSlot)) return kMGPipeNullHandle;
             state.Slots.emplace_back();
         }
 
@@ -110,61 +91,6 @@ namespace MobileGL::MG_Pipe {
         return handle;
     }
 
-    MGPipeHandle MGPipeSlotAllocator::AllocateComposite(Uint64 lifetimeId) {
-        // P4a, D-H7. The mirror image of Allocate() above, restricted to the band that one
-        // refuses, and kept in a table of its own so both spaces stay DENSE: the band's base
-        // is 983040, and minting one composite into the slot-indexed vector would allocate
-        // ~23 MB of SlotState for a single program pipeline.
-        KindState& state = StateOf(MGPipeKind::ShaderCso);
-
-        Uint32 slot = 0;
-        Bool reused = false;
-        if (!state.BandFreeList.empty()) {
-            slot = state.BandFreeList.back();
-            state.BandFreeList.pop_back();
-            reused = true;
-        }
-
-        if (!reused) {
-            const SizeT next = kMGPipeShaderCsoCompositeSlotBase + state.BandSlots.size();
-            slot = static_cast<Uint32>(next);
-            // The band's own exhaustion assert, mirroring Allocate()'s: a composite that
-            // cannot be minted is a NAMED failure, not a silent fall-through into the ordinary
-            // program slots, which is exactly what reserving a band rather than setting a flag
-            // buys.
-            MOBILEGL_ASSERT(next < kMGPipeShaderCsoSlotLimit,
-                            "the MGPipe ShaderCso COMPOSITE band is exhausted at slot %zu; a "
-                            "program-pipeline composite cannot be minted and must not take an "
-                            "ordinary program's slot",
-                            next);
-            if (next >= kMGPipeShaderCsoSlotLimit) return kMGPipeNullHandle;
-            state.BandSlots.emplace_back();
-        }
-
-        SlotState* entry = EntryOf(state, MGPipeKind::ShaderCso, slot);
-        if (entry == nullptr) return kMGPipeNullHandle;
-        if (entry->EverHandedOut) {
-            MOBILEGL_ASSERT(entry->Gen != ~Uint32{0},
-                            "MGPipe handle generation wrapped on the ShaderCso composite band, "
-                            "slot %u; {slot, gen} is no longer unique",
-                            slot);
-            ++entry->Gen;
-        }
-        entry->EverHandedOut = true;
-        entry->Live = true;
-        entry->LifetimeId = lifetimeId;
-        ++state.LiveCount;
-        // The band's share of LiveCount, so CompositeLiveCount() can answer without a walk.
-        ++state.BandLiveCount;
-        if (lifetimeId != 0) {
-            MOBILEGL_ASSERT(state.ByLifetimeId.find(lifetimeId) == state.ByLifetimeId.end(),
-                            "lifetime id %llu already owns a ShaderCso slot",
-                            static_cast<unsigned long long>(lifetimeId));
-            state.ByLifetimeId[lifetimeId] = slot;
-        }
-        return MGPipeHandle{slot, entry->Gen};
-    }
-
     MGPipeHandle MGPipeSlotAllocator::FindByLifetimeId(MGPipeKind kind, Uint64 lifetimeId) const {
         if (lifetimeId == 0) return kMGPipeNullHandle;
         const KindState& state = StateOf(kind);
@@ -172,13 +98,13 @@ namespace MobileGL::MG_Pipe {
         // names is live AND still owned by this very lifetime id.
         auto& recent = state.Recent[lifetimeId % KindState::kRecentEntries];
         if (recent.LifetimeId == lifetimeId) {
-            const SlotState* entry = EntryOf(state, kind, recent.Slot);
+            const SlotState* entry = EntryOf(state, recent.Slot);
             if (entry != nullptr && entry->Live && entry->LifetimeId == lifetimeId)
                 return MGPipeHandle{recent.Slot, entry->Gen};
         }
         const auto it = state.ByLifetimeId.find(lifetimeId);
         if (it == state.ByLifetimeId.end()) return kMGPipeNullHandle;
-        const SlotState* entry = EntryOf(state, kind, it->second);
+        const SlotState* entry = EntryOf(state, it->second);
         if (entry == nullptr || !entry->Live) return kMGPipeNullHandle;
         recent.LifetimeId = lifetimeId;
         recent.Slot = it->second;
@@ -189,7 +115,7 @@ namespace MobileGL::MG_Pipe {
         if (hint != 0 && lifetimeId != 0) {
             const Uint32 slot = static_cast<Uint32>(hint);
             const Uint32 gen = static_cast<Uint32>(hint >> 32);
-            const SlotState* entry = EntryOf(StateOf(kind), kind, slot);
+            const SlotState* entry = EntryOf(StateOf(kind), slot);
             if (entry != nullptr && entry->Live && entry->Gen == gen && entry->LifetimeId == lifetimeId)
                 return MGPipeHandle{slot, gen};
         }
@@ -214,7 +140,7 @@ namespace MobileGL::MG_Pipe {
 
     void MGPipeSlotAllocator::Free(MGPipeKind kind, MGPipeHandle handle) {
         KindState& state = StateOf(kind);
-        SlotState* entry = EntryOf(state, kind, handle.Slot);
+        SlotState* entry = EntryOf(state, handle.Slot);
         if (entry == nullptr) return;
         // A stale handle must not free the slot its successor now owns - that is the whole
         // reason the generation is in the key. It is also what makes the SECOND of a
@@ -229,61 +155,35 @@ namespace MobileGL::MG_Pipe {
         entry->Live = false;
         entry->LifetimeId = 0;
         --state.LiveCount;
-        if (kind == MGPipeKind::ShaderCso && MGPipeIsCompositeShaderSlot(handle.Slot)) {
-            --state.BandLiveCount;
-            state.BandFreeList.push_back(handle.Slot);
-        } else {
-            state.FreeList.push_back(handle.Slot);
-        }
+        state.FreeList.push_back(handle.Slot);
     }
 
     Bool MGPipeSlotAllocator::IsLive(MGPipeKind kind, MGPipeHandle handle) const {
-        const SlotState* entry = EntryOf(StateOf(kind), kind, handle.Slot);
+        const SlotState* entry = EntryOf(StateOf(kind), handle.Slot);
         return entry != nullptr && entry->Live && entry->Gen == handle.Gen;
     }
 
     Uint32 MGPipeSlotAllocator::GenOfSlot(MGPipeKind kind, Uint32 slot) const {
-        const SlotState* entry = EntryOf(StateOf(kind), kind, slot);
+        const SlotState* entry = EntryOf(StateOf(kind), slot);
         return entry != nullptr ? entry->Gen : 0;
     }
 
     Uint64 MGPipeSlotAllocator::LifetimeIdOfSlot(MGPipeKind kind, Uint32 slot) const {
-        const SlotState* entry = EntryOf(StateOf(kind), kind, slot);
+        const SlotState* entry = EntryOf(StateOf(kind), slot);
         return entry != nullptr ? entry->LifetimeId : 0;
     }
 
     Uint32 MGPipeSlotAllocator::HighWater(MGPipeKind kind) const {
-        // THE ORDINARY SPACE ONLY, and the band is reported by CompositeHighWater() below.
-        // Folding the two would pin this at ~983k from the first composite mint onward and
-        // take the ordinary space's "the high-water mark did not move" assertion away for the
-        // rest of the process - the assertion that catches a dense table that never shrinks,
-        // which is the leak shape this allocator exists to make visible. Two spaces, two
-        // numbers, two real assertions. See SlotAllocator.h.
         return static_cast<Uint32>(StateOf(kind).Slots.size());
-    }
-
-    Uint32 MGPipeSlotAllocator::CompositeHighWater() const {
-        const KindState& state = StateOf(MGPipeKind::ShaderCso);
-        // One past the highest composite slot ever handed out; exactly the base when none ever
-        // was, so the number is monotone from the first mint and a LEAKED COMPOSITE MOVES IT.
-        return static_cast<Uint32>(kMGPipeShaderCsoCompositeSlotBase + state.BandSlots.size());
     }
 
     Uint32 MGPipeSlotAllocator::LiveCount(MGPipeKind kind) const {
         return StateOf(kind).LiveCount;
     }
 
-    Uint32 MGPipeSlotAllocator::CompositeLiveCount() const {
-        return StateOf(MGPipeKind::ShaderCso).BandLiveCount;
-    }
-
     Uint32 MGPipeSlotAllocator::FreeCount(MGPipeKind kind) const {
         const KindState& state = StateOf(kind);
-        return static_cast<Uint32>(state.FreeList.size() + state.BandFreeList.size());
-    }
-
-    Uint32 MGPipeSlotAllocator::CompositeFreeCount() const {
-        return static_cast<Uint32>(StateOf(MGPipeKind::ShaderCso).BandFreeList.size());
+        return static_cast<Uint32>(state.FreeList.size());
     }
 
     void MGPipeSlotAllocator::Reset() {
@@ -291,12 +191,9 @@ namespace MobileGL::MG_Pipe {
         for (KindState& state : m_kinds) {
             state.Slots.clear();
             state.FreeList.clear();
-            state.BandSlots.clear();
-            state.BandFreeList.clear();
             state.ByLifetimeId.clear();
             state.Recent.fill({});
             state.LiveCount = 0;
-            state.BandLiveCount = 0;
         }
     }
 

@@ -371,9 +371,6 @@ namespace {
         // P4a's seven, across FOUR subsystems, and the grouping is the whole point: the three
         // program bits are one family because an operator switching programs off has to get
         // the whole legacy arm, and so are the three unit-set bits.
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewShader), kMGPipeSubsystemPrograms);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderBindings), kMGPipeSubsystemPrograms);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewGlobalConstants), kMGPipeSubsystemPrograms);
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewFramebuffer), kMGPipeSubsystemFramebuffer);
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSamplerViews), kMGPipeSubsystemSamplers);
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSamplers), kMGPipeSubsystemSamplers);
@@ -615,11 +612,7 @@ namespace {
         EXPECT_EQ(Walk(), 0u);
     }
 
-    // BITS 6/7/8 UNDER A SEPARABLE PROGRAM PIPELINE. GetCurrentProgram() is null for the whole
-    // life of a bound pipeline, so all three shutters used to latch 0 and never move again
-    // after the first walk: glUseProgramStages would rebuild the composite and EmitShaderState
-    // would never be called, leaving the new composite with no ShaderCso handle at all.
-    TEST_F(TrackerWalk, ARestagedProgramPipelineFiresTheProgramBits) {
+    TEST_F(TrackerWalk, ARestagedProgramPipelineRefreshesOpaqueUnits) {
         Vector<Uint> names;
         Ctx().GenProgramPipelineNames(1, names);
         ASSERT_EQ(names.size(), 1u);
@@ -637,18 +630,16 @@ namespace {
         const Uint vertex = Ctx().CreateProgram();
         pipeline->SetStageProgram(MobileGL::ShaderStage::Vertex, Ctx().GetProgramObject(vertex));
         const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShader), 0u)
-            << "the re-composited pipeline would never get a ShaderCso handle";
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderBindings), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants), 0u)
-            << "set_global_constants would never be sent for a pipeline draw";
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
+
         EXPECT_EQ(Walk(), 0u) << "the pipeline arm fires forever";
     }
 
     // The same three bits, moved by the OTHER event that changes what a pipeline draws: a
     // stage program's relink. The stage set does not move at all here - only the link version
     // the composite cache is keyed on, which is what makes GetProgramForDraw build a new one.
-    TEST_F(TrackerWalk, ARelinkOfAStageProgramFiresTheProgramBits) {
+    TEST_F(TrackerWalk, ARelinkOfAStageProgramRefreshesOpaqueUnits) {
         Vector<Uint> names;
         Ctx().GenProgramPipelineNames(1, names);
         ASSERT_EQ(names.size(), 1u);
@@ -670,9 +661,9 @@ namespace {
         // every memo keyed on them reads stale from the instant the relink is enqueued.
         stage->Link();
         const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShader), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderBindings), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants), 0u);
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
+
         EXPECT_EQ(Walk(), 0u);
     }
 
@@ -680,7 +671,7 @@ namespace {
     // use, a pipeline is bound underneath it, and glUseProgram(0) hands the draw to the
     // pipeline (GL 4.6 core 7.4). The program in use wins while there is one - so the bits
     // must move when the SOURCE changes - and the pipeline must drive them afterwards.
-    TEST_F(TrackerWalk, UseProgramZeroLeavesTheBoundPipelineDrivingTheProgramBits) {
+    TEST_F(TrackerWalk, UseProgramZeroLeavesTheBoundPipelineDrivingOpaqueUnits) {
         Vector<Uint> names;
         Ctx().GenProgramPipelineNames(1, names);
         ASSERT_EQ(names.size(), 1u);
@@ -697,18 +688,15 @@ namespace {
 
         Ctx().UseProgram(0);
         const Uint32 handover = Walk();
-        EXPECT_NE(handover & MGPipeDirtyBit(MGPipeDirty::NewShader), 0u)
-            << "the draw's program source changed and bit 6 did not fire";
+        EXPECT_NE(handover & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
         ASSERT_EQ(Walk(), 0u);
 
         // The pipeline is the source now, so a stage change has to reach the same bits.
         const Uint vertex = Ctx().CreateProgram();
         pipeline->SetStageProgram(MobileGL::ShaderStage::Vertex, Ctx().GetProgramObject(vertex));
         const Uint32 dirty = Walk();
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShader), 0u)
-            << "with no program in use the bound pipeline has to drive the program family";
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderBindings), 0u);
-        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewGlobalConstants), 0u);
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewSamplerViews), 0u);
+        EXPECT_NE(dirty & MGPipeDirtyBit(MGPipeDirty::NewShaderImages), 0u);
     }
 
     // P4a FABLE SEAM F-1. set_sampler_views is resolved for the PROGRAM IN USE (the sampler
@@ -1196,17 +1184,14 @@ namespace {
             << "B fired again with nothing moved: its own change reached it twice";
     }
 
-    // The claim the share clocks rest on for the program bits: a program is a group object too,
-    // but bits 6-8 read its versions off the object itself, so a change through B already
-    // reaches A's walk with no clock at all.
-    TEST_F(TrackerShareGroup, AProgramChangeThroughASiblingNeedsNoShareClock) {
+    TEST_F(TrackerShareGroup, GlobalUniformChangeDoesNotPublishPipeState) {
         const Uint program = m_a->CreateProgram();
         m_a->UseProgram(program);
         PrimeA();
 
         MakeLive(m_b);
         m_b->GetProgramObject(program)->MarkUBOContentDirty();
-        ExpectFired(WalkA(), MGPipeDirty::NewGlobalConstants, "a sibling's glUniform* on the program in use");
+        EXPECT_EQ(WalkA(), 0u);
     }
 
 } // namespace

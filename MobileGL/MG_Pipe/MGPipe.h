@@ -98,7 +98,7 @@ namespace MobileGL::MG_Pipe {
     // the other.
     inline constexpr Uint64 kMGPipeSubsystemResources = 1ull << 7;
     inline constexpr Uint64 kMGPipeSubsystemVertexInput = 1ull << 8;
-    // One bit each for the framebuffer, texture-resource, sampler and program families. Bits
+    // One bit each for the framebuffer, texture-resource and sampler families. Bits
     // 0-13 are fixed on (ConfigLoader.cpp refuses a cleared one at startup); the dependencies
     // between bits are in SubsystemDeps.def.
     inline constexpr Uint64 kMGPipeSubsystemFramebuffer = 1ull << 9;       // set_framebuffer_state
@@ -106,8 +106,7 @@ namespace MobileGL::MG_Pipe {
                                                                            // resource_*, set_texture_params
     inline constexpr Uint64 kMGPipeSubsystemSamplers = 1ull << 11;         // sampler CSO, sampler view,
                                                                            // the three unit sets
-    inline constexpr Uint64 kMGPipeSubsystemPrograms = 1ull << 12;         // shader CSO, draw/dispatch
-                                                                           // program, global constants
+    // Bit 12 is reserved so existing MOBILEGL_PIPE_PUSH masks still work.
     // P5e's one (§1). The INDEXED BUFFER BINDING POINTS: the three
     // dirty bits NewConstBuffers / NewShaderBuffers / NewSoTargets, the set_shader_buffers
     // emitter, and the backend's four binding-point walks. It is its own bit and not part of
@@ -134,8 +133,8 @@ namespace MobileGL::MG_Pipe {
     inline constexpr Uint64 kMGPipeSubsystemsMigratedAtP4a = 0x1fffull; // bits 0..12
     static_assert(kMGPipeSubsystemsMigratedAtP4a ==
                       (kMGPipeSubsystemsMigratedAtP3a | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
-                       kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms),
-                  "the P4a phase constant and P4a's four subsystem bits have drifted");
+                       kMGPipeSubsystemSamplers | (1ull << 12)),
+                  "the P4a phase constant and P4a's retained subsystem bits have drifted");
     // P5e's, and P4a's is NOT edited: 0x1fff stays P5e's "everything P4a had and nothing of
     // mine" control, exactly as 0x1ff was P4a's and 0x7f was P3a's. The push default becomes
     // 0x3fff, so the A/B that reproduces today's picture is one bit cleared.
@@ -203,8 +202,6 @@ namespace MobileGL::MG_Pipe {
     // downstream can catch it; these two lines can.
     static_assert(MGPipeSubsystemRequires(kMGPipeSubsystemTextureResources) == kMGPipeSubsystemSamplers,
                   "D-K2's fourth row (bit 10 requires bit 11) has gone missing again");
-    static_assert(MGPipeSubsystemRequires(kMGPipeSubsystemPrograms) == 0,
-                  "bit 12 depends on nothing, and that is a row rather than an absence");
     static_assert(!MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x7ffull),
                   "0x7ff is the mask whose texture family Espryt refuses; the table must agree");
     static_assert(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x1fffull),

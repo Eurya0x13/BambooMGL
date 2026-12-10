@@ -1198,6 +1198,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!groupLives) {
             BufferImpl::OnShareGroupDestroyed(0, shareGroup);
             VertexArrayImpl::OnShareGroupDestroyed({0, shareGroup});
+            PrgramImpl::OnShareGroupDestroyed({0, shareGroup});
         }
     }
 

@@ -23,7 +23,6 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
         std::recursive_mutex* commandMutex = nullptr;
         NativeDraw tryNativeDraw = nullptr;
         void* nativeDrawState = nullptr;
-        bool deferredApplierResync = false;
     };
     inline thread_local State indexedDraw;
 
