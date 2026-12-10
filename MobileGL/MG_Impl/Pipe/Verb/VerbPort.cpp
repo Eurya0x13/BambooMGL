@@ -7,7 +7,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// P13 W5: THE VERB EMITTERS AND THE MONOLITH VERB PORT, moved from MG_Remote/Client/EmitTables.cpp
 // so a library without a transport runs the record arm. One planner per verb serves both shapes:
 // under a transport its record goes to the session (MG_Remote resolves an MG_Record::VerbSession),
 // and on monolith's record arm to an in-process RecordVerbSink bound to the one backend object.
@@ -166,26 +165,15 @@ namespace MobileGL::MG_Record {
         // still cuts a row wider than this, as it would for a slot).
         constexpr Uint32 kMonolithMaxReplyBytes = 0x7fffffffu;
 
-#if MOBILEGL_PIPE_VERIFY
-        thread_local Bool t_portApplying = false;
-        struct PortApplyingScope {
-            PortApplyingScope() { t_portApplying = true; }
-            ~PortApplyingScope() { t_portApplying = false; }
-        };
-#endif
-
-        Bool ApplyOnMonolithPort(MG_Pipe::MGPWireOp op, const void* payload, const MG_Pipe::MGPipeVerbTail* tails,
+        Bool ApplyOnMonolithPort(MG_Pipe::MGPipeOp op, const void* payload, const MG_Pipe::MGPipeVerbTail* tails,
                                  Uint32 tailCount, MG_Pipe::MGPipeReplySink* replies) {
-#if MOBILEGL_PIPE_VERIFY
-            const PortApplyingScope applying;
-#endif
             RecordVerbSink& sink = MonolithVerbSink();
             MG_Backend::BackendObject* backend = MG_Backend::pActiveBackendObject.get();
             if (sink.Backend() != backend) {
                 sink.SetBackend(backend);
                 sink.SetMaxReplyBytes(kMonolithMaxReplyBytes);
             }
-            using Op = MG_Pipe::MGPWireOp;
+            using Op = MG_Pipe::MGPipeOp;
             switch (op) {
             case Op::DrawVbo: {
                 const auto& info = *static_cast<const MG_Pipe::MGPDrawInfo*>(payload);
@@ -258,7 +246,7 @@ namespace MobileGL::MG_Record {
         public:
             explicit VerbChannel(VerbSession* session) : m_session(session) {}
 
-            Uint64 EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
+            Uint64 EmitAndWait(MG_Pipe::MGPipeOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
                                Uint64 varTailBytes, void* replyOut, Uint64 replyBytes, Int32* statusOut,
                                Uint64* replySizeOut = nullptr) {
                 if (m_session != nullptr) {
@@ -269,7 +257,7 @@ namespace MobileGL::MG_Record {
                 Port(op, payload, &tail, varTail != nullptr ? 1u : 0u, replyOut, replyBytes, statusOut, replySizeOut);
                 return 0;
             }
-            Uint64 EmitAndWaitTails(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
+            Uint64 EmitAndWaitTails(MG_Pipe::MGPipeOp op, const void* payload, Uint64 payloadBytes,
                                     const MG_Pipe::MGPipeVerbTail* tails, Uint32 tailCount, void* replyOut,
                                     Uint64 replyBytes, Int32* statusOut, Uint64* replySizeOut = nullptr) {
                 if (m_session != nullptr) {
@@ -295,8 +283,8 @@ namespace MobileGL::MG_Record {
             }
 
         private:
-            void Port(MG_Pipe::MGPWireOp op, const void* payload, const MG_Pipe::MGPipeVerbTail* tails,
-                      Uint32 tailCount, void* replyOut, Uint64 replyBytes, Int32* statusOut, Uint64* replySizeOut) {
+            void Port(MG_Pipe::MGPipeOp op, const void* payload, const MG_Pipe::MGPipeVerbTail* tails, Uint32 tailCount,
+                      void* replyOut, Uint64 replyBytes, Int32* statusOut, Uint64* replySizeOut) {
                 MonolithReplySink replies(replyOut, replyBytes);
                 const Bool applied = ApplyOnMonolithPort(op, payload, tails, tailCount, &replies);
                 // A sink that declined without answering is the decoder's DECLINED; an answer it
@@ -341,7 +329,7 @@ namespace MobileGL::MG_Record {
             record.DrawBufferIndex = -1;
             record.BufferMask = static_cast<Uint32>(mask);
             record.ValueClass = 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::Clear, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
+            session.EmitAndWait(MG_Pipe::MGPipeOp::Clear, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
         }
 
         // ---- f1: verbatim clear/copy/mipmap records (CONTRACT-P5B §2) ----
@@ -374,7 +362,7 @@ namespace MobileGL::MG_Record {
             default:
                 UnmigratedVerbFatal(slot);
             }
-            session.EmitAndWait(MG_Pipe::MGPWireOp::Clear, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
+            session.EmitAndWait(MG_Pipe::MGPipeOp::Clear, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
         }
 
         void EmitClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) {
@@ -441,7 +429,7 @@ namespace MobileGL::MG_Record {
             record.XOffset = xoffset;
             record.YOffset = yoffset;
             record.SubImage = subImage;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::CopyFramebufferToTexture, &record, sizeof(record), nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::CopyFramebufferToTexture, &record, sizeof(record), nullptr, 0,
                                 nullptr, 0, nullptr);
         }
         void EmitCopyTexImage2D(GLenum target, GLint level, GLenum format, GLint x, GLint y, GLsizei width,
@@ -474,7 +462,7 @@ namespace MobileGL::MG_Record {
                 // levels following BaseLevel. Preserve that existing carrier.
                 record.LevelCount = static_cast<Uint16>(std::min<Uint>(plan.End, mipmap->GetMipmapLevelCount()));
             }
-            session.EmitAndWait(MG_Pipe::MGPWireOp::GenerateMipmap, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::GenerateMipmap, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
         void EmitGenerateMipmap(GLenum target) {
@@ -614,7 +602,7 @@ namespace MobileGL::MG_Record {
                     MG_State::pGLContext->RecordError(
                         ErrorCode::InvalidOperation,
                         MakeUnique<GenericErrorInfo>(
-                            "MG_Remote/Client", slot,
+                            "MG_Impl/GLImpl", slot,
                             "the client vertex/index fetch range cannot be represented by its storage"));
                     return;
                 }
@@ -630,7 +618,7 @@ namespace MobileGL::MG_Record {
                 tails[1] = {indirect, sizeof(*indirect)};
                 tailCount = 2;
             }
-            session.EmitAndWaitTails(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), tails, tailCount, nullptr, 0,
+            session.EmitAndWaitTails(MG_Pipe::MGPipeOp::DrawVbo, &info, sizeof(info), tails, tailCount, nullptr, 0,
                                      nullptr);
         }
 
@@ -661,20 +649,11 @@ namespace MobileGL::MG_Record {
                            clientArray ? static_cast<Uint64>(count) * indexSize : 0, nullptr);
         }
 
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
         Bool TryDrawElementsDirect(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
             const auto* backend = MG_Backend::pActiveBackendObject.get();
-            if (!g_monolithVerbPort || !MG_Config::RecordArmAliasesFrontend() || !backend ||
-                backend->GetBackendType() != BackendType::DirectGLES || count <= 0 || MG_Util::PipeStats::Enabled())
+            if (!g_monolithVerbPort || !backend || backend->GetBackendType() != BackendType::DirectGLES || count <= 0 ||
+                MG_Util::PipeStats::Enabled())
                 return false;
-#if MOBILEGL_HAS_DIRECT_VULKAN
-            constexpr Uint32 vertexAndUniformChanges =
-                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexElements) |
-                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexBuffers) |
-                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewIndexBuffer) |
-                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewGlobalConstants);
-            if (MG_Pipe::MGPipeTrackerInstance().LastDirty() & ~vertexAndUniformChanges) return false;
-#endif
             auto* context = MG_State::pGLContext.get();
             if (!context || context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
                 context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
@@ -717,19 +696,14 @@ namespace MobileGL::MG_Record {
                 gl.DrawElements(mode, count, type, indices);
             return true;
         }
-#endif
 
         void EmitDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
             if (TryDrawElementsDirect(mode, count, type, indices, 0)) return;
-#endif
             EmitIndexedDraw("DrawElements", mode, count, type, indices, 0, 1, 0, false, 0, 0);
         }
         void EmitDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                         GLint basevertex) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_PIPE_VERIFY
             if (TryDrawElementsDirect(mode, count, type, indices, basevertex)) return;
-#endif
             EmitIndexedDraw("DrawElementsBaseVertex", mode, count, type, indices, basevertex, 1, 0, false, 0, 0);
         }
         void EmitDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
@@ -829,7 +803,7 @@ namespace MobileGL::MG_Record {
                         (byteCount != 0 && indices[i] == nullptr)) {
                         MG_State::pGLContext->RecordError(
                             ErrorCode::InvalidOperation,
-                            MakeUnique<GenericErrorInfo>("MG_Remote/Client", slot, "invalid client index span"));
+                            MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", slot, "invalid client index span"));
                         return;
                     }
                     ranges[i].Start = static_cast<Uint32>(ownedIndices.size() / indexSize);
@@ -911,7 +885,7 @@ namespace MobileGL::MG_Record {
             record.DstY1 = dstY1;
             record.Mask = static_cast<Uint32>(mask);
             record.Filter = static_cast<Uint32>(filter);
-            session.EmitAndWait(MG_Pipe::MGPWireOp::Blit, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
+            session.EmitAndWait(MG_Pipe::MGPipeOp::Blit, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
         }
 
         void EmitBlitNamedFramebuffer(const SharedPtr<MG_State::GLState::FramebufferObject>& read,
@@ -941,7 +915,7 @@ namespace MobileGL::MG_Record {
             record.DstY1 = dstY1;
             record.Mask = static_cast<Uint32>(mask);
             record.Filter = static_cast<Uint32>(filter);
-            session.EmitAndWait(MG_Pipe::MGPWireOp::Blit, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
+            session.EmitAndWait(MG_Pipe::MGPipeOp::Blit, &record, sizeof(record), nullptr, 0, nullptr, 0, nullptr);
         }
 
         // Bytes per pixel of a glReadPixels format/type pair, for the tight extent. The pack
@@ -1149,8 +1123,8 @@ namespace MobileGL::MG_Record {
                             record.RowStride = layout.RowStride;
                             record.ImageStride = 0;
                             record.SwapGroup = swapGroup;
-                            session.EmitAndWait(MG_Pipe::MGPWireOp::ReadPixelsToBuffer, &record, sizeof(record),
-                                                nullptr, 0, nullptr, 0, nullptr);
+                            session.EmitAndWait(MG_Pipe::MGPipeOp::ReadPixelsToBuffer, &record, sizeof(record), nullptr,
+                                                0, nullptr, 0, nullptr);
                         });
                     return;
                 }
@@ -1197,7 +1171,7 @@ namespace MobileGL::MG_Record {
                                 ? nullptr
                                 : static_cast<Uint8*>(pixels) +
                                       (band.FirstRow * static_cast<Uint64>(width) + band.FirstColumn) * bytesPerPixel;
-                        session.EmitAndWait(MG_Pipe::MGPWireOp::ReadPixels, &info, sizeof(info), nullptr, 0, at,
+                        session.EmitAndWait(MG_Pipe::MGPipeOp::ReadPixels, &info, sizeof(info), nullptr, 0, at,
                                             bandBytes, &status, &replySize);
                         // M2 / codex 11: an OK reply that arrived short, or a DECLINE/ERROR, must not
                         // be handed back as pixels. The Fatal aborts before the application reads the
@@ -1208,7 +1182,7 @@ namespace MobileGL::MG_Record {
                     }
 
                     if (bounce.size() < bandBytes) bounce.resize(static_cast<SizeT>(bandBytes));
-                    session.EmitAndWait(MG_Pipe::MGPWireOp::ReadPixels, &info, sizeof(info), nullptr, 0, bounce.data(),
+                    session.EmitAndWait(MG_Pipe::MGPipeOp::ReadPixels, &info, sizeof(info), nullptr, 0, bounce.data(),
                                         bandBytes, &status, &replySize);
                     // BEFORE THE SCATTER, so a short or non-OK reply never reaches the application's
                     // pointer at all (the bounce is the only thing that held the partial bytes).
@@ -1280,7 +1254,7 @@ namespace MobileGL::MG_Record {
             record.Access = static_cast<Uint32>(access);
             record.Format = static_cast<Uint32>(format);
             record.Layered = layered != GL_FALSE ? 1 : 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::BindShaderImage, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::BindShaderImage, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1304,7 +1278,7 @@ namespace MobileGL::MG_Record {
             record.IndirectBuffer = MG_Pipe::kMGPipeNullHandle;
             record.IndirectOffset = 0;
             record.IsIndirect = 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::LaunchGrid, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::LaunchGrid, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1329,7 +1303,7 @@ namespace MobileGL::MG_Record {
                         MG_Pipe::MGPipeSlots().FindByLifetimeId(MG_Pipe::MGPipeKind::Buffer, bound->GetLifetimeId());
                 }
             }
-            session.EmitAndWait(MG_Pipe::MGPWireOp::LaunchGrid, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::LaunchGrid, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1347,7 +1321,7 @@ namespace MobileGL::MG_Record {
             MG_Pipe::MGPMemoryBarrier record{};
             record.Bits = static_cast<Uint32>(barriers);
             record.ByRegion = 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::MemoryBarrier, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::MemoryBarrier, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1356,7 +1330,7 @@ namespace MobileGL::MG_Record {
             MG_Pipe::MGPMemoryBarrier record{};
             record.Bits = static_cast<Uint32>(barriers);
             record.ByRegion = 1;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::MemoryBarrier, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::MemoryBarrier, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1401,7 +1375,7 @@ namespace MobileGL::MG_Record {
             record.DstX = dstX;
             record.DstY = dstY;
             record.DstZ = dstZ;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::ResourceCopyRegion, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::ResourceCopyRegion, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1438,8 +1412,8 @@ namespace MobileGL::MG_Record {
             // not NUL, so the two sides agree on where the name ends.
             const Uint64 nameBytes = static_cast<Uint64>(std::strlen(storageBlockName)) + 1ull;
             record.Name = session.StageBytes(storageBlockName, nameBytes);
-            session.EmitAndWait(MG_Pipe::MGPWireOp::SetStorageBlockBinding, &record, sizeof(record), nullptr, 0,
-                                nullptr, 0, nullptr);
+            session.EmitAndWait(MG_Pipe::MGPipeOp::SetStorageBlockBinding, &record, sizeof(record), nullptr, 0, nullptr,
+                                0, nullptr);
         }
 
         // ---- Transform-feedback spans, XFB object bind, patch parameter ----
@@ -1477,7 +1451,7 @@ namespace MobileGL::MG_Record {
                 record.Targets[i] = {MG_Pipe::MGPipeResourceTrackerInstance().Find(*buffer), start,
                                      end > start ? end - start : 0};
             }
-            session.EmitAndWait(MG_Pipe::MGPWireOp::BeginStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::BeginStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1497,7 +1471,7 @@ namespace MobileGL::MG_Record {
             record.CapturedVertices = context.GetTransformFeedbackCapturedVertices();
             record.PrimitivesWritten = context.GetTransformFeedbackPrimitiveCounter();
             record.PrimitiveMode = static_cast<Uint32>(context.GetTransformFeedbackPrimitiveMode());
-            session.EmitAndWait(MG_Pipe::MGPWireOp::EndStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::EndStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1510,7 +1484,7 @@ namespace MobileGL::MG_Record {
             // sink runs - not to carry anything.
             MG_Pipe::MGPStreamOutputControl record{};
             record.Reserved = 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::PauseStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::PauseStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1520,7 +1494,7 @@ namespace MobileGL::MG_Record {
 
             MG_Pipe::MGPStreamOutputControl record{};
             record.Reserved = 0;
-            session.EmitAndWait(MG_Pipe::MGPWireOp::ResumeStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::ResumeStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1539,7 +1513,7 @@ namespace MobileGL::MG_Record {
             // recycling a name. Read AFTER GLContext::BindTransformFeedbackObject at the call
             // site, so it is the id of the object being bound and not of the previous one.
             record.LifetimeId = MG_State::pGLContext->GetBoundTransformFeedbackLifetimeId();
-            session.EmitAndWait(MG_Pipe::MGPWireOp::BindStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::BindStreamOutput, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1559,7 +1533,7 @@ namespace MobileGL::MG_Record {
             // duplicate: it is the applier's working-block copy, this is the driver push Espryt
             // does AT THE CALL (PatchParameteri, DirectGLESCopy.cpp), and both pushes happen today on the
             // monolith path too (CONTRACT-P5B.md §2 t2).
-            session.EmitAndWait(MG_Pipe::MGPWireOp::PatchParameter, &record, sizeof(record), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::PatchParameter, &record, sizeof(record), nullptr, 0, nullptr, 0,
                                 nullptr);
         }
 
@@ -1568,22 +1542,17 @@ namespace MobileGL::MG_Record {
             BeforeReadOnlyVerb();
             const auto& context = *MG_State::pGLContext;
             const MG_Pipe::MGPStreamOutputBind object{name, 0, context.GetTransformFeedbackLifetimeId(name)};
-            session.EmitAndWait(MG_Pipe::MGPWireOp::DeleteStreamOutput, &object, sizeof(object), nullptr, 0, nullptr, 0,
+            session.EmitAndWait(MG_Pipe::MGPipeOp::DeleteStreamOutput, &object, sizeof(object), nullptr, 0, nullptr, 0,
                                 nullptr);
             if (context.GetBoundTransformFeedbackName() == name) {
                 const MG_Pipe::MGPStreamOutputBind fallback{0, 0, context.GetTransformFeedbackLifetimeId(0)};
-                session.EmitAndWait(MG_Pipe::MGPWireOp::BindStreamOutput, &fallback, sizeof(fallback), nullptr, 0,
+                session.EmitAndWait(MG_Pipe::MGPipeOp::BindStreamOutput, &fallback, sizeof(fallback), nullptr, 0,
                                     nullptr, 0, nullptr);
             }
         }
 
     } // namespace
 
-#if MOBILEGL_PIPE_VERIFY
-    Bool MonolithPortApplyingForVerify() {
-        return t_portApplying;
-    }
-#endif
 
     void SetVerbSessionResolver(VerbSessionResolver resolver) {
         g_verbSessionResolver = resolver;

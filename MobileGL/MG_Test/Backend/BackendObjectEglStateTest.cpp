@@ -2814,9 +2814,6 @@ namespace {
         };
 
         void SetUp() override {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            m_previousTransport = std::exchange(MG_Config::Transport, MG_Config::TransportMode::Monolith);
-#endif
             MG_External::EGLFunctionsTable egl{};
             egl.eglGetDisplay = [](EGLNativeDisplayType) { return kDpy; };
             egl.eglInitialize = [](EGLDisplay, EGLint*, EGLint*) -> EGLBoolean { return EGL_TRUE; };
@@ -2862,9 +2859,6 @@ namespace {
         void TearDown() override {
             DGLES::DestroyEGLContext();
             DGLES::SetEGLFuncsTable({});
-#if MOBILEGL_BUILD_DISAGGREGATED
-            MG_Config::Transport = m_previousTransport;
-#endif
         }
 
         static EGLSurface LastCreatedSurface() { return Fake<EGLSurface>(NextSurface); }
@@ -2878,9 +2872,6 @@ namespace {
         inline static thread_local EGLSurface CurrentDraw = EGL_NO_SURFACE;
 
     private:
-#if MOBILEGL_BUILD_DISAGGREGATED
-        MG_Config::TransportMode m_previousTransport = MG_Config::TransportMode::Monolith;
-#endif
     };
 } // namespace
 

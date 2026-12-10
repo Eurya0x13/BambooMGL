@@ -14,7 +14,6 @@
 // backend twin mirror it, including where the twin is deliberately narrow; the atomic-counter
 // row is wider, in the safe direction. Backend-owned scratch buffers are not covered.
 
-// P13 W5: moved from MG_Remote/Client/GpuWritePending.h - the record arm owns this set in a
 // library without a transport too. The session's waits stay there.
 
 #pragma once

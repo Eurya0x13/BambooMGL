@@ -92,10 +92,6 @@ namespace {
         EXPECT_EQ(Config::ActiveBackendType, BackendType::DirectGLES);
         EXPECT_EQ(Config::Features.FramesInFlight, 3u);
         EXPECT_EQ(Lookup("MOBILEGL_TRANSPORT"), "<unset>");
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EXPECT_EQ(Config::Transport, Config::TransportMode::Monolith);
-        EXPECT_EQ(Config::Ipc.Control, "fork");
-#endif
     }
 
     // P15: one frames-in-flight knob for both backends, the Magma spelling as its alias, and the
@@ -103,20 +99,10 @@ namespace {
     TEST_F(ConfigFileTest, FramesInFlightIsBackendNeutralAndDerivesThePresentCredit) {
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 3u);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EXPECT_EQ(Config::Ipc.PresentCredit, 1u);
-#endif
         ::setenv("MOBILEGL_FRAMES_IN_FLIGHT", "4", 1);
         ::setenv("MOBILEGL_MAGMA_FRAMESINFLIGHT", "6", 1); // the new name wins over the alias
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 4u);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EXPECT_EQ(Config::Ipc.PresentCredit, 2u);
-        ::setenv("MOBILEGL_IPC_PRESENT_CREDIT", "1", 1); // the explicit override stays
-        Loader::Init();
-        EXPECT_EQ(Config::Ipc.PresentCredit, 1u);
-        ::unsetenv("MOBILEGL_IPC_PRESENT_CREDIT");
-#endif
         ::unsetenv("MOBILEGL_FRAMES_IN_FLIGHT");
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 6u); // the alias alone still works
@@ -139,11 +125,6 @@ namespace {
         EXPECT_EQ(Lookup("MOBILEGL_IPC_DATA"), "shm");
         EXPECT_EQ(Lookup("MOBILEGL_TEST_ONLY_KEY"), "a=b"); // only the first '=' splits
         EXPECT_EQ(Lookup("NOT_OURS"), "<unset>");
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EXPECT_EQ(Config::Transport, Config::TransportMode::Spawn);
-        EXPECT_EQ(Config::Ipc.Control, "unix:@test-endpoint");
-        EXPECT_EQ(Config::Ipc.Data, "shm");
-#endif
     }
 
     TEST_F(ConfigFileTest, TheEnvironmentWinsOverTheFile) {
@@ -153,19 +134,16 @@ namespace {
         Loader::Init();
         EXPECT_EQ(Config::Features.FramesInFlight, 7u);
         EXPECT_EQ(Lookup("MOBILEGL_IPC_CONTROL"), "unix:@from-env");
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EXPECT_EQ(Config::Ipc.Control, "unix:@from-env");
-#endif
         // Set but empty is still the environment speaking.
         ::setenv("MOBILEGL_IPC_CONTROL", "", 1);
         EXPECT_EQ(Lookup("MOBILEGL_IPC_CONTROL"), "");
     }
 
-    TEST_F(ConfigFileTest, TheBackendFileNamesTheBackendUnderTheEnvironmentAndOverClientConf) {
+    TEST_F(ConfigFileTest, TheBackendFileTakesPrecedenceAndUnsupportedBackendsAreRejected) {
         Write(backend_, "  DirectVulkan \n");
         Write(conf_, "MOBILEGL_BACKEND_TYPE=DirectGLES\n");
         Loader::Init();
-        EXPECT_EQ(Config::ActiveBackendType, BackendType::DirectVulkan);
+        EXPECT_EQ(Config::ActiveBackendType, BackendType::Unknown);
         EXPECT_EQ(Lookup("MOBILEGL_BACKEND_TYPE"), "DirectVulkan");
         EXPECT_FALSE(Config::AutoSelectBackend);
 
@@ -179,7 +157,7 @@ namespace {
         std::filesystem::remove(backend_);
         Write(conf_, "MOBILEGL_BACKEND_TYPE=DirectVulkan\n");
         Loader::Init();
-        EXPECT_EQ(Config::ActiveBackendType, BackendType::DirectVulkan);
+        EXPECT_EQ(Config::ActiveBackendType, BackendType::Unknown);
     }
 
     TEST_F(ConfigFileTest, AnEmptyPathTurnsAFileOffAndAMissingFileIsNoError) {
@@ -196,13 +174,5 @@ namespace {
         EXPECT_EQ(Config::Features.FramesInFlight, 3u);
     }
 
-    TEST_F(ConfigFileTest, AServerProcessNeverReadsTheClientsFile) {
-        Write(conf_, "MOBILEGL_MAGMA_FRAMESINFLIGHT=5\n");
-        Write(backend_, "DirectVulkan\n");
-        ::setenv("MOBILEGL_IPC_ROLE", "server", 1);
-        Loader::Init();
-        EXPECT_EQ(Config::Features.FramesInFlight, 3u);
-        EXPECT_EQ(Config::ActiveBackendType, BackendType::DirectGLES);
-        EXPECT_EQ(Lookup("MOBILEGL_MAGMA_FRAMESINFLIGHT"), "<unset>");
-    }
+
 } // namespace

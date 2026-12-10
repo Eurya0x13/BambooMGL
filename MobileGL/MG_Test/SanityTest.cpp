@@ -16,8 +16,6 @@
 
 #include <MG_Backend/DirectGLES/BackendObject_DirectGLES.h>
 #include <MG_Backend/DirectGLES/Managers.h>
-#include <MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h>
-#include <MG_Backend/DirectVulkan/DirectVulkan.h>
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/GLImpl/Getter/GL_Getter.h>
@@ -32,26 +30,12 @@
 // tracker for a buffer's handle instead of minting one by hand.
 #include <MG_Impl/Pipe/ResourceTracker.h>
 #include <MG_Impl/Pipe/Verb/VerbPort.h>
-#include <MG_Backend/DirectVulkan/Renderer/ProgramFactory.h>
-#include <MG_Backend/DirectVulkan/Renderer/UniformManager.h>
-#include <MG_Backend/DirectVulkan/Renderer/VkRenderPassManager.h>
-#include <MG_Backend/DirectVulkan/Renderer/VkTextureManager.h>
-#include <MG_Backend/DirectVulkan/Renderer/VulkanRenderer.h>
 #include <MG_Util/Math/HalfFloat.h>
 #include <MG_Util/ShaderTranspiler/ShaderCompiler.h>
 #include <MG_Util/ShaderTranspiler/CompileEnv.h>
 #include <MG_Util/ShaderTranspiler/ShaderSourceProcessor.h>
 #include <MG_Util/Debug/Log.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-// P5 c1 / R-8: the client's liveness gates read the caps mirror's consumer mask under split, so
-// a split-armed case has to arm that half too - registering an op table is the SERVER's arming.
-#include <MG_Remote/CapsCodec.h>
-#include <MG_Remote/Client/CapsMirror.h>
-// PH-2 (F2): the handle-keyed tables' backstop refusals die through MG_Pipe's session-fail seam.
-#include <MG_Pipe/PipeSessionFail.h>
-#include <cstdio>
-#endif
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/Types.h>
 #include <Config.h>
@@ -307,14 +291,7 @@ TEST(DirectGLESSanity, AdvertisesUniformBufferObjectAndStencilTexturing) {
     EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_stencil_texturing), extensions.end());
 }
 
-TEST(DirectVulkanSanity, AdvertisesUniformBufferObjectAndStencilTexturing) {
-    MobileGL::MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    const auto& extensions = backend.GetRendererInfo().RendererGLInfo.Extensions;
 
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_uniform_buffer_object),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_stencil_texturing), extensions.end());
-}
 
 // P11 M: THE SERVER HALF OF A SPLIT eglSwapInterval. The client's emit-table slot forwards the
 // call as one control frame (ServerLoopTest.TheEmitTableSwapIntervalSlotCrossesAsOneDispatchedFrame,
@@ -323,14 +300,7 @@ TEST(DirectVulkanSanity, AdvertisesUniformBufferObjectAndStencilTexturing) {
 // request was dropped there on every arm. Through the backend object, as the server calls it:
 // the request has to land where the next renderer and Present read it. No renderer exists here,
 // so nothing is rebuilt.
-TEST(DirectVulkanSanity, SetEglSwapIntervalReachesTheBackendTable) {
-    MobileGL::MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    ASSERT_NE(backend.GetBackendFunctions().SetSwapInterval, nullptr);
-    backend.SetEGLSwapInterval(0);
-    EXPECT_EQ(MobileGL::MG_Backend::DirectVulkan::GetRequestedSwapInterval(), MobileGL::Optional<MobileGL::Int>(0));
-    backend.SetEGLSwapInterval(1);
-    EXPECT_EQ(MobileGL::MG_Backend::DirectVulkan::GetRequestedSwapInterval(), MobileGL::Optional<MobileGL::Int>(1));
-}
+
 
 // Voxy only ever needed the extensions, which stay advertised whatever the version is; the version
 // assertion just pins what the backend really reports, now that V_OpenGL40 is in the list.
@@ -521,156 +491,23 @@ TEST(DirectGLESSanity, LeavesDrawParameterGlobalsAloneOutsideVertexShaders) {
     EXPECT_EQ(rewritten, source);
 }
 
-TEST(DirectVulkanSanity, AdvertisesTextureStorageForDirectStateAccess) {
-    MobileGL::MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    const auto& extensions = backend.GetRendererInfo().RendererGLInfo.Extensions;
 
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_direct_state_access),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_texture_storage), extensions.end());
-}
 
 // A sampled view of a combined depth/stencil image may name exactly one aspect, and
 // GL_DEPTH_STENCIL_TEXTURE_MODE picks which - the whole of GL_ARB_stencil_texturing on this
 // backend. Depth remains the answer for everything that does not ask for stencil, including
 // depth-only images asked for the stencil aspect they do not have.
-TEST(DirectVulkanSanity, SampledViewAspectFollowsDepthStencilTextureMode) {
-    using MobileGL::MG_Backend::DirectVulkan::VkTextureManager;
-    constexpr VkImageAspectFlags kPacked = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(kPacked, GL_DEPTH_COMPONENT),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(kPacked, GL_STENCIL_INDEX),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT));
-    // The default argument is the pre-existing behavior, for the call sites with no texture.
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(kPacked),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
 
-    // Single-aspect images ignore the mode: there is only one aspect to name.
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_DEPTH_BIT, GL_STENCIL_INDEX),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT));
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_STENCIL_BIT, GL_DEPTH_COMPONENT),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT));
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_COLOR_BIT, GL_STENCIL_INDEX),
-              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT));
-}
 
-TEST(DirectVulkanSanity, RenderPassExtentUsesSwapchainSizeOnlyForDefaultFramebuffer) {
-    using MobileGL::MG_Backend::DirectVulkan::ResolveRenderPassFramebufferExtent;
-
-    const MobileGL::TextureSize attachmentExtent = {512, 512, 1};
-    const VkExtent2D swapchainExtent = {3200u, 1440u};
-
-    EXPECT_EQ(ResolveRenderPassFramebufferExtent(true, attachmentExtent, swapchainExtent),
-              MobileGL::IntVec2(3200, 1440));
-    EXPECT_EQ(ResolveRenderPassFramebufferExtent(false, attachmentExtent, swapchainExtent),
-              MobileGL::IntVec2(512, 512));
-}
 
 // See the DirectGLES twin above: the target version follows the advertised list, the extensions are
 // what matter.
-TEST(DirectVulkanSanity, AdvertisesVoxyRequiredRenderingExtensions) {
-    MobileGL::MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    const auto& rendererInfo = backend.GetRendererInfo().RendererGLInfo;
-    const auto& extensions = rendererInfo.Extensions;
 
-    EXPECT_EQ(rendererInfo.TargetGLVersion.Major, 4);
-    EXPECT_EQ(rendererInfo.TargetGLVersion.Minor, 6);
-    EXPECT_EQ(rendererInfo.TargetGLVersion.Patch, 0);
 
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_compute_shader), extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_shader_storage_buffer_object),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_multi_draw_indirect),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_indirect_parameters),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_shader_draw_parameters),
-              extensions.end());
-    EXPECT_NE(std::find(extensions.begin(), extensions.end(), MobileGL::E_GL_ARB_gpu_shader_int64), extensions.end());
-}
 
-TEST(DirectVulkanSanity, ClampsAdvertisedTextureAndDrawBufferLimitsToFrontendState) {
-    using namespace MobileGL;
 
-    MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
 
-    MG_External::VulkanCapabilities highCaps;
-    highCaps.MaxTextureImageUnits = 256;
-    highCaps.MaxVertexTextureImageUnits = 256;
-    highCaps.MaxComputeTextureImageUnits = 256;
-    highCaps.MaxCombinedTextureImageUnits = 256;
-    highCaps.MaxDrawBuffers = 128;
-    highCaps.MaxColorAttachments = 128;
-    backend.ApplyVulkanCapabilitiesForTesting(highCaps);
-
-    const auto& highParams = backend.GetDynamicParameters();
-    // Per-stage sampler limits clamp to the desktop-conventional per-stage cap (kept well under
-    // Blaze3D's 128-entry TEXTURES[] so Iris' unbind loop cannot index out of bounds); the combined
-    // limit clamps to the full texture-unit array capacity.
-    EXPECT_EQ(highParams.MaxTextureImageUnits, MG_State::GLState::TextureState::MAX_PER_STAGE_TEXTURE_IMAGE_UNITS);
-    EXPECT_EQ(highParams.MaxVertexTextureImageUnits,
-              MG_State::GLState::TextureState::MAX_PER_STAGE_TEXTURE_IMAGE_UNITS);
-    EXPECT_EQ(highParams.MaxComputeTextureImageUnits,
-              MG_State::GLState::TextureState::MAX_PER_STAGE_TEXTURE_IMAGE_UNITS);
-    EXPECT_LE(highParams.MaxTextureImageUnits, 128);
-    EXPECT_EQ(highParams.MaxCombinedTextureImageUnits, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS);
-    EXPECT_EQ(highParams.MaxDrawBuffers, MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS);
-    EXPECT_EQ(highParams.MaxColorAttachments, MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS);
-
-    MG_External::VulkanCapabilities lowCaps;
-    lowCaps.MaxTextureImageUnits = 16;
-    lowCaps.MaxVertexTextureImageUnits = 12;
-    lowCaps.MaxComputeTextureImageUnits = 10;
-    lowCaps.MaxCombinedTextureImageUnits = 20;
-    lowCaps.MaxDrawBuffers = 4;
-    lowCaps.MaxColorAttachments = 6;
-    backend.ApplyVulkanCapabilitiesForTesting(lowCaps);
-
-    const auto& lowParams = backend.GetDynamicParameters();
-    EXPECT_EQ(lowParams.MaxTextureImageUnits, 16);
-    EXPECT_EQ(lowParams.MaxVertexTextureImageUnits, 12);
-    EXPECT_EQ(lowParams.MaxComputeTextureImageUnits, 10);
-    EXPECT_EQ(lowParams.MaxCombinedTextureImageUnits, 20);
-    EXPECT_EQ(lowParams.MaxDrawBuffers, 4);
-    EXPECT_EQ(lowParams.MaxColorAttachments, 6);
-}
-
-TEST(DirectVulkanSanity, GatesPerStageImageUniformLimitsOnPhysicalDeviceFeatures) {
-    using namespace MobileGL;
-
-    MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    MG_External::VulkanCapabilities caps;
-    caps.MaxImageUnits = 12;
-    caps.MaxCombinedImageUniforms = 10;
-    caps.MaxComputeImageUniforms = 9;
-    caps.SupportsVertexPipelineStoresAndAtomics = true;
-    caps.SupportsFragmentStoresAndAtomics = true;
-    caps.SupportsGeometryShader = false;
-    backend.ApplyVulkanCapabilitiesForTesting(caps);
-
-    const auto& withoutGeometry = backend.GetDynamicParameters();
-    EXPECT_EQ(withoutGeometry.MaxVertexImageUniforms, 10);
-    EXPECT_EQ(withoutGeometry.MaxTessControlImageUniforms, 10);
-    EXPECT_EQ(withoutGeometry.MaxTessEvaluationImageUniforms, 10);
-    EXPECT_EQ(withoutGeometry.MaxGeometryImageUniforms, 0);
-    EXPECT_EQ(withoutGeometry.MaxFragmentImageUniforms, 10);
-    EXPECT_EQ(withoutGeometry.MaxComputeImageUniforms, 9);
-
-    caps.SupportsGeometryShader = true;
-    backend.ApplyVulkanCapabilitiesForTesting(caps);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxGeometryImageUniforms, 10);
-
-    caps.SupportsVertexPipelineStoresAndAtomics = false;
-    caps.SupportsFragmentStoresAndAtomics = false;
-    backend.ApplyVulkanCapabilitiesForTesting(caps);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxVertexImageUniforms, 0);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxTessControlImageUniforms, 0);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxTessEvaluationImageUniforms, 0);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxGeometryImageUniforms, 0);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxFragmentImageUniforms, 0);
-    EXPECT_EQ(backend.GetDynamicParameters().MaxComputeImageUniforms, 9);
-}
 
 TEST(DirectGLESSanity, PreservesHostPerStageImageUniformLimits) {
     using namespace MobileGL;
@@ -702,26 +539,8 @@ TEST(DirectGLESSanity, PreservesHostPerStageImageUniformLimits) {
 // reports GL_UNDEFINED_VERTEX, which GL 4.6 table 23.65 permits and which is what the backend
 // honestly implements - the provoking mode is chosen per pipeline out of VK_EXT_provoking_vertex,
 // provokingVertexModePerPipeline and the topology.
-TEST(ProvokingVertexConventions, EachBackendReportsWhatItActuallyPins) {
-    using namespace MobileGL;
 
-    MG_Backend::DirectGLES::BackendObject_DirectGLES glesBackend;
-    MG_External::GLESCapabilities glesCaps;
-    glesCaps.LayerProvokingVertex = GL_FIRST_VERTEX_CONVENTION;
-    glesCaps.ViewportIndexProvokingVertex = GL_UNDEFINED_VERTEX;
-    glesBackend.ApplyGLESCapabilitiesForTesting(glesCaps);
-    EXPECT_EQ(glesBackend.GetDynamicParameters().LayerProvokingVertex, static_cast<GLenum>(GL_FIRST_VERTEX_CONVENTION));
-    EXPECT_EQ(glesBackend.GetDynamicParameters().ViewportIndexProvokingVertex,
-              static_cast<GLenum>(GL_UNDEFINED_VERTEX));
-
-    MG_Backend::DirectVulkan::BackendObject_DirectVulkan vkBackend;
-    MG_External::VulkanCapabilities vkCaps;
-    vkBackend.ApplyVulkanCapabilitiesForTesting(vkCaps);
-    EXPECT_EQ(vkBackend.GetDynamicParameters().LayerProvokingVertex, static_cast<GLenum>(GL_UNDEFINED_VERTEX));
-    EXPECT_EQ(vkBackend.GetDynamicParameters().ViewportIndexProvokingVertex, static_cast<GLenum>(GL_UNDEFINED_VERTEX));
-}
-
-TEST(FragmentInterpolationCapabilities, PlumbsGLESAndBothVulkanPropertyPaths) {
+TEST(FragmentInterpolationCapabilities, ReportsGlesCapabilities) {
     using namespace MobileGL;
 
     MG_External::GLESCapabilities glesCaps;
@@ -733,154 +552,15 @@ TEST(FragmentInterpolationCapabilities, PlumbsGLESAndBothVulkanPropertyPaths) {
     EXPECT_FLOAT_EQ(glesBackend.GetDynamicParameters().MinFragmentInterpolationOffset, -0.75f);
     EXPECT_FLOAT_EQ(glesBackend.GetDynamicParameters().MaxFragmentInterpolationOffset, 0.625f);
     EXPECT_EQ(glesBackend.GetDynamicParameters().FragmentInterpolationOffsetBits, 6);
-
-    VkPhysicalDeviceProperties properties{};
-    // A common Vulkan limit pair: max is one representable 4-bit step below 0.5.
-    properties.limits.minInterpolationOffset = -0.5f;
-    properties.limits.maxInterpolationOffset = 0.4375f;
-    properties.limits.subPixelInterpolationOffsetBits = 4;
-    MG_External::VulkanCapabilities vkCaps;
-    MG_Util::BackendLoader::FillInVulkanCapabilities(vkCaps, properties);
-    EXPECT_FLOAT_EQ(vkCaps.MinFragmentInterpolationOffset, -0.5f);
-    EXPECT_FLOAT_EQ(vkCaps.MaxFragmentInterpolationOffset, 0.4375f);
-    EXPECT_EQ(vkCaps.FragmentInterpolationOffsetBits, 4);
-
-    vkCaps.MinFragmentInterpolationOffset = -0.875f;
-    vkCaps.MaxFragmentInterpolationOffset = 0.75f;
-    vkCaps.FragmentInterpolationOffsetBits = 7;
-    MG_Backend::DirectVulkan::BackendObject_DirectVulkan vkBackend;
-    vkBackend.ApplyVulkanCapabilitiesForTesting(vkCaps);
-    EXPECT_FLOAT_EQ(vkBackend.GetDynamicParameters().MinFragmentInterpolationOffset, -0.875f);
-    EXPECT_FLOAT_EQ(vkBackend.GetDynamicParameters().MaxFragmentInterpolationOffset, 0.75f);
-    EXPECT_EQ(vkBackend.GetDynamicParameters().FragmentInterpolationOffsetBits, 7);
-
-    // Invalid/zero host data cannot under-advertise the OpenGL 4 minimums.
-    MG_External::VulkanCapabilities invalidCaps;
-    invalidCaps.MinFragmentInterpolationOffset = 0.0f;
-    invalidCaps.MaxFragmentInterpolationOffset = 0.0f;
-    invalidCaps.FragmentInterpolationOffsetBits = 0;
-    vkBackend.ApplyVulkanCapabilitiesForTesting(invalidCaps);
-    EXPECT_LE(vkBackend.GetDynamicParameters().MinFragmentInterpolationOffset, -0.5f);
-    EXPECT_FLOAT_EQ(vkBackend.GetDynamicParameters().MaxFragmentInterpolationOffset, 0.4375f);
-    EXPECT_EQ(vkBackend.GetDynamicParameters().FragmentInterpolationOffsetBits, 4);
 }
 
 // Native subgroups whenever Vulkan reports usable support; otherwise the 32-lane compute
 // emulation by default, and nothing at all when MOBILEGL_SUBGROUP_EMULATION is ForceOff.
-TEST(DirectVulkanSanity, AdvertisesNativeSubgroupsOrTheEmulation) {
-    using namespace MobileGL;
 
-    MG_Backend::DirectVulkan::BackendObject_DirectVulkan backend;
-    const auto savedEmulation = MG_Config::Features.SubgroupEmulation;
 
-    MG_External::VulkanCapabilities unsupportedCaps;
-    unsupportedCaps.SupportsShaderSubgroup = false;
-    unsupportedCaps.SubgroupSize = 32;
-    unsupportedCaps.SubgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-    unsupportedCaps.SubgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
 
-    MG_Config::Features.SubgroupEmulation = MG_Config::QuirkOverride::ForceOff;
-    backend.ApplyVulkanCapabilitiesForTesting(unsupportedCaps);
-    const auto& unsupportedExtensions = backend.GetRendererInfo().RendererGLInfo.Extensions;
-    EXPECT_EQ(std::find(unsupportedExtensions.begin(), unsupportedExtensions.end(), E_GL_KHR_shader_subgroup),
-              unsupportedExtensions.end());
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSize, 0u);
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedStages, 0u);
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedFeatures, 0u);
 
-    MG_Config::Features.SubgroupEmulation = MG_Config::QuirkOverride::Auto;
-    backend.ApplyVulkanCapabilitiesForTesting(unsupportedCaps);
-    const auto& emulatedExtensions = backend.GetRendererInfo().RendererGLInfo.Extensions;
-    EXPECT_NE(std::find(emulatedExtensions.begin(), emulatedExtensions.end(), E_GL_KHR_shader_subgroup),
-              emulatedExtensions.end());
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSize, MG_Backend::kEmulatedSubgroupSize);
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedStages, MG_Backend::kEmulatedSubgroupStages);
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedFeatures, MG_Backend::kEmulatedSubgroupFeatures);
-    MG_Config::Features.SubgroupEmulation = savedEmulation;
 
-    MG_External::VulkanCapabilities supportedCaps;
-    supportedCaps.SupportsShaderSubgroup = true;
-    supportedCaps.SubgroupSize = 32;
-    supportedCaps.SubgroupSupportedStages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-    supportedCaps.SubgroupSupportedOperations =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
-    supportedCaps.SubgroupQuadOperationsInAllStages = true;
-    backend.ApplyVulkanCapabilitiesForTesting(supportedCaps);
-
-    const auto& supportedExtensions = backend.GetRendererInfo().RendererGLInfo.Extensions;
-    EXPECT_NE(std::find(supportedExtensions.begin(), supportedExtensions.end(), E_GL_KHR_shader_subgroup),
-              supportedExtensions.end());
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSize, 32u);
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedStages,
-              static_cast<Uint32>(GL_FRAGMENT_SHADER_BIT | GL_COMPUTE_SHADER_BIT));
-    EXPECT_EQ(backend.GetDynamicParameters().SubgroupSupportedFeatures,
-              static_cast<Uint32>(GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR |
-                                  GL_SUBGROUP_FEATURE_QUAD_BIT_KHR));
-    EXPECT_TRUE(backend.GetDynamicParameters().SubgroupQuadOperationsInAllStages);
-}
-
-TEST(DirectVulkanSanity, CapabilityRefreshInvalidatesTheCachedCompileEnvironment) {
-    using namespace MobileGL;
-
-    auto previousContext = MG_State::pGLContext.Take();
-    auto previousBackend = Move(MG_Backend::pActiveBackendObject);
-    MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
-
-    auto backend = MakeUnique<MG_Backend::DirectVulkan::BackendObject_DirectVulkan>();
-    auto* backendPtr = backend.get();
-    MG_Backend::pActiveBackendObject = Move(backend);
-
-    const auto before = MG_State::pGLContext->GetCompileEnv();
-    EXPECT_EQ(before->params.SubgroupSize, 0u);
-
-    MG_External::VulkanCapabilities caps;
-    caps.SupportsShaderSubgroup = true;
-    caps.SubgroupSize = 8;
-    caps.SubgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-    caps.SubgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    backendPtr->ApplyVulkanCapabilitiesForTesting(caps);
-
-    const auto after = MG_State::pGLContext->GetCompileEnv();
-    EXPECT_NE(after.get(), before.get());
-    EXPECT_NE(after->fingerprint, before->fingerprint);
-    EXPECT_EQ(after->backend, BackendType::DirectVulkan);
-    EXPECT_EQ(after->params.SubgroupSize, 8u);
-
-    MG_Backend::pActiveBackendObject = Move(previousBackend);
-    MG_State::pGLContext = Move(previousContext);
-}
-
-TEST(DirectVulkanSanity, KeepsOptionalGpuShaderInt64BranchForVoxyQuadDecode) {
-    using namespace MobileGL;
-
-    MG_Backend::pActiveBackendObject = MakeUnique<MG_Backend::DirectVulkan::BackendObject_DirectVulkan>();
-    String source = R"(#version 460 core
-#extension GL_ARB_gpu_shader_int64 : enable
-#ifdef GL_ARB_gpu_shader_int64
-uint getLowBits(uint64_t v) {
-    return uint(v & uint64_t(0xffu));
-}
-#else
-#error int64 branch should be enabled for DirectVulkan
-#endif
-void main() {
-    gl_Position = vec4(float(getLowBits(uint64_t(0x2au))));
-}
-)";
-
-    MG_Util::ShaderTranspiler::PreprocessShaderSource(ShaderStage::Vertex, source);
-    EXPECT_NE(source.find("#extension GL_ARB_gpu_shader_int64"), String::npos);
-    EXPECT_NE(source.find("GL_ARB_gpu_shader_int64"), String::npos);
-
-    auto shaderResult = MG_Util::ShaderTranspiler::ShaderCompiler::CompileShader({
-        .shaderType = GL_VERTEX_SHADER,
-        .sourceStr = source,
-        .flags = MG_Util::ShaderTranspiler::ShaderCompileBits::CompileForOpenGL,
-    });
-    EXPECT_TRUE(shaderResult) << (shaderResult ? "" : shaderResult.error().log);
-
-    MG_Backend::pActiveBackendObject.reset();
-}
 
 // GL_MAX_VERTEX_ATTRIBS must follow the backend but never exceed the state layer's current-value
 // storage: the DirectVulkan draw path indexes that array by shader input location, so advertising more
@@ -1651,371 +1331,37 @@ TEST(GetterSanity, ReportsKhrSubgroupDynamicParameters) {
     MG_State::pGLContext.reset();
 }
 
-TEST(DirectVulkanSanity, CommandMemoryBarrierMakesIndirectDrawCommandsVisible) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectVulkan;
 
-    const VkMemoryBarrier commandBarrier =
-        VulkanRenderer::BuildMemoryBarrierForGlBarriers(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
-    EXPECT_NE(commandBarrier.dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT, 0u);
 
-    const VkMemoryBarrier storageOnlyBarrier =
-        VulkanRenderer::BuildMemoryBarrierForGlBarriers(GL_SHADER_STORAGE_BARRIER_BIT);
-    EXPECT_EQ(storageOnlyBarrier.dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT, 0u);
-}
 
-TEST(DirectVulkanSanity, ReadbackUsesTheSourceFormatTexelSize) {
-    using MobileGL::MG_Backend::DirectVulkan::VulkanRenderer;
 
-    EXPECT_EQ(VulkanRenderer::GetReadbackTexelSize(VK_FORMAT_R8G8B8A8_UNORM), 4u);
-    EXPECT_EQ(VulkanRenderer::GetReadbackTexelSize(VK_FORMAT_R16G16B16A16_SFLOAT), 8u);
-    EXPECT_EQ(VulkanRenderer::GetReadbackTexelSize(VK_FORMAT_R32G32B32A32_SFLOAT), 16u);
-}
 
-TEST(DirectVulkanSanity, DefaultFramebufferQuarterTurnReadbackMapsRectAndPixels) {
-    using MobileGL::Uint8;
-    using MobileGL::MG_Backend::DirectVulkan::VulkanRenderer;
 
-    VkOffset2D offset{};
-    VkExtent2D copyExtent{};
-    ASSERT_TRUE(VulkanRenderer::MapDefaultFramebufferReadbackRect(
-        1, 0, 2, 1, VkExtent2D{2, 3}, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR, &offset, &copyExtent));
-    EXPECT_EQ(offset.x, 0);
-    EXPECT_EQ(offset.y, 1);
-    EXPECT_EQ(copyExtent.width, 1u);
-    EXPECT_EQ(copyExtent.height, 2u);
 
-    ASSERT_TRUE(VulkanRenderer::MapDefaultFramebufferReadbackRect(
-        1, 0, 2, 1, VkExtent2D{2, 3}, VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR, &offset, &copyExtent));
-    EXPECT_EQ(offset.x, 1);
-    EXPECT_EQ(offset.y, 0);
-    EXPECT_EQ(copyExtent.width, 1u);
-    EXPECT_EQ(copyExtent.height, 2u);
 
-    // Logical GL rows, bottom to top, are abc / def. The display-oriented swapchain blocks are
-    // transposed in opposite directions for 90 and 270 degrees.
-    const Uint8 raw90[] = {'a', 'd', 'b', 'e', 'c', 'f'};
-    const Uint8 raw270[] = {'f', 'c', 'e', 'b', 'd', 'a'};
-    const Uint8 expected[] = {'a', 'b', 'c', 'd', 'e', 'f'};
-    Uint8 result[sizeof(expected)]{};
 
-    ASSERT_TRUE(VulkanRenderer::RemapDefaultFramebufferReadback(raw90, 3, 2, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR, 1,
-                                                                result));
-    EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), std::begin(result)));
 
-    std::fill(std::begin(result), std::end(result), 0);
-    ASSERT_TRUE(VulkanRenderer::RemapDefaultFramebufferReadback(raw270, 3, 2, VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,
-                                                                1, result));
-    EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), std::begin(result)));
-}
 
-TEST(DirectVulkanSanity, ReadbackConvertsRgba8AndRgba16fPixels) {
-    using MobileGL::MG_Backend::DirectVulkan::VulkanRenderer;
-    using MobileGL::MG_Util::EncodeFloatToHalfBits;
 
-    const MobileGL::Uint8 rgba8[] = {17, 34, 51, 68, 85, 102, 119, 136};
-    MobileGL::Uint8 rgba8Result[sizeof(rgba8)]{};
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(rgba8, VK_FORMAT_R8G8B8A8_UNORM, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE,
-                                                      sizeof(rgba8Result), rgba8Result));
-    EXPECT_TRUE(std::equal(std::begin(rgba8), std::end(rgba8), std::begin(rgba8Result)));
 
-    const MobileGL::Uint8 bgra8[] = {51, 34, 17, 68};
-    MobileGL::Uint8 bgra8Result[4]{};
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(bgra8, VK_FORMAT_B8G8R8A8_UNORM, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
-                                                      sizeof(bgra8Result), bgra8Result));
-    const MobileGL::Uint8 expectedBgra8[] = {17, 34, 51, 68};
-    EXPECT_TRUE(std::equal(std::begin(expectedBgra8), std::end(expectedBgra8), std::begin(bgra8Result)));
 
-    const MobileGL::Uint16 rgba16f[] = {
-        EncodeFloatToHalfBits(-0.25f), EncodeFloatToHalfBits(0.5f),  EncodeFloatToHalfBits(1.5f),
-        EncodeFloatToHalfBits(1.0f),   EncodeFloatToHalfBits(0.25f), EncodeFloatToHalfBits(0.0f),
-        EncodeFloatToHalfBits(1.0f),   EncodeFloatToHalfBits(0.5f),  EncodeFloatToHalfBits(0.75f),
-        EncodeFloatToHalfBits(0.125f), EncodeFloatToHalfBits(-1.0f), EncodeFloatToHalfBits(2.0f),
-        EncodeFloatToHalfBits(1.0f),   EncodeFloatToHalfBits(0.75f), EncodeFloatToHalfBits(0.25f),
-        EncodeFloatToHalfBits(0.0f),
-    };
-    constexpr MobileGL::SizeT kDestinationRowStride = 12;
-    MobileGL::Uint8 rgba16fResult[kDestinationRowStride * 2];
-    std::fill(std::begin(rgba16fResult), std::end(rgba16fResult), 0xCD);
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(reinterpret_cast<const MobileGL::Uint8*>(rgba16f),
-                                                      VK_FORMAT_R16G16B16A16_SFLOAT, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE,
-                                                      kDestinationRowStride, rgba16fResult));
-    const MobileGL::Uint8 expectedRgba16fRow0[] = {0, 128, 255, 255, 64, 0, 255, 128};
-    const MobileGL::Uint8 expectedRgba16fRow1[] = {191, 32, 0, 255, 255, 191, 64, 0};
-    EXPECT_TRUE(std::equal(std::begin(expectedRgba16fRow0), std::end(expectedRgba16fRow0), std::begin(rgba16fResult)));
-    EXPECT_TRUE(std::equal(std::begin(expectedRgba16fRow1), std::end(expectedRgba16fRow1),
-                           std::begin(rgba16fResult) + kDestinationRowStride));
-    EXPECT_TRUE(std::all_of(std::begin(rgba16fResult) + 8, std::begin(rgba16fResult) + kDestinationRowStride,
-                            [](MobileGL::Uint8 value) { return value == 0xCD; }));
 
-    MobileGL::Float rgba16fFloatResult[16]{};
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(
-        reinterpret_cast<const MobileGL::Uint8*>(rgba16f), VK_FORMAT_R16G16B16A16_SFLOAT, 2, 2, GL_RGBA, GL_FLOAT,
-        sizeof(MobileGL::Float) * 8, reinterpret_cast<MobileGL::Uint8*>(rgba16fFloatResult)));
-    EXPECT_FLOAT_EQ(rgba16fFloatResult[0], -0.25f);
-    EXPECT_FLOAT_EQ(rgba16fFloatResult[1], 0.5f);
-    EXPECT_FLOAT_EQ(rgba16fFloatResult[2], 1.5f);
-    EXPECT_FLOAT_EQ(rgba16fFloatResult[3], 1.0f);
-}
 
-TEST(DirectVulkanSanity, ReadbackDecodesSingleChannel32BitFormats) {
-    using MobileGL::MG_Backend::DirectVulkan::VulkanRenderer;
 
-    // The reinterpretation feature makes R32F/R32UI-class images common readback sources
-    // (iterationRP custom images). Missing channels take GL defaults: 0 for GB, 1 for alpha.
-    const MobileGL::Float r32f[] = {0.75f, -2.0f};
-    MobileGL::Float r32fResult[8]{};
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(
-        reinterpret_cast<const MobileGL::Uint8*>(r32f), VK_FORMAT_R32_SFLOAT, 2, 1, GL_RGBA, GL_FLOAT,
-        sizeof(MobileGL::Float) * 8, reinterpret_cast<MobileGL::Uint8*>(r32fResult)));
-    EXPECT_FLOAT_EQ(r32fResult[0], 0.75f);
-    EXPECT_FLOAT_EQ(r32fResult[1], 0.0f);
-    EXPECT_FLOAT_EQ(r32fResult[2], 0.0f);
-    EXPECT_FLOAT_EQ(r32fResult[3], 1.0f);
-    EXPECT_FLOAT_EQ(r32fResult[4], -2.0f);
 
-    const MobileGL::Uint32 r32ui[] = {12345u};
-    MobileGL::Float r32uiResult[4]{};
-    ASSERT_TRUE(VulkanRenderer::ConvertReadbackPixels(
-        reinterpret_cast<const MobileGL::Uint8*>(r32ui), VK_FORMAT_R32_UINT, 1, 1, GL_RGBA, GL_FLOAT,
-        sizeof(MobileGL::Float) * 4, reinterpret_cast<MobileGL::Uint8*>(r32uiResult)));
-    EXPECT_FLOAT_EQ(r32uiResult[0], 12345.0f);
-    EXPECT_FLOAT_EQ(r32uiResult[3], 1.0f);
-}
 
-TEST(DirectVulkanSanity, DrawIndexedIndirectCommandMatchesGlAndVulkanLayout) {
-    using namespace MobileGL::MG_Backend::DirectVulkan;
 
-    EXPECT_EQ(sizeof(DrawIndexedCmdParam), 20u);
-    EXPECT_EQ(offsetof(DrawIndexedCmdParam, indexCount), 0u);
-    EXPECT_EQ(offsetof(DrawIndexedCmdParam, instanceCount), 4u);
-    EXPECT_EQ(offsetof(DrawIndexedCmdParam, firstIndex), 8u);
-    EXPECT_EQ(offsetof(DrawIndexedCmdParam, vertexOffset), 12u);
-    EXPECT_EQ(offsetof(DrawIndexedCmdParam, firstInstance), 16u);
-}
 
-TEST(DirectVulkanSanity, UndefinedDepthStencilLayoutUsesDontCareForUnclearedAspects) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectVulkan;
 
-    auto noClear = ResolveDepthStencilAttachmentLoadInfo(VK_IMAGE_LAYOUT_UNDEFINED, false, false);
-    EXPECT_EQ(noClear.depthLoadOp, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-    EXPECT_EQ(noClear.stencilLoadOp, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-    EXPECT_EQ(noClear.initialLayout, VK_IMAGE_LAYOUT_UNDEFINED);
 
-    auto depthOnlyClear = ResolveDepthStencilAttachmentLoadInfo(VK_IMAGE_LAYOUT_UNDEFINED, true, false);
-    EXPECT_EQ(depthOnlyClear.depthLoadOp, VK_ATTACHMENT_LOAD_OP_CLEAR);
-    EXPECT_EQ(depthOnlyClear.stencilLoadOp, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
-    EXPECT_EQ(depthOnlyClear.initialLayout, VK_IMAGE_LAYOUT_UNDEFINED);
-
-    auto knownLayout =
-        ResolveDepthStencilAttachmentLoadInfo(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false, false);
-    EXPECT_EQ(knownLayout.depthLoadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
-    EXPECT_EQ(knownLayout.stencilLoadOp, VK_ATTACHMENT_LOAD_OP_LOAD);
-    EXPECT_EQ(knownLayout.initialLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-}
-
-TEST(DirectVulkanSanity, SampledDepthStencilViewUsesSingleDepthAspect) {
-    using namespace MobileGL::MG_Backend::DirectVulkan;
-
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_COLOR_BIT),
-              VK_IMAGE_ASPECT_COLOR_BIT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_DEPTH_BIT),
-              VK_IMAGE_ASPECT_DEPTH_BIT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_STENCIL_BIT),
-              VK_IMAGE_ASPECT_STENCIL_BIT);
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewAspectMask(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
-        VK_IMAGE_ASPECT_DEPTH_BIT);
-}
-
-TEST(DirectVulkanSanity, SpirvStorageImageFormatsMapToVulkanFormats) {
-    using MobileGL::MG_Backend::DirectVulkan::ProgramFactory;
-
-    struct FormatCase {
-        SpvImageFormat spirv;
-        VkFormat vulkan;
-    };
-    const FormatCase cases[] = {
-        {SpvImageFormatUnknown, VK_FORMAT_UNDEFINED},
-        {SpvImageFormatRgba32f, VK_FORMAT_R32G32B32A32_SFLOAT},
-        {SpvImageFormatRgba16f, VK_FORMAT_R16G16B16A16_SFLOAT},
-        {SpvImageFormatR32f, VK_FORMAT_R32_SFLOAT},
-        {SpvImageFormatRgba8, VK_FORMAT_R8G8B8A8_UNORM},
-        {SpvImageFormatRgba8Snorm, VK_FORMAT_R8G8B8A8_SNORM},
-        {SpvImageFormatRg32f, VK_FORMAT_R32G32_SFLOAT},
-        {SpvImageFormatRg16f, VK_FORMAT_R16G16_SFLOAT},
-        {SpvImageFormatR11fG11fB10f, VK_FORMAT_B10G11R11_UFLOAT_PACK32},
-        {SpvImageFormatR16f, VK_FORMAT_R16_SFLOAT},
-        {SpvImageFormatRgba16, VK_FORMAT_R16G16B16A16_UNORM},
-        // A2**B**10G10R10, matching MGToVk::ConvertTextureInternalFormatToVkFormat's RGB10A2:
-        // the view format and the image format have to name the same bit layout, and
-        // GL_UNSIGNED_INT_2_10_10_10_REV is A2B10G10R10. A2R10G10B10 transposes R and B.
-        {SpvImageFormatRgb10A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
-        {SpvImageFormatRg16, VK_FORMAT_R16G16_UNORM},
-        {SpvImageFormatRg8, VK_FORMAT_R8G8_UNORM},
-        {SpvImageFormatR16, VK_FORMAT_R16_UNORM},
-        {SpvImageFormatR8, VK_FORMAT_R8_UNORM},
-        {SpvImageFormatRgba16Snorm, VK_FORMAT_R16G16B16A16_SNORM},
-        {SpvImageFormatRg16Snorm, VK_FORMAT_R16G16_SNORM},
-        {SpvImageFormatRg8Snorm, VK_FORMAT_R8G8_SNORM},
-        {SpvImageFormatR16Snorm, VK_FORMAT_R16_SNORM},
-        {SpvImageFormatR8Snorm, VK_FORMAT_R8_SNORM},
-        {SpvImageFormatRgba32i, VK_FORMAT_R32G32B32A32_SINT},
-        {SpvImageFormatRgba16i, VK_FORMAT_R16G16B16A16_SINT},
-        {SpvImageFormatRgba8i, VK_FORMAT_R8G8B8A8_SINT},
-        {SpvImageFormatR32i, VK_FORMAT_R32_SINT},
-        {SpvImageFormatRg32i, VK_FORMAT_R32G32_SINT},
-        {SpvImageFormatRg16i, VK_FORMAT_R16G16_SINT},
-        {SpvImageFormatRg8i, VK_FORMAT_R8G8_SINT},
-        {SpvImageFormatR16i, VK_FORMAT_R16_SINT},
-        {SpvImageFormatR8i, VK_FORMAT_R8_SINT},
-        {SpvImageFormatRgba32ui, VK_FORMAT_R32G32B32A32_UINT},
-        {SpvImageFormatRgba16ui, VK_FORMAT_R16G16B16A16_UINT},
-        {SpvImageFormatRgba8ui, VK_FORMAT_R8G8B8A8_UINT},
-        {SpvImageFormatR32ui, VK_FORMAT_R32_UINT},
-        {SpvImageFormatRgb10a2ui, VK_FORMAT_A2B10G10R10_UINT_PACK32},
-        {SpvImageFormatRg32ui, VK_FORMAT_R32G32_UINT},
-        {SpvImageFormatRg16ui, VK_FORMAT_R16G16_UINT},
-        {SpvImageFormatRg8ui, VK_FORMAT_R8G8_UINT},
-        {SpvImageFormatR16ui, VK_FORMAT_R16_UINT},
-        {SpvImageFormatR8ui, VK_FORMAT_R8_UINT},
-        {SpvImageFormatR64ui, VK_FORMAT_R64_UINT},
-        {SpvImageFormatR64i, VK_FORMAT_R64_SINT},
-    };
-
-    for (const auto& testCase : cases) {
-        EXPECT_EQ(ProgramFactory::ConvertSpirvImageFormatToVkFormat(testCase.spirv), testCase.vulkan)
-            << "SpvImageFormat=" << static_cast<int>(testCase.spirv);
-    }
-}
-
-TEST(DirectVulkanSanity, StorageImageViewFormatUsesBindingOnlyForFormatlessFloatPolicy) {
-    using MobileGL::MG_Backend::DirectVulkan::UniformManager;
-
-    EXPECT_EQ(UniformManager::ResolveStorageImageViewFormat(VK_FORMAT_UNDEFINED, GL_RGBA16F,
-                                                            VK_FORMAT_R16G16B16A16_UNORM, true),
-              VK_FORMAT_R16G16B16A16_SFLOAT);
-    EXPECT_EQ(UniformManager::ResolveStorageImageViewFormat(VK_FORMAT_UNDEFINED, GL_RGBA16,
-                                                            VK_FORMAT_R16G16B16A16_SFLOAT, true),
-              VK_FORMAT_R16G16B16A16_UNORM);
-    EXPECT_EQ(
-        UniformManager::ResolveStorageImageViewFormat(VK_FORMAT_R32_UINT, GL_RGBA16F, VK_FORMAT_R32_SFLOAT, false),
-        VK_FORMAT_R32_UINT);
-    EXPECT_EQ(
-        UniformManager::ResolveStorageImageViewFormat(VK_FORMAT_UNDEFINED, GL_RGBA16F, VK_FORMAT_R32_SFLOAT, false),
-        VK_FORMAT_R32_SFLOAT);
-    EXPECT_EQ(UniformManager::ResolveStorageImageViewFormat(VK_FORMAT_UNDEFINED, GL_NONE, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                            true),
-              VK_FORMAT_UNDEFINED);
-}
-
-TEST(DirectVulkanSanity, ProgramObjectMovePreservesStorageImageFormatPolicy) {
-    using MobileGL::MG_Backend::DirectVulkan::ProgramFactory;
-
-    ProgramFactory::VkProgramObject source;
-    source.storageImageFormatByBinding = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_UINT};
-    source.storageImageUsesBindingFormatByBinding = {true, false};
-
-    ProgramFactory::VkProgramObject moved(std::move(source));
-    ASSERT_EQ(moved.storageImageFormatByBinding.size(), 2u);
-    ASSERT_EQ(moved.storageImageUsesBindingFormatByBinding.size(), 2u);
-    EXPECT_EQ(moved.storageImageFormatByBinding[0], VK_FORMAT_UNDEFINED);
-    EXPECT_EQ(moved.storageImageFormatByBinding[1], VK_FORMAT_R32_UINT);
-    EXPECT_TRUE(moved.storageImageUsesBindingFormatByBinding[0]);
-    EXPECT_FALSE(moved.storageImageUsesBindingFormatByBinding[1]);
-
-    ProgramFactory::VkProgramObject assigned;
-    assigned = std::move(moved);
-    ASSERT_EQ(assigned.storageImageFormatByBinding.size(), 2u);
-    ASSERT_EQ(assigned.storageImageUsesBindingFormatByBinding.size(), 2u);
-    EXPECT_TRUE(assigned.storageImageUsesBindingFormatByBinding[0]);
-    EXPECT_FALSE(assigned.storageImageUsesBindingFormatByBinding[1]);
-}
-
-TEST(DirectVulkanSanity, SamplerUniformTypesPreserveTheirNumericDomain) {
-    using namespace MobileGL::MG_Backend::DirectVulkan;
-
-    EXPECT_EQ(ProgramFactory::UniformTypeToSamplerNumericDomain(GL_SAMPLER_2D), SamplerNumericDomain::Float);
-    EXPECT_EQ(ProgramFactory::UniformTypeToSamplerNumericDomain(GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW),
-              SamplerNumericDomain::Float);
-    EXPECT_EQ(ProgramFactory::UniformTypeToSamplerNumericDomain(GL_INT_SAMPLER_2D_ARRAY),
-              SamplerNumericDomain::SignedInteger);
-    EXPECT_EQ(ProgramFactory::UniformTypeToSamplerNumericDomain(GL_UNSIGNED_INT_SAMPLER_2D),
-              SamplerNumericDomain::UnsignedInteger);
-    EXPECT_EQ(ProgramFactory::UniformTypeToSamplerNumericDomain(GL_IMAGE_2D), SamplerNumericDomain::Unknown);
-}
 
 // The image half of the same question, which the sampler form above deliberately answers
 // Unknown. It decides the format of the placeholder descriptor an UNBOUND image unit gets, and a
 // `writeonly` declaration carries no format qualifier for it to fall back on - so an Unknown here
 // is a lost draw, not a cosmetic gap.
-TEST(DirectVulkanSanity, ImageUniformTypesPreserveTheirNumericDomain) {
-    using namespace MobileGL::MG_Backend::DirectVulkan;
 
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_IMAGE_2D), SamplerNumericDomain::Float);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_IMAGE_BUFFER), SamplerNumericDomain::Float);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_IMAGE_CUBE_MAP_ARRAY), SamplerNumericDomain::Float);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_INT_IMAGE_2D_ARRAY),
-              SamplerNumericDomain::SignedInteger);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_INT_IMAGE_BUFFER),
-              SamplerNumericDomain::SignedInteger);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_UNSIGNED_INT_IMAGE_3D),
-              SamplerNumericDomain::UnsignedInteger);
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_UNSIGNED_INT_IMAGE_BUFFER),
-              SamplerNumericDomain::UnsignedInteger);
-    // Samplers are the other function's business, and answering for them here would let a
-    // sampler binding silently take an image binding's placeholder rules.
-    EXPECT_EQ(ProgramFactory::UniformTypeToImageNumericDomain(GL_SAMPLER_2D), SamplerNumericDomain::Unknown);
-}
 
-TEST(DirectVulkanSanity, SampledViewFormatMatchesSamplerNumericDomainWithoutChangingComponentLayout) {
-    using namespace MobileGL::MG_Backend::DirectVulkan;
 
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R32_SFLOAT, SamplerNumericDomain::UnsignedInteger),
-        VK_FORMAT_R32_UINT);
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R32_SFLOAT, SamplerNumericDomain::SignedInteger),
-        VK_FORMAT_R32_SINT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R32_UINT, SamplerNumericDomain::Float),
-              VK_FORMAT_R32_SFLOAT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                              SamplerNumericDomain::UnsignedInteger),
-              VK_FORMAT_R16G16B16A16_UINT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R8G8B8A8_UNORM,
-                                                              SamplerNumericDomain::UnsignedInteger),
-              VK_FORMAT_R8G8B8A8_UINT);
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_R32_UINT, SamplerNumericDomain::UnsignedInteger),
-        VK_FORMAT_R32_UINT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                                                              SamplerNumericDomain::UnsignedInteger),
-              VK_FORMAT_UNDEFINED);
-
-    // Depth/stencil formats never resolve through color-class reinterpretation; they pass
-    // through unchanged so the existing depth-aspect sampled view is used. Combined
-    // depth-stencil formats are multi-numeric (vkuFormatIsSampledFloat is false for them),
-    // so without the passthrough a plain sampler2D/sampler2DShadow on GL_DEPTH24_STENCIL8
-    // would resolve to UNDEFINED and the draw would be dropped.
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_D24_UNORM_S8_UINT, SamplerNumericDomain::Float),
-              VK_FORMAT_D24_UNORM_S8_UINT);
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_D32_SFLOAT_S8_UINT, SamplerNumericDomain::Float),
-        VK_FORMAT_D32_SFLOAT_S8_UINT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_D32_SFLOAT, SamplerNumericDomain::Float),
-              VK_FORMAT_D32_SFLOAT);
-    EXPECT_EQ(VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_D24_UNORM_S8_UINT,
-                                                              SamplerNumericDomain::UnsignedInteger),
-              VK_FORMAT_D24_UNORM_S8_UINT);
-    EXPECT_EQ(
-        VkTextureManager::ResolveSampledImageViewFormat(VK_FORMAT_D32_SFLOAT, SamplerNumericDomain::UnsignedInteger),
-        VK_FORMAT_D32_SFLOAT);
-
-    EXPECT_TRUE(VkTextureManager::AreSampledImageViewFormatsCompatible(VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT));
-    EXPECT_FALSE(
-        VkTextureManager::AreSampledImageViewFormatsCompatible(VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16B16A16_UINT));
-}
 
 TEST(RenderStateSanity, ProvokingVertexUpdatesStateAndValidatesEnum) {
     using namespace MobileGL;
@@ -2064,12 +1410,7 @@ TEST(LogSanity, UsesEnvOverrideForFilePath) {
         // P6: the sink writes ONE FILE PER ROLE, so the base name is not itself a file. This
         // process logs on the main thread - the client role - so the line landed in the
         // client-derived path. In a pull build there is no split and the base IS the file.
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const fs::path readPath =
-            MobileGL::MG_Util::Debug::RoleLogPath(logPath.string().c_str(), MobileGL::MG_Util::Debug::LogRole::Client);
-#else
         const fs::path readPath = logPath;
-#endif
         std::ifstream logFile(readPath);
         ASSERT_TRUE(logFile.good());
 
@@ -2078,10 +1419,6 @@ TEST(LogSanity, UsesEnvOverrideForFilePath) {
     }
 
     fs::remove(logPath);
-#if MOBILEGL_BUILD_DISAGGREGATED
-    fs::remove(
-        MobileGL::MG_Util::Debug::RoleLogPath(logPath.string().c_str(), MobileGL::MG_Util::Debug::LogRole::Client));
-#endif
 }
 
 // ---- Pure-state entry points: glHint / glPointParameter* / glPixelStoref / glGetDoublev -----------
@@ -3121,117 +2458,8 @@ TEST(DirectGLESTextureSync, ARecycledTextureSlotReMintsTheTwinOnTheHandleArm) {
     MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Texture, second);
 }
 
-TEST(DirectVulkanSanity, GraphicsSamplerFeedbackOnlyAliasesWritableOverlappingMip) {
-    using MobileGL::MG_Backend::DirectVulkan::UniformManager;
 
-    EXPECT_TRUE(UniformManager::SamplerOverlapsWritableImageSubresource(1, 3, 2, GL_WRITE_ONLY));
-    EXPECT_TRUE(UniformManager::SamplerOverlapsWritableImageSubresource(1, 3, 3, GL_READ_WRITE));
-    EXPECT_FALSE(UniformManager::SamplerOverlapsWritableImageSubresource(1, 3, 2, GL_READ_ONLY));
-    EXPECT_FALSE(UniformManager::SamplerOverlapsWritableImageSubresource(1, 3, 0, GL_WRITE_ONLY));
-    EXPECT_FALSE(UniformManager::SamplerOverlapsWritableImageSubresource(1, 3, 4, GL_WRITE_ONLY));
-}
 
-// Magma's per-frame descriptor pools (UniformManager::NextDescriptorPoolMaxSets). The old rule
-// doubled the FIRST pool of the flavour, which is always the slot's oldest and smallest one, so
-// every grown pool came out the same size: rd12's loading frame (15,016 sets) grew one frame slot
-// to 59 update-after-bind pools of 256 sets. The policy must double the LARGEST pool of the
-// flavour, up to the cap.
-namespace {
-    using MobileGL::MG_Backend::DirectVulkan::UniformManager;
-    constexpr MobileGL::Uint32 kBaseSets = 64; // VulkanRenderer's kDescriptorSetsPerFrame
-
-    // A frame slot as GrowFrameDescriptorPool leaves it after a frame needing `needed` sets of one
-    // flavour: the base pool (non-update-after-bind, never usable by the other flavour) plus the
-    // policy's next pool, added until the flavour's pools hold `needed` sets.
-    std::vector<UniformManager::DescriptorPoolBucket> GrowSlotUntil(MobileGL::Uint64 needed, bool updateAfterBind) {
-        std::vector<UniformManager::DescriptorPoolBucket> pools{{VK_NULL_HANDLE, kBaseSets, 0, false}};
-        const auto flavourCapacity = [&]() {
-            MobileGL::Uint64 sum = 0;
-            for (const auto& pool : pools) {
-                if (pool.updateAfterBind == updateAfterBind) sum += pool.maxSets;
-            }
-            return sum;
-        };
-        while (flavourCapacity() < needed && pools.size() < 100000) {
-            pools.push_back({VK_NULL_HANDLE,
-                             UniformManager::NextDescriptorPoolMaxSets(pools, updateAfterBind, kBaseSets), 0,
-                             updateAfterBind});
-        }
-        return pools;
-    }
-
-    // Pools a geometric policy needs for n sets: 64, 128, ... up to the cap, then one per cap.
-    MobileGL::Uint64 GeometricPoolBound(MobileGL::Uint64 n) {
-        MobileGL::Uint64 pools = 0, capacity = 0, size = kBaseSets;
-        while (capacity < n) {
-            capacity += size;
-            ++pools;
-            size = std::min<MobileGL::Uint64>(size * 2, UniformManager::kMaxDescriptorPoolSets);
-        }
-        return pools;
-    }
-} // namespace
-
-TEST(DirectVulkanSanity, DescriptorPoolGrowthIsGeometricInTheSetsAFrameNeeds) {
-    for (const bool updateAfterBind : {false, true}) {
-        for (const MobileGL::Uint64 needed : {65ull, 1000ull, 4096ull, 8128ull, 15016ull, 40000ull}) {
-            const auto pools = GrowSlotUntil(needed, updateAfterBind);
-            MobileGL::Uint64 flavourPools = 0, capacity = 0;
-            MobileGL::Uint32 previous = 0;
-            for (const auto& pool : pools) {
-                if (pool.updateAfterBind != updateAfterBind) continue;
-                ++flavourPools;
-                capacity += pool.maxSets;
-                EXPECT_LE(pool.maxSets, UniformManager::kMaxDescriptorPoolSets) << "one pool past the cap";
-                EXPECT_GE(pool.maxSets, previous) << "a later pool is smaller than an earlier one";
-                previous = pool.maxSets;
-            }
-            // O(log N) under the cap (8128 = 64 + ... + 4096 is where the cap is reached), then one
-            // pool per 4096 sets. The first-match rule needed ~N/128 here: 118 pools for 15,016.
-            EXPECT_LE(flavourPools, GeometricPoolBound(needed))
-                << needed << " sets (updateAfterBind=" << updateAfterBind << ") took " << flavourPools << " pools";
-            EXPECT_GE(capacity, needed);
-            // The slot does not over-reserve by more than the last pool it had to add.
-            EXPECT_LT(capacity - needed, static_cast<MobileGL::Uint64>(previous));
-        }
-    }
-    // rd12's loading frame, the case that motivated this: 9 pools in the slot, not 59.
-    const auto rd12 = GrowSlotUntil(15016, true);
-    EXPECT_EQ(rd12.size(), 1u + 9u);
-}
-
-TEST(DirectVulkanSanity, DescriptorPoolGrowthDoublesTheLargestPoolOfTheSameFlavour) {
-    using Bucket = UniformManager::DescriptorPoolBucket;
-    // The largest pool decides, wherever it sits in the list - a trim or a flavour switch can
-    // leave a small pool after a large one.
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets(
-                  {{VK_NULL_HANDLE, 64, 0, false}, {VK_NULL_HANDLE, 512, 0, false}, {VK_NULL_HANDLE, 128, 0, false}},
-                  false, kBaseSets),
-              1024u);
-    // Flavours never size each other: the base pool is non-update-after-bind, so the first
-    // update-after-bind pool starts at the base size however large the other flavour grew.
-    const std::vector<Bucket> mixed{{VK_NULL_HANDLE, 64, 0, false},
-                                    {VK_NULL_HANDLE, 2048, 0, false},
-                                    {VK_NULL_HANDLE, 64, 0, true},
-                                    {VK_NULL_HANDLE, 128, 0, true}};
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets(mixed, true, kBaseSets), 256u);
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets(mixed, false, kBaseSets), 4096u);
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets({{VK_NULL_HANDLE, 64, 0, false}}, true, kBaseSets), 64u);
-    // The cap holds, and the base size is a floor.
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets({{VK_NULL_HANDLE, 4096, 0, false}}, false, kBaseSets),
-              UniformManager::kMaxDescriptorPoolSets);
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets({{VK_NULL_HANDLE, 3000, 0, false}}, false, kBaseSets),
-              UniformManager::kMaxDescriptorPoolSets);
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets({{VK_NULL_HANDLE, 16, 0, false}}, false, kBaseSets), 64u);
-    EXPECT_EQ(UniformManager::NextDescriptorPoolMaxSets({}, false, kBaseSets), 64u);
-}
-
-// GL_MAX_COMBINED_*_UNIFORM_COMPONENTS is components + blocks * (blockSize / 4). The product was
-// formed in signed 32-bit, and a Vulkan host that reports a large VkPhysicalDeviceLimits::
-// maxUniformBufferRange (a Mali driver answers 0xFFFFFFFF, which the loader saturates to
-// INT32_MAX) made 14 * (2147483647 / 4) + 4096 wrap to -1073737742 - which is byte for byte what
-// the conformance suite read back as "Limit value is: -1073737742 when it should not be smaller
-// than 58368". GLES escaped it only because the ES driver answers 65536 for the block size.
 TEST(GetterSanity, CombinedUniformComponentsSaturateInsteadOfOverflowing) {
     using namespace MobileGL;
 
@@ -3321,18 +2549,6 @@ namespace {
         MobileGL::MG_Backend::DirectGLES::BackendSlotTable<FakeStateObject, FakeBackendObject,
                                                            MobileGL::MG_Pipe::MGPipeKind::ShaderCso>;
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // PH-2 (F2, ID-P7-54): on a disaggregated build the handle overload's backward-generation and
-    // past-the-bound refusals are NAMED session faults through MG_Pipe's seam, not a quiet null
-    // twin - the handle arrived in a peer's payload. The seam's no-hook default writes the line to
-    // the log FILE only, so a death child installs this hook first to put the same line where the
-    // death matcher reads it; the seam then logs and aborts exactly as it would have.
-    void EchoPipeSessionFailToStderr(MobileGL::MG_Pipe::MGPipeFatalFamily, const char* line) {
-        std::fputs(line, stderr);
-        std::fputc('\n', stderr);
-        std::fflush(stderr);
-    }
-#endif
 
     // A log file path no other process and no other case can be writing to: the pid keeps two
     // SanityTest processes on one host apart, the counter keeps two cases in one process apart.
@@ -3383,13 +2599,9 @@ namespace {
         // wrote the line it wants. In a pull build there is no split and m_path is the file.
         std::string Contents() const {
             MobileGL::MG_Util::Debug::Close();
-#if MOBILEGL_BUILD_DISAGGREGATED
-            return MobileGL::MG_Util::Debug::ReadRoleLogs(m_path.string().c_str());
-#else
             std::ifstream logFile(m_path);
             if (!logFile.good()) return {};
             return std::string(std::istreambuf_iterator<char>(logFile), std::istreambuf_iterator<char>());
-#endif
         }
 
     private:
@@ -4022,20 +3234,9 @@ TEST(DirectGLESSlotTable, EverySwitchedOverKindResolvesItsTwinThroughTheHandleAr
         // adoption the live twin at `second` is gone. The first is kept because a non-null there
         // would mean the table handed back the incumbent's own twin under the dead handle, which
         // is a third outcome and a worse one.
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // PH-2: the refusal is a named session fault here, so it is asserted in a death child;
-        // the live twin below is then the parent's, untouched by construction AND by assertion.
-        EXPECT_DEATH(
-            {
-                MG_Pipe::MGPipeInstallSessionFailHook(&EchoPipeSessionFailToStderr);
-                (void)table.GetOrCreate(first);
-            },
-            "BackendSlotTable.Generation");
-#else
         auto& stale = table.GetOrCreate(first);
         EXPECT_EQ(stale, nullptr) << "SamplerViewCso: a stale handle was answered with the LIVE twin at its slot (this "
                                      "assertion cannot tell a refusal from an adoption - the next one does)";
-#endif
         EXPECT_NE(table.FindByHandle(second), nullptr)
             << "SamplerViewCso: the live twin was destroyed by a handle from its slot's past - "
                "the backward generation was ADOPTED rather than refused";
@@ -4235,124 +3436,7 @@ TEST(DirectGLESBufferDrawProbe, CpuReadsRejectStaleMappedBacking) {
     EXPECT_EQ(SplitHostBytesForCpuRead(resource, {}, "test"), &shadowByte);
 }
 
-TEST(DirectGLESBufferDrawProbe, UnderSplitTheRecordAloneAnswersTheLiveHostMapQuestion) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
 
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the handle-keyed resource table only exists on the {slot, gen} arm";
-    }
-#if !MOBILEGL_BUILD_DISAGGREGATED
-    GTEST_SKIP() << "MG_Config::Transport is a constexpr Monolith without the transport built in, "
-                    "so the split arm of this probe cannot be entered";
-#else
-    // The subsystem, armed the way MG_Test/Pipe arms it: an EMPTY op table is enough, because
-    // MGPipeResourceSubsystemEnabled() only asks whether one is registered, and every hook this
-    // case reaches is optional.
-    const Uint64 previousPush = MG_Config::Features.PipePush;
-    const auto previousTransport = MG_Config::Transport;
-    MG_Pipe::MGPipeResourceOps ops{};
-    MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemResources;
-    MG_Pipe::MGPipeSetResourceOps(&ops);
-    MG_Config::Transport = MG_Config::TransportMode::InProcess;
-    // P5 c1 / R-8: UNDER SPLIT THE OP TABLE IS NO LONGER THE ARMING CONDITION, and this case is
-    // the first place that shows. `MGPipeSetResourceOps(&ops)` is the SERVER's registration; the
-    // client's liveness gate now reads the caps mirror's consumer mask instead, because under a
-    // spawn the client process has no op table at all and reading one would silently stop five
-    // record families. So the probe has to arm BOTH halves - and the fact that it did not is the
-    // defect R-8 exists to catch, reproduced here by a change rather than argued about.
-    const Uint64 previousCapsGeneration = MG_Remote::Client::CapsMirrorInstance().Generation();
-    {
-        MG_Pipe::MGPCaps caps{};
-        caps.CallMask = MG_Remote::MGCapsConsumerBits(MG_Pipe::kMGPipeSubsystemResources);
-        MG_Remote::Client::CapsMirrorInstance().Adopt(caps, MG_Backend::FormatCapabilityCache{}, RendererInfo{},
-                                                      String{}, BackendType::DirectGLES);
-    }
-    (void)previousCapsGeneration;
-
-    {
-        // The constructor mints the handle and emits resource_create; Respecify emits the
-        // descriptor. Both through the production path.
-        auto owner = MakeShared<BufferObject>(0u);
-        owner->Respecify(256, nullptr);
-
-        const MG_Pipe::MGPipeHandle res = MG_Pipe::MGPipeResourceTrackerInstance().Find(*owner);
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(res));
-        auto& applier = MG_Pipe::MGPipeApplier();
-        ASSERT_GT(applier.Resources.size(), static_cast<SizeT>(res.Slot));
-        auto& record = applier.Resources[res.Slot];
-        ASSERT_TRUE(record.Live) << "resource_create did not reach the applier";
-        ASSERT_EQ(record.Desc.Width, 256u) << "resource_respecify did not reach the applier";
-        EXPECT_FALSE(record.HasLiveHostWrites) << "nothing maps this buffer yet";
-
-        auto& twin = BufferImpl::g_backendBufferResources.GetOrCreate(res);
-        twin = MakeShared<BufferImpl::GLESBufferResource>();
-        auto* const resource = twin.get();
-        resource->id = 1; // a name, never used: this probe issues no GL
-        resource->contextGeneration = BufferImpl::CurrentBufferContextGeneration();
-        resource->storageInitialized = true;
-        resource->storageSize = 256;
-        const auto stampSynced = [&]() {
-            resource->syncedChangeSerial = record.Serial;
-            const std::lock_guard<std::mutex> lock(resource->pendingMutex);
-            resource->pendingRanges.clear();
-            resource->pendingResidentWrites.clear();
-        };
-        stampSynced();
-
-        // The probe is given NO frontend object at all, which is the point: this is the
-        // question a spawned server has to answer, and it has nothing to ask.
-        ASSERT_TRUE(BufferImpl::IsBufferDrawCleanByHandle(res, resource, nullptr))
-            << "the fixture is not clean before the map, so this case cannot isolate the "
-               "live-map question it exists for";
-
-        // ---- map. The RISING EDGE is what has to publish, and nothing else can. -----------
-        void* const mapped = owner->AcquireMemoryRange(Range1D{0, 256}, BufferMappingAccessBit::Write |
-                                                                            BufferMappingAccessBit::Persistent);
-        ASSERT_NE(mapped, nullptr);
-        ASSERT_TRUE(owner->IsMapped());
-        ASSERT_FALSE(owner->IsBackendPersistentMapped())
-            << "the acquisition was minted, so R-6's decline did not happen and this is the "
-               "adopted arm rather than the emulated one";
-
-        EXPECT_TRUE(record.HasLiveHostWrites)
-            << "the map published nothing the server can see. Without it the probe below answers "
-               "CLEAN, the ensure path is skipped and then latched (SyncVaoAttributeBuffersByRecord's vboCleanEpoch), "
-               "SyncPersistentMappedRange is never reached again, and the frame draws the last "
-               "uploaded bytes for ever with no diagnostic";
-
-        // Absorb the rising-edge record so the ONLY thing left dirty is the flag.
-        stampSynced();
-        EXPECT_FALSE(BufferImpl::IsBufferDrawCleanByHandle(res, resource, nullptr))
-            << "a live host map read draw-CLEAN from the record alone";
-
-        // ---- a write with no API call announcing it, then the per-draw push --------------
-        static_cast<Uint8*>(mapped)[0] = 0x5Au;
-        const Uint64 serialBeforePush = record.Serial;
-        owner->SyncPersistentMappedRange();
-        EXPECT_GT(record.Serial, serialBeforePush)
-            << "the block push emitted nothing, so a write made through the pointer never left "
-               "the client";
-
-        // ---- unmap. The FALLING EDGE has to put it back. ---------------------------------
-        owner->ReleaseMemory(false);
-        EXPECT_FALSE(record.HasLiveHostWrites)
-            << "the unmap published nothing, so the record stays dirty for the buffer's life and "
-               "every later draw re-uploads it";
-        stampSynced();
-        EXPECT_TRUE(BufferImpl::IsBufferDrawCleanByHandle(res, resource, nullptr))
-            << "the probe stayed dirty after the unmap, i.e. it is not the record that is "
-               "being read";
-
-        BufferImpl::g_backendBufferResources.ReleaseByHandle(res);
-    }
-
-    MG_Config::Transport = previousTransport;
-    MG_Pipe::MGPipeSetResourceOps(nullptr);
-    MG_Config::Features.PipePush = previousPush;
-#endif
-}
 
 // R-8's NEGATIVE CONTROL, at the level of the probe above rather than at the level of the
 // accessor. `CapsMirrorTest.AMaskWithoutAFamilyRefusesItAndNamesIt` already pins that
@@ -4367,77 +3451,7 @@ TEST(DirectGLESBufferDrawProbe, UnderSplitTheRecordAloneAnswersTheLiveHostMapQue
 // own bit is a statement that the gate was reached, asked the mirror, and was told no - which
 // is the fact R-8 exists to establish. Put `MGPipeGetResourceOps() != nullptr` back into
 // MGPipeResourceSubsystemEnabled() and this goes red on the record, not on the counter.
-TEST(DirectGLESBufferDrawProbe, ACapsMaskWithoutTheResourceFamilyEmitsNothingAndCountsTheRefusal) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
 
-    if (!EsprytSlotTablesEnabled()) {
-        GTEST_SKIP() << "the handle-keyed resource table only exists on the {slot, gen} arm";
-    }
-#if !MOBILEGL_BUILD_DISAGGREGATED
-    GTEST_SKIP() << "MG_Config::Transport is a constexpr Monolith without the transport built in, "
-                    "so the split arm of this probe cannot be entered";
-#else
-    const Uint64 previousPush = MG_Config::Features.PipePush;
-    const auto previousTransport = MG_Config::Transport;
-    MG_Pipe::MGPipeResourceOps ops{};
-    MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemResources;
-    // THE SERVER's registration is present. Under the pre-R-8 gate this alone armed the client.
-    MG_Pipe::MGPipeSetResourceOps(&ops);
-    MG_Config::Transport = MG_Config::TransportMode::InProcess;
-
-    {
-        // The CLIENT's answer: a snapshot that names no consumer at all. R-12 makes a second
-        // arrival the invalidation, so adopting is how a mask is replaced; there is no
-        // Invalidate() to call and inventing one would be a second spelling of the same edge.
-        MG_Pipe::MGPCaps caps{};
-        caps.CallMask = 0;
-        MG_Remote::Client::CapsMirrorInstance().Adopt(caps, MG_Backend::FormatCapabilityCache{}, RendererInfo{},
-                                                      String{}, BackendType::DirectGLES);
-    }
-    ASSERT_FALSE(MG_Remote::Client::CapsMirrorInstance().ServerConsumes(MG_Pipe::kMGPipeSubsystemResources))
-        << "the fixture's own mask consumes the family, so this case cannot observe a refusal";
-
-    MG_Remote::Client::ResetConsumerRefusalsForTest();
-    {
-        auto owner = MakeShared<BufferObject>(0u);
-        owner->Respecify(256, nullptr);
-
-        // The MINT is unconditional in a push build (set_vertex_buffers names a buffer by
-        // handle whether or not the resource family is on), so a handle is the expected state
-        // and is NOT what this case reads.
-        const MG_Pipe::MGPipeHandle res = MG_Pipe::MGPipeResourceTrackerInstance().Find(*owner);
-        ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(res))
-            << "the mint is unconditional; without a handle this case is observing the wrong "
-               "absence";
-
-        auto& applier = MG_Pipe::MGPipeApplier();
-        if (applier.Resources.size() > static_cast<SizeT>(res.Slot)) {
-            EXPECT_FALSE(applier.Resources[res.Slot].Live)
-                << "resource_create reached the applier for a family the server told this client "
-                   "it does not consume - which is ID-39's 66 lost uploads in the other "
-                   "direction: records emitted to a consumer that is not there";
-        }
-    }
-
-    // THE COUNTED HALF. Both statements, because either alone is satisfiable by an accident:
-    // a non-zero count alone could come from any family, and the family id alone could be left
-    // over from an earlier case.
-    EXPECT_GT(MG_Remote::Client::ConsumerRefusals(), 0u)
-        << "the liveness gate never asked the caps mirror. It is still reading "
-           "MGPipeGetResourceOps(), which is the SERVER's registration and is null under a "
-           "spawn - R-8's whole defect";
-    EXPECT_EQ(MG_Remote::Client::LastRefusedSubsystem(), MG_Pipe::kMGPipeSubsystemResources)
-        << "a refusal was counted for some other family, so this case is not observing the "
-           "resource gate it names";
-
-    MG_Config::Transport = previousTransport;
-    MG_Pipe::MGPipeSetResourceOps(nullptr);
-    MG_Config::Features.PipePush = previousPush;
-    MG_Remote::Client::ResetConsumerRefusalsForTest();
-#endif
-}
 
 // P3a REWORK M-1's gate (contract-review M2). The minting overload's symmetric `!=` is safe
 // because its handle comes out of the allocator and can never be behind the entry; the HANDLE
@@ -4458,21 +3472,9 @@ TEST(DirectGLESSlotTable, AGenerationBehindTheLiveTwinIsRefusedRatherThanAdopted
     incumbent->marker = 0xC0FFEE;
     const FakeBackendObject* const raw = incumbent.get();
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // PH-2 (F2): the backwards generation is a NAMED session fault on this build - the handle is a
-    // peer's payload - so the refusal is asserted in a death child and the incumbent below is the
-    // parent's, which the refused call never touched.
-    EXPECT_DEATH(
-        {
-            MobileGL::MG_Pipe::MGPipeInstallSessionFailHook(&EchoPipeSessionFailToStderr);
-            (void)table.GetOrCreate(stale);
-        },
-        "BackendSlotTable.Generation");
-#else
     auto& answer = table.GetOrCreate(stale);
     EXPECT_EQ(answer, nullptr) << "a backwards generation was handed a twin rather than refused; FindByHandle refuses "
                                   "the same input, so the two entry points disagreed";
-#endif
 
     auto* const still = table.FindByHandle(current);
     ASSERT_NE(still, nullptr) << "the live twin's entry was retired by a handle from its past";
@@ -4488,17 +3490,8 @@ TEST(DirectGLESSlotTable, AGenerationBehindTheLiveTwinIsRefusedRatherThanAdopted
     EXPECT_EQ(table.FindByHandle(current), nullptr) << "the predecessor's handle still resolves";
 
     // And a slot past the table's bound is refused rather than resized to.
-#if MOBILEGL_BUILD_DISAGGREGATED
-    EXPECT_DEATH(
-        {
-            MobileGL::MG_Pipe::MGPipeInstallSessionFailHook(&EchoPipeSessionFailToStderr);
-            (void)table.GetOrCreate(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u});
-        },
-        "BackendSlotTable.HandleSlot");
-#else
     auto& absurd = table.GetOrCreate(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u});
     EXPECT_EQ(absurd, nullptr) << "an unbounded client slot decided a vector resize";
-#endif
     EXPECT_EQ(table.FindByHandle(MG_Pipe::MGPipeHandle{FakeSlotTable::kMaxHandleSlot, 1u}), nullptr);
 }
 
@@ -4589,95 +3582,7 @@ TEST(DirectGLESSlotTable, ACompositeHandleDoesNotGrowTheOrdinaryTable) {
 // context and a driver, and DirectGLES.Split.* is where they are exercised
 // (ClientVertexArrayScenario, TriangleScenario, IndexedDrawFamilyScenario and the rest of the
 // lane draw through exactly this arm).
-TEST(DirectGLESVertexInputDraw, TheAttributeWalkTakesItsBuffersFromTheRecordNotTheFrontendVao) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
-#if !MOBILEGL_BUILD_DISAGGREGATED
-    GTEST_SKIP() << "the record arm of the attribute walk is compiled only under "
-                    "MOBILEGL_BUILD_DISAGGREGATED";
-#else
-    // A, B and C, with handles minted the way the client mints them.
-    auto bufferA = MakeShared<BufferObject>(0u);
-    auto bufferB = MakeShared<BufferObject>(0u);
-    auto bufferC = MakeShared<BufferObject>(0u);
-    const MG_Pipe::MGPipeHandle a =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, bufferA->GetLifetimeId());
-    const MG_Pipe::MGPipeHandle b =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, bufferB->GetLifetimeId());
-    const MG_Pipe::MGPipeHandle c =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, bufferC->GetLifetimeId());
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(a));
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(b));
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(c));
 
-    // THE PUBLISHED STATE: attribute 0 fetches from A, attribute 1 from B, attribute 2 from A
-    // again (the dedupe), attribute 3 is a client-memory array (null Res, nothing to ensure).
-    MG_Pipe::MGPipeApplierState& st = MG_Pipe::MGPipeApplier();
-    // P14 S5: the applier is not copyable any more (its object tables are references into the
-    // share group it belongs to), so the case saves the WORKING fields it is about to move
-    // instead of the whole object - which is also the smaller blast radius: nothing here
-    // touches a record.
-    const Uint32 savedVertexBufferStart = st.VertexBufferStart;
-    const Uint32 savedVertexBufferCount = st.VertexBufferCount;
-    const Array<MG_Pipe::MGPVertexBuffer, VertexArrayObject::MAX_VERTEX_ATTRIBS> savedVertexBuffers = st.VertexBuffers;
-    st.VertexBufferStart = 0;
-    st.VertexBufferCount = 4;
-    for (Uint32 i = 0; i < 4; ++i) {
-        st.VertexBuffers[i] = MG_Pipe::MGPVertexBuffer{};
-        st.VertexBuffers[i].BindingIndex = i;
-    }
-    st.VertexBuffers[0].Res = a;
-    st.VertexBuffers[1].Res = b;
-    st.VertexBuffers[2].Res = a;
-    st.VertexBuffers[3].Res = MG_Pipe::kMGPipeNullHandle;
-
-    // THE FRONTEND, MOVED ON: every enabled attribute now points at C, and nothing was
-    // re-emitted. A walk that read GetAllAttributes() answers {C}. The VAO is BOUND IN A REAL
-    // CONTEXT rather than free-standing, because that is the only shape in which the revert
-    // this case exists to catch - gPipeInputs->GetBoundVertexArray()->GetAllAttributes() - has
-    // anything to read at all; a free-standing object would make the revert crash instead of
-    // disagree, which is a red for the wrong reason.
-    SharedPtr<GLContext> previousContext = MG_State::pGLContext.Take();
-    MG_State::pGLContext = MakeUnique<GLContext>();
-    MG_State::pGLContext->CreateVertexArrayObject(1);
-    MG_State::pGLContext->BindVertexArray(1);
-    const SharedPtr<VertexArrayObject> vao = MG_State::pGLContext->GetBoundVertexArray();
-    ASSERT_NE(vao, nullptr);
-    for (Uint i = 0; i < 4; ++i) {
-        vao->SetAttributeFormat(i, 2, DataType::Float32, false, 8, 0, false, false, 8);
-        vao->BindAttributeBuffer(i, bufferC);
-        vao->EnableAttribute(i);
-    }
-
-    BufferImpl::DrawVertexBufferRequest requests[VertexArrayObject::MAX_VERTEX_ATTRIBS];
-    const Uint count =
-        BufferImpl::ResolveDrawVertexBuffersFromRecord(st, requests, VertexArrayObject::MAX_VERTEX_ATTRIBS);
-
-    ASSERT_EQ(count, 2u) << "the walk did not resolve st.VertexBuffers[Start..+Count): two DISTINCT handles are "
-                            "named there (A twice and B), plus one client-memory array with no store to ensure";
-    EXPECT_EQ(requests[0].Res, a)
-        << "the first buffer is not st.VertexBuffers[0].Res. If it is the frontend VAO's C, the "
-           "walk went back to GetAllAttributes() and §5.1's substitution is reverted";
-    EXPECT_EQ(requests[1].Res, b) << "the second buffer is not st.VertexBuffers[1].Res";
-    EXPECT_EQ(requests[0].BindingIndex, 0u);
-    EXPECT_EQ(requests[1].BindingIndex, 1u);
-    for (Uint i = 0; i < count; ++i) {
-        EXPECT_NE(requests[i].Res, c)
-            << "the walk ensured the buffer the FRONTEND VAO points at, which is the object a "
-               "run-ahead client has already moved on from";
-    }
-
-    st.VertexBufferStart = savedVertexBufferStart;
-    st.VertexBufferCount = savedVertexBufferCount;
-    st.VertexBuffers = savedVertexBuffers;
-    MG_State::pGLContext.reset();
-    MG_State::pGLContext = Move(previousContext);
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, a);
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, b);
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, c);
-#endif
-}
 
 // Red-once (3), the index half. The claim has TWO parts and the second is what this package
 // added: the handle comes from st.IndexBuffer.Res, and IndexBufferSerial comes with it - the
@@ -4685,58 +3590,7 @@ TEST(DirectGLESVertexInputDraw, TheAttributeWalkTakesItsBuffersFromTheRecordNotT
 // a rebind for free, while this arm reads nothing and needs the serial in the key
 // (ResolvedDrawBuffers::iboSerial). A rebind of the SAME buffer still moves the serial, which is
 // exactly the case an identity-only compare would call a hit.
-TEST(DirectGLESVertexInputDraw, TheIndexArmTakesItsBufferAndItsSerialFromTheRecord) {
-    using namespace MobileGL;
-    using namespace MobileGL::MG_Backend::DirectGLES;
-    using namespace MobileGL::MG_State::GLState;
-#if !MOBILEGL_BUILD_DISAGGREGATED
-    GTEST_SKIP() << "the record arm of the index-buffer sync is compiled only under "
-                    "MOBILEGL_BUILD_DISAGGREGATED";
-#else
-    auto published = MakeShared<BufferObject>(0u);
-    auto rebound = MakeShared<BufferObject>(0u);
-    const MG_Pipe::MGPipeHandle publishedHandle =
-        MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Buffer, published->GetLifetimeId());
-    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(publishedHandle));
 
-    MG_Pipe::MGPipeApplierState& st = MG_Pipe::MGPipeApplier();
-    const MG_Pipe::MGPIndexBuffer savedIndexBuffer = st.IndexBuffer;
-    const Uint64 savedIndexBufferSerial = st.IndexBufferSerial;
-    st.IndexBuffer = MG_Pipe::MGPIndexBuffer{};
-    st.IndexBuffer.Res = publishedHandle;
-    st.IndexBufferSerial = 11;
-
-    // The frontend's element slot has moved to another buffer with nothing emitted, in a real
-    // context for the reason the case above gives.
-    SharedPtr<GLContext> previousContext = MG_State::pGLContext.Take();
-    MG_State::pGLContext = MakeUnique<GLContext>();
-    MG_State::pGLContext->CreateVertexArrayObject(1);
-    MG_State::pGLContext->BindVertexArray(1);
-    const SharedPtr<VertexArrayObject> vao = MG_State::pGLContext->GetBoundVertexArray();
-    ASSERT_NE(vao, nullptr);
-    vao->GetIndexBufferBindingSlot().Bind(rebound);
-
-    BufferImpl::DrawIndexBufferRequest request = BufferImpl::ResolveDrawIndexBufferFromRecord(st);
-    EXPECT_EQ(request.Res, publishedHandle)
-        << "the index arm did not read st.IndexBuffer.Res; if it answered the VAO's element "
-           "slot it is reading a binding the client has already changed";
-    EXPECT_EQ(request.Serial, 11u) << "IndexBufferSerial did not travel with the handle";
-
-    // The same buffer re-bound: the handle is unchanged and ONLY the serial says so.
-    st.IndexBufferSerial = 12;
-    request = BufferImpl::ResolveDrawIndexBufferFromRecord(st);
-    EXPECT_EQ(request.Res, publishedHandle);
-    EXPECT_EQ(request.Serial, 12u)
-        << "a re-emitted set_index_buffer on the SAME handle is invisible to this arm without "
-           "the serial, and the memo would read clean over it";
-
-    st.IndexBuffer = savedIndexBuffer;
-    st.IndexBufferSerial = savedIndexBufferSerial;
-    MG_State::pGLContext.reset();
-    MG_State::pGLContext = Move(previousContext);
-    MG_Pipe::MGPipeSlots().Free(MG_Pipe::MGPipeKind::Buffer, publishedHandle);
-#endif
-}
 
 // P12 (on-screen server window): A SERVER SESSION ENDS IN A PROCESS THAT OUTLIVES IT.
 //
@@ -4749,104 +3603,3 @@ TEST(DirectGLESVertexInputDraw, TheIndexArmTakesItsBufferAndItsSerialFromTheReco
 // destruction under a transport - the end of a session - now drops every twin (without a driver
 // call), and monolith keeps its twins. Red once: remove the DropEveryTwinForEndedServerSession
 // call from ~BackendObject_DirectGLES and the first half of this case fails at every kind.
-#if MOBILEGL_BUILD_DISAGGREGATED
-TEST(EsprytServerSession, TheServerBackendsDestructionDropsEveryTwinTheSessionBuilt) {
-    using namespace MobileGL;
-    namespace GL = MG_Backend::DirectGLES;
-    const auto previousTransport = MG_Config::Transport;
-    const MG_Pipe::MGPipeHandle program{7u, 3u};
-    const MG_Pipe::MGPipeHandle texture{4u, 2u};
-    const MG_Pipe::MGPipeHandle buffer{5u, 1u};
-    // A session's twins: LIVE entries at the generations its client minted. A null twin object is
-    // enough for the program and texture kinds - what the next session trips over is the live
-    // entry itself (its generation, and the driver id a real twin would carry).
-    const auto populate = [&] {
-        ASSERT_NE(GL::PrgramImpl::g_backendProgramObjects.GetOrCreateByHandle(program), nullptr);
-        ASSERT_NE(GL::TextureImpl::g_backendTextureObjects.GetOrCreateByHandle(texture), nullptr);
-        GL::BufferImpl::g_backendBufferResources.GetOrCreate(buffer) = MakeShared<GL::BufferImpl::GLESBufferResource>();
-        ASSERT_EQ(GL::PrgramImpl::g_backendProgramObjects.LiveGenAt(program.Slot), 3u);
-        ASSERT_EQ(GL::TextureImpl::g_backendTextureObjects.LiveGenAt(texture.Slot), 2u);
-        ASSERT_NE(GL::BufferImpl::g_backendBufferResources.FindByHandle(buffer), nullptr);
-    };
-
-    // Under a transport this backend is the SERVER's: its destruction ends the session.
-    MG_Config::Transport = MG_Config::TransportMode::Spawn;
-    populate();
-    { GL::BackendObject_DirectGLES serverBackend; }
-    EXPECT_EQ(GL::PrgramImpl::g_backendProgramObjects.LiveGenAt(program.Slot), 0u)
-        << "the ended session's program twin is still live: the next session's client mints {7, 0} "
-           "and is refused as ProtocolCorruption, or adopts a program of the destroyed context";
-    EXPECT_EQ(GL::TextureImpl::g_backendTextureObjects.LiveGenAt(texture.Slot), 0u)
-        << "the ended session's texture twin is still live";
-    EXPECT_EQ(GL::BufferImpl::g_backendBufferResources.FindByHandle(buffer), nullptr)
-        << "the ended session's buffer twin is still live";
-    // The next session starts from empty tables: its first handle at that slot is a fresh twin.
-    MG_Pipe::MGPipeHandle nextSession{7u, 0u};
-    auto* fresh = GL::PrgramImpl::g_backendProgramObjects.GetOrCreateByHandle(nextSession);
-    ASSERT_NE(fresh, nullptr);
-    EXPECT_EQ(*fresh, nullptr);
-
-    // Monolith keeps its twins: its backend is not a session's, and nothing here changed for it.
-    GL::PrgramImpl::g_backendProgramObjects = {};
-    MG_Config::Transport = MG_Config::TransportMode::Monolith;
-    populate();
-    { GL::BackendObject_DirectGLES monolithBackend; }
-    EXPECT_EQ(GL::PrgramImpl::g_backendProgramObjects.LiveGenAt(program.Slot), 3u);
-    EXPECT_EQ(GL::TextureImpl::g_backendTextureObjects.LiveGenAt(texture.Slot), 2u);
-    EXPECT_NE(GL::BufferImpl::g_backendBufferResources.FindByHandle(buffer), nullptr);
-
-    GL::PrgramImpl::g_backendProgramObjects = {};
-    GL::TextureImpl::g_backendTextureObjects = {};
-    GL::BufferImpl::g_backendBufferResources = {};
-    MG_Config::Transport = previousTransport;
-}
-
-// P12 review fix (major): THE UNIT SHADOWS GO WITH THE TWINS THEY POINT AT. A texture / sampler twin
-// scrubs itself out of g_boundTexturesCache / g_boundSamplersCache in its destructor, except under
-// InProcessTeardown() - which answers true for every twin the session end drops. The shadows then
-// held raw pointers to freed twins, and the next session's twin allocated at a recycled address read
-// "already bound" and skipped its glBindTexture / glBindSampler on the new context: its uploads went
-// to texture 0 and it rendered black. The shadow entries here stand for the ended session's binds (the
-// addresses are never dereferenced), and the active-unit shadow for its last glActiveTexture. Red with
-// the three resets in DropEveryTwinForEndedServerSession deleted: every expectation below fails.
-TEST(EsprytServerSession, TheServerBackendsDestructionEmptiesTheTextureAndSamplerUnitShadows) {
-    using namespace MobileGL;
-    namespace GL = MG_Backend::DirectGLES;
-    const auto previousTransport = MG_Config::Transport;
-    const auto previousTextures = GL::TextureImpl::g_boundTexturesCache;
-    const auto previousSamplers = GL::SamplerImpl::g_boundSamplersCache;
-    const auto previousUnit = GL::TextureImpl::g_activeTextureUnit;
-    alignas(64) static unsigned char endedTexture[64];
-    alignas(64) static unsigned char endedSampler[64];
-    const auto texture2DSlot = static_cast<SizeT>(TextureTarget::Texture2D);
-
-    MG_Config::Transport = MG_Config::TransportMode::Spawn;
-    GL::TextureImpl::g_boundTexturesCache[0][texture2DSlot] =
-        reinterpret_cast<GL::TextureImpl::BackendTextureObject*>(endedTexture);
-    GL::TextureImpl::g_boundTexturesCache[3][texture2DSlot] =
-        reinterpret_cast<GL::TextureImpl::BackendTextureObject*>(endedTexture);
-    GL::SamplerImpl::g_boundSamplersCache[3] = reinterpret_cast<GL::SamplerImpl::BackendSamplerObject*>(endedSampler);
-    GL::TextureImpl::g_activeTextureUnit = 3;
-    { GL::BackendObject_DirectGLES serverBackend; }
-    EXPECT_EQ(GL::TextureImpl::g_boundTexturesCache[0][texture2DSlot], nullptr)
-        << "unit 0's texture shadow still names the ended session's twin: a twin recycled at that address "
-           "skips its glBindTexture and the next session's upload lands on texture 0";
-    EXPECT_EQ(GL::TextureImpl::g_boundTexturesCache[3][texture2DSlot], nullptr);
-    EXPECT_EQ(GL::SamplerImpl::g_boundSamplersCache[3], nullptr)
-        << "unit 3's sampler shadow still names the ended session's sampler twin";
-    EXPECT_EQ(GL::TextureImpl::g_activeTextureUnit, 0u)
-        << "the new context's active unit is GL_TEXTURE0, and a shadow saying 3 skips glActiveTexture(3)";
-
-    GL::TextureImpl::g_boundTexturesCache = previousTextures;
-    GL::SamplerImpl::g_boundSamplersCache = previousSamplers;
-    GL::TextureImpl::g_activeTextureUnit = previousUnit;
-    MG_Config::Transport = previousTransport;
-}
-#else
-TEST(EsprytServerSession, TheServerBackendsDestructionDropsEveryTwinTheSessionBuilt) {
-    GTEST_SKIP() << "a server backend exists only in the split build (MOBILEGL_BUILD_DISAGGREGATED)";
-}
-TEST(EsprytServerSession, TheServerBackendsDestructionEmptiesTheTextureAndSamplerUnitShadows) {
-    GTEST_SKIP() << "a server backend exists only in the split build (MOBILEGL_BUILD_DISAGGREGATED)";
-}
-#endif

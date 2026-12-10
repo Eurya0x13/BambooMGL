@@ -1980,10 +1980,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels) {
         MGLOG_D("ReadPixels: x=%d y=%d w=%d h=%d format=%s type=%s pixels=%p", x, y, width, height,
                 MG_Util::ConvertGLEnumToString(format).c_str(), MG_Util::ConvertGLEnumToString(type).c_str(), pixels);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // A reset context reads back nothing it rendered: the session is latched and the read declined.
-        if (LatchIfDeviceLost("read-pixels")) return;
-#endif
 
         // Combinations the ES driver has always handled directly keep the native path; other color layouts go
         // through the wide-format conversion path. Anything still uncovered degrades to a logged no-op instead

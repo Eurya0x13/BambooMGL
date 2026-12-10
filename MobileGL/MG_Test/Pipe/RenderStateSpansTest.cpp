@@ -59,6 +59,7 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
+#include "MG_Pipe/PipeFields.def"
 
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Pipe/MGPipeRenderStateSpans.h>
@@ -81,7 +82,7 @@ namespace {
         // BOTH ROLES' LOGS (P6). A death test asserts that the CHILD said something; which
         // role's thread said it is not what these cases are about, and refusals raised on the
         // apply thread are written under the SERVER role by construction.
-        return MobileGL::MG_Util::Debug::ReadRoleLogs(g_logPath.c_str());
+        return MobileGL::MG_Util::Debug::ReadLogFile(g_logPath.c_str());
     }
 
     long ProcessId() {
@@ -1065,7 +1066,7 @@ namespace {
 
         // Armed and diverging: the two carriers have parted on the vertex count.
         const MGPPatchState diverging = PatchStateOf(3, outer, inner);
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #if MGTEST_HAVE_FORK
         const ChildResult child = RunInChild([&diverging]() { MGPipeApplySetPatchState(diverging); });
         EXPECT_TRUE(DiedOfAbort(child)) << DescribeStatus(child) << "; log: " << child.Log;

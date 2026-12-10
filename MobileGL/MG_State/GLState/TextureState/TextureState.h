@@ -118,7 +118,7 @@ namespace MobileGL::MG_State::GLState {
         //
         // WHAT IT IS FOR. The split client's per-draw GPU-write set swept ALL
         // MAX_TEXTURE_IMAGE_UNITS image units looking for a writable image-BUFFER texture
-        // (MG_Remote/Client/GpuWritePending.cpp), because the frontend had no such mark - the
+
         // 2026-09-17 inproc profile measured that sweep at 2.15% self / 3.59% inclusive of the
         // GL thread in an application (Minecraft) that never binds an image at all. With the
         // mark that application's sweep is one compare against -1.

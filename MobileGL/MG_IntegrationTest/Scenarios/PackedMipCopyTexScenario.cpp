@@ -255,7 +255,7 @@ void main() {
         protected:
             void VerifySharedPage(UploadPath path, bool rebindSamplers = false) {
                 const bool checkCache = path == UploadPath::ClientStaging && !rebindSamplers;
-                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                if (Gl().BackendName() != "DirectGLES")
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 constexpr auto shader = R"(#version 430 core
 uniform sampler2D firstAtlas, secondAtlas;
@@ -430,7 +430,7 @@ void main() {
             }
 
             void VerifyMixedFormats(bool useR16, bool usePbo) {
-                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                if (Gl().BackendName() != "DirectGLES")
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 if (useR16 && !GLES::g_GLESCapabilities.SupportsNorm16Texture)
                     GTEST_SKIP() << "requires native normalized 16-bit texture storage";
@@ -530,7 +530,7 @@ void main() {
             }
 
             void VerifyOversizedPboReuse() {
-                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                if (Gl().BackendName() != "DirectGLES")
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 constexpr int atlasSide = 520, patchSide = 513;
                 auto output = MakeColorFbo(1, 1);
@@ -585,7 +585,7 @@ void main() {
             }
 
             void VerifyStagingContextLifetime() {
-                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane())
+                if (Gl().BackendName() != "DirectGLES")
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 void* sibling = Gl().CreateSharingContext();
                 if (!sibling) GTEST_SKIP() << "EGL did not create a sharing context";
@@ -647,7 +647,7 @@ void main() {
             }
 
             void Verify(UploadPath path) {
-                if (Gl().BackendName() != "DirectGLES" || SplitLane::IsSplitLane()) {
+                if (Gl().BackendName() != "DirectGLES") {
                     GTEST_SKIP() << "requires in-process native GLES call inspection";
                 }
                 const bool largeBatch = path == UploadPath::MaliMultiPage;

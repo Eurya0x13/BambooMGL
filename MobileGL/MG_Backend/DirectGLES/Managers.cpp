@@ -76,22 +76,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool g_processTeardown = false;
         std::once_flag g_teardownSentinelOnce;
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P12: raised only while DropEveryTwinForEndedServerSession empties the twin tables, on the
-        // apply thread that is the only reader of the twins (Managers.h).
-        thread_local Bool g_serverSessionTwinTeardown = false;
-#endif
     } // namespace
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    Bool InProcessTeardown() {
-        return g_processTeardown || g_serverSessionTwinTeardown;
-    }
-#else
     Bool InProcessTeardown() {
         return g_processTeardown;
     }
-#endif
     Bool InProcessExit() {
         return g_processTeardown;
     }
@@ -111,28 +100,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // is about to hand every GPU object back anyway. That twin is a deliberate leak.
         void OnFrontendStateObjectDestroyed(MG_Pipe::MGPipeKind kind, Uint64 lifetimeId, MG_Pipe::MGPipeHandle handle) {
             if (InProcessTeardown()) return;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // P5c (ct), CONTRACT-P5C.md §5.2: with an active transport the death crosses AS A
-            // RECORD - object_death, the framebuffer family's first wire delete opcode. The GL
-            // thread resolves the dying object's handle in its OWN allocator inside
-            // EmitObjectDeathRecord: no handle means the server never saw the object and
-            // NOTHING crosses (which replaces the mailbox's unconditional delivery), and a
-            // handle means the record's EmitAndWait orders the death against in-flight verbs
-            // that name it - the one property the blocking control-channel hop provided and
-            // the only one P5c keeps. The sink (ServerVerbSink::OnObjectDeath) releases the
-            // kind's twin table by handle on the apply thread, so neither a lifetime-id probe
-            // nor the client's allocator is touched from there any more.
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-                !MG_Remote::Server::ServerLoop::OnApplyThread()) {
-                // P5e (id), CONTRACT-P5E §4.4: THE RECORD IS THE ONLY DELIVERY. A server role
-                // with no client session (a ServerLoop fixture) has no twin built from a record,
-                // so it has nothing to release here; its twins die with the backend at Stop.
-                (void)MG_Remote::Client::EmitObjectDeathRecord(kind, lifetimeId);
-                return;
-            }
-            // Falling through HERE under a transport means the death was raised ON the apply
-            // thread - the server backend destroying a frontend object it created itself.
-#endif
             // P13: the twin is released BY HANDLE, the one the notice carries - the same
             // per-kind release the wire's object_death runs on the server
             // (ReleaseTwinsForWireObjectDeath below), so no arm resolves a lifetime id in the
@@ -205,57 +172,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // P12: see Managers.h. Every table is replaced by an empty one, holders first (views before
-    // the textures they view, framebuffers before their attachments, VAOs before the buffers they
-    // fetch from), so the last reference to each twin goes here and its destructor - answered
-    // InProcessTeardown() - touches neither the driver nor another TU's statics.
-    //
-    // P14 S6: "EVERY TABLE" IS NOW "EVERY BUCKET OF THIS SESSION". The tables are keyed by
-    // {session, share group}, so the same rebuild of the eight registries would take a NEIGHBOR
-    // session's twins with it - and with S2's in-process supervisor serving several sessions at
-    // once that is not a hypothetical: this runs from ~BackendObject_DirectGLES, on the apply
-    // thread of the session that is ending. So the drop is scoped to the calling thread's
-    // session when it has one, and is the process-wide drop (key {0, 0} and nothing else) when it
-    // does not - which is the shape every unit case and the fork-worker world still has.
-    void DropEveryTwinForEndedServerSession() {
-        if (g_processTeardown) return;
-        g_serverSessionTwinTeardown = true;
-        TwinKey key;
-        if (CurrentTwinKey(&key) && key.SessionKey != 0) {
-            Uint32 buckets = 0;
-            buckets += SamplerViewImpl::g_backendSamplerViews.DropBucketsOfSession(key.SessionKey);
-            buckets += FramebufferImpl::g_backendFramebufferObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += VertexArrayImpl::g_backendVertexArrayObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += PrgramImpl::g_backendProgramObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += SamplerImpl::g_backendSamplerObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += TextureImpl::g_backendTextureObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += RenderbufferImpl::g_backendRenderbufferObjects.DropBucketsOfSession(key.SessionKey);
-            buckets += BufferImpl::DropBuffersForEndedServerSession(&key);
-            MGLOG_I("DirectGLES: retired %u twin groups of the ended server session", buckets);
-        } else {
-            SamplerViewImpl::g_backendSamplerViews.ResetBuckets();
-            FramebufferImpl::g_backendFramebufferObjects.ResetBuckets();
-            VertexArrayImpl::g_backendVertexArrayObjects.ResetBuckets();
-            PrgramImpl::g_backendProgramObjects.ResetBuckets();
-            SamplerImpl::g_backendSamplerObjects.ResetBuckets();
-            TextureImpl::g_backendTextureObjects.ResetBuckets();
-            RenderbufferImpl::g_backendRenderbufferObjects.ResetBuckets();
-            BufferImpl::DropBuffersForEndedServerSession(nullptr);
-        }
-        // P12 review fix (major): AND THE UNIT SHADOWS THAT POINT AT THEM. A texture or sampler twin
-        // scrubs itself out of g_boundTexturesCache / g_boundSamplersCache in its destructor - but
-        // not under InProcessTeardown(), which answered true for every twin just dropped. Left
-        // behind, those raw pointers name freed twins; the next session's twin allocated at the same
-        // address then reads "already bound" and skips its glBindTexture / glBindSampler on a
-        // context where nothing is bound, so its uploads land on texture 0 and it samples black.
-        // The new context's active unit is GL_TEXTURE0, so the active-unit shadow goes back to 0 too.
-        TextureImpl::g_boundTexturesCache = {};
-        TextureImpl::g_activeTextureUnit = 0;
-        SamplerImpl::g_boundSamplersCache = {};
-        g_serverSessionTwinTeardown = false;
-    }
-#endif
 
     // The one sentence that decides the arm, written once so that a test can drive every
     // combination of the two knobs and so that bring-up and first-use cannot disagree.
@@ -681,37 +597,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        // THE SAFETY ARGUMENT P4a MADE AND NEVER RAN (P3b/P4b espryt D1 slice 5).
-        //
-        // "Running the legacy arm" is a real answer in a monolith and a POSTPONED CRASH under a
-        // transport. All four pre-handle arms reach frontend state through accessors that are
-        // BARRIER_PULLED rows (FieldOwnership.def) - GetFramebufferBindingSlot is the loudest of
-        // them - and under an active transport that state belongs to a client that is no longer
-        // parked behind this apply. The accessor's honest answer is
-        // Fatal{UnmigratedPipeInput, "<field>@<verb>"}, raised on the first verb that reaches it.
-        //
-        // So the verdict "Legacy" under a transport is not safe, it is merely quiet. The audit
-        // that called g_fboTextureSyncList "separation-safe because the record arm returns first"
-        // was right only while the record arm is ARMED, and nothing checked that.
-        //
-        // A FRAME-TIME FATAL IS THE WORST SPELLING OF "MOBILEGL_PIPE_PUSH LEFT BIT 9 CLEAR": it
-        // arrives after a session is up, inside a scenario body, naming an accessor and a verb
-        // rather than the mask that chose them. Stop at resolve time instead - once, before the
-        // first verb - where both causes are still in scope and can be said in one sentence.
-        //
-        // THROUGH StopOnArmlessPipeSubsystem AND NOT A SECOND FATAL, deliberately: it is this
-        // file's one voice for "the configuration left no arm to run", the census already knows
-        // its word, and a transport with no record arm IS that condition - the legacy arm is
-        // present but unreachable, which is the same "no arm" with a different cause. The cause
-        // is what `detail` carries.
-        [[noreturn]] void StopOnTransportWithoutRecordArm(const char* bit, const char* detail) {
-            char what[512];
-            std::snprintf(what, sizeof(what),
-                          "MOBILEGL_TRANSPORT is not monolith and %s is clear (or refused), so the "
-                          "record arm is off and the legacy arm is unreachable: %s",
-                          bit, detail);
-            BufferImpl::StopOnArmlessPipeSubsystem(what);
-        }
+
     } // namespace
 
     Bool ResolveFramebufferSubsystemArm() {
@@ -752,13 +638,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 "it) and MOBILEGL_PIPE_LEGACY_MEMOS=0 disables the pre-handle g_fboSynced* arm");
         }
         if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            StopOnTransportWithoutRecordArm(
-                "kMGPipeSubsystemFramebuffer (bit 9)",
-                "the pre-handle g_fboSynced* / g_fboTextureSyncList arm reads the framebuffer "
-                "binding slots, and under a transport GetFramebufferBindingSlot is a BARRIER_PULLED "
-                "row belonging to a client that is not parked behind this apply - so the first verb "
-                "to reach it would raise Fatal{UnmigratedPipeInput, "
-                "\"GetFramebufferBindingSlot@<verb>\"} mid-frame instead");
+            BufferImpl::StopOnArmlessPipeSubsystem(
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemFramebuffer (bit 9) clear (or refuses it)");
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt framebuffer family runs the %s arm", enabled ? "handle" : "legacy");
@@ -794,11 +675,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 "cheap-gate trio");
         }
         if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            StopOnTransportWithoutRecordArm(
-                "kMGPipeSubsystemTextureResources (bit 10)",
-                "the pre-handle texture cheap-gate trio resolves through the frontend texture "
-                "objects and their binding slots, which under a transport are client memory (rule "
-                "E) rather than anything this side owns");
+            BufferImpl::StopOnArmlessPipeSubsystem(
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemTextureResources (bit 10) clear (or refuses it)");
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt texture-resource family runs the %s arm", enabled ? "handle" : "legacy");
@@ -827,12 +705,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 "arm and SamplerPassMemo's raw-pointer rows");
         }
         if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            StopOnTransportWithoutRecordArm(
-                "kMGPipeSubsystemSamplers (bit 11)",
-                "UnitSamplerLookupMemo's WeakPtr arm and SamplerPassMemo's raw-pointer rows are "
-                "keyed on FRONTEND objects, and under a transport there is no frontend object on "
-                "this side to key on - a WeakPtr that can never lock is not a slower arm, it is a "
-                "unit that samples through whatever it last held");
+            BufferImpl::StopOnArmlessPipeSubsystem(
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemSamplers (bit 11) clear (or refuses it)");
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt sampler family runs the %s arm", enabled ? "handle" : "legacy");
@@ -853,12 +727,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 "MOBILEGL_PIPE_LEGACY_MEMOS=0 disables g_programTwinLookupMemo");
         }
         if (verdict != BufferImpl::PipeSubsystemArmVerdict::Handles) {
-            StopOnTransportWithoutRecordArm(
-                "kMGPipeSubsystemPrograms (bit 12)",
-                "g_programTwinLookupMemo is keyed on the frontend ProgramObject and the legacy arm "
-                "reads the current program through it; under a transport the program arrives as a "
-                "ShaderCso handle with its archive beside the record and there is no frontend "
-                "program here at all");
+            BufferImpl::StopOnArmlessPipeSubsystem(
+                "MOBILEGL_PIPE_PUSH leaves kMGPipeSubsystemPrograms (bit 12) clear (or refuses it)");
         }
         const Bool enabled = verdict == BufferImpl::PipeSubsystemArmVerdict::Handles;
         MGLOG_D("MGPipe: Espryt program family runs the %s arm", enabled ? "handle" : "legacy");

@@ -6,7 +6,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// Included in VerbPort.cpp's anonymous namespace (P13 W5: moved from MG_Remote/Client).
 // The server returns owned tight pixels. Only the client interprets PACK state
 // and application pointers. A pack-buffer destination (P9) is answered by nothing: the
 // client sends the layout it computed and the server lands the rows in the buffer; the
@@ -48,7 +47,7 @@
 
         void RecordReadbackRangeError(const char* caller) {
             MG_State::pGLContext->RecordError(ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Remote/Client", caller,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", caller,
                     "Pixel packing exceeds the destination or its addressable range."));
         }
 
@@ -62,10 +61,6 @@
         MG_Pipe::MGPipeHandle PackBufferReadbackTarget(const SharedPtr<MG_State::GLState::BufferObject>& pbo,
                                                        Uint64 end) {
             if (!pbo) return MG_Pipe::kMGPipeNullHandle;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // The transport's own fallback knob (MOBILEGL_IPC_PBO_READBACK_SYNC): the reply form.
-            if (MG_Config::Ipc.PboReadbackSync != 0) return MG_Pipe::kMGPipeNullHandle;
-#endif
             if (!BufferWritebackIsReachable(*pbo) || pbo->IsMapped()) return MG_Pipe::kMGPipeNullHandle;
             if (end > 0x7FFFFFFFull) return MG_Pipe::kMGPipeNullHandle;
             return MG_Pipe::MGPipeSlots().FindByLifetimeId(MG_Pipe::MGPipeKind::Buffer, pbo->GetLifetimeId());
@@ -128,7 +123,7 @@
                     record.RowStride = layout.RowStride;
                     record.ImageStride = layout.ImageStride;
                     record.SwapGroup = ReadbackSwapGroup(type, pack);
-                    session.EmitAndWait(MG_Pipe::MGPWireOp::GetTextureImageToBuffer, &record,
+                    session.EmitAndWait(MG_Pipe::MGPipeOp::GetTextureImageToBuffer, &record,
                                         sizeof(record), nullptr, 0, nullptr, 0, nullptr);
                     return;
                 }
@@ -144,7 +139,7 @@
                 info.DstSize = std::min(tight - offset, capacity);
                 Int32 status = MG_Pipe::MGPipeReplySink::kStatusError;
                 Uint64 received = 0;
-                session.EmitAndWait(MG_Pipe::MGPWireOp::GetTextureImage, &info, sizeof(info), nullptr, 0,
+                session.EmitAndWait(MG_Pipe::MGPipeOp::GetTextureImage, &info, sizeof(info), nullptr, 0,
                                     bytes.data() + offset, info.DstSize, &status, &received);
                 if (!RequireReadbackReplyComplete(status, received, info.DstSize)) return;
                 offset += info.DstSize;

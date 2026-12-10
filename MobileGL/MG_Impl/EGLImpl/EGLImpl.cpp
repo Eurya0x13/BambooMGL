@@ -16,25 +16,6 @@
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/IndexedDrawBatch.h>
 #include <MG_State/EGLState/Core.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-// MG_Config::ServerOwnedWindowSurfaces (P12, MOBILEGL_IPC_SURFACE). Split-only: the pull build's
-// translation unit is unchanged (G1).
-#include <Config.h>
-// P14 S1 (docs/Disaggregated/design/11-state-ownership.md). The EGL context lifecycle's
-// client half: eglCreateContext/eglDestroyContext cross as two control frames, and a
-// context switch emits the in-band bind_context record. Reached through MG_Remote::Client
-// because that is the seam MG_Impl already uses for its other wire producers
-// (PipeFill.cpp's emitters) and because the frame channel belongs to the server role - this
-// file must not name ServerLoop's forwarders directly.
-#include <MG_Remote/Client/WireTables.h>
-// The recovery after a device loss (RecoverLostSession below): the session, the remote backend's
-// surface book, and the GL framebuffer 0 that is rebuilt on the fresh session.
-#include <MG_Remote/Client/BackendObject_Remote.h>
-#include <MG_Remote/Client/ClientSession.h>
-#include <MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h>
-#include <MG_State/GLState/Core.h>
-#include <optional>
-#endif
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -145,48 +126,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return backendObject;
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        using MG_Remote::Client::ClientSession;
-
-        // P14 S1 (docs/Disaggregated/design/11-state-ownership.md). THE CONTEXT BINDING, AND
-        // THE ONE PLACE IT IS EMITTED.
-        //
-        // `bind_context` is the ring's half of eglMakeCurrent: the MakeCurrent control frame
-        // tells the server which native tuple to hold, and this record tells it which CONTEXT
-        // every record after it belongs to - the attribution the session table was built for.
-        //
-        // IT IS EMITTED AFTER THE SWITCH HAS SUCCEEDED AND BEFORE eglMakeCurrent RETURNS, and
-        // that is the whole ordering argument: the app thread cannot publish a record of the
-        // new context until this call has returned, and the ring is FIFO, so the binding is
-        // behind no verb of the context it names and ahead of every one that follows. Waiting
-        // for the first verb instead would need the emitter to know which context the tracker
-        // is about to prime; this needs only the token EGLState already holds.
-        //
-        // An unchanged token emits NOTHING: an identical eglMakeCurrent is a legal no-op in
-        // EGL and the session is already bound to that context.
-        //
-        // THE COMPARISON IS AGAINST THE BINDING LAST SENT, NOT THIS THREAD'S PREVIOUS CONTEXT
-        // (GLStreamScope in EGLImpl.h): the session has one current context and another thread
-        // may have moved it since this one last bound. The caller holds EGLOperationMutex.
-        thread_local Uint64 t_threadContextToken = 0;
-        Uint64 g_boundContextToken = 0; // guarded by EGLOperationMutex
-        // P14: the share groups of the two tokens above, kept beside them so the client can say
-        // which group's object records a record written now lands in (StreamBoundShareGroupToken).
-        thread_local Uint64 t_threadShareGroupToken = 0;
-        Uint64 g_boundShareGroupToken = 0; // guarded by EGLOperationMutex
-
-        void EmitContextBinding(EGLStateContext* state, EGLContext switched, Uint64 previousToken) {
-            (void)previousToken;
-            if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-            // The apply thread IS the server in this process; a record emitted there would
-            // wait on the thread that has to apply it (EmitAndWait), which is a deadlock and
-            // not a slow path.
-            if (MG_Remote::Client::RunsAsTheServerRole()) return;
-            t_threadContextToken = switched == EGL_NO_CONTEXT ? 0 : state->GetContextClientToken(switched);
-            t_threadShareGroupToken = switched == EGL_NO_CONTEXT ? 0 : state->GetContextShareGroupToken(switched);
-            StreamBindCallingThreadLocked();
-        }
-#endif
 
         std::recursive_mutex& EGLOperationMutex() {
             static auto* mutex = new std::recursive_mutex();
@@ -233,141 +172,21 @@ namespace MobileGL::MG_Impl::EGLImpl {
     } // namespace
 
     Bool HasLocalCurrentContext() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) return false;
-#endif
         return ThreadBinding().Bound;
     }
 
     std::recursive_mutex* LockGLCommands(Bool bindStream, Bool keepIndexedDrawBatch) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Remote::Client::RunsAsTheServerRole()) return nullptr;
-#endif
         auto& mutex = EGLOperationMutex();
         mutex.lock();
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         namespace batch = BambooMGL_Backend::IndexedDrawBatch;
         if (!keepIndexedDrawBatch || batch::commandOwner != batch::CurrentCommandThread()) batch::Invalidate();
-#else
-        if (!keepIndexedDrawBatch) BambooMGL_Backend::IndexedDrawBatch::Invalidate();
-#endif
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (StreamGateActive()) {
-            if (bindStream) StreamBindCallingThreadLocked();
-            return &mutex;
-        }
-#else
         (void)bindStream;
-#endif
         if (auto* backend = MG_Backend::pActiveBackendObject.get()) backend->BeginEGLCommands();
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         batch::indexedDraw.commandMutex = &mutex;
         batch::commandOwner = batch::CurrentCommandThread();
-#endif
         return &mutex;
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    Bool StreamGateActive() {
-        return MG_Config::Transport != MG_Config::TransportMode::Monolith && !MG_Remote::Client::RunsAsTheServerRole();
-    }
-
-    std::recursive_mutex& StreamMutex() {
-        return EGLOperationMutex();
-    }
-
-    void StreamBindCallingThreadLocked() {
-        const Uint64 token = t_threadContextToken;
-        if (token == g_boundContextToken) return;
-        if (MG_Remote::Client::EmitBindContextRecord(token)) {
-            g_boundContextToken = token;
-            g_boundShareGroupToken = t_threadShareGroupToken;
-        }
-    }
-
-    Bool StreamBoundShareGroupToken(Uint64* outToken) {
-        if (!StreamGateActive()) return false;
-        *outToken = g_boundShareGroupToken;
-        return true;
-    }
-
-    namespace {
-        // RECORDS WRITTEN FOR A CONTEXT THAT IS NOT THE CALLING THREAD'S. eglCreateContext builds
-        // the new context's GL state (its default objects are created there) and eglDestroyContext
-        // ends a context's objects, on whatever thread calls them - one with another context
-        // current, or none. Those records belong to the context being created or destroyed, so the
-        // stream is bound to it first; the next GL entry point binds the stream back to its own
-        // thread's context (GLStreamScope). The caller holds StreamMutex().
-        void StreamBindContextLocked(Uint64 token, Uint64 shareGroupToken) {
-            if (token == g_boundContextToken) return;
-            if (MG_Remote::Client::EmitBindContextRecord(token)) {
-                g_boundContextToken = token;
-                g_boundShareGroupToken = shareGroupToken;
-            }
-        }
-
-        // THE ONE WAY A CONTEXT ENDS on a split client, whether eglDestroyContext ended it at once
-        // or its deferred destroy completed when the last thread released it. `glState` is the
-        // context's GL state, whose last owner this is: dropping it ends the context's own objects
-        // (and its share group's, when it is the group's last context). They end under the
-        // context's own binding, the residual fill's object pins included (a pinned vertex array
-        // or program of this context would otherwise end inside some later thread's draw), and
-        // only then does the server drop the context - the order the records need, because the
-        // server files nothing under a context it no longer has. A context lost with an ended
-        // session goes in silence, as before.
-        void FinishContextDestroy(Uint64 token, Uint64 shareGroupToken, SharedPtr<MG_State::GLState::GLContext> glState,
-                                  Bool lost) {
-            if (token == 0 || lost || !StreamGateActive()) {
-                std::optional<ClientSession::ScopedWireMute> silence;
-                if (lost) silence.emplace();
-                glState.reset();
-                return;
-            }
-            StreamBindContextLocked(token, shareGroupToken);
-            // The pins live in the client's own residual block - its own memory only when the
-            // server is another process; in the one-process shape the apply thread reads that block
-            // too, and only a barriered apply's return may touch it (ClientSession::ReleaseFillPins).
-            if (ClientSession* session = ClientSession::Active();
-                session != nullptr && session->Started() &&
-                MG_Config::Transport != MG_Config::TransportMode::InProcess) {
-                session->WaitForApplyToCatchUp("eglDestroyContext");
-                session->ReleaseFillPins();
-            }
-            glState.reset();
-            // The server drops its binding to 0 when the bound context is destroyed
-            // (ServerSession::DestroyContext's compare-and-swap); the gate mirrors it so the next
-            // write re-binds.
-            if (g_boundContextToken == token) {
-                g_boundContextToken = 0;
-                g_boundShareGroupToken = 0;
-            }
-            const auto emitted = MG_Remote::Client::SendDestroyContextFrame(token);
-            if (emitted == MG_Remote::Client::ContextFrameEmit::Refused) {
-                MGLOG_E_ONCE("eglDestroyContext: the server holds no context token %llu; the "
-                             "session's table and this client's EGL book have drifted apart",
-                             static_cast<unsigned long long>(token));
-            }
-        }
-    } // namespace
-
-    void FinishReapedContexts(MG_State::EGLState::EGLContext* state) {
-        if (state == nullptr) return;
-        if (!StreamGateActive()) {
-            for (auto& reaped : state->TakeReapedContexts()) {
-                FinishLocalContextDestroy(reaped.Handle, reaped.ClientContextToken, reaped.ShareGroupToken,
-                                          Move(reaped.GLStateObject));
-            }
-            return;
-        }
-        for (auto& reaped : state->TakeReapedContexts()) {
-            const Bool lost = reaped.GLStateObject != nullptr &&
-                              (reaped.GLStateObject->IsFromEndedWireSession() || ClientSession::SessionLatchedLost());
-            FinishContextDestroy(reaped.ClientContextToken, reaped.ShareGroupToken, Move(reaped.GLStateObject), lost);
-        }
-    }
-
-    namespace {
-#else
     namespace {
         // A monolith has no stream to bind: a context whose deferred destroy completed simply ends.
         void FinishReapedContexts(MG_State::EGLState::EGLContext* state) {
@@ -377,7 +196,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
                                           Move(reaped.GLStateObject));
             }
         }
-#endif
         void TearDownIdleEGL(EGLStateContext* state);
 
         String CurrentThreadIdString() {
@@ -477,9 +295,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
         EGLSurface SurfacelessStandIn(EGLStateContext* state, EGLDisplay dpy, EGLContext ctx) {
             auto& standIns = ContextStandIns();
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (StreamGateActive()) ctx = EGL_NO_CONTEXT;
-#endif
             const StandInKey key{dpy, ctx};
             if (const auto it = standIns.find(key); it != standIns.end()) {
                 if (state->ValidateSurfaceOnDisplay(dpy, it->second)) return it->second;
@@ -598,130 +413,10 @@ namespace MobileGL::MG_Impl::EGLImpl {
         }
 #endif
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        using MG_Remote::Client::ClientSession;
-
-        // IS `context` LOST. It was built against a server session that has since ended (a device
-        // loss, recovered), or it lives on the session that is lost right now: either way its
-        // objects are on no server this process can reach, and EGL's answer for it is
-        // EGL_CONTEXT_LOST until the application destroys it.
-        Bool ContextIsLost(EGLStateContext* state, EGLContext context) {
-            if (!StreamGateActive() || context == EGL_NO_CONTEXT) return false;
-            const SharedPtr<MG_State::GLState::GLContext> glState = state->GetContextGLState(context);
-            if (!glState) return false;
-            return glState->IsFromEndedWireSession() || ClientSession::SessionLatchedLost();
-        }
-
-        // THE RECOVERY'S EGL HALF. The caller holds EGLOperationMutex - which every GL entry point
-        // takes too (GLStreamScope), so no other thread is in the middle of a GL call - and is an
-        // entry point an application reaches when it rebuilds after a loss: eglCreateContext,
-        // eglCreate*Surface, eglInitialize. A no-op unless the session is latched lost.
-        //
-        // 1. ClientSession ends the lost session and dials a fresh one; its FinishStartup forgets
-        //    every client cache of the old one and moves the wire epoch, which is what makes every
-        //    context built before lost (their objects die later without a word on the new wire).
-        // 2. The process default context and GL framebuffer 0 are rebuilt on the fresh session:
-        //    every context created from now on starts with framebuffer 0 bound, and the old one's
-        //    attachments are textures the fresh server never heard of.
-        // 3. The remote backend initializes the display again on the new server and forgets which
-        //    surfaces and shared images the old one had; each surface is re-created there when it
-        //    is next made current (EGL keeps surfaces across a power-management loss).
-        // 4. Wayland presentations drop the lost session's shared images and allocate new ones.
-        Bool RecoverLostSession() {
-            if (!StreamGateActive() || !ClientSession::SessionLatchedLost()) return true;
-            ClientSession* session = ClientSession::Active();
-            {
-                const ClientSession::ScopedWireMute mute;
-                if (session->RecoverAfterDeviceLoss() != MOBILEGL_OK) return false;
-            }
-            // Nothing is bound on the fresh session: the next thread that writes binds its own.
-            g_boundContextToken = 0;
-            g_boundShareGroupToken = 0;
-            const ClientSession::ScopedCurrentSessionWork work;
-            SharedPtr<MG_State::GLState::GLContext> lostDefault = MG_State::ReplaceProcessDefaultGLContext();
-            UniquePtr<MG_Impl::GLImpl::FramebufferImpl::DefaultFramebufferInfo> lostFramebuffer =
-                Move(MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo);
-            {
-                // Built into the new default context, whatever this thread has current (a lost
-                // context stays this thread's GL state until the application releases it).
-                SharedPtr<MG_State::GLState::GLContext> caller = MG_State::pGLContext;
-                MG_State::pGLContext = MG_State::ProcessDefaultGLContext();
-                MG_Impl::BuildDefaultFramebuffer();
-                MG_State::pGLContext = Move(caller);
-            }
-            {
-                const ClientSession::ScopedWireMute mute;
-                lostFramebuffer.reset();
-                lostDefault.reset();
-            }
-            if (auto* remote =
-                    dynamic_cast<MG_Remote::Client::BackendObject_Remote*>(MG_Backend::pActiveBackendObject.get()))
-                remote->OnSessionReplaced();
-#if MOBILEGL_WAYLAND_WINDOWS
-            for (auto& [surface, presentation] : WaylandSurfaces())
-                presentation->OnSessionReplaced();
-#endif
-            return true;
-        }
-
-        // THE SHARE GROUPS THAT REPLACE LOST ONES, by the lost group's token. An application that
-        // keeps one long-lived context to share with (Qt's global share context) recreates its
-        // other contexts after a loss still naming that context, which is lost and stays so. Those
-        // contexts are put in ONE new share group instead of each in a group of its own: the first
-        // starts it, the later ones share with a live member of it. Without this, every window of
-        // such an application lands in a separate share group after the loss, a shape the
-        // application never asked for. Guarded by EGLOperationMutex.
-        std::unordered_map<Uint64, Vector<EGLContext>>& ReplacementShareContexts() {
-            static auto* replacements = new std::unordered_map<Uint64, Vector<EGLContext>>();
-            return *replacements;
-        }
-
-        // The context a new context should share with in place of the lost `shareCtx`: a live
-        // member of the group that replaces the lost one, or EGL_NO_CONTEXT to start that group.
-        EGLContext ReplacementShareContext(EGLStateContext* state, EGLDisplay dpy, Uint64 lostGroup) {
-            Vector<EGLContext>& members = ReplacementShareContexts()[lostGroup];
-            members.erase(std::remove_if(members.begin(), members.end(),
-                                         [&](EGLContext member) {
-                                             return !state->ValidateContextOnDisplay(dpy, member) ||
-                                                    ContextIsLost(state, member);
-                                         }),
-                          members.end());
-            return members.empty() ? EGL_NO_CONTEXT : members.front();
-        }
-
-        void ForgetReplacementShareContext(EGLContext context) {
-            for (auto& [group, members] : ReplacementShareContexts())
-                members.erase(std::remove(members.begin(), members.end(), context), members.end());
-        }
-
-        // The surface entry points' guard: a surface created after a loss is created on a fresh
-        // session. EGL_BAD_ALLOC when no session could be brought up.
-        Bool RecoverBeforeCreatingSurface(EGLStateContext* state) {
-            const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
-            if (RecoverLostSession()) return true;
-            state->SetError(EGL_BAD_ALLOC);
-            return false;
-        }
-#endif
 
         EGLSurface CreateSurfacelessStandInPbuffer(EGLStateContext* state, EGLDisplay dpy, EGLConfig config,
                                                    const EGLint* attribs) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            auto* remote = dynamic_cast<MG_Remote::Client::BackendObject_Remote*>(GetBackendObject(state));
-            if (remote == nullptr) return CreatePbufferSurface(dpy, config, attribs);
-            if (!RecoverBeforeCreatingSurface(state)) return EGL_NO_SURFACE;
-            const EGLSurface surface = state->CreatePbufferSurface(dpy, config, attribs);
-            if (surface == EGL_NO_SURFACE) return EGL_NO_SURFACE;
-            if (!remote->CreateEGLSurfacelessStandIn(dpy, surface, GetAttribValue(attribs, EGL_WIDTH, 1),
-                                                     GetAttribValue(attribs, EGL_HEIGHT, 1))) {
-                state->DestroySurface(dpy, surface);
-                state->SetError(EGL_BAD_ALLOC);
-                return EGL_NO_SURFACE;
-            }
-            return surface;
-#else
             return CreatePbufferSurface(dpy, config, attribs);
-#endif
         }
     } // namespace
 
@@ -731,9 +426,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_NO_SURFACE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (!RecoverBeforeCreatingSurface(state)) return EGL_NO_SURFACE;
-#endif
 #if MOBILEGL_WAYLAND_WINDOWS
         if (RefuseGbmWindow(state, dpy)) return EGL_NO_SURFACE;
         {
@@ -753,44 +445,13 @@ namespace MobileGL::MG_Impl::EGLImpl {
             state->SetError(EGL_BAD_CONFIG);
             return EGL_NO_SURFACE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P12 (on-screen server window), D1. With MOBILEGL_IPC_SURFACE=server and a remote server,
-        // the window is the SERVER's: a headless client passes none, so NULL is not
-        // EGL_BAD_NATIVE_WINDOW here. Whatever the client passed never reaches the wire - the
-        // remote backend sends WindowKind::ServerOwned with token 0 (BackendObject_Remote).
-        const Bool serverOwnedWindow = MG_Config::ServerOwnedWindowSurfaces();
-        if (IsNullNativeHandle(window) && !serverOwnedWindow) {
-#else
         if (IsNullNativeHandle(window)) {
-#endif
             state->SetError(EGL_BAD_NATIVE_WINDOW);
             return EGL_NO_SURFACE;
         }
 
         Uint32 requestedWidth = static_cast<Uint32>(std::max<EGLint>(GetAttribValue(attrib_list, EGL_WIDTH, 0), 0));
         Uint32 requestedHeight = static_cast<Uint32>(std::max<EGLint>(GetAttribValue(attrib_list, EGL_HEIGHT, 0), 0));
-#if MOBILEGL_BUILD_DISAGGREGATED && defined(__ANDROID__)
-        // P12: A GAME'S OWN WINDOW SIZE IS THE SIZE OF THE FRAMES IT RENDERS, and a server-owned
-        // window has to take that size or clip. SDL (Minecraft's Android backend) creates the EGL
-        // window surface with no EGL_WIDTH / EGL_HEIGHT, so the request went out as 0x0 - "use the
-        // server window's own size" - and a landscape 2620x1280 game drawn into a portrait 1280x2620
-        // server window came out clipped to its bottom-left 1280x1280 corner (Espryt and Magma
-        // alike; the same game in a landscape window was right). The native window it handed us
-        // knows the size the game believes it has: ask for THAT, and the server fixes its window
-        // buffer to it and aspect-fits the view (MobileGLDisplayActivity), letterboxed.
-        if (serverOwnedWindow && requestedWidth == 0 && requestedHeight == 0 && !IsNullNativeHandle(window)) {
-            auto* native = reinterpret_cast<ANativeWindow*>(ToVoidHandle(window));
-            const int32_t nativeWidth = ANativeWindow_getWidth(native);
-            const int32_t nativeHeight = ANativeWindow_getHeight(native);
-            if (nativeWidth > 0 && nativeHeight > 0) {
-                requestedWidth = static_cast<Uint32>(nativeWidth);
-                requestedHeight = static_cast<Uint32>(nativeHeight);
-                MGLOG_I("eglCreateWindowSurface: no EGL_WIDTH/EGL_HEIGHT; the server-owned window is asked for the "
-                        "native window's %dx%d",
-                        nativeWidth, nativeHeight);
-            }
-        }
-#endif
         const MG_Backend::WindowHandle windowHandle = {
             .Backend = DetectWindowBackend(),
             .Handle = ToVoidHandle(window),
@@ -798,15 +459,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             .Height = requestedHeight,
         };
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EGLSurface surface = serverOwnedWindow
-                                 ? state->CreateServerOwnedWindowSurface(
-                                       dpy, config, windowHandle.Handle, static_cast<EGLint>(windowHandle.Width),
-                                       static_cast<EGLint>(windowHandle.Height), /*platformWindow=*/false)
-                                 : state->CreateWindowSurface(dpy, config, window, attrib_list);
-#else
         EGLSurface surface = state->CreateWindowSurface(dpy, config, window, attrib_list);
-#endif
         if (surface == EGL_NO_SURFACE) {
             return EGL_NO_SURFACE;
         }
@@ -838,10 +491,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
     EGLBoolean SwapBuffersWithDamage(EGLDisplay dpy, EGLSurface draw, const EGLint* rects, EGLint n_rects) {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         BambooMGL_Backend::IndexedDrawBatch::Invalidate();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // The present is this thread's context's (GLStreamScope in EGLImpl.h).
-        if (StreamGateActive()) StreamBindCallingThreadLocked();
-#endif
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
@@ -850,20 +499,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // A swap of a lost context's frame: EGL_CONTEXT_LOST (EGL 1.5 3.2), and nothing presented.
-        // A Wayland window is still committed, with no new buffer (WindowSurface::CommitPendingState):
-        // Qt asks for a frame callback before every swap and draws the window again only once it
-        // has fired, so a swap that never committed froze the window for good - a Plasma panel
-        // that hit the loss in its own swap never redrew, not even to rebuild its context.
-        if (ContextIsLost(state, state->GetCurrentContext())) {
-#if MOBILEGL_WAYLAND_WINDOWS
-            if (auto it = WaylandSurfaces().find(draw); it != WaylandSurfaces().end()) it->second->CommitPendingState();
-#endif
-            state->SetError(EGL_CONTEXT_LOST);
-            return EGL_FALSE;
-        }
-#endif
 
         auto* backendObject = GetBackendObject(state);
         if (!backendObject) {
@@ -889,17 +524,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         // A Wayland window shows what is attached to it: the frame is read back and attached
         // BEFORE the swap, while it is still the drawable's content.
         if (auto it = WaylandSurfaces().find(draw); it != WaylandSurfaces().end()) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // A loss that this very present runs into is reported here, as the one above: a
-            // frame of the lost device shown as if it were the window's would leave the toolkit
-            // with a transparent window it learns only afterwards it has to redraw.
-            const auto sessionLost = +[]() -> Bool {
-                auto* current = GetState();
-                return current != nullptr && ContextIsLost(current, current->GetCurrentContext());
-            };
-#else
             Bool (*const sessionLost)() = nullptr;
-#endif
             switch (it->second->Present(damage, state->GetSwapInterval(dpy), sessionLost)) {
             case Wayland::WindowSurface::PresentResult::kPresented:
                 break;
@@ -950,42 +575,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             const EGLenum api = currentApi();
             if (api == EGL_OPENGL_API || api == EGL_OPENGL_ES_API) state->SetBoundAPI(api);
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // AFTER A DEVICE LOSS THIS IS WHERE AN APPLICATION REBUILDS, so this is where a fresh
-        // session comes up (RecoverLostSession) - before the context's GL state is built, because
-        // building it already emits the creates of its default objects. Sharing with a lost
-        // context would share objects no reachable server holds.
-        // The lost share group this context replaces (ReplacementShareContexts), 0 for none.
-        Uint64 replacedGroup = 0;
-        if (StreamGateActive()) {
-            if (!RecoverLostSession()) {
-                state->SetError(EGL_BAD_ALLOC);
-                return EGL_NO_CONTEXT;
-            }
-            if (shareCtx != EGL_NO_CONTEXT && ContextIsLost(state, shareCtx)) {
-                // Its objects are on no server, so the context does not share them: it joins the
-                // group that replaces the lost one (the other contexts recreated in its place).
-                if (!state->ValidateContextOnDisplay(dpy, shareCtx)) {
-                    state->SetError(EGL_BAD_CONTEXT);
-                    return EGL_NO_CONTEXT;
-                }
-                replacedGroup = state->GetContextShareGroupToken(shareCtx);
-                const EGLContext lostShare = shareCtx;
-                shareCtx = ReplacementShareContext(state, dpy, replacedGroup);
-                MGLOG_I_ONCE("eglCreateContext: the share context %p was lost with its session (device loss); "
-                             "contexts that name it share with each other in a new share group instead",
-                             lostShare);
-            }
-        }
-        // The calling thread may still have a lost context current: what is built here is the
-        // fresh session's all the same.
-        const ClientSession::ScopedCurrentSessionWork currentSession;
-        // A split client builds the context's GL state only once the server has its token (below).
-        const Bool splitClient =
-            MG_Config::Transport != MG_Config::TransportMode::Monolith && !MG_Remote::Client::RunsAsTheServerRole();
-#else
         constexpr Bool splitClient = false;
-#endif
         EGLContext context =
             state->CreateContext(dpy, config, shareCtx, attrib_list, true, ResetNotificationAvailable());
         if (context == EGL_NO_CONTEXT) {
@@ -998,70 +588,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             const ScopedEGLObjectShareGroup scope(backend, group);
             (void)state->BuildContextGLState(context);
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (replacedGroup != 0) ReplacementShareContexts()[replacedGroup].push_back(context);
-#endif
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P14 S1 (docs/Disaggregated/design/11-state-ownership.md). THE TOKEN CROSSES BEFORE
-        // eglCreateContext RETURNS. EGLState minted it, together with the share group it was
-        // derived into (the sharing context's group, or a fresh one), and the server tables it
-        // here through the same blocking handshake the surface forwarders use - so the first
-        // bind_context after this call names a context the session already has, and the
-        // sink's "this session never created that token" refusal is unreachable on the
-        // well-behaved path.
-        //
-        // A REFUSAL DROPS THE CLIENT'S CONTEXT AGAIN. Keeping it would hand the application a
-        // handle whose first verb the server refuses - a late failure where an early one is
-        // available, and EGL_NO_CONTEXT with EGL_BAD_ACCESS is the early one. NoWire (the
-        // pre-Start bring-up, the server role) keeps it: there is no server to refuse.
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith && !MG_Remote::Client::RunsAsTheServerRole()) {
-            auto emitted = MG_Remote::Client::SendCreateContextFrame(state->GetContextClientToken(context),
-                                                                     state->GetContextShareGroupToken(context), 0);
-            // THE LOSS CAN BE FOUND OUT HERE: a session whose server is gone, which nothing had
-            // noticed yet, refuses the create by hanging up on it. That is the loss, not a refusal:
-            // the half-built context goes (its objects silently - they were never on any server),
-            // a fresh session comes up, and the context is built again on it, once.
-            if (emitted == MG_Remote::Client::ContextFrameEmit::Refused && ClientSession::SessionLatchedLost()) {
-                {
-                    const ClientSession::ScopedWireMute mute;
-                    state->DestroyContext(dpy, context);
-                }
-                context = EGL_NO_CONTEXT;
-                if (RecoverLostSession()) {
-                    // The context it was to share with went with the session, too.
-                    if (shareCtx != EGL_NO_CONTEXT && ContextIsLost(state, shareCtx)) {
-                        replacedGroup = state->GetContextShareGroupToken(shareCtx);
-                        shareCtx = ReplacementShareContext(state, dpy, replacedGroup);
-                    }
-                    context =
-                        state->CreateContext(dpy, config, shareCtx, attrib_list, true, ResetNotificationAvailable());
-                }
-                if (context == EGL_NO_CONTEXT) {
-                    state->SetError(EGL_BAD_ALLOC);
-                    return EGL_NO_CONTEXT;
-                }
-                if (replacedGroup != 0) ReplacementShareContexts()[replacedGroup].push_back(context);
-                emitted = MG_Remote::Client::SendCreateContextFrame(state->GetContextClientToken(context),
-                                                                    state->GetContextShareGroupToken(context), 0);
-            }
-            if (emitted == MG_Remote::Client::ContextFrameEmit::Refused) {
-                state->DestroyContext(dpy, context);
-                state->SetError(EGL_BAD_ACCESS);
-                return EGL_NO_CONTEXT;
-            }
-            // NOW THE CONTEXT'S GL STATE, under its own binding. Building it creates the context's
-            // default objects (a texture per target, ...), and the records that create them belong
-            // to THIS context's share group on the server - not to whichever context the stream
-            // was last bound to by some other thread, which is where they landed when the state was
-            // built before the token crossed: a context in a share group of its own then drew with
-            // default objects its group never had.
-            if (emitted == MG_Remote::Client::ContextFrameEmit::Sent) {
-                StreamBindContextLocked(state->GetContextClientToken(context),
-                                        state->GetContextShareGroupToken(context));
-            }
-            (void)state->BuildContextGLState(context);
-        }
-#endif
         return context;
     }
 
@@ -1070,12 +596,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_FALSE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // An application that re-initializes a display after a loss (without the eglTerminate that
-        // would have torn the library down) gets a fresh session here, as eglCreateContext would.
-        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
-        (void)RecoverLostSession();
-#endif
         if (!state->ValidateDisplay(dpy)) {
             state->SetError(EGL_BAD_DISPLAY);
             return EGL_FALSE;
@@ -1122,34 +642,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const auto oldDraw = state->GetCurrentSurface(EGL_DRAW);
         const auto oldRead = state->GetCurrentSurface(EGL_READ);
         const auto oldContext = state->GetCurrentContext();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P14 S1. The context the calling thread had current BEFORE this call, as the wire
-        // knows it. Read here because `state->MakeCurrent` below has already committed the
-        // new one by the time the emission points are reached.
-        const Uint64 oldContextToken = state->GetContextClientToken(oldContext);
-        // Read before the release too: a thread letting go of a context lost with an ended session
-        // says nothing to the fresh one (its binding never named that context).
-        const Bool oldContextLost = ContextIsLost(state, oldContext);
-#endif
         const String threadId = CurrentThreadIdString();
 
         MGLOG_D(
             "eglMakeCurrent begin thread=%s dpy=%p draw=%p read=%p ctx=%p oldDpy=%p oldDraw=%p oldRead=%p oldCtx=%p",
             threadId.c_str(), dpy, draw, read, ctx, oldDisplay, oldDraw, oldRead, oldContext);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // EGL 1.5 3.7.3 / 3.2: after a power-management event - a lost device, here - making a
-        // context created before it current fails with EGL_CONTEXT_LOST. The application destroys
-        // it and creates another; a release, and every context created since, go on as usual.
-        if (ctx != EGL_NO_CONTEXT && ContextIsLost(state, ctx)) {
-            // Once per process: an application that keeps binding the context it lost (instead of
-            // destroying it and creating another) never reaches the recovery.
-            MGLOG_I_ONCE("eglMakeCurrent: context %p was lost with its session (device loss): EGL_CONTEXT_LOST "
-                         "until the application destroys it; a context created after the loss gets a fresh session",
-                         ctx);
-            state->SetError(EGL_CONTEXT_LOST);
-            return EGL_FALSE;
-        }
-#endif
 
         if (!state->MakeCurrent(dpy, draw, read, ctx, true)) {
             const EGLint error = state->ConsumeError();
@@ -1173,13 +670,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             (void)state->MakeCurrent(dpy, draw, read, ctx);
             ThreadBinding().Bound = false;
             MGLOG_D("eglMakeCurrent release succeeded thread=%s", threadId.c_str());
-#if MOBILEGL_BUILD_DISAGGREGATED
-            {
-                std::optional<ClientSession::ScopedWireMute> silence;
-                if (oldContextLost) silence.emplace();
-                EmitContextBinding(state, EGL_NO_CONTEXT, oldContextToken);
-            }
-#endif
             FinishReapedContexts(state);
             if (oldDisplay != EGL_NO_DISPLAY && !state->IsDisplayInitialized(oldDisplay)) TearDownIdleEGL(state);
             return EGL_TRUE;
@@ -1214,9 +704,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         ThreadBinding().Bound = true;
         MGLOG_D("eglMakeCurrent attach succeeded thread=%s dpy=%p draw=%p read=%p ctx=%p", threadId.c_str(), dpy, draw,
                 read, ctx);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EmitContextBinding(state, ctx, oldContextToken);
-#endif
         FinishReapedContexts(state);
         return EGL_TRUE;
     }
@@ -1247,17 +734,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return EGL_FALSE;
         }
         // A current context keeps drawing until its owner releases it.
-#if MOBILEGL_BUILD_DISAGGREGATED
-        ForgetReplacementShareContext(ctx);
-#endif
         if (deferred) return EGL_TRUE;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (StreamGateActive()) {
-            const Bool lost = glState && (glState->IsFromEndedWireSession() || ClientSession::SessionLatchedLost());
-            FinishContextDestroy(contextToken, shareGroupToken, Move(glState), lost);
-            return EGL_TRUE;
-        }
-#endif
         FinishLocalContextDestroy(ctx, contextToken, shareGroupToken, Move(glState));
         return EGL_TRUE;
     }
@@ -1339,21 +816,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
             EGLStateContext::ResetThreadAPI();
             return EGL_TRUE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const EGLContext oldContext = state->GetCurrentContext();
-        const Uint64 oldToken = state->GetContextClientToken(oldContext);
-        const Bool oldLost = ContextIsLost(state, oldContext);
-#endif
         if (auto* backendObject = MG_Backend::pActiveBackendObject.get()) {
             (void)backendObject->MakeEGLCurrent(EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         state->ReleaseThread();
         ThreadBinding().Bound = false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // The release edge, as eglMakeCurrent's release sends it: this thread has no context now,
-        // and the binding must not keep naming the one it had.
-        if (!oldLost) EmitContextBinding(state, EGL_NO_CONTEXT, oldToken);
-#endif
         FinishReapedContexts(state);
         if (oldDisplay != EGL_NO_DISPLAY && !state->IsDisplayInitialized(oldDisplay)) TearDownIdleEGL(state);
         return EGL_TRUE;
@@ -1419,9 +886,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
                 state->SetError(EGL_BAD_SURFACE);
                 return EGL_FALSE;
             }
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (StreamGateActive()) StreamBindCallingThreadLocked();
-#endif
             EGLint age = 0;
             MG_Backend::ClientHooks* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get());
             const Bool regionFollows = DamageRegionSurfaces().count(surface) != 0;
@@ -1472,9 +936,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             else
                 region.SetFull();
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (StreamGateActive()) StreamBindCallingThreadLocked();
-#endif
         DamageRegionSurfaces().insert(surface);
         if (auto* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get()))
             (void)client->SetDamageRegion(region);
@@ -1554,9 +1015,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_NO_SURFACE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (!RecoverBeforeCreatingSurface(state)) return EGL_NO_SURFACE;
-#endif
         const EGLint width = GetAttribValue(attrib_list, EGL_WIDTH, 1);
         const EGLint height = GetAttribValue(attrib_list, EGL_HEIGHT, 1);
         EGLSurface surface = state->CreatePbufferSurface(dpy, config, attrib_list);
@@ -1714,38 +1172,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_NO_SYNC;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // EGL_ANDROID_native_fence_sync's fence command: a native fence with no descriptor of the
-        // application's. The server publishes the current context's shared-image accesses - its
-        // writes into dma-bufs become visible to the compositor's session, as at a glFlush - and
-        // hands back a sync_file of the work, which the application passes on with the buffer
-        // (Chrome's GPU process creates one per frame instead of flushing, when the compositor's
-        // kernel takes dma-buf fences). Answered through the round trip, so it is flushed too.
-        if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && SharedImagesAvailable()) {
-            Bool hasFd = false;
-            for (const EGLAttrib* at = attrib_list; at != nullptr && at[0] != EGL_NONE; at += 2) {
-                if (at[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID && at[1] != EGL_NO_NATIVE_FENCE_FD_ANDROID) hasFd = true;
-            }
-            if (!hasFd) {
-                if (GetCurrentContext() == EGL_NO_CONTEXT) {
-                    state->SetError(EGL_BAD_MATCH);
-                    return EGL_NO_SYNC;
-                }
-                int fence = -1;
-                {
-                    const GLStreamScope stream;
-                    MG_Pipe::MGPipeClientDrainTextureUploads();
-                    auto* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get());
-                    if (client == nullptr || !client->CreateNativeFence(&fence)) {
-                        MGLOG_E_ONCE("eglCreateSync: the server did not answer a native fence; none is created");
-                        state->SetError(EGL_BAD_ALLOC);
-                        return EGL_NO_SYNC;
-                    }
-                }
-                return state->CreateNativeFenceSync(dpy, fence, EGL_SYNC_PRIOR_COMMANDS_COMPLETE);
-            }
-        }
-#endif
         return state->CreateSync(dpy, type, attrib_list);
     }
 
@@ -1786,24 +1212,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     Bool ResetNotificationAvailable() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return StreamGateActive();
-#else
         return false;
-#endif
     }
 
     Bool SharedImagesAvailable() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // A split client's backend is the remote one, which forwards the shared-image verbs to
-        // the server; the server's own apply thread and a monolith have no allocator behind them.
-        // Nor has inproc: shared images carry memory between processes, and an inproc server is
-        // this process (its server refuses them too - ServerVerbSink::OnSharedImage).
-        return StreamGateActive() && MG_Config::Transport != MG_Config::TransportMode::InProcess &&
-               MG_Backend::pActiveBackendObject != nullptr;
-#else
         return false;
-#endif
     }
 
     // Whether the server can hold YUV images (its platform allocates the formats): asked once, by
@@ -1864,19 +1277,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!SharedImageBoundToTexture().load(std::memory_order_relaxed) &&
             std::getenv("MOBILEGL_SHARED_IMAGE_FLUSH_SYNC") == nullptr)
             return;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        static const Bool ownsServerWindow = MG_Config::ServerOwnedWindowSurfaces();
-#else
         constexpr Bool ownsServerWindow = false;
-#endif
         if (!FlushPublishesSharedImageAccesses(SharedImagesAvailable(), SharedImageBoundToTexture().load(),
                                                ownsServerWindow, std::getenv("MOBILEGL_SHARED_IMAGE_FLUSH_SYNC")))
             return;
         auto* backendObject = MG_Backend::pActiveBackendObject.get();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Uploads still waiting for a validate point go first: they are part of what is published.
-        MG_Pipe::MGPipeClientDrainTextureUploads();
-#endif
         MG_Backend::ClientHooks* client = MG_Backend::ClientHooksOf(backendObject);
         if (backendObject != nullptr && (client == nullptr || !client->FlushSharedImageAccesses())) {
             MGLOG_E_ONCE("glFlush: this session's shared-image accesses could not be published; another session may "
@@ -1949,11 +1354,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             state->SetError(EGL_BAD_MATCH);
             return EGL_NO_IMAGE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const Uint64 wireEpoch = MG_State::CurrentWireEpoch();
-#else
         const Uint64 wireEpoch = 0;
-#endif
         const EGLImage image = state->CreateSharedImage(dpy, {.Id = sharedImageId,
                                                               .Width = request.Width,
                                                               .Height = request.Height,
@@ -1977,11 +1378,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state->DestroyImage(dpy, image, &sharedImageId)) {
             return EGL_FALSE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (sharedImage && shared.WireEpoch != MG_State::CurrentWireEpoch()) sharedImageId = 0;
-#else
         (void)sharedImage;
-#endif
         // A texture the image was bound to keeps its own reference on the server (EGLImage
         // siblings outlive the image), so only this handle's goes.
         if (sharedImageId != 0) {
@@ -2063,9 +1460,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_NO_SURFACE;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (!RecoverBeforeCreatingSurface(state)) return EGL_NO_SURFACE;
-#endif
 #if MOBILEGL_WAYLAND_WINDOWS
         if (RefuseGbmWindow(state, dpy)) return EGL_NO_SURFACE;
         {
@@ -2077,14 +1471,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             }
         }
 #endif
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P12 (on-screen server window), D1: as CreateWindowSurface - with MOBILEGL_IPC_SURFACE=server
-        // the window is the server's, and a headless client's NULL is accepted.
-        const Bool serverOwnedWindow = MG_Config::ServerOwnedWindowSurfaces();
-        if (native_window == nullptr && !serverOwnedWindow) {
-#else
         if (native_window == nullptr) {
-#endif
             state->SetError(EGL_BAD_NATIVE_WINDOW);
             return EGL_NO_SURFACE;
         }
@@ -2104,15 +1491,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             .Height = static_cast<Uint32>(std::max<EGLint>(GetAttribValueAttrib(attrib_list, EGL_HEIGHT, 0), 0)),
         };
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        EGLSurface surface = serverOwnedWindow
-                                 ? state->CreateServerOwnedWindowSurface(
-                                       dpy, config, native_window, static_cast<EGLint>(windowHandle.Width),
-                                       static_cast<EGLint>(windowHandle.Height), /*platformWindow=*/true)
-                                 : state->CreatePlatformWindowSurface(dpy, config, native_window, attrib_list);
-#else
         EGLSurface surface = state->CreatePlatformWindowSurface(dpy, config, native_window, attrib_list);
-#endif
         if (surface == EGL_NO_SURFACE) {
             return EGL_NO_SURFACE;
         }

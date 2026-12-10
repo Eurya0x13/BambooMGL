@@ -137,31 +137,9 @@ namespace MobileGL::MG_Pipe {
 #endif
         MGPipeSessionLatch(MGPipeFatalFamily family, const char* fmt, ...);
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-
-    // A DEBUG KNOB THAT MAKES ONE DEVICE CHECK REPORT A LOSS, so the containment above can be
-    // driven without a GPU that faults on demand. MOBILEGL_DEBUG_INJECT_DEVICE_LOST_AT=N (or, on
-    // Android, the property debug.mobilegl.inject_device_lost_at) makes the N-th device check the
-    // backends make after the knob was first seen nonzero answer "lost", once per value: setting
-    // another value (or 0 and then a value again) re-arms it, so one server process can lose
-    // several sessions in turn. The backends ask at their frame boundaries and readbacks; unset
-    // (the default) it is one getenv.
-    bool MGPipeDebugDeviceLossDue();
-    // THE SAME KNOB, AIMED AT ONE CLIENT. MOBILEGL_DEBUG_INJECT_DEVICE_LOST_PID=P (Android: the
-    // property debug.mobilegl.inject_device_lost_pid) loses the session whose client named pid P in
-    // its Hello (its own pid, as it sees it - a container's own pid namespace included), once per
-    // value, whatever the backend and whether or not that client ever presents or reads back: the
-    // server's apply thread asks after every drain. It is how one application among several is
-    // made to lose its device - a browser's GPU process, which renders into dma-bufs and never
-    // presents, included. Asked only for a session with a context bound; asks the environment /
-    // property at most every 100 ms per thread. P may be "file:<path>": the pid that file holds
-    // when asked (none while it is missing or empty), so a running server is aimed by writing it.
-    bool MGPipeDebugSessionLossDue(unsigned clientPid);
-#else
     // P13 W5: the device-loss knobs end a SESSION; a library without a transport has none to end.
     inline bool MGPipeDebugDeviceLossDue() {
         return false;
     }
-#endif
 
 } // namespace MobileGL::MG_Pipe

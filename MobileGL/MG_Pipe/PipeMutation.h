@@ -167,60 +167,9 @@ namespace MobileGL::MG_Pipe {
     // proven no-op.
     Bool MGPipeEmitShaderCsoDestroyAndFree(Uint64 lifetimeId);
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // ---- deferred destroy queue ----
-    //
-    // The helpers above act for the client, so they run only on the GL thread. When the apply
-    // thread drops an object's last reference, the helper its destructor calls starts with
-    // MGPipeDeferDestroyAndFreeIfOnApplyThread, which queues (kind, lifetime id); the GL thread
-    // replays the helper at its next verb hook (MGPipeDrainDeferredDestroys), so only slot reuse
-    // is delayed. Only a barriered record should hold such a reference: an enqueue from an
-    // unbarriered one logs once, and is Fatal under MOBILEGL_IPC_STRICT_ERRORS.
-    Bool MGPipeDeferDestroyAndFreeIfOnApplyThread(MGPipeKind kind, Uint64 lifetimeId);
-    void MGPipeDrainDeferredDestroys();
-
-    // P5e (ra), CONTRACT-P5E §2.3: drop the four O-class SharedPtr rows the residual fill left
-    // in gPipeInputs (the bound VAO and the three programs, PipeInputs.h's O block). Called by
-    // ClientSession on the GL thread once a BARRIERED apply has returned - the one instant
-    // under run-ahead at which the applier is provably idle and this block has no other
-    // reader. Under lockstep nothing calls it: the next verb's fill overwrites those rows
-    // within a verb, and dropping them early would only cost a re-pin.
-    //
-    // It is HERE rather than in ClientSession because the rows are PipeInputs' private storage
-    // and MGPipeFillAccess - the client-side door to it - lives in MG_Impl (PipeFill.cpp).
-    // MG_Remote says when; MG_Impl says what.
-    void MGPipeReleaseResidualFillPins();
-
-    // P5e (ra), CONTRACT-P5E §2.5: glFinish's whole body under a transport. Declared here
-    // rather than on ClientSession so that MG_Impl's GL entry points - which are BELOW
-    // MG_Remote - can reach it without learning that a session exists; the implementation in
-    // PipeFill.cpp is one forward to ClientSession::Finish. A no-op with no live session, on a
-    // monolith transport, and on a lockstep one (there the client waited out every command it
-    // issued before it could reach the call).
-    void MGPipeClientFinish();
-    // Submit a stream link's published prefix; never wait for appliedSeq.
-    void MGPipeClientFlush();
-    // The texture sub-data drain of a validate point, outside one: a shared-image producer's
-    // glFlush (an X server's PutImage into a window pixmap is followed by no draw of its own)
-    // has to get its uploads to the server before the flush publishes the images. Gated as the
-    // validate point's drain is; a no-op on a monolith and on the server role.
-    void MGPipeClientDrainTextureUploads();
-
-    // A FRESH SESSION REPLACES AN ENDED ONE (a device loss recovered, or an eglTerminate /
-    // eglInitialize): every client-side answer to "what does the server hold" describes the
-    // ended session's server, and the new one holds nothing. The publication latch, the
-    // content-addressed caches (render-state and sampler CSOs, their slots freed), the
-    // resource tracker's published bits, the texture emitter's records and owed uploads, every
-    // emitter's per-context latches, the dirty tracker, the deferred destroys and the residual
-    // fill's pins all start over. Emits nothing; ClientSession::FinishStartup calls it before
-    // the new session serves its first record. Objects of the ended session that are still
-    // alive find themselves unpublished, so their deaths put nothing on the new wire.
-    void MGPipeForgetEndedSession();
-#else
     // P13 W5: without a transport nothing applies off the GL thread, so no destroy is ever
     // deferred to the next verb hook (the record arm's BeforeReadOnlyVerb still calls this).
     inline void MGPipeDrainDeferredDestroys() {}
-#endif
 
     void MGPipeEmitResourceCreate(MG_State::GLState::BufferObject& buffer);
     void MGPipeEmitResourceRespecify(MG_State::GLState::BufferObject& buffer);

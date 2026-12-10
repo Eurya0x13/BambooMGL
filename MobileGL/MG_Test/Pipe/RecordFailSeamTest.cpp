@@ -28,17 +28,9 @@ TEST(RecordFailSeam, TheVocabularyIsTheDefFilesWords) {
 }
 
 TEST(RecordFailSeam, TheFunnelIsRegisteredWhereverMgRemoteIsLinked) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-    EXPECT_NE(MG_Pipe::MGPipeRecordFailHookInstalled(), nullptr)
-        << "FatalFunnel.cpp's static registration did not run: the record arm's deaths would skip "
-           "SessionFail's count and SessionFault frame";
-    EXPECT_NE(MG_Pipe::MGPipeRecordLatchHookInstalled(), nullptr);
-    EXPECT_NE(MG_Pipe::MGPipeRecordLatchedHookInstalled(), nullptr);
-#else
     EXPECT_EQ(MG_Pipe::MGPipeRecordFailHookInstalled(), nullptr) << "a library without MG_Remote has no funnel";
     EXPECT_EQ(MG_Pipe::MGPipeRecordLatchHookInstalled(), nullptr);
     EXPECT_EQ(MG_Pipe::MGPipeRecordLatchedHookInstalled(), nullptr);
-#endif
     EXPECT_FALSE(MG_Pipe::MGPipeRecordLatched()) << "nothing latched in a process with no session";
 }
 

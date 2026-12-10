@@ -33,7 +33,6 @@
 #include "Init.h"
 #include "MG_Backend/BackendObjects.h"
 #include "MG_Backend/DirectGLES/BackendObject_DirectGLES.h"
-#include "MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h"
 #include "MG_Impl/GLImpl/Getter/GL_Getter.h"
 #include "MG_Impl/GLImpl/Program/GL_Program.h"
 #include "MG_State/GLState/Core.h"
@@ -512,26 +511,7 @@ TEST_F(ParallelShaderCompileTest, MaxShaderCompilerThreadsIgnoresTheCurrentBudge
 // MOBILEGL_ASYNC_SHADER_COMPILE=0 has to withdraw it. Asserted on both backends' own
 // BuildAdvertisedExtensions, which is the single source of truth each of them (and the
 // driver POST) builds the list from.
-TEST_F(ParallelShaderCompileTest, BothBackendsAdvertiseTheExtensionIffAsyncIsEnabled) {
-    {
-        const AsyncModeScope async(true);
-        EXPECT_TRUE(
-            Advertises(MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false),
-                       E_GL_KHR_parallel_shader_compile));
-        EXPECT_TRUE(Advertises(MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false),
-                               E_GL_KHR_parallel_shader_compile));
-    }
-    {
-        const AsyncModeScope async(false);
-        EXPECT_FALSE(
-            Advertises(MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false),
-                       E_GL_KHR_parallel_shader_compile))
-            << "MOBILEGL_ASYNC_SHADER_COMPILE=0 must withdraw the extension, not only the threading";
-        EXPECT_FALSE(Advertises(MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false),
-                                E_GL_KHR_parallel_shader_compile))
-            << "MOBILEGL_ASYNC_SHADER_COMPILE=0 must withdraw the extension, not only the threading";
-    }
-}
+
 
 // The same fact through the GL surface an application actually reads. No flag flipping here:
 // a backend's advertised list is built once, at its first use, from the configuration that

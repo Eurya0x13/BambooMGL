@@ -131,11 +131,6 @@ DECLARE_GL_FUNCTION_HEAD(void, EnableVertexAttribArray, GLuint index) DECLARE_GL
 MOBILEGL_GL_API void glFinish() {
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // A shared-image producer's boundary first (implicit sync; EGLImpl/SharedImageFlushPolicy.h).
-    MobileGL::MG_Impl::EGLImpl::FlushSharedImageAccesses();
-    MobileGL::MG_Pipe::MGPipeClientFinish();
-#endif
     // Everything issued has completed, so a persistent read map now has to show the GPU's
     // writes (GL 4.6 core 7.13).
     if (MobileGL::MG_State::pGLContext != nullptr) {
@@ -145,10 +140,6 @@ MOBILEGL_GL_API void glFinish() {
 MOBILEGL_GL_API void glFlush() {
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
     const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;
-#if MOBILEGL_BUILD_DISAGGREGATED
-    MobileGL::MG_Impl::EGLImpl::FlushSharedImageAccesses();
-    MobileGL::MG_Pipe::MGPipeClientFlush();
-#endif
 }
 DECLARE_GL_FUNCTION_HEAD(void, FramebufferRenderbuffer, GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer) DECLARE_GL_FUNCTION_END_NO_RETURN(void, FramebufferRenderbuffer, target, attachment, renderbuffertarget, renderbuffer)
 DECLARE_GL_FUNCTION_HEAD(void, FramebufferTexture2D, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) DECLARE_GL_FUNCTION_END_NO_RETURN(void, FramebufferTexture2D, target, attachment, textarget, texture, level)

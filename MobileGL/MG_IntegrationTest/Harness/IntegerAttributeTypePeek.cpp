@@ -15,10 +15,6 @@
 #if !defined(__ANDROID__)
 #include <Config.h>
 #include <MG_Backend/DirectGLES/DirectGLES.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Remote/Client/ClientSession.h>
-#include <MG_Remote/Server/ServerLoop.h>
-#endif
 #define MGITEST_INTEGER_ATTRIBUTE_TYPE_PEEK_LIVE 1
 #endif
 
@@ -184,86 +180,26 @@ namespace MGITest {
             return MGB::g_GLESFuncs.glDrawArrays != nullptr || Hook_glDrawArrays::original != nullptr;
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        bool InProcess() {
-            return MobileGL::MG_Config::Transport == MobileGL::MG_Config::TransportMode::InProcess;
-        }
-
-        // Runs `body` on the apply thread once every record published so far has been applied.
-        template <typename Body>
-        bool OnApplyThread(Body body) {
-            auto* session = MobileGL::MG_Remote::Client::ClientSession::Active();
-            if (session == nullptr) return false;
-            if (session->WaitForApplied(session->LastPublishedSeq(), 30000) !=
-                MobileGL::MG_Remote::Transport::SessionWait::Reached)
-                return false;
-            const auto result = MobileGL::MG_Remote::Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
-                +[](void* opaque) -> MobileGLResult {
-                    (*static_cast<Body*>(opaque))();
-                    return MOBILEGL_OK;
-                },
-                &body);
-            return result == MOBILEGL_OK;
-        }
-#endif
     } // namespace
 
     bool StartIntegerAttributeTypeWatch(std::string* whyNot) {
-        std::string reason;
-        bool started = false;
-        if (MobileGL::MG_Config::Transport == MobileGL::MG_Config::TransportMode::Monolith) {
-            if (EsprytIsRunning()) {
-                StartOnDriverThread();
-                started = true;
-            } else {
-                reason = "the backend running is not DirectGLES";
-            }
+        if (!EsprytIsRunning()) {
+            if (whyNot != nullptr) *whyNot = "the GLES entry points are unavailable";
+            return false;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        else if (InProcess()) {
-            bool espryt = false;
-            const bool reached = OnApplyThread([&]() {
-                espryt = EsprytIsRunning();
-                if (espryt) StartOnDriverThread();
-            });
-            started = reached && espryt;
-            if (!started)
-                reason = reached ? "the backend running is not DirectGLES" : "the apply thread did not answer";
-        }
-#endif
-        else {
-            reason = "the server runs in another process";
-        }
-        if (!started && whyNot != nullptr) *whyNot = reason;
-        return started;
+        StartOnDriverThread();
+        return true;
     }
 
     bool ReadIntegerAttributeTypeWatch(IntegerAttributeTypeTally* out) {
         if (out == nullptr) return false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (InProcess()) {
-            bool watching = false;
-            if (!OnApplyThread([&]() {
-                    watching = g_watching;
-                    *out = g_tally;
-                }))
-                return false;
-            return watching;
-        }
-#endif
-        if (MobileGL::MG_Config::Transport != MobileGL::MG_Config::TransportMode::Monolith || !g_watching) return false;
+        if (!g_watching) return false;
         *out = g_tally;
         return true;
     }
 
     void StopIntegerAttributeTypeWatch() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (InProcess()) {
-            OnApplyThread([]() { StopOnDriverThread(); });
-            return;
-        }
-#endif
-        if (MobileGL::MG_Config::Transport == MobileGL::MG_Config::TransportMode::Monolith) StopOnDriverThread();
+        StopOnDriverThread();
     }
 #else
     bool StartIntegerAttributeTypeWatch(std::string* whyNot) {

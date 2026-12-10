@@ -125,6 +125,8 @@ namespace {
     struct ScopedCoreProfileContext {
         ScopedCoreProfileContext() {
             auto& egl = *MG_State::pEGLContext;
+            m_previousAPI = egl.GetBoundAPI();
+            egl.SetBoundAPI(EGL_OPENGL_API);
             m_display = egl.GetDisplay(EGL_DEFAULT_DISPLAY);
             EXPECT_NE(m_display, EGL_NO_DISPLAY);
             EXPECT_TRUE(egl.InitializeDisplay(m_display, nullptr, nullptr));
@@ -149,11 +151,13 @@ namespace {
             egl.MakeCurrent(EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             if (m_context != EGL_NO_CONTEXT) egl.DestroyContext(m_display, m_context);
             if (m_surface != EGL_NO_SURFACE) egl.DestroySurface(m_display, m_surface);
+            egl.SetBoundAPI(m_previousAPI);
         }
         ScopedCoreProfileContext(const ScopedCoreProfileContext&) = delete;
         ScopedCoreProfileContext& operator=(const ScopedCoreProfileContext&) = delete;
 
     private:
+        EGLenum m_previousAPI = EGL_OPENGL_ES_API;
         EGLDisplay m_display = EGL_NO_DISPLAY;
         EGLConfig m_config = nullptr;
         EGLSurface m_surface = EGL_NO_SURFACE;

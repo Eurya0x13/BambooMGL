@@ -45,7 +45,6 @@ enable_testing()
 add_executable(
   SanityTest
   SanityTest.cpp
-  SanityClipDistanceTest.cpp
 )
 target_link_libraries(
   SanityTest
@@ -99,14 +98,12 @@ add_subdirectory(Texture)
 add_subdirectory(VertexArray)
 add_subdirectory(Program)
 add_subdirectory(Query)
-add_subdirectory(Pipeline)
 # The MGPipe catalog arithmetic: no GL context and no driver, just the .def, the seven
 # generated files and the payload layouts.
 add_subdirectory(Pipe)
 # The P0.5 interface-purity gate: a python walk of #include lines, so it registers with no
 # MobileGL build, no GL context and no submodules (scripts/check_include_closure.py).
 add_subdirectory(Purity)
-add_subdirectory(Swapchain)
 add_subdirectory(ShaderTranspiler)
 add_subdirectory(Util)
 add_subdirectory(SelfTest)
@@ -124,13 +121,3 @@ add_executable(BackendObjectEglStateTest Backend/BackendObjectEglStateTest.cpp)
 target_include_directories(BackendObjectEglStateTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
 target_link_libraries(BackendObjectEglStateTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(BackendObjectEglStateTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
-if (ENABLE_INTEGRATION_TESTS)
-    add_subdirectory(Backend/DirectVulkan)
-endif()
-# The wire layer only exists in the disaggregated configuration, so its suite
-# is only registered there. Nothing under MG_Remote is compiled otherwise.
-if (MOBILEGL_BUILD_DISAGGREGATED)
-    add_subdirectory(Wire)
-    # The GBM backend glamor uses (Xwayland on MobileGL), through the system's loader.
-    add_subdirectory(Gbm)
-endif()

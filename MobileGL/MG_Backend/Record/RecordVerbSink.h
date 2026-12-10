@@ -9,7 +9,7 @@
 // P13 W5: THE RECORD VERBS' CONSUMER. The verbs no MGPipeApply* entry point takes (clear, blit, the
 // readbacks, the draws, dispatch, copies, image binds, XFB, mipmaps) end in the backend's own call
 // through the private GlobalBackendFunctionsTable this sink holds. Under a transport the server's
-// ServerVerbSink (MG_Remote/Server/PipeApplier.h) is this plus the session's verbs; the record
+
 // arm's in-process port drives this class directly, which is what lets a library without a
 // transport run the record arm.
 

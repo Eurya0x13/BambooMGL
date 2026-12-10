@@ -68,7 +68,6 @@
 #include "../Harness/PersistentMapPeek.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitLane.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -234,7 +233,7 @@ void main() { oColor = vec4(vColor, 1.0); }
             // sub-16-MiB map is a property of the driver - llvmpipe mints, a device may decline -
             // and a monolith lane that pinned one would be red on hardware for no defect.
             void AssertOrRecordArm(unsigned int vbo, const char* when) {
-                const std::string declared = SplitLane::DeclaredPersistentMapArm();
+                const std::string declared = DeclaredPersistentMapArm();
                 if (!PersistentMapPeekAvailable()) {
                     if (!declared.empty()) {
                         GTEST_SKIP() << "this lane declares the " << declared
@@ -452,53 +451,7 @@ void main() { oColor = vec4(vColor, 1.0); }
     // one frame and across a Present (the two shapes the cases above draw). Forget is what an
     // unmap or a destroy calls and leaves the mapping itself alone; the re-announce is the call
     // every map-state change makes, and the next draw must see the latest write.
-    TEST_F(PersistentCoherentMapScenario, ThePushIsTheOnlyRouteAWriteTakesToTheServer) {
-        if (!Ready() || IsSkipped()) return;
-        if (!SplitLane::IsSplitLane() || SplitLane::DeclaredPersistentMapArm() != "emulated") {
-            GTEST_SKIP() << "the push exists only on the emulated arm of a split transport, and this lane "
-                            "declares no such arm (MGITEST_PERSISTENT_MAP_ARM=emulated, set per entry by "
-                            "Harness/SplitLogPaths.cmake.in); monolith adopts the store and has no push";
-        }
-        if (!PersistentMapTrackerAvailable()) {
-            GTEST_SKIP() << "Harness/PersistentMapPeek cannot reach the tracker in this build, so the push "
-                            "cannot be taken away";
-        }
-        ArmTheDrawState();
 
-        WriteThroughTheMapThenDraw(m_map, 0.0f, 1.0f, 0.0f);
-        const Image pushed = ReadPixels(Gl().Width(), Gl().Height());
-        EXPECT_EQ(FirstGLError(), 0u);
-        ASSERT_TRUE(WholeSurfaceIs(pushed, "green", "the write the push carries, before it is taken away"));
-
-        ASSERT_TRUE(ForgetLivePersistentMap(m_vbo)) << "no frontend BufferObject behind GL buffer " << m_vbo;
-        WriteThroughTheMapThenDraw(m_map, 1.0f, 0.0f, 0.0f);
-        const Image unpushed = ReadPixels(Gl().Width(), Gl().Height());
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(WholeSurfaceIs(unpushed, "green",
-                                   "a write through a mapping the tracker has forgotten: red here means "
-                                   "something other than the persistent-map push delivered it, and the "
-                                   "two cases above would stay green without the push"));
-        Gl().EndFrame();
-
-        ArmTheDrawState();
-        WriteThroughTheMapThenDraw(m_map, 0.0f, 0.0f, 1.0f);
-        const Image nextFrame = ReadPixels(Gl().Width(), Gl().Height());
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(WholeSurfaceIs(nextFrame, "green",
-                                   "the next frame's write through the forgotten mapping, after a Present: "
-                                   "red or blue here means the frame boundary delivered a write the push "
-                                   "did not carry"));
-
-        ASSERT_TRUE(ReannounceLivePersistentMap(m_vbo)) << "no frontend BufferObject behind GL buffer " << m_vbo;
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-        const Image repushed = ReadPixels(Gl().Width(), Gl().Height());
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(WholeSurfaceIs(repushed, "blue",
-                                   "the latest write after the map is announced again: the tracker must "
-                                   "push the whole mapping once, or the green above proves nothing"));
-        AssertOrRecordArm(m_vbo, "after the push was taken away and given back");
-        Gl().EndFrame();
-    }
 
     // E3(c) and the black-box half of E3(d). ONE reading case, in a lane of its own, for the
     // reason PipeStatsWindow.h gives: the library truncates its log per process, so two readers
@@ -598,7 +551,7 @@ void main() { oColor = vec4(vColor, 1.0); }
         RecordProperty("persistent_map_push_bytes_per_frame", std::to_string(pushedBytes).c_str());
         RecordProperty("map_persistent_roundtrips", std::to_string(roundtrips).c_str());
 
-        if (SplitLane::DeclaredPersistentMapArm() == "emulated") {
+        if (DeclaredPersistentMapArm() == "emulated") {
             EXPECT_GT(pushedBytes, 0.0)
                 << "the emulated arm pushes the mapping's dirty blocks at every validate point, so "
                    "a window with "

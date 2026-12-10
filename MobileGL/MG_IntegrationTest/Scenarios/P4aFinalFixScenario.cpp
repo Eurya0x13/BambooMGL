@@ -55,7 +55,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/P4aFinalFixPeek.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -603,10 +602,7 @@ void main() { oColor = texture(uTex, vUv); }
             glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
             unsigned long long pullsAfter = 0;
             if (pullsReadable && readable && PeekPipeStatsTextureRemintPulls(&pullsAfter)) {
-                const auto runtime = PeekSplitRuntime();
-                if (runtime.transportResolved && runtime.transportName == "inproc") {
-                    ASSERT_TRUE(runtime.sessionActive);
-                }
+
                 EXPECT_EQ(pullsAfter, pullsBefore)
                     << "an already immutable RGBA8 allocation must be kept on every arm; image binding "
                        "needs no re-mint (trp= on the stats line is ROADMAP open question 2's number)";

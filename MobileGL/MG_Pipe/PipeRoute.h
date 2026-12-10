@@ -120,17 +120,6 @@ namespace MobileGL::MG_Pipe {
     // against an un-installed table would be arming against the pre-migration state.
     Bool MGPipeTablesAreInstalled();
 
-    // Which arm is installed, so a case can assert the arm it thinks it is testing rather than
-    // trusting `MOBILEGL_TRANSPORT`. `MG_Config::Transport` says what was ASKED for; this says
-    // what the table actually does.
-    enum class MGPipeRouteArm : Uint8 {
-        kNone,
-        kMonolith,
-        kClientWire
-    };
-    MGPipeRouteArm MGPipeInstalledArm();
-    void MGPipeNoteInstalledArm(MGPipeRouteArm arm);
-
     // ---------------------------------------------------------------------------------
     // The call-site names: MGPipeRoute<Name> for each routed MGPipeApply* entry point
     // ---------------------------------------------------------------------------------
@@ -145,17 +134,6 @@ namespace MobileGL::MG_Pipe {
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceCreate(&desc, &reply);
         return MGPipeTakeReplyBool(reply, "resource_create");
-    }
-    // Whether a resource_respecify record waits for its answer; the wire emitter reads this same
-    // predicate. Off the client wire arm it always does. The buffer half never waits: its callers
-    // discard the Bool. The texture half waits until the texture's create is accepted
-    // (MGPipeHandleIsPublished; a blocking create at first use), after which acceptance is known
-    // because the applier keeps texture records across make-current. A refused create leaves the
-    // latch clear, so later records keep waiting for the real answer.
-    inline Bool MGPipeResourceRespecifyWantsItsReply(const MGPResourceDesc& desc) {
-        if (MGPipeInstalledArm() != MGPipeRouteArm::kClientWire) return true;
-        if (static_cast<MGPipeResourceTarget>(desc.Target) == MGPipeResourceTarget::Buffer) return false;
-        return !MGPipeHandleIsPublished(MGPipeKind::Texture, desc.Resource);
     }
     inline Bool MGPipeRouteResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
                                              const MGPRespecifiedLevel* level = nullptr) {
@@ -173,38 +151,13 @@ namespace MobileGL::MG_Pipe {
 
     // ---- resources ---------------------------------------------------------------------
 
-    // Whether a resource_subdata record waits for the server's answer (ARCHITECTURE.md §13.1.1).
-    // The route and the wire emit table both read this predicate, so neither waits for a reply the
-    // other did not request. On the wire arm no record waits: MGPipeEmitResourceSubData discards
-    // the buffer half's Bool, and a texture record is emitted only when the server consumes the
-    // texture family, so acceptance is known; a record the client cancels still answers false.
-    // Monolith answers for free and keeps the texture half's answer. The test reads the whole
-    // MGPSubData::Target field, as SubDataNamesABuffer does.
-    inline Bool MGPipeSubDataWantsItsReply(const MGPSubData& record) {
-        // THE WIRE ARM ONLY. Everything above is an argument about a client talking to a server
-        // over SEG_CMD/SEG_STAGE; a monolith run inside a split build (every unit and
-        // integration-gpu lane is one) keeps the answer it always gave.
-        if (MGPipeInstalledArm() == MGPipeRouteArm::kClientWire) return false;
-        // THE PULL BUILD PREPROCESSES TO EXACTLY THIS LINE AND NOTHING ELSE, which is what G1
-        // compares: the arm test above sits inside the build switch, so the pull arm emits the
-        // expression this function has always had.
-        return record.Target != kMGPipeResourceTargetBuffer;
-    }
-
     inline Bool MGPipeRouteResourceSubData(const MGPSubData& record, const void* bytes, Uint64 byteCount,
                                            const MGPSubRegion* regions = nullptr) {
-        // THE SLOT IS STILL MINTED AND STILL TAKEN, even for the buffer half. The row keeps
-        // kReplySlot on the wire, the server still posts, and the mailbox's "every minted slot
-        // is taken" rule is what the next row's ReplyOverrun Fatal is looking for - so the
-        // half that does not WAIT still has to collect. What changes is that under run-ahead
-        // the emit table publishes and returns, and the answer it collects is the emitter's
-        // accept-by-construction rather than the server's.
+        // The local adapter posts a result for each reply slot.
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceSubData(&record, bytes, byteCount, regions, record.RegionCount, &reply);
         const Bool accepted = MGPipeTakeReplyBool(reply, "resource_subdata");
-        // A canceled wire upload is declined even when no server reply was requested.
-        if (MGPipeInstalledArm() == MGPipeRouteArm::kClientWire) return accepted;
-        return MGPipeSubDataWantsItsReply(record) ? accepted : true;
+        return record.Target == kMGPipeResourceTargetBuffer || accepted;
     }
     inline void MGPipeRouteBufferSubDataResident(const MGPSubData& record, const void* bytes, Uint64 byteCount) {
         MGP_BufferSubDataResident(&record, bytes, byteCount);

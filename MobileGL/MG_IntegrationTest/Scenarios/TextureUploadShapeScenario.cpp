@@ -86,7 +86,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 #include "../Harness/TextureEmitPeek.h"
 
 #ifdef GLAPI
@@ -439,13 +438,7 @@ void main() { oColor = texture(uTex, vUv); }
             DrawSampled(m_view);
             BindDefaultFramebuffer();
             Gl().EndFrame();
-            // The server closes/resets the stats window inside Present. Under
-            // run-ahead its client return is earlier: do not let this workload's
-            // client emissions enter the setup window that has not retired yet.
-            if (const auto runtime = PeekSplitRuntime(); runtime.transportResolved) {
-                ASSERT_TRUE(runtime.sessionActive);
-                ASSERT_TRUE(WaitForSplitAppliedForTesting(runtime.emitSeq));
-            }
+
 
             // ---- the counted window ----
             //
@@ -508,63 +501,17 @@ void main() { oColor = texture(uTex, vUv); }
             TextureEmitCountersPeek emitAfter{};
             const bool emitPeekClosed = emitPeekLive && PeekTextureEmitCounters(&emitAfter);
             Gl().EndFrame(); // the swap that emits the window covering exactly the work above
-            if (const auto runtime = PeekSplitRuntime(); runtime.transportResolved) {
-                ASSERT_TRUE(runtime.sessionActive);
-                ASSERT_TRUE(WaitForSplitAppliedForTesting(runtime.emitSeq));
-            }
 
-            // ---- READING TWO ROLES, NOT ONE LINE --------------------------------------------
-            //
-            // Under SPAWN and TCP the client and the server are two PROCESSES with two independent
-            // sets of counters: the client's summary line carries `ctu=N tex[emit=0]` and the
-            // server's carries `ctu=0 tex[emit=N]`. A single concatenated read takes whichever line
-            // came last and answers BOTH questions with one role's numbers, which turns the
-            // two-sided comparison into `N == 0`. So each side is read from ITS OWN role's log, and
-            // the server bracket falls back to the client log only where there is no server half -
-            // the pull build and the monolith lane, where one file IS the whole run.
-            const PipeStatsWindow::Window clientWindow = PipeStatsWindow::LastFromClientLogSince(statsMark);
-            const PipeStatsWindow::Window serverWindow = PipeStatsWindow::LastFromServerLogSince(statsMark);
-            const PipeStatsWindow::Window& shapeWindow =
-                (serverWindow.found && PipeStatsWindow::CounterOrAbsent(serverWindow, "emit") > 0) ? serverWindow
-                                                                                                   : clientWindow;
-            // THE ASSERTION IS ON THE WINDOW THAT CARRIES THE BRACKET, not on the client's, and
-            // moving to a marked read is what showed why. The client role emits NO summary window
-            // of its own under inproc/spawn/tcp at the point this case reads - only the
-            // "counters ON" banner, which also contains the marker string. Asserting
-            // clientWindow.found over the whole file therefore passed on the BANNER in all three
-            // split arms and claimed a window had been read when none had. Since the mark there
-            // is no banner to hide behind, so the claim has to be made about the role that
-            // actually published the counters.
+            const PipeStatsWindow::Window shapeWindow = PipeStatsWindow::LastFromLaneLogSince(statsMark);
             ASSERT_TRUE(shapeWindow.found)
-                << "no 'MGPipe stats:' window was appended to either role's log by the swap that "
-                   "closes the counted window. client="
-                << PipeStatsWindow::LibraryLogPath() << " server=" << PipeStatsWindow::ServerLibraryLogPath()
-                << ". The shape could not be read at all - which is a different finding from a "
-                   "shape that read zero.";
-            RecordProperty("stats_line_client", clientWindow.line.c_str());
-            if (serverWindow.found) RecordProperty("stats_line_server", serverWindow.line.c_str());
-
+                << "no MGPipe stats window was appended by the swap in " << PipeStatsWindow::LibraryLogPath();
+            RecordProperty("stats_line", shapeWindow.line.c_str());
             const long long emissions = PipeStatsWindow::CounterOrAbsent(shapeWindow, "emit");
             const long long box = PipeStatsWindow::CounterOrAbsent(shapeWindow, "box");
             const long long rect = PipeStatsWindow::CounterOrAbsent(shapeWindow, "rect");
             const long long jobs = PipeStatsWindow::CounterOrAbsent(shapeWindow, "jobs");
-            // The log's ctu=, from whichever role's window carries it. Under monolith and inproc
-            // that is the same window the tex[] bracket came from; under spawn and tcp it is a
-            // different process's differently-windowed counter, so it is RECORDED and only
-            // asserted where the two are window-aligned (see the note over the counted window).
             const long long shapeWindowCtu = PipeStatsWindow::CounterOrAbsent(shapeWindow, "ctu");
-            const long long clientWindowCtu = PipeStatsWindow::CounterOrAbsent(clientWindow, "ctu");
-            // ALIGNED IS A PROPERTY OF THE TRANSPORT, NOT OF THE NUMBER, and asking the number
-            // was this case's first mistake: `shapeWindowCtu >= 0` is TRUE under spawn, where the
-            // server's line publishes a perfectly readable ctu=0 that belongs to a process which
-            // emitted nothing, and the comparison became 0 == 9. Asking the process which
-            // transport it resolved cannot be satisfied by a counter that happens to read zero -
-            // and a single-process arm whose ctu= really did collapse to 0 still reds, which is
-            // the failure the alignment check must not swallow.
-            const SplitRuntimeState statsRuntime = PeekSplitRuntime();
-            const bool oneProcessForCounters =
-                !statsRuntime.transportResolved || statsRuntime.transportName == "inproc";
-            const bool ctuIsWindowAligned = oneProcessForCounters && shapeWindowCtu >= 0;
+            const bool ctuIsWindowAligned = shapeWindowCtu >= 0;
             const long long clientEmissions =
                 emitPeekClosed ? static_cast<long long>(emitAfter.SubDataCount - emitBefore.SubDataCount)
                                : shapeWindowCtu;
@@ -576,10 +523,9 @@ void main() { oColor = texture(uTex, vUv); }
             std::cout << "[ TextureUploadShape ] backend=" << Gl().BackendName() << " frames=" << kFrames
                       << " scattered_rects_per_frame=" << kScatteredRects << " textures=" << kTexturesInTheWindow
                       << " server[emit=" << emissions << " box=" << box << " rect=" << rect << " jobs=" << jobs
-                      << "] client[emitter=" << clientEmissions << " ctu_shape_window=" << shapeWindowCtu
-                      << " ctu_client_window=" << clientWindowCtu << "]" << std::endl;
+                      << "] client[emitter=" << clientEmissions << " ctu_shape_window=" << shapeWindowCtu << "]"
+                      << std::endl;
             RecordProperty("ctu_shape_window", static_cast<int>(shapeWindowCtu));
-            RecordProperty("ctu_client_window", static_cast<int>(clientWindowCtu));
             RecordProperty("ctu_is_window_aligned", ctuIsWindowAligned ? 1 : 0);
             RecordProperty("server_emissions", static_cast<int>(emissions));
             RecordProperty("server_box_emissions", static_cast<int>(box));
@@ -652,8 +598,7 @@ void main() { oColor = texture(uTex, vUv); }
                 << "the client half of the comparison could not be read at all. The in-process "
                    "emitter peek "
                 << (emitPeekLive ? "opened but did not close" : TextureEmitPeekSkipReason())
-                << ", and no role's summary line carried a ctu= field either. client=" << clientWindow.line
-                << " shape=" << shapeWindow.line;
+                << ", and the summary line carried no ctu= field: " << shapeWindow.line;
             RecordProperty("client_emitter_present", clientEmitterExists ? 1 : 0);
             RecordProperty("client_half_source", emitPeekClosed ? "emitter peek" : "ctu= field");
             if (ctuIsWindowAligned) {
@@ -680,7 +625,7 @@ void main() { oColor = texture(uTex, vUv); }
                     << " texture upload emissions for this workload, but the client counted NONE. An "
                        "emitter that has stopped emitting reads exactly like no emitter at all in "
                        "this field, which is why this case asks the build rather than the number. "
-                    << clientWindow.line;
+                    << shapeWindow.line;
                 EXPECT_EQ(clientEmissions, emissions)
                     << "the CLIENT counted " << clientEmissions << " texture upload records and the SERVER counted "
                     << emissions
@@ -688,11 +633,11 @@ void main() { oColor = texture(uTex, vUv); }
                        "is the entire reason both are published (D-L): a divergence here is an "
                        "emission-shape divergence that SSIM is blind to and that costs ~+6 ms/frame "
                        "on Mali when it goes the wrong way. client="
-                    << clientWindow.line << " server=" << shapeWindow.line;
+                    << shapeWindow.line << " server=" << shapeWindow.line;
                 EXPECT_EQ(clientEmissions, kGold.Emissions)
                     << "the client's own count against the gold row, so that a run where BOTH sides "
                        "moved together is still red. "
-                    << clientWindow.line;
+                    << shapeWindow.line;
             } else {
                 // Not merely "not asserted": on a tree with no client emitter the counter must be
                 // ZERO, and a non-zero one would mean the probe is looking for the wrong symbol -
@@ -705,7 +650,7 @@ void main() { oColor = texture(uTex, vUv); }
                     << " of them. Something is incrementing that counter which this build's probe "
                        "cannot see, so the probe is looking for the wrong symbol and this case's "
                        "arming decision is unreliable in both directions. "
-                    << clientWindow.line;
+                    << shapeWindow.line;
                 RecordProperty("client_side", "absent");
             }
 

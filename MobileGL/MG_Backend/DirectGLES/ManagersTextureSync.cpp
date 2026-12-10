@@ -930,9 +930,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (!twin->m_isInitialized || !twin->m_backendTextureId || twin->m_driverMayHoldGpuWrites ||
                     twin->m_packedUploadRejected || twin->m_imageBindableStorageRequired)
                     continue;
-#if MOBILEGL_BUILD_DISAGGREGATED
-                if (twin->m_sharedImageId) continue;
-#endif
                 const auto storage = static_cast<TextureInternalFormat>(desc.InternalFormat);
                 const StateTextureBasicInfo shape{
                     storage,     desc.Width, desc.Height,  desc.Depth,
@@ -1056,24 +1053,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              TextureDiagName(stateTextureObject, pushedStorage), pushedRes.Slot, pushedRes.Gen);
                 return;
             }
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // SHARED IMAGES: ahead of the view test and of the staged-store and serial gates below,
-            // none of which knows the texels belong to an image - the staged store holds none of
-            // them, and the storage path would allocate fresh, empty storage over the image.
-            if (pushedStorage != nullptr && (pushedStorage->SharedImageId != 0 || m_sharedImageId != 0) &&
-                SyncSharedImageStorage(*pushedStorage)) {
-                // EVERY use, not only the attach (the draw-clean gates never pass a bound image):
-                // a write that landed since the last one is waited for on this context's GPU
-                // before the command this sync is for, and the session's frame notes the read.
-                if (m_sharedImage != nullptr) SharedImageImpl::AcquireForSampling(m_sharedImage);
-                ReplaySharedImageUploads(*pushedStorage);
-                // A YUV image is converted into the name at the frame's first use.
-                if (m_sharedImage != nullptr && SharedImageImpl::IsYuv(m_sharedImage))
-                    SharedImageImpl::ConvertYuvForSampling(m_sharedImage, GetBackendTextureId(),
-                                                           pushedStorage->Desc.Width, pushedStorage->Desc.Height);
-                return;
-            }
-#endif
             // P5e (tx2), CONTRACT-P5E §5.2 (scout G-S2-2): THE VIEW TEST MOVES BEHIND THE
             // RECORD. `IsTextureView()` was the one frontend read this function made BEFORE it
             // had resolved anything at all, and Desc.ViewOf is the carrier - it names the storage

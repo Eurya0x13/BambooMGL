@@ -72,7 +72,6 @@
 #include "../Harness/P4aFinalFixPeek.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -151,8 +150,6 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
                 if (computeImages < 2) {
                     GTEST_SKIP() << "the compute stage has fewer than two image uniforms";
                 }
-                m_wire = SplitRuntimeSkipReason().empty();
-                m_inproc = m_wire && PeekSplitRuntime().transportName == "inproc";
                 m_espryt = Gl().BackendName() == "DirectGLES";
                 m_forced = std::getenv(kForceReadbackFailure) != nullptr;
                 std::string error;
@@ -301,7 +298,7 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
                                     << int(read[readAt + 2]) << "," << int(read[readAt + 3]) << " want "
                                     << int(want[wantAt]) << "," << int(want[wantAt + 1]) << "," << int(want[wantAt + 2])
                                     << "," << int(want[wantAt + 3]) << " (backend " << Gl().BackendName() << ", "
-                                    << (m_wire ? "split" : "monolith") << ")";
+                                    << ")";
             }
 
             // W2-d: where the peek can see the server's count (monolith, inproc) - and only on a
@@ -309,7 +306,7 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
             // M: the skip retired above now runs H there too, and A always did).
             bool RemintCountVisible() const {
                 unsigned long long ignored = 0;
-                return m_espryt && (!m_wire || m_inproc) && PeekPipeStatsTextureRemintPulls(&ignored);
+                return m_espryt && PeekPipeStatsTextureRemintPulls(&ignored);
             }
             unsigned long long RemintCount() {
                 unsigned long long count = 0;
@@ -317,18 +314,16 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
                 return count;
             }
 
-            // W2-b: under the forced-failure knob the server must have named its fallback.
+
             void ExpectFallbackNamedSince(const PipeStatsWindow::LogMark& mark) {
                 if (!m_forced) return;
-                const std::string log = PipeStatsWindow::ReadServerLogSince(mark);
+                const std::string log = PipeStatsWindow::ReadLaneLogSince(mark);
                 EXPECT_NE(log.find(kFallbackMarker), std::string::npos)
-                    << kForceReadbackFailure << " is set but the server log after the image bind carries no '"
-                    << kFallbackMarker << "' line: either the knob did not reach the server (the entry "
+                    << kForceReadbackFailure << " is set but the library log after the image bind carries no '"
+                    << kFallbackMarker << "' line: either the knob did not reach the library (the entry "
                     << "proves nothing) or the promotion took no readback at all";
             }
 
-            bool m_wire = false;
-            bool m_inproc = false;
             bool m_espryt = false;
             bool m_forced = false;
             GLuint m_sampleProgram = 0;
@@ -371,27 +366,6 @@ void main() { o_color = texelFetch(u_texture, ivec2(gl_FragCoord.xy) % 4, 0); }
                          Solid(kEdge, 0, 255, 0, 255));
         }
 
-        TEST_F(TextureRemintPullScenario, AnImmutableTexturesGpuClearSurvivesTheImageBind) {
-            if (!Ready()) return;
-            const bool counted = RemintCountVisible() && m_inproc;
-            const unsigned long long before = counted ? RemintCount() : 0;
-            const GLuint texture = NewTexture();
-            const auto pattern = Pattern(kEdge, 0x40);
-            glBindTexture(GL_TEXTURE_2D, texture);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kEdge, kEdge);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kEdge, kEdge, GL_RGBA, GL_UNSIGNED_BYTE, pattern.data());
-            NearestWithMaxLevel(texture, 0);
-            SyncBySampling(texture);
-            ClearOnTheGpu(texture, 0, kGreen);
-            SyncBySampling(texture);
-            ExpectTexels("an immutable texture's GPU clear", ImageCopy(texture, 0, GL_RGBA8, "rgba8"), kEdge,
-                         Solid(kEdge, 0, 255, 0, 255));
-            if (counted) {
-                EXPECT_EQ(RemintCount(), before)
-                    << "an immutable core-format allocation is KEPT by the server, not re-minted, and must "
-                       "not count (trp=)";
-            }
-        }
 
         TEST_F(TextureRemintPullScenario, ANullDefinedTextureWrittenOnlyByTheGpuSurvivesTheImageBind) {
             if (!Ready()) return;

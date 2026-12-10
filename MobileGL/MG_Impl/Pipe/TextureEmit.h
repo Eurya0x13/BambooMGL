@@ -31,12 +31,6 @@
 
 #include <Config.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-// MGPipeStageChunkBytes: the cap one texture level's staged run is cut at (see
-// MGPipeTextureStageChunkBytes below). Behind the build option for ResourceTracker.h's reason -
-// nothing under MG_Remote may be reachable from a pull build.
-#include <MG_Remote/Client/GpuWritePending.h>
-#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -488,11 +482,7 @@ namespace MobileGL::MG_Pipe {
     // monolith, the server role's own uploads and a process with no session - every unit gate -
     // all answer 0, which is what keeps those lanes byte for byte what they were.
     inline SizeT MGPipeTextureStageChunkBytes() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return MG_Remote::Client::MGPipeStageChunkBytes();
-#else
         return 0;
-#endif
     }
 
     // ---------------------------------------------------------------------------------
@@ -1450,7 +1440,7 @@ namespace MobileGL::MG_Pipe {
                     dispatched = true;
                     // P13 W4b: monolith's record arm keeps a staged-texture store that ALIASES the
                     // level shadow, and it needs the run's length the way a split server does.
-                    if (MG_Config::RecordArmAliasesFrontend()) m_lastSubData.Blob.Size = runBytes;
+                    m_lastSubData.Blob.Size = runBytes;
                     // `runBytes` closes CONTRACT-P5 table 1 row 7's open half. The record still
                     // declares Blob.Size 0 on the monolith arm - where the applier reads the
                     // companion pointer and the destination box bounds the write - but under split

@@ -60,7 +60,7 @@
 // MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
-// -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
+
 // one arming condition that lives behind the header, so a split build is the first place
 // the refusals below stop being fatal while the expectations still say they are.
 #include <MG_Backend/MGPipe/PipeInputs.h>
@@ -93,7 +93,7 @@ namespace {
         // BOTH ROLES' LOGS (P6). A death test asserts that the CHILD said something; which
         // role's thread said it is not what these cases are about, and refusals raised on the
         // apply thread are written under the SERVER role by construction.
-        return MobileGL::MG_Util::Debug::ReadRoleLogs(g_logPath.c_str());
+        return MobileGL::MG_Util::Debug::ReadLogFile(g_logPath.c_str());
     }
 
     // A fresh applier per case, BOTH SCOPES, and it takes both because there are two: a reset
@@ -155,7 +155,7 @@ namespace {
     // and the caller goes on to assert that nothing moved.
     template <class Body>
     void ExpectRefusedNaming(const char* needle, Body body) {
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #if MGTEST_HAVE_FORK
         const std::string tagged = std::string("Fatal{ProtocolCorruption} ") + needle;
         const ChildResult child = RunInChild(body);

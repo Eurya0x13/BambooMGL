@@ -156,17 +156,6 @@ namespace MobileGL::MG_Pipe {
         return static_cast<Uint64>(handle.Slot) | (static_cast<Uint64>(handle.Gen) << 32);
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // P5c (hd, CONTRACT-P5C §3.1 / §6 layer 1): with an active transport this allocator is a
-    // CLIENT-only surface. Its singleton accessor and original three method guards reject apply -
-    // i.e. a server that resolves or mints handles off a frontend object's lifetime id (T2),
-    // which is memory that will not exist on its side of a real split - are
-    // Fatal{RoleViolation, "MGPipeSlots"}. Compiled out entirely outside split builds, so the
-    // pull build's bytes do not move (G1).
-    void MGPipeRefuseAllocatorFromApplyThread(const char* entry);
-
-#else
     // P13 W5: no transport, no apply thread - the allocator's role guard has nothing to refuse.
     inline void MGPipeRefuseAllocatorFromApplyThread(const char*) {}
-#endif
 } // namespace MobileGL::MG_Pipe

@@ -121,7 +121,7 @@ namespace {
     //
     // The applier's trip wires report through a log line in a shipped push build and
     // std::abort() in a poison or verify one - and MOBILEGL_PIPE_POISON is DERIVED from
-    // MOBILEGL_BUILD_DISAGGREGATED behind PipeInputs.h, so the split build this campaign gates
+
     // on is the aborting arm. A case that drove one in process would therefore take the whole
     // binary down, which is why the drive is a forked child there and the parent reads SIGABRT
     // plus the line the wire appended to the log.
@@ -178,7 +178,7 @@ namespace {
 
     template <class Body>
     void ExpectRefusedNaming(const char* needle, Body body) {
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #if MGTEST_HAVE_FORK
         const std::string tagged = std::string("Fatal{ProtocolCorruption} ") + needle;
         const ChildResult child = RunInChild(body);
@@ -476,7 +476,6 @@ int main(int argc, char** argv) {
     // raised by the encoder on THIS thread - the client role. So g_logPath, which is the read
     // path from here on, becomes the client-derived name; the env keeps the base. The rule is
     // the library's own, not a copy.
-    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(), MobileGL::MG_Util::Debug::LogRole::Client);
     MobileGL::Initialize();
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();

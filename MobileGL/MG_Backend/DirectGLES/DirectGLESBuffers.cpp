@@ -678,18 +678,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // `default` (CMakeLists.txt:707-719), so an external-linkage helper here would be a
         // DYNAMIC export in exactly the configuration a symbol gate cannot see it in.
         //
-        // ALL FLAVORS, NOT JUST THE SPLIT ARM. These three were inside
-        // `#if MOBILEGL_BUILD_DISAGGREGATED` for one round and that was a misreading of their
-        // own gate: the body's first statement returns early when `MG_Config::Transport !=
-        // Monolith`, i.e. they exist FOR the monolith arm - and the monolith arm is what the
-        // pull/verify/push builds run. Their callers sit in entry points that compile in every
-        // flavor (the indexed family, both indirect executors), so a guard here breaks the
-        // pull build outright rather than merely omitting a split-arm path. In those flavors
-        // the guard's own test folds to a compile-time false (Config.h:566) and the body is
-        // the transport-free upload it always was.
-        //
-        // ---- THE MONOLITH ARM'S CLIENT-MEMORY SNAPSHOT, PER DRAW -----------------------------
-        //
+        // Client-memory vertex attributes are staged before the draw.
         // A client-memory attribute is uploaded HERE because its bytes have no store on this side
         // to bind. SyncClientSideVertexArraysForDrawArrays below does that for the non-indexed
         // family, whose fetched elements are exactly the contiguous (first, count) run. Every

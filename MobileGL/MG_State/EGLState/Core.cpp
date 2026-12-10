@@ -305,21 +305,8 @@ namespace MobileGL {
                 // context's objects ended in the thread-exit destructor of that TLS: outside every
                 // entry point and its lock, writing their records into the middle of another
                 // thread's - torn records, a reply read from the wrong slot, a lost session.
-#if MOBILEGL_BUILD_DISAGGREGATED
-                {
-                    const auto released = context != nullptr ? m_contexts.find(context) : m_contexts.end();
-                    tThreadReleasedLostContext = !currentIt->second.RestoreThreadGLState &&
-                                                 released != m_contexts.end() && released->second.GLStateObject &&
-                                                 released->second.GLStateObject->IsFromEndedWireSession();
-                }
-#endif
                 pGLContext = currentIt->second.RestoreThreadGLState ? Move(currentIt->second.RestoreThreadGLState)
                                                                     : ProcessDefaultGLContext();
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // A fallback built against a server session that has since ended (a device loss,
-                // recovered) is lost with it: the thread falls back to today's default.
-                if (pGLContext->IsFromEndedWireSession()) pGLContext = ProcessDefaultGLContext();
-#endif
                 m_threadCurrents.erase(currentIt);
                 DestroyPendingSurfaceIfUnused(drawSurface);
                 DestroyPendingSurfaceIfUnused(readSurface);
@@ -391,11 +378,7 @@ namespace MobileGL {
                 for (auto imageIt = m_images.begin(); imageIt != m_images.end();) {
                     if (imageIt->second.Display == display) {
                         // Only a reference the current session holds is owed a release there.
-#if MOBILEGL_BUILD_DISAGGREGATED
-                        const Bool currentSession = imageIt->second.Shared.WireEpoch == CurrentWireEpoch();
-#else
                         constexpr Bool currentSession = true;
-#endif
                         if (imageIt->second.Shared.Id != 0 && currentSession)
                             m_orphanedSharedImages.push_back(imageIt->second.Shared.Id);
                         imageIt = m_images.erase(imageIt);
@@ -1314,52 +1297,6 @@ namespace MobileGL {
                 return true;
             }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // P12 (on-screen server window). See Core.h. Split builds only (G1).
-            EGLContext::EGLSurfaceHandle EGLContext::CreateServerOwnedWindowSurface(EGLDisplayHandle display,
-                                                                                    EGLConfigHandle config,
-                                                                                    const void* nativeWindow,
-                                                                                    EGLint width, EGLint height,
-                                                                                    Bool platformWindow) {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                if (!IsDisplayInitialized(display)) {
-                    SetError(EGL_NOT_INITIALIZED);
-                    return EGL_NO_SURFACE;
-                }
-                if (!ValidateConfigOnDisplay(display, config)) {
-                    SetError(EGL_BAD_CONFIG);
-                    return EGL_NO_SURFACE;
-                }
-                if (width < 0 || height < 0) {
-                    SetError(EGL_BAD_ATTRIBUTE);
-                    return EGL_NO_SURFACE;
-                }
-                // No EGL_BAD_NATIVE_WINDOW for a null window: the window is the server's.
-                const auto surface = EncodeHandle<EGLSurfaceHandle>(m_nextSurfaceHandle++);
-                m_surfaces[surface] = SurfaceObject{
-                    .Display = display,
-                    .Config = config,
-                    .Type = platformWindow ? SurfaceType::PlatformWindow : SurfaceType::Window,
-                    .NativeHandleKey = ToNativeKey(nativeWindow),
-                    .ClientBuffer = nullptr,
-                    .BufferType = EGL_NONE,
-                    .Width = width,
-                    .Height = height,
-                };
-                return surface;
-            }
-
-            Bool EGLContext::SetSurfaceExtent(EGLSurfaceHandle surface, EGLint width, EGLint height) {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                auto surfaceIt = m_surfaces.find(surface);
-                if (surfaceIt == m_surfaces.end() || surfaceIt->second.DestroyPending || width < 0 || height < 0) {
-                    return false;
-                }
-                surfaceIt->second.Width = width;
-                surfaceIt->second.Height = height;
-                return true;
-            }
-#endif
 
             Bool EGLContext::QuerySurface(EGLDisplayHandle display, EGLSurfaceHandle surface, EGLint attribute,
                                           EGLint* value) const {
@@ -1557,9 +1494,6 @@ namespace MobileGL {
                     if (const auto* contextObject = TryGetContext(context); contextObject != nullptr) {
                         pGLContext = contextObject->GLStateObject;
                     }
-#if MOBILEGL_BUILD_DISAGGREGATED
-                    tThreadReleasedLostContext = false;
-#endif
                 }
                 return true;
             }

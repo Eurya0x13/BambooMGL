@@ -22,9 +22,6 @@
 // GUARDED AT THE INCLUDE, not just around the call. This file compiles in the PULL build too,
 // and G1 requires that build's symbol set and .text to be byte-identical - a header that drags
 // in MG_Remote would change it whether or not any code path reaches the session.
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Remote/Client/ClientSession.h>
-#endif
 #include <MG_Util/Converters/GLToMG/BufferEnumConverter.h>
 #include <MG_Util/Converters/GLToMG/RenderStateEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/FramebufferEnumConverter.h>
@@ -43,7 +40,6 @@
 // client under split - it becomes a caps-mirror read. SlotCaps.h carries the rule and the test
 // that decides which of its two spellings a site takes; in a pull build both expand to exactly
 // the check they replaced.
-#include <MG_Remote/Client/SlotCaps.h>
 
 namespace MobileGL::MG_Impl::GLImpl {
     // Declared rather than #included from GL_RenderState.h on purpose: that header also declares
@@ -1327,16 +1323,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                                                             : GetMinComputeWorkGroupSize(index);
             GLint backendValue = 0;
             if (getIntegeri) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // Transport's Class A caps mirror answers these two pnames
-                // locally and emits no record. A fill would wrongly quiesce
-                // the apply thread before every compute dispatch validation.
-                if (MG_Config::Transport == MG_Config::TransportMode::Monolith) {
-#endif
                     MGP_FILL(GetIntegeri_v);
-#if MOBILEGL_BUILD_DISAGGREGATED
-                }
-#endif
                 getIntegeri(target, index, &backendValue);
             }
             *data = std::max(backendValue, minimum);
@@ -1525,8 +1512,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                 // The POINTER-valued macro, so the init-statement below is unchanged in a pull
                 // build and G1 cannot see this edit: the Bool-valued spelling moved this
                 // function by -150 bytes for no behavioral reason at all.
-                if (const auto getGpuTimestampNs =
-                        MGL_BACKEND_SLOT_PTR_CAP(GetGpuTimestampNs, MG_Pipe::kCapTimerQuery)) {
+                if (const auto getGpuTimestampNs = (MG_Backend::gBackendFunctionsTable.GL.GetGpuTimestampNs)) {
                     MGP_FILL(GetGpuTimestampNs);
                     timestamp = getGpuTimestampNs();
                 }
@@ -2575,8 +2561,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                 // The POINTER-valued macro, so the init-statement below is unchanged in a pull
                 // build and G1 cannot see this edit: the Bool-valued spelling moved this
                 // function by -150 bytes for no behavioral reason at all.
-                if (const auto getGpuTimestampNs =
-                        MGL_BACKEND_SLOT_PTR_CAP(GetGpuTimestampNs, MG_Pipe::kCapTimerQuery)) {
+                if (const auto getGpuTimestampNs = (MG_Backend::gBackendFunctionsTable.GL.GetGpuTimestampNs)) {
                     MGP_FILL(GetGpuTimestampNs);
                     timestamp = getGpuTimestampNs();
                 }
@@ -3127,18 +3112,6 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     GLenum GetError() {
         if (!MG_State::pGLContext) return GL_NO_ERROR;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // KHR_robustness: a lost context's commands generate GL_CONTEXT_LOST. Reported ONCE per
-        // context and ahead of whatever else is queued, so an application that learns of the loss
-        // from glGetError (Chromium's decoder does) learns of it, and one that drains errors in a
-        // loop until GL_NO_ERROR still terminates.
-        // Only where the reset is notified at all (the current reset strategy: not on a NO_RESET_NOTIFICATION
-        // explicit core-profile context).
-        if (MG_Remote::Client::ClientSession::DeviceLost() && MG_State::pGLContext &&
-            MG_State::CurrentContextNotifiesReset() && MG_State::pGLContext->TakeContextLostReport()) {
-            return GL_CONTEXT_LOST;
-        }
-#endif
         auto error = MG_State::pGLContext->PopGLError();
         if (!error || !error->get()) {
             return GL_NO_ERROR;
@@ -3147,49 +3120,6 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     GLenum GetGraphicsResetStatus() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P6 `dl` (CONTRACT-P6 5.3): THE ONE GL-VISIBLE CONSEQUENCE OF A DEAD SERVER.
-        //
-        // Before this, "a dead server leaves the client silently DECLINE-ing every verb forever
-        // with glGetError clean" - the contract's own words, and the reason the latch is a
-        // package rather than carriage. An application that asks the robustness question has no
-        // other way to find out, because a DECLINE is indistinguishable from a verb that
-        // happened.
-        //
-        // GL_UNKNOWN_CONTEXT_RESET, not GUILTY or INNOCENT. Those two assign BLAME - guilty
-        // means this context's commands caused the reset, innocent means another context's did -
-        // and neither is knowable here:
-        //   * a session ends for a fault the server names by FAMILY only (BackendDeviceLost, a
-        //     protocol fault, ...) or by hanging up; nothing it sends attributes the fault to a
-        //     context, and a hangup is a server death, not a GPU reset at all;
-        //   * a GPU device loss is not attributable either: Vulkan's device loss carries no
-        //     culprit, and the host GL driver's own GUILTY/INNOCENT (which Espryt reads when it
-        //     latches) is about whichever backend context the server had current, while the
-        //     session ends as a whole - every context of it is lost with that one;
-        //   * INNOCENT would mean another context's fault reset this one, but a loss ends exactly
-        //     the session that faulted (every other session keeps running), so the contexts that
-        //     see it are all in the faulting session.
-        // UNKNOWN is the spec's answer for exactly that, and it is the one that does not lie. The
-        // cause - the latch's words, with the fault family where the server named one - is
-        // logged once per context, the first time its reset is reported.
-        //
-        // The status does not go back to GL_NO_ERROR: the context stays lost (KHR_robustness
-        // allows a reset status to be returned repeatedly while the reset "is in progress", and
-        // this one never completes - the context has to be recreated, which puts it on a fresh
-        // session).
-        //
-        // WHOLLY INSIDE THE GUARD, including the include above. In a pull build this function is
-        // byte-for-byte what it was, which is what G1 measures.
-        if (MG_Remote::Client::ClientSession::DeviceLost()) {
-            if (!MG_State::CurrentContextNotifiesReset()) return GL_NO_ERROR;
-            if (MG_State::pGLContext && MG_State::pGLContext->TakeResetStatusReport()) {
-                const String reason = MG_Remote::Client::ClientSession::LastLossReason();
-                MGLOG_W("glGetGraphicsResetStatus: GL_UNKNOWN_CONTEXT_RESET for a context of a lost session (%s)",
-                        reason.empty() ? "the session was lost" : reason.c_str());
-            }
-            return GL_UNKNOWN_CONTEXT_RESET;
-        }
-#endif
         // MobileGL does not implement robustness reset notification, so report GL_NO_ERROR
         // ("no reset detected"). Returning the generic stub's (GLenum)1 makes dEQP read a lost
         // device after every case (gl3cTestPackages.cpp:121) and, under the default

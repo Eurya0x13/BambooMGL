@@ -13,7 +13,7 @@
 
 #include "MGPipeRenderStateSpans.h"
 #include "MGPipeTypes.h"
-// P5e (§2.1): MGPipeBarriered takes an MGPWireOp and reads the
+// P5e (§2.1): MGPipeBarriered takes an MGPipeOp and reads the
 // generated wait-class and call-class tables, all of which live in MGPipe.h. It is a sibling
 // header in the same layer - MG_Pipe includes MG_Pipe - so the closure does not move.
 #include "MGPipe.h"
@@ -81,7 +81,7 @@ namespace MobileGL::MG_Pipe {
         // from ApplyTextureUpload AFTER the gate, the accumulation and the serial, while
         // `bytes` still names the staged run (SEG_STAGE retires when the record does, so an
         // adoption anywhere later would read dead bytes - rule C); the backend copies the
-        // run into the server's staged-texture store (MG_Remote/Server/StagedTextureStore.h)
+
         // and does nothing in monolith. TextureRespecify is the defined-ness/drop channel:
         // it rides MGPipeApplyResourceRespecify's own scope rules (a named level redefines
         // that level, a whole-resource respecify drops them all, a metadata update is not
@@ -246,7 +246,7 @@ namespace MobileGL::MG_Pipe {
         // for and gives it its producer, with zero new record kinds exactly as planned: the
         // bit rides MGPSubData::HasLiveHostWrites - a byte out of that payload's existing pad -
         // and ApplyBufferWrite assigns it here. In a MONOLITH build nothing sets it and the
-        // MOBILEGL_PIPE_VERIFY wire (PinNoLiveHostWrites) still refuses a producer, so the pin
+
         // survives the phase it was written for instead of being deleted by it.
         //
         // It is what IsBufferDrawCleanByHandle asks under split INSTEAD of the frontend
@@ -320,7 +320,7 @@ namespace MobileGL::MG_Pipe {
     // create_sampler_state / delete_sampler_state. The parameters cross byte for byte
     // INCLUDING borderColorForm - all three border representations are always numerically
     // populated, so the value alone cannot say which driver entry point to use - and
-    // MOBILEGL_PIPE_VERIFY compares them FIELD BY FIELD (PipeFields.def's
+
     // MGP_FIELDS_SamplerParameters), because the struct has three bytes of trailing padding
     // and a byte comparison of it is a coin flip rather than a gate.
     struct MGPipeSamplerCsoRecord {
@@ -539,11 +539,6 @@ namespace MobileGL::MG_Pipe {
     // The per-context half. Everything here is cleared by MGPipeApplierReset, EXCEPT the serials,
     // which only ever advance (see there).
     struct MGPipeWorkingState {
-#if MOBILEGL_PIPE_VERIFY
-        // Reference from the pack-state payload, separate from the backend-visible storage.
-        // The server has no frontend GLContext to use as a read-time oracle.
-        PixelStoreParameters VerifyPixelPack{};
-#endif
         // Indexed by slot; slot 0 is the reserved null handle and is never live
         // (MGPipeHandles.h kMGPipeFirstAllocatableSlot).
         Vector<MGPipeRenderStateCsoRecord> RenderStateCsos;
@@ -963,50 +958,6 @@ namespace MobileGL::MG_Pipe {
     // invent.
     Uint64 MGPipeApplierShareGroupKeyFor(Uint64 sessionKey, Uint64 contextToken);
 
-    // ---- The barriered predicate (ARCHITECTURE.md §11.6.1) --------------------------------
-    // The server's ApplyOne asks it whether the record it is about to apply may read client
-    // memory; the client evaluates the same clauses before it publishes (ClientSession's wait
-    // rule, PipeFill.cpp's ClientVerbIsBarriered). It reads only wire-visible data (the static
-    // wait class, the payload, applier state set by earlier records), so both sides can agree.
-    // Clauses: wait class != kWaitNone; a kCtxVerb inside an open transform-feedback span; a
-    // draw_vbo with kDrawClientArrays. A new clause goes here and into the client's mirror in
-    // the same change. A null `payload` skips the last clause.
-    Bool MGPipeBarriered(MGPWireOp op, const void* payload, const MGPipeApplierState& st);
-
-    // Whether the record the apply thread is INSIDE is a barriered one. Server-private: written
-    // by the sink's ApplyOne from MGPipeBarriered before it dispatches, read by
-    // MGPipeRefuseAllocatorFromApplyThread (§4.4) to decide whether a frontend-keyed registry
-    // probe is a named, accounted debt or a role violation.
-    //
-    // IT ANSWERS `true` BY DEFAULT AND THAT IS THE LANDED LOCKSTEP ANSWER, not a stub: on a
-    // server that does not publish kCapRunAheadApply - Magma always, and Espryt until the
-    // integration commit - EVERY record is barriered, the client is parked in its own wait for
-    // each of them, and P5C's semantics hold unchanged. An asserting body here would abort the
-    // monolith and the lockstep split alike, which is why this one seam is implemented rather
-    // than declared: the safe answer and the correct answer are the same answer.
-    Bool MGPipeApplierCurrentRecordIsBarriered();
-    // The one writer, called by the sink at the top of every record's dispatch. Package id owns
-    // the call site (it is the line ra rebases onto); c0e owns the storage so both compile.
-    void MGPipeApplierSetCurrentRecordBarriered(Bool barriered);
-
-    // ---- Was the current record barriered only by escalation? ----------------------------
-    // True when MGPipeBarriered(op, payload, st) holds but MGPipeWaitClassFor(op) == kWaitNone:
-    // the transform-feedback or client-array clause alone barriered it. Separate from the stamp
-    // above, which answers "is the client parked behind this record" for the allocator and
-    // registry guards. The only reader is the residual-pull check under
-    // MOBILEGL_IPC_STRICT_ERRORS (PipeInputs.cpp), which admits a pull on an escalated record.
-    // Defaults to false, so a reader that runs before any writer is strict.
-    Bool MGPipeApplierCurrentRecordIsBarrieredByEscalation();
-    void MGPipeApplierSetCurrentRecordBarrieredByEscalation(Bool escalated);
-
-    // Whether the client implements the run-ahead wait rule MGPipeBarriered describes. The
-    // server stamps a record with the predicate only when this and its own run-ahead cap bit
-    // both hold (MGPipeApplierStampsBarriered); otherwise the client blocks after every record,
-    // so every record is stamped barriered. It moves together with kMGPipeP5eRunAheadReady
-    // (MG_Backend/Init.cpp). ApplyOne computes the predicate on every record either way, so it
-    // stays exercised.
-    inline constexpr Bool kMGPipeP5eClientWaitRuleLanded = true;
-
     // P5c (rv): the two serials the PipeInputs texture-shutter accessors answer with under a
     // server-stamped verb (FieldOwnership.def, APPLIER_DERIVED). Free functions rather than
     // member reads so PipeInputs.h needs this header's DECLARATIONS only... and because the
@@ -1359,7 +1310,7 @@ namespace MobileGL::MG_Pipe {
     // Recomputes every PipeInputs field that is a pure function of the working
     // RenderStateParameters, instead of pulling it out of GLContext a second time.
     //
-    // The oracle is the one P1 built: MOBILEGL_PIPE_VERIFY's compare-at-read re-reads each of
+
     // these from the live context at every backend read, so a transcription error is caught
     // on the first draw that reads it - on the retrace and integration-verify LANES, which is
     // where the comparator arms (MG_Config::Features.PipeVerify). A unit-test process never

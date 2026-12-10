@@ -6,12 +6,12 @@
 #   https://www.gnu.org/licenses/lgpl-3.0.txt
 # SPDX-License-Identifier: LGPL-3.0-only
 # End of Source File Header
-"""The seven MGPipe generators, G1..G7 (plan B section 4.1).
+"""Generate the MGPipe call tables, field masks, and accessors.
 
 Reads the four hand-maintained sources of truth
 
     MobileGL/MG_Pipe/PipeCalls.def      the call catalog
-    MobileGL/MG_Pipe/PipeFields.def     per-payload field lists for the verify comparator
+    MobileGL/MG_Pipe/PipeFields.def     field lists for call payloads
     MobileGL/MG_Pipe/Coverage.def       accessor -> call mapping for the read inventory,
                                         and the sticky-field list
     MobileGL/MG_Pipe/FillPoints.def     verb -> class and class -> may-read field tables
@@ -22,16 +22,15 @@ plus the vendored copy of the backend read inventory
     scripts/data/backend_read_inventory.md
 
 and writes MobileGL/MG_Pipe/generated/*.inc. The outputs are COMMITTED; CI regenerates
-them and fails on a diff, which is what keeps the seven generators from drifting apart
+them and fails on a diff, which is what keeps the generators from drifting apart
 from the catalog (they all consume the same .def).
 
     python3 scripts/gen_pipe.py              # write the generated files, print the summary
     python3 scripts/gen_pipe.py --check      # fail if regenerating would change anything
     python3 scripts/gen_pipe.py --self-test  # the negative controls: each gate below must trip
 
-Both modes refuse a catalog whose call payload has no field list in PipeFields.def: a
-payload the G4 comparator cannot see is a payload MOBILEGL_PIPE_VERIFY is blind to. Both
-also refuse a field list that does not name every data member of its struct (or names one
+Both modes refuse a catalog whose call payload has no field list in PipeFields.def: and
+refuse a field list that does not name every data member of its struct (or names one
 that is not a member), and a backend accessor read through gPipeInputs-> / pGLContext-> that
 has no Coverage.def row (P1 brief D8, D12).
 """
@@ -235,14 +234,14 @@ FIELD_LIST_STRUCT_HEADERS = [
     os.path.join(REPO_ROOT, "MobileGL", "BackendCaps.h"),
     FUNCTION_TABLE_HEADER,
 ]
-BACKEND_DIR = os.path.join(REPO_ROOT, "MobileGL", "MG_Backend")
+BACKEND_DIR = os.path.join(REPO_ROOT, "MobileGL", "MG_Backend", "DirectGLES")
 
 
-def parse_verify_payloads():
+def parse_call_payloads():
     text = read(os.path.join(PIPE_DIR, "PipeFields.def"))
-    match = re.search(r"#define MGP_VERIFY_PAYLOAD_LIST\(P\)(.*?)\n\n", text, re.S)
+    match = re.search(r"#define MGP_CALL_PAYLOAD_LIST\(P\)(.*?)\n\n", text, re.S)
     if not match:
-        sys.exit("PipeFields.def: MGP_VERIFY_PAYLOAD_LIST is missing")
+        sys.exit("PipeFields.def: MGP_CALL_PAYLOAD_LIST is missing")
     payloads = re.findall(r"P\((\w+)\)", match.group(1))
     for payload in payloads:
         if ("#define MGP_FIELDS_%s(F)" % payload) not in text:
@@ -435,11 +434,9 @@ def struct_data_members(body):
 
 
 def check_field_lists_cover_struct_members(field_lists, payloads, header_texts=None):
-    """Every payload in MGP_VERIFY_PAYLOAD_LIST: its MGP_FIELDS_ list must name every direct
+    """Every payload in MGP_CALL_PAYLOAD_LIST: its MGP_FIELDS_ list must name every direct
     data member of `struct <Payload> {` (Pad-named members are padding and excluded) and
-    nothing that is not a member. A member without an F(...) is a field MOBILEGL_PIPE_VERIFY
-    is blind to; an F(...) that is not a member is a list that stopped describing its
-    struct. Runs in both modes, --check included, so it is part of pipe-gates."""
+    no names outside that struct. This check runs in both generation modes."""
     if header_texts is None:
         header_texts = [read(path) for path in FIELD_LIST_STRUCT_HEADERS]
     masked = [mask_comments_and_strings(t) for t in header_texts]
@@ -467,7 +464,7 @@ def check_field_lists_cover_struct_members(field_lists, payloads, header_texts=N
         sys.exit("PipeFields.def does not cover its structs:\n  " + "\n  ".join(problems))
 
 
-ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs\.|pGLContext)\s*->\s*(\w+)")
+ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs|pGLContext)\s*->\s*(\w+)")
 
 
 # The scanner's NAMED exemptions: accessors a backend reads through gPipeInputs-> / pGLContext->
@@ -478,7 +475,10 @@ ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs\.|pGLContext)\s*->\s*(\w+)")
 # P13: the last two (the G6 frontend-keyed registry's framebuffer probes, GetFramebufferObject and
 # FindFramebufferObjectByLifetimeId) went with the frontend-keyed registry itself; no backend
 # reads them any more.
-SCAN_EXEMPT_ACCESSORS = {}
+SCAN_EXEMPT_ACCESSORS = {
+    "CurrentVerb",  # Diagnostic metadata for the local fill.
+    "IsLive",       # Whether the caller has a live context.
+}
 
 
 def scan_live_accessors(accessors, backend_dir=None, verbose=True):
@@ -509,14 +509,12 @@ def scan_live_accessors(accessors, backend_dir=None, verbose=True):
 
 
 def check_call_payloads_have_field_lists(calls, payloads):
-    """Every payload PipeCalls.def names must have a G4 field list, or the verify comparator
-    is silently blind to that call. Runs in both modes, --check included."""
+    """Ensure every call payload has a field list or an explicit exception."""
     known = set(payloads)
     missing = sorted({c.Payload for c in calls
                       if c.Payload not in known and c.Payload not in MEMCMP_FALLBACK_TYPES})
     if missing:
-        sys.exit("PipeFields.def: call payload(s) with no field list, so MOBILEGL_PIPE_VERIFY "
-                 "would be blind to them: %s" % ", ".join(missing))
+        sys.exit("PipeFields.def: call payload(s) with no field list: %s" % ", ".join(missing))
 
 
 FLAG_ENUM_RE = re.compile(r"enum\s+MGPipeCallFlags\s*:\s*Uint32\s*\{(.*?)\}\s*;", re.S)
@@ -688,33 +686,6 @@ def banner(name, title, sources):
     return GENERATED_BANNER.format(name=name, title=title, sources=sources)
 
 
-def gen_wire_layout(calls, payloads):
-    """Compiler-evaluated wire layout, including same-width member reorders."""
-    out = [banner("PipeWireLayout.inc", "P6.5: wire layout and ordered catalog.",
-                  "PipeFields.def and PipeCalls.def")]
-    out += ["struct WireLayoutMember { const char* Name; Uint64 Offset; Uint64 Size; };",
-            "inline constexpr WireLayoutMember kMGPipeWireLayoutMembers[] = {"]
-    fields = parse_field_lists()
-    for payload in payloads:
-        out.append('    {"%s", 0, sizeof(%s)},' % (payload, payload))
-        for field in fields[payload]:
-            out.append('    {"%s.%s", offsetof(%s, %s), sizeof(((%s*)nullptr)->%s)},' %
-                       (payload, field, payload, field, payload, field))
-    for payload, names in (("MGPipeHandle", ("Slot", "Gen")),
-                           ("MGPWireRecHeader", ("Op", "Flags", "Size"))):
-        out.append('    {"%s", 0, sizeof(%s)},' % (payload, payload))
-        for field in names:
-            out.append('    {"%s.%s", offsetof(%s, %s), sizeof(((%s*)nullptr)->%s)},' %
-                       (payload, field, payload, field, payload, field))
-    out += ["};", "struct WireCallLayout { const char* Name; const char* Payload; Uint64 Op; Uint64 Flags; Uint64 Wait; };",
-            "inline constexpr WireCallLayout kMGPipeWireCallLayouts[] = {"]
-    for call in calls:
-        out.append('    {"%s", "%s", static_cast<Uint64>(MGPWireOp::%s), static_cast<Uint64>(%s), static_cast<Uint64>(%s)},' %
-                   (call.Name, call.Payload, call.Name, " | ".join(call.Flags), call.Wait))
-    out += ["};", ""]
-    return "\n".join(out)
-
-
 def gen_tables(calls):
     screen = [c for c in calls if c.IsScreen]
     context = [c for c in calls if not c.IsScreen]
@@ -758,390 +729,6 @@ def gen_thunks(calls):
         out.append("}")
         out.append("")
     return "\n".join(out)
-
-
-def gen_wire(calls):
-    out = [banner("PipeWire.inc", "G3: wire records, size assertions and the applier's bounds gate.",
-                  "PipeCalls.def")]
-    out.append("""// Every record is a fixed header plus its payload, padded to the stream's 8-byte
-// granularity. The size assertion is stated as a COMPOSITION so it fires on any padding
-// the compiler inserts between the header and the payload while staying honest about the
-// tail padding the alignment requires.
-//
-// The applier's precondition is checked BEFORE dispatch, on every record, in every build:
-// a record that is shorter than its own type, longer than what is left in the buffer, or
-// not a multiple of 8 is protocol corruption and is fatal. There is no recovery path -
-// silently applying a truncated record is how a corrupt stream becomes a wrong picture.
-//
-// OVERSIZED PAYLOADS ARE CHUNKED, NEVER EMITTED WHOLE (plan section 8.2: G3 has to define
-// the path for a record larger than the segment). The bound is the ring's,
-// RingProducer::MaxRecordBytes() == Capacity()/2, and it is exact rather than
-// conservative: a record has to be placeable at every head offset of an empty ring, the
-// wrap pad in front of it costs up to total-8 bytes, and only a record of at most half the
-// ring survives that at every offset. An emitter holding more than Capacity()/2 bytes of
-// record (a large resource_subdata, a create_shader_state archive) splits it into several
-// records of at most that size; the transport refuses a bigger one outright - nullptr plus
-// an MGLOG_E - rather than let the producer wait on free bytes that can never suffice.
-
-struct MGPWireRecHeader {
-    Uint16 Op;    // MGPWireOp
-    // RING FRAMING FLAGS - MG_Remote::Transport::RingRecordFlags - NOT MGPipeCallFlags.
-    //
-    // This field IS RingRecordHeader::flags (Ring.h): the two structs are the same eight bytes
-    // and the ring writes this one. The two flag spaces OVERLAP AND DISAGREE, so stamping
-    // MGPipeCallFlagsFor(op) in here is a silent, data-dependent corruption:
-    //
-    //     bit 0  kNeedsAck  == kRecNeedsAck     agree
-    //     bit 1  kHasBlob   == kRecHasBlob      agree
-    //     bit 2  kVarTail   vs kRecPad          DISAGREE
-    //     bit 3  kHostSpan  vs kRecBorrowSlot   DISAGREE
-    //     bit 4  kReplySlot vs kRecVarTail      DISAGREE
-    //     bit 5  kOptional  vs (nothing)        no ring counterpart
-    //
-    // The first two agreeing is exactly what makes this dangerous: a naive stamp looks right
-    // in a debugger. It is not. RingProducer::Reserve masks kRecPad out of a caller's flags,
-    // so bit 2 is defended for anyone who goes through it - and ONLY bit 2, and only on that
-    // path. A producer that writes this header itself (these are the same eight bytes, so a
-    // codec with its own header struct does exactly that) loses even that: Pop treats kRecPad
-    // as a WRAP FILLER AND SKIPS THE RECORD. Bits 3 and 4 are undefended everywhere - a
-    // stamped kHostSpan tells the consumer this record borrowed a slot into the GPU timeline
-    // and must retire late, and a stamped kReplySlot claims a tail that is not there.
-    //
-    // THE TWO SPACES ARE DISJOINT BY TRANSLATION, NOT SHARED. The encoder maps one to the
-    // other explicitly (MG_Remote/Wire/PipeWireCodec.cpp) and nothing else may write this
-    // field. The CALL's flags are not on the wire at all and do not need to be: the opcode is,
-    // and MGPipeCallFlagsFor(op) recovers them exactly on either side.
-    Uint16 Flags;
-    Uint32 Size;  // bytes of this record including the header and the variable tail
-};
-static_assert(sizeof(MGPWireRecHeader) == 8, "the wire header is 8 bytes");
-static_assert(std::is_trivially_copyable_v<MGPWireRecHeader>);
-
-// The opcode is the call's position in PipeCalls.def. Reordering that file is a protocol
-// break; appending to it is not.
-enum class MGPWireOp : Uint16 {
-    kInvalid = 0,""")
-    for call in calls:
-        out.append("    %s = %d," % (call.Name, call.Index))
-    out.append("    kOpCount = %d," % (len(calls) + 1))
-    out.append("};\n")
-    out.append("""// THE FLAGS, EXPORTED ONCE, INDEXED BY OPCODE (P5 R-13.4). MGPWireRecHeader::Flags is
-// documented as "MGPipeCallFlags of the call", and until this table existed nothing
-// generated said what those were: every consumer that needed to know whether a record owns
-// an MGPBlobRef, a variable tail or a reply slot had to hard-code its own copy of
-// PipeCalls.def's fourth column, and six of them were about to. A hard-coded copy is how
-// GetCaps and CreateSamplerState came to carry an MGPBlobRef member with no kHasBlob on
-// their line at all - nothing compared the two, because nothing had both in one place.
-//
-// Index 0 is MGPWireOp::kInvalid and is kNone: the catalog is 1-based, and an encoder
-// that reads flags for an opcode it never got from the catalog must see the empty set
-// rather than another call's flags.
-//
-// kHasBlob here means EXACTLY "the payload owns an MGPBlobRef member". Three calls carry
-// bytes without one - resource_respecify, resource_flush_range and map_persistent, whose
-// companion pointers have no carrier - and they are deliberately NOT flagged; MG_Remote's
-// CONTRACT-P5.md table 1 is where those live, because a decoder that trusts kHasBlob has
-// to find a member to read.""")
-    out.append("inline constexpr Uint32 kMGPipeCallFlags[static_cast<SizeT>(MGPWireOp::kOpCount)] = {")
-    out.append("    /*  0 %-24s*/ static_cast<Uint32>(kNone)," % "kInvalid")
-    for call in calls:
-        out.append("    /* %2d %-24s*/ static_cast<Uint32>(%s),"
-                   % (call.Index, call.Name, " | ".join(call.Flags)))
-    out.append("};")
-    out.append("static_assert(sizeof(kMGPipeCallFlags) / sizeof(kMGPipeCallFlags[0]) ==")
-    out.append("                  static_cast<SizeT>(MGPWireOp::kOpCount),")
-    out.append("              \"the flags table and the opcode space disagree\");")
-    out.append("""
-// The only supported read of the table. Out-of-range is kNone rather than undefined
-// behavior, because the one caller that can pass a bad opcode is a decoder holding bytes
-// off a stream, and it must reach its own Fatal{ProtocolCorruption} rather than read past
-// the array on the way there.
-inline constexpr Uint32 MGPipeCallFlagsFor(MGPWireOp op) {
-    const SizeT index = static_cast<SizeT>(op);
-    return index < static_cast<SizeT>(MGPWireOp::kOpCount) ? kMGPipeCallFlags[index]
-                                                           : static_cast<Uint32>(kNone);
-}
-
-// The catalog class of every opcode, indexed the same way; index 0 is kCallClassCount,
-// never a real class, for the flags table's reason.
-inline constexpr Uint8 kMGPipeCallClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] = {
-    /*  0                         */ static_cast<Uint8>(kCallClassCount),
-""")
-    for call in calls:
-        out.append("    /* %2d %-24s*/ static_cast<Uint8>(%s)," % (call.Index, call.Name, call.Class))
-    out.append("};")
-    out.append("static_assert(sizeof(kMGPipeCallClasses) / sizeof(kMGPipeCallClasses[0]) ==")
-    out.append("                  static_cast<SizeT>(MGPWireOp::kOpCount),")
-    out.append("              \"the class table and the opcode space disagree\");")
-    out.append("""
-inline constexpr MGPipeCallClass MGPipeCallClassFor(MGPWireOp op) {
-    const SizeT index = static_cast<SizeT>(op);
-    return index < static_cast<SizeT>(MGPWireOp::kOpCount)
-                   ? static_cast<MGPipeCallClass>(kMGPipeCallClasses[index])
-                   : kCallClassCount;
-}
-
-// P5e (2.2): THE WAIT CLASS OF EVERY OPCODE, indexed the same way.
-// Index 0 is kWaitClassCount - never a real class - for the flags table's reason: the one
-// caller that can pass an opcode this catalog never produced is a decoder holding bytes off
-// a stream, and it must reach its own Fatal{ProtocolCorruption} rather than a wait decision.
-//
-// This is the STATIC HALF of MGPipeBarriered(op, payload, applierState), the predicate the emit
-// table and the sink compute identically. The other half is payload-derived (an open
-// transform-feedback span, a draw carrying client vertex arrays) and lives in that function,
-// because it depends on state a table indexed by opcode cannot see.
-inline constexpr Uint8 kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] = {
-    /*  0                         */ static_cast<Uint8>(kWaitClassCount),
-""")
-    for call in calls:
-        out.append("    /* %2d %-24s*/ static_cast<Uint8>(%s)," % (call.Index, call.Name, call.Wait))
-    out.append("};")
-    out.append("static_assert(sizeof(kMGPipeWaitClasses) / sizeof(kMGPipeWaitClasses[0]) ==")
-    out.append("                  static_cast<SizeT>(MGPWireOp::kOpCount),")
-    out.append("              \"the wait-class table and the opcode space disagree\");")
-    out.append("""
-inline constexpr MGPipeWaitClass MGPipeWaitClassFor(MGPWireOp op) {
-    const SizeT index = static_cast<SizeT>(op);
-    return index < static_cast<SizeT>(MGPWireOp::kOpCount)
-                   ? static_cast<MGPipeWaitClass>(kMGPipeWaitClasses[index])
-                   : kWaitClassCount;
-}
-
-// THE COLUMN'S OWN INVARIANT, stated in C++ as well as in the generator: a reply-slot row
-// waits for its reply and a waiting row owns a slot. gen_pipe.py refuses a catalog where the
-// two disagree, and this is the same statement where a reader of the generated table will look
-// for it - a kReplySlot row that did not wait would run on and read a slot nobody had posted
-// into, and a kWaitReply row with no slot would block on an answer nobody posts.
-static_assert(MGPipeWaitClassFor(MGPWireOp::kInvalid) == kWaitClassCount,
-              "opcode 0 is not a call and has no wait class");
-static_assert(MGPipeWaitClassFor(MGPWireOp::Present) == kWaitPresent,
-              "present is paced by the credit, not by a wait after the publish");
-static_assert(MGPipeWaitClassFor(MGPWireOp::DrawVbo) == kWaitNone,
-              "the steady draw path is what P5e exists to stop waiting on");
-static_assert(MGPipeWaitClassFor(MGPWireOp::ApplierReset) == kWaitApplied,
-              "a make-current is a fresh server and every verb after it must see the reset");
-static_assert(MGPipeWaitClassFor(MGPWireOp::ReadPixels) == kWaitReply,
-              "a readback's answer is not derivable (R-5)");
-
-// Spot checks the generator states about its own output, so that a catalog edit that
-// silently drops a flag is a build break here and not a wrong decode six packages away.
-static_assert(MGPipeCallFlagsFor(MGPWireOp::kInvalid) == static_cast<Uint32>(kNone),
-              "opcode 0 is not a call and carries no flags");
-static_assert((MGPipeCallFlagsFor(MGPWireOp::GetCaps) & static_cast<Uint32>(kHasBlob)) != 0,
-              "MGPCaps owns two MGPBlobRef members; R-13.1 gave the call its flag");
-static_assert((MGPipeCallFlagsFor(MGPWireOp::CreateSamplerState) & static_cast<Uint32>(kHasBlob)) != 0,
-              "MGPSamplerDesc owns an MGPBlobRef member; R-13.1 gave the call its flag");
-static_assert((MGPipeCallFlagsFor(MGPWireOp::ResourceFlushRange) & static_cast<Uint32>(kHasBlob)) == 0,
-              "R-13.2: resource_flush_range carries no bytes on the wire and owns no blobref");
-static_assert((MGPipeCallFlagsFor(MGPWireOp::ResourceRespecify) & static_cast<Uint32>(kHasBlob)) == 0,
-              "R-13.3: initial bytes follow as resource_subdata; MGPResourceDesc owns no blobref");
-static_assert((MGPipeCallFlagsFor(MGPWireOp::DrawVbo) &
-               static_cast<Uint32>(kHostSpan | kVarTail)) == static_cast<Uint32>(kHostSpan | kVarTail),
-              "draw_vbo is the conditional-tail plus host-span shape the codec is measured on");
-""")
-    # The bit layout, pinned from the header the generator just read. This exists because
-    # MGPWireRecHeader::Flags is RingRecordHeader::flags and three of these bits mean something
-    # ELSE over there (kVarTail/kRecPad, kHostSpan/kRecBorrowSlot, kReplySlot/kRecVarTail). The
-    # cross-enum table cannot live here - MG_Pipe is below MG_Remote and may not include
-    # Ring.h - so it lives in MG_Test/Wire/RingTest.cpp, which sees both. What CAN be stated
-    # here is the half this side owns: these are the flags, at these bits, and this is all of
-    # them. Renumber one and the translation on the other side is wrong; both ends go red.
-    flag_list = parse_call_flags()
-    out.append("")
-    out.append("// The bit layout of MGPipeCallFlags, read out of MGPipe.h by the generator.")
-    out.append("// MG_Test/Wire/RingTest.cpp holds the other half: what each of these bits means")
-    out.append("// in MG_Remote::Transport::RingRecordFlags, which is NOT the same thing.")
-    for name, bit in flag_list:
-        out.append("static_assert(static_cast<Uint32>(%s) == (1u << %d)," % (name, bit))
-        out.append("              \"MGPipeCallFlags::%s moved bit; MG_Remote's translation is keyed on it\");"
-                   % name)
-    union = " | ".join(name for name, _ in flag_list)
-    total = 0
-    for _, bit in flag_list:
-        total |= 1 << bit
-    out.append("// ... and this is ALL of them. A seventh flag changes this number, which is the")
-    out.append("// build break that sends its author to the ring's flag space before it ships.")
-    out.append("inline constexpr Uint32 kMGPipeCallFlagsAllBits = static_cast<Uint32>(%s);" % union)
-    out.append("static_assert(kMGPipeCallFlagsAllBits == 0x%02Xu," % total)
-    out.append("              \"the MGPipeCallFlags bit set changed; see RingTest's cross-enum table\");")
-    out.append("")
-    for call in calls:
-        out.append("struct alignas(8) MGPWireRec_%s {" % call.Name)
-        out.append("    MGPWireRecHeader Header;")
-        out.append("    %s Payload;" % call.Payload)
-        out.append("};")
-        out.append("static_assert(sizeof(MGPWireRec_%s) ==" % call.Name)
-        out.append("                  ((sizeof(MGPWireRecHeader) + sizeof(%s) + 7u) & ~SizeT(7u))," % call.Payload)
-        out.append("              \"MGPWireRec_%s gained padding; the wire format moved\");" % call.Name)
-        out.append("")
-    out.append("""[[noreturn]] inline void MGPipeWireProtocolFatal(const char* call, Uint64 size, Uint64 remaining) {
-    MGLOG_F("MGPipe: protocol corruption applying %s: size=%llu remaining=%llu", call,
-            static_cast<unsigned long long>(size), static_cast<unsigned long long>(remaining));
-    std::abort();
-}
-
-#define MGP_WIRE_CHECK_BOUNDS(RecType, CallName)                                                                       \\
-    do {                                                                                                               \\
-        if (!(size >= sizeof(RecType) && size <= remaining && (size % 8) == 0)) {                                       \\
-            MGPipeWireProtocolFatal(CallName, size, remaining);                                                         \\
-        }                                                                                                              \\
-    } while (0)
-
-#if MOBILEGL_BUILD_DISAGGREGATED
-// THE DECODER HOOK (P5 w1). MG_Pipe is BELOW MG_Remote and may not include it, so the real
-// 71-arm decoder - MG_Remote/Wire/PipeWireCodec.cpp, which resolves the segments, cross-checks
-// the variable tails and calls today's MGPipeApply* free functions - installs itself here.
-// The indirection is the layering, not a policy: gMGPipeSegmentResolver
-// (MGPipeHostSpan.h:47) is the same shape for the same reason.
-//
-// It lives behind the build option because G1 admits no symbol movement in a PULL build, and
-// an inline variable that MGPipeApplyWireRecord odr-uses would be one.
-using MGPipeWireRecordApplyFn = Bool (*)(MGPWireOp op, const void* record, Uint64 size,
-                                         Uint64 remaining);
-inline MGPipeWireRecordApplyFn gMGPipeWireRecordApply = nullptr;
-#endif
-
-// Returns whether the record was applied.
-//
-// THE SWITCH IS THE PER-OPCODE BOUNDS GATE AND NOTHING ELSE, AND IT CANNOT SEE THE TAIL.
-// MGP_WIRE_CHECK_BOUNDS proves `size >= sizeof(MGPWireRec_X)`, `size <= remaining` and
-// 8-alignment - which is exactly the part a generator can state, because it is the part that
-// follows from the opcode alone. A kVarTail record declaring Count = 4000 while carrying 8
-// bytes passes every one of those, so the SECOND check - recompute the total from the
-// record's own count fields and require it to EQUAL MGPWireRecHeader::Size - belongs to the
-// decoder, which has the payload (MG_Remote/Wire's MGPipeWireRecordLayout, P5 w1).
-//
-// The switch and the opcode enum come from the same list, so a call added to the catalog
-// cannot be forgotten here; the default arm is for the opcode that never came from this
-// catalog at all - a byte off a corrupt stream - and it is fatal for the same reason the
-// bounds check is.
-//
-// With no decoder installed - every monolith build, and a split build before
-// ClientSession::Start - this returns false, "this build does not implement it". That is the
-// P0 skeleton's answer, kept deliberately: a codec that has not been installed must not look
-// like one that applied the record.
-inline Bool MGPipeApplyWireRecord(MGPWireOp op, const void* record, Uint64 size, Uint64 remaining) {
-    (void)record;
-    switch (op) {""")
-    for call in calls:
-        out.append("    case MGPWireOp::%s:" % call.Name)
-        out.append("        MGP_WIRE_CHECK_BOUNDS(MGPWireRec_%s, \"%s\");" % (call.Name, call.Name))
-        out.append("        break;")
-    out.append("""    case MGPWireOp::kInvalid:
-    case MGPWireOp::kOpCount:
-    default:
-        MGPipeWireProtocolFatal("<unknown opcode>", size, remaining);
-    }
-#if MOBILEGL_BUILD_DISAGGREGATED
-    if (gMGPipeWireRecordApply != nullptr) {
-        return gMGPipeWireRecordApply(op, record, size, remaining);
-    }
-#endif
-    return false;
-}
-
-#undef MGP_WIRE_CHECK_BOUNDS""")
-    return "\n".join(out) + "\n"
-
-
-def gen_verify(payloads):
-    out = [banner("PipeVerify.inc", "G4: the MOBILEGL_PIPE_VERIFY field-wise comparators.",
-                  "PipeFields.def")]
-    out.append("""// Field by field, never memcmp over a whole payload: RenderStateParameters is documented
-// in DirectGLES.cpp to false-DIFFER on padding under memcmp (harmlessly there, fatally
-// here - a comparator with false positives is a comparator nobody reads). Each function
-// reports the FIRST differing field by name, which with the draw serial is what the verify
-// harness prints.
-//
-// Floating-point fields are compared by BITS, so a NaN patch level - which
-// glPatchParameterfv accepts and ComputePipelineStateHash already hashes bitwise - equals
-// itself instead of tripping every draw.
-
-#include "../PipeFields.def"
-""")
-    out.append("template <class T>")
-    out.append("struct MGPipeHasFieldVerifier : std::false_type {};\n")
-    out.append("""// A vector type (FloatVec4, IntVec4, BoolVec4...) is detected through its VecBase and
-// compared BITWISE over its data: VecBase::operator== is IEEE ==, under which a NaN patch
-// level would differ from itself. The probe rather than an overload because a
-// derived-to-base conversion loses overload resolution to the exact-match generic template.
-template <class Derived, class T, SizeT N>
-std::true_type MGPipeVecBaseProbe(const VecBase<Derived, T, N>*);
-std::false_type MGPipeVecBaseProbe(const void*);
-template <class T>
-inline constexpr Bool kMGPipeIsVecBase = decltype(MGPipeVecBaseProbe(static_cast<const T*>(nullptr)))::value;
-
-template <class T>
-inline Bool MGPipeFieldEqual(const T& a, const T& b);
-template <class T, SizeT N>
-inline Bool MGPipeFieldEqual(const Array<T, N>& a, const Array<T, N>& b);
-template <class T, SizeT N>
-inline Bool MGPipeFieldEqual(const T (&a)[N], const T (&b)[N]);
-""")
-    for payload in payloads:
-        out.append("inline Bool MGPipeVerify(const %s& a, const %s& b, const char** outField);"
-                   % (payload, payload))
-    out.append("")
-    for payload in payloads:
-        out.append("template <>")
-        out.append("struct MGPipeHasFieldVerifier<%s> : std::true_type {};" % payload)
-    out.append("")
-    out.append("""template <class T>
-inline Bool MGPipeFieldEqual(const T& a, const T& b) {
-    if constexpr (MGPipeHasFieldVerifier<T>::value) {
-        const char* unusedField = nullptr;
-        return MGPipeVerify(a, b, &unusedField);
-    } else if constexpr (kMGPipeIsVecBase<T>) {
-        return std::memcmp(a.data.data(), b.data.data(), sizeof(a.data)) == 0;
-    } else if constexpr (std::is_floating_point_v<T>) {
-        return std::memcmp(&a, &b, sizeof(T)) == 0;
-    } else if constexpr (std::is_scalar_v<T> || std::is_enum_v<T>) {
-        return a == b;
-    } else if constexpr (requires(const T& x, const T& y) { x == y; }) {
-        return a == b;
-    } else {
-        // NO MEMCMP FALLBACK. Every value struct has a field list in PipeFields.def since P1
-        // (and gen_pipe.py asserts each list covers its struct's members); a type reaching
-        // this branch is one nobody gave a field list, and a memcmp would false-differ on
-        // its padding. A compile error is the honest answer.
-        static_assert(sizeof(T) == 0, "no field list in PipeFields.def for this type");
-        return false;
-    }
-}
-
-template <class T, SizeT N>
-inline Bool MGPipeFieldEqual(const Array<T, N>& a, const Array<T, N>& b) {
-    for (SizeT i = 0; i < N; ++i) {
-        if (!MGPipeFieldEqual(a[i], b[i])) return false;
-    }
-    return true;
-}
-
-template <class T, SizeT N>
-inline Bool MGPipeFieldEqual(const T (&a)[N], const T (&b)[N]) {
-    for (SizeT i = 0; i < N; ++i) {
-        if (!MGPipeFieldEqual(a[i], b[i])) return false;
-    }
-    return true;
-}
-
-#define MGP_VERIFY_FIELD(FieldName)                                                                                    \\
-    if (!MGPipeFieldEqual(a.FieldName, b.FieldName)) {                                                                 \\
-        if (outField != nullptr) *outField = #FieldName;                                                               \\
-        return false;                                                                                                  \\
-    }
-""")
-    for payload in payloads:
-        out.append("inline Bool MGPipeVerify(const %s& a, const %s& b, const char** outField) {"
-                   % (payload, payload))
-        out.append("    MGP_FIELDS_%s(MGP_VERIFY_FIELD)" % payload)
-        out.append("    return true;")
-        out.append("}")
-        out.append("")
-    out.append("#undef MGP_VERIFY_FIELD")
-    out.append("")
-    out.append("inline constexpr SizeT kMGPipeVerifiedPayloadCount = %d;" % len(payloads))
-    return "\n".join(out) + "\n"
 
 
 def gen_emitted_by(accessors, calls, emitted):
@@ -1681,7 +1268,7 @@ def main():
     args = parser.parse_args()
 
     calls = parse_calls()
-    payloads = parse_verify_payloads()
+    payloads = parse_call_payloads()
     check_call_flags_are_known(calls)
     check_wait_classes_are_known(calls)
     check_call_payloads_have_field_lists(calls, payloads)
@@ -1700,10 +1287,6 @@ def main():
     changed = []
     write(os.path.join(GENERATED_DIR, "PipeTables.inc"), gen_tables(calls), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeThunks.inc"), gen_thunks(calls), args.check, changed)
-    write(os.path.join(GENERATED_DIR, "PipeWire.inc"),
-          gen_wire(calls), args.check, changed)
-    write(os.path.join(GENERATED_DIR, "PipeWireLayout.inc"), gen_wire_layout(calls, payloads), args.check, changed)
-    write(os.path.join(GENERATED_DIR, "PipeVerify.inc"), gen_verify(payloads), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeFilled.inc"), gen_filled(accessors, calls, sticky, emitted),
           args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeFillPoints.inc"),
@@ -1712,7 +1295,7 @@ def main():
     write(os.path.join(GENERATED_DIR, "PipeSpanTable.inc"), gen_span_table(), args.check, changed)
 
     screen = sum(1 for c in calls if c.IsScreen)
-    print("gen_pipe: %d calls (%d screen, %d context), %d verify payloads, %d PipeInputs fields "
+    print("gen_pipe: %d calls (%d screen, %d context), %d listed payloads, %d PipeInputs fields "
           "(%d sticky, %d emitted by a P2 call), %d verbs, %d classes"
           % (len(calls), screen, len(calls) - screen, len(payloads), len(accessors), len(sticky),
              len(emitted), len(verbs), len(classes)))

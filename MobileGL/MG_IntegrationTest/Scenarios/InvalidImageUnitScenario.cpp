@@ -50,8 +50,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitLane.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -164,16 +162,7 @@ void main() {
             void SetUp() override {
                 ScenarioTest::SetUp();
                 if (!Ready()) return;
-                m_wire = SplitRuntimeSkipReason().empty();
-                if (Gl().BackendName() == "DirectVulkan" && !m_wire) {
-                    GTEST_SKIP() << "the monolith DirectVulkan arm resolves an image unit whose (level, layer) the "
-                                    "texture lacks to NO descriptor and drops the whole draw "
-                                    "(GetOrCreateStorageImageView: mipLevel >= resource->mipLevels), so the "
-                                    "valid half of the work never lands either. That is the P7 gate 5 BASE "
-                                    "(KHR-GL46.shader_image_load_store.incomplete_textures Fails there), and "
-                                    "changing it moves the pull build's .text (G1). Magma's wire arms and both "
-                                    "Espryt arms are the subject.";
-                }
+
                 FirstGLError();
             }
 
@@ -484,15 +473,6 @@ void main() {
                 if (!LimitIsAtLeast(GL_MAX_COMPUTE_IMAGE_UNIFORMS, 4)) {
                     GTEST_SKIP() << "the compute stage has fewer than four image uniforms";
                 }
-                // The Magma wire arm without a null storage descriptor (a device lacking
-                // VK_EXT_robustness2 nullDescriptor; forced on the host by the knob): each invalid
-                // unit gets a placeholder private to its unit. B's load is still zero -
-                // the units no longer alias - but A's load of A's own store in the same pass is
-                // not: that is the CONTRACT-P7 §12 residual, and here it is what PROVES the knob
-                // reached the server (the null-descriptor arm would read zero there too).
-                const bool privatePlaceholderArm =
-                    m_wire && Gl().BackendName() == "DirectVulkan" &&
-                    SplitLane::MarkerIsOne("MGITEST_MAGMA_FORCE_PRIVATE_IMAGE_PLACEHOLDER");
                 const GLuint loadedThroughB = MakeComplete2D(kCompleteDestinationMagic);
                 const GLuint loadedThroughA = MakeComplete2D(kCompleteSourceMagic);
                 InvalidTexture invalidA{};
@@ -518,13 +498,8 @@ void main() {
 
                 ExpectLoadedZero(ReadLevel(GL_TEXTURE_2D, loadedThroughB, 0, 1), false, !empty,
                                  "invalid unit B after a store through invalid unit A of the same shape", what);
-                ExpectLoadedZero(ReadLevel(GL_TEXTURE_2D, loadedThroughA, 0, 1), privatePlaceholderArm, !empty,
-                                 privatePlaceholderArm
-                                     ? "invalid unit A itself on the private-placeholder arm (0x7F at the origin "
-                                       "is the recorded same-unit residual AND the proof this arm ran; zero means "
-                                       "MGITEST_MAGMA_FORCE_PRIVATE_IMAGE_PLACEHOLDER did not reach the server)"
-                                     : "invalid unit A itself after its own store",
-                                 what);
+                ExpectLoadedZero(ReadLevel(GL_TEXTURE_2D, loadedThroughA, 0, 1), false, !empty,
+                                 "invalid unit A itself after its own store", what);
                 if (!empty) {
                     // The discarded store changed nothing the texture has.
                     for (const InvalidTexture* invalid : {&invalidA, &invalidB}) {
@@ -536,7 +511,6 @@ void main() {
                 EXPECT_EQ(FirstGLError(), 0u) << "the readbacks raised a GL error (" << what << ")";
             }
 
-            bool m_wire = false;
             std::vector<GLuint> m_textures;
             unsigned int m_program = 0;
             GLuint m_vao = 0;

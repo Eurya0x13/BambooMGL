@@ -106,20 +106,6 @@ namespace MobileGL::MG_Pipe {
     // attribute publishes exactly one. Eight bytes, written only when a call goes out.
     MGPVertexAttribDefaults MGPipeVertexAttribDefaultsLastHeader();
 
-#if MOBILEGL_PIPE_VERIFY
-    // PipeFill.cpp. The second arm of the comparator (P1 brief D8, ARCHITECTURE.md 13.2-2):
-    // fills `snapshot` from the live GLContext the old way, for every field in `mask`. This
-    // is the branch that survives P13, which is why it is its own function rather than the
-    // filler's loop.
-    void SnapshotFromGLContext(PipeInputs& snapshot, const MGPipeFieldMask& mask);
-
-    // PipeFill.cpp. Negative control B (P1 brief D6): from now on the filler withholds the STAMP -
-    // never the value - of `field` at `verb`, and so does the server's verb stamp, so that verb's
-    // read of it is Fatal{UnmigratedPipeInput, "Field@Verb"} while every other verb is unaffected.
-    // Names from kMGPipeVerbNames / kMGPipeInputFieldNames; false, arming nothing, for an unknown
-    // one. Call it on the GL thread. The integration harness arms it (Harness/PoisonOmissionArm.h).
-    Bool MGPipeSetPoisonOmission(const char* verb, const char* field);
-#endif
 } // namespace MobileGL::MG_Pipe
 #define MGP_FILL(Verb) ::MobileGL::MG_Pipe::MGPipeValidateForVerb(::MobileGL::MG_Pipe::MGPipeVerb::Verb)
 // P3a D-H2.1. One line immediately ABOVE the MGP_FILL of a draw entry point that takes a

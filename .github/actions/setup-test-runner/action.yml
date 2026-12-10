@@ -13,7 +13,6 @@ runs:
       run: |
         if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ] && [ "$NEED_GPU" = true ]; then
           for tool in clang clang++ cmake ninja ccache; do command -v "$tool"; done
-          test -r /usr/share/vulkan/icd.d/dzn_icd.json
           test -e /dev/dxg
           {
             echo 'MOBILEGL_CI_NATIVE_GPU=1'
@@ -21,8 +20,6 @@ runs:
             echo 'MOBILEGL_CI_CXX=clang++'
             echo 'MOBILEGL_CI_LLD=ld.lld'
             echo 'MOBILEGL_CI_SOFTWARE_RENDERING=OFF'
-            echo 'VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/dzn_icd.json'
-            echo 'VK_DRIVER_FILES=/usr/share/vulkan/icd.d/dzn_icd.json'
             echo 'EGL_PLATFORM=surfaceless'
             echo 'LIBGL_ALWAYS_SOFTWARE=0'
             echo 'GALLIUM_DRIVER=d3d12'
@@ -35,8 +32,6 @@ runs:
             echo 'MOBILEGL_CI_CXX=clang++-20'
             echo 'MOBILEGL_CI_LLD=ld.lld-20'
             echo 'MOBILEGL_CI_SOFTWARE_RENDERING=ON'
-            echo 'VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json'
-            echo 'VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json'
           } >> "$GITHUB_ENV"
           # A stalled mirror must fail a request and retry it, not hold the install step until
           # its timeout.

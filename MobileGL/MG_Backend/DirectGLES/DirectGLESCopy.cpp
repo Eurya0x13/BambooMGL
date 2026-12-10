@@ -22,9 +22,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
             ProcessDeferredBufferReleases();
-#if MOBILEGL_BUILD_DISAGGREGATED
-            ProcessDeferredT0Retires(); // P11 B2
-#endif
             // THE COMPUTE PATH IS THE ONE THAT NEEDS THE FRONTEND-INDEXED UNIFORM PASS, and it
             // is why the uniform class is emitted at all: compute does NOT go through the
             // per-program block remap in BindCurrentProgramWithResources, so these are the
@@ -1445,7 +1442,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // driver refuses to read back (DirectGLESReadback.cpp's store route); every other split
         // read of the destination reads the GPU level itself.
         //
-        // BEHIND #if MOBILEGL_BUILD_DISAGGREGATED so the pull build's code does not move (G1),
+
         // and the arm is the TRANSPORT and not the build - build-split runs its unit and
         // integration-gpu lanes under MOBILEGL_TRANSPORT=monolith, where this mirror is on an
         // ordinary correct path and must still run.

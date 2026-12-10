@@ -94,7 +94,7 @@ namespace MobileGL::MG_Record {
 
     class PersistentMapTracker {
     public:
-        // Client-role singleton (table 3: the MG_Impl/MG_Remote/Client singletons are
+
         // client-exclusive). Leaks at exit for ID-8's reason, once per role-local singleton.
         static PersistentMapTracker& Instance();
 
@@ -113,7 +113,6 @@ namespace MobileGL::MG_Record {
         // base (ID-52 item 3). So the producer asks this before it runs: on the server role the
         // answer is "there is nothing to sync" (SyncPersistentMappedRange) or a refusal by name
         // (PushMappedSpanBlock). False in every monolith process, where no ServerLoop runs.
-        static Bool OnServerRole();
 
         // SyncPersistentMappedRange's early-out chain as a predicate. THE only spelling.
         static Bool IsLivePersistentMap(const MG_State::GLState::BufferObject& buffer);

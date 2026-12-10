@@ -29,7 +29,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitLane.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -158,20 +157,6 @@ void main() {
                 glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, edge, edge, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
             }
 
-            // The `.SyncValidation.` entries: a clean output proves nothing unless the layer loaded.
-            void ExpectValidationLayerWhenRequired() {
-                if (!SplitLane::MarkerIsOne("MGITEST_REQUIRE_VK_VALIDATION_LAYER")) return;
-#if defined(__linux__)
-                std::ifstream maps("/proc/self/maps");
-                std::string line;
-                bool mapped = false;
-                while (std::getline(maps, line)) {
-                    if (line.find("VkLayer_khronos_validation") != std::string::npos) mapped = true;
-                }
-                EXPECT_TRUE(mapped) << "VK_LAYER_KHRONOS_validation is not loaded in this process, so the absence "
-                                       "of SYNC-HAZARD lines in this entry's output says nothing";
-#endif
-            }
 
             ColorFbo m_target;
             GLuint m_program = 0;
@@ -196,7 +181,6 @@ void main() {
             ExpectTile(1, kGreen, "draw issued after the first upload");
             ExpectTile(2, kBlue, "draw issued after the second upload");
             ExpectTile(3, kYellow, "draw issued after the third upload");
-            ExpectValidationLayerWhenRequired();
         }
 
         // The re-mint between the draws: level 1 did not exist when A sampled level 0, so defining
@@ -221,7 +205,6 @@ void main() {
             ExpectTile(1, kRed, "level 0 after the chain grew (the preserved texels)");
             ExpectTile(2, kGreen, "the new level 1");
             ExpectTile(3, kBlue, "level 0 after the upload into the re-minted image");
-            ExpectValidationLayerWhenRequired();
         }
     } // namespace
 } // namespace MGITest

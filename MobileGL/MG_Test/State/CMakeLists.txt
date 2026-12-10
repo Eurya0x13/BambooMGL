@@ -36,7 +36,6 @@ target_include_directories(ObjectLifetimeIdTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -62,7 +61,6 @@ target_include_directories(TransformFeedbackLifetimeIdTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -87,7 +85,6 @@ target_include_directories(RenderStateTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -112,7 +109,6 @@ target_include_directories(NegativeApiErrorsTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -137,7 +133,6 @@ target_include_directories(MipmapFootprintTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 

@@ -49,7 +49,7 @@ namespace MobileGL::MG_Pipe {
         // it is a barrier that has stopped holding, and it Fatals rather than overwriting.
         thread_local ReplyMailbox g_reply;
 
-        MGPipeRouteArm g_arm = MGPipeRouteArm::kNone;
+        Bool g_tablesInstalled = false;
 
         // The monolith adapters, kept as tables of their own so the split arm can reach them
         // on the server role's thread. See PipeRoute.h.
@@ -156,14 +156,8 @@ namespace MobileGL::MG_Pipe {
         return g_reply.Declined;
     }
 
-    MGPipeRouteArm MGPipeInstalledArm() {
-        return g_arm;
-    }
-    void MGPipeNoteInstalledArm(MGPipeRouteArm arm) {
-        g_arm = arm;
-    }
     Bool MGPipeTablesAreInstalled() {
-        return g_arm != MGPipeRouteArm::kNone;
+        return g_tablesInstalled;
     }
 
     // ---------------------------------------------------------------------------------
@@ -313,7 +307,7 @@ namespace MobileGL::MG_Pipe {
             // decodes into the record, without the codec. A copy rather than a borrow, because the
             // record is a snapshot of THIS link and the frontend object's artifacts are replaced
             // by the next one while the record may still be in use.
-            if (MG_Config::RecordArmAliasesFrontend() && link != nullptr && spirv != nullptr) {
+            if (link != nullptr && spirv != nullptr) {
                 auto archive = MakeShared<MG_State::GLState::ProgramArchive>();
                 archive->Link = *link;
                 archive->Spirv = *spirv;
@@ -396,7 +390,7 @@ namespace MobileGL::MG_Pipe {
         g_monolithContext = gMGPipeContext;
         g_monolithEscapes = gMGPipeRouteEscapes;
 
-        MGPipeNoteInstalledArm(MGPipeRouteArm::kMonolith);
+        g_tablesInstalled = true;
     }
 
 } // namespace MobileGL::MG_Pipe

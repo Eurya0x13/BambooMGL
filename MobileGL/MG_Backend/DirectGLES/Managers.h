@@ -773,7 +773,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // draw-time "sync" reduces to ensuring the storage exists.
         class GLESBufferResource : public MG_State::GLState::BackendBufferResource {
         public:
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             ~GLESBufferResource() override;
             // A VAO can keep this generation alive after the native buffer is destroyed.
             // Destruction advances the generation without extending the storage lifetime.
@@ -786,14 +785,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             void InvalidateNativeIndexedDraws() {
                 if (directDirtyGen) directDirtyGen->fetch_add(1, std::memory_order_release);
             }
-#else
-            ~GLESBufferResource() override = default;
-#endif
             void MarkServerGpuWritten() {
                 serverGpuWritten = true;
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
                 InvalidateNativeIndexedDraws();
-#endif
             }
 
             Uint id = 0;
@@ -1108,10 +1102,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Deletes GL buffers whose owning frontend objects died (possibly on a
         // thread without a current ES context). Called from draw-time sync.
         void ProcessDeferredBufferReleases();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P11 B2: the T0 half of that drain - run right after it (retired AHardwareBuffers).
-        void ProcessDeferredT0Retires();
-#endif
 
         // glBindBuffer with a redundant-bind cache for GL_ARRAY_BUFFER.
         void BindBufferId(GLenum target, Uint id);
@@ -1139,9 +1129,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // its retained store) forever. Compared and stamped by
         // BackendVertexArrayObject::SyncToBackend.
         extern Uint64 g_bufferBackendIdGeneration;
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         extern std::atomic<Uint64> g_unscopedBufferMutationGeneration;
-#endif
         void BindBufferBaseCached(GLenum glTarget, Uint index, Uint id);
         void BindBufferRangeCached(GLenum glTarget, Uint index, Uint id, GLintptr offset, GLsizeiptr size);
         void InvalidateIndexedBufferBindingCache();
@@ -1207,12 +1195,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         struct PersistentRing;
         UboRingSlotState UboRingPrepareSlot(UboRingAllocation& slot, Uint32 contentVersion, Uint64 frameSerial,
                                             SizeT bindSize, void*& outWrite, Uint& outBufferId);
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         // The indexed batch guarantees the native context, its ring node and the frame stay current.
         PersistentRing* PrepareIndexedDrawUboRing();
         UboRingSlotState UboRingPrepareSlot(PersistentRing* ring, UboRingAllocation& slot, Uint32 contentVersion,
                                             Uint64 frameSerial, SizeT bindSize, void*& outWrite, Uint& outBufferId);
-#endif
         void* UboRingMappedPtr();
         Uint UboRingBufferId();
         Uint32 UboRingGeneration();
@@ -1318,13 +1304,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 Uint32 fetchBaseInstance = 0);
             Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
             void Bind() const;
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             Uint64 NativeBindingRevision() const { return m_nativeBindingRevision; }
             Bool CanBindForNativeIndexedDraw() const {
                 return m_backendVAOId != 0 && m_lastWalkWasPlain && m_syncedIndexValid && !m_syncedRetypeMask &&
                        !m_syncedFetchBaseInstance && !m_disabledEnabledAttribMask;
             }
-#endif
 
             // Draw-path memo of SyncNeccessaryBuffers' attribute walk for this VAO: the
             // distinct enabled-attribute buffers (deduped) and the index buffer, resolved
@@ -1456,9 +1440,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_syncedIndexValid = false;
             Bool m_hasConvertedAttribute = false;
             Bool m_lastWalkWasPlain = false;
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             Uint64 m_nativeBindingRevision = 0;
-#endif
             Bool m_isInitialized = false;
             Uint64 m_syncedContextSerial = 0;
             MG_Pipe::MGPipeHandle m_syncedElementsHandle = MG_Pipe::kMGPipeNullHandle;
@@ -1528,9 +1510,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // replaced - ids restart and the resting binding is 0 again.
         void BindBackendVAOId(Uint id);
         void InvalidateVAOBindingCache();
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         extern std::atomic<Uint64> g_vaoTwinDestructionGeneration;
-#endif
         // ES resets the binding to 0 when the currently bound VAO is deleted.
         void NoteVAOIdDeleted(Uint id);
 
@@ -1732,18 +1712,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // level when the store covers it.
             void RequireImageBindableStorageByHandle(MG_Pipe::MGPipeHandle res,
                                                      const MG_Pipe::MGPipeResourceRecord& record);
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // SHARED IMAGES (MGPipeResourceRecord::SharedImageId). True when this call settled the
-            // storage - the ES name's level 0 IS the image (glEGLImageTargetTexture2DOES), or the
-            // image could not be bound and the name is left empty - and SyncMipmapsToBackend must
-            // not go on to allocate or upload. False when the record names no image: a twin that
-            // was bound to one has been told to re-mint, and the normal storage path takes over.
-            Bool SyncSharedImageStorage(const MG_Pipe::MGPipeResourceRecord& record);
-            // Pending sub-data written into the attached shared image (Managers.cpp).
-            void ReplaySharedImageUploads(const MG_Pipe::MGPipeResourceRecord& record);
-            // The attached image takes RGB texels only (an X format): uploads are converted.
-            Bool m_sharedImageUploadsRgb = false;
-#endif
             // Whether this texture's ES storage was minted in an image carrier rather than in the
             // frontend format's own layout - the readback has to ask, because for a NORMALIZED
             // carrier the storage is an integer texture holding codes and glGetTexImage still owes
@@ -1779,12 +1747,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             Bool IsDrawSyncClean(const MG_State::GLState::ITextureObject* t, Uint64 contextId,
                                  Uint64 samplingGeneration) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // A shared image's texels move with its producer's presents, which nothing here
-                // sees: every use goes through SyncMipmapsToBackend's shared-image arm, which waits
-                // for a write that landed since the last one (SharedImageImpl::AcquireForSampling).
-                if (m_sharedImage != nullptr) return false;
-#endif
                 if (!m_isInitialized || m_syncedShapeContextId == 0 || m_syncedShapeContextId != contextId ||
                     m_syncedShapeGeneration != samplingGeneration) {
                     return false;
@@ -1881,14 +1843,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool m_isInitialized = false;
             Bool m_imageBindableStorageRequired = false;
             Bool m_backendStorageImmutable = false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // The shared image the ES name's level 0 was last bound to (0 = none; image ids are
-            // never reused, so this is a lifetime key), and the EGLImage that binding went through,
-            // which holds the image for as long as the name samples it. Null with a nonzero id when
-            // the image could not be bound: the name is left empty until the record moves.
-            Uint64 m_sharedImageId = 0;
-            SharedImageImpl::EglImageRef m_sharedImage;
-#endif
             // Once a framebuffer, image binding, copy, or mipmap generation may write this texture,
             // the CPU shadow can be stale. Upload only the texels the client wrote from then on.
             Bool m_driverMayHoldGpuWrites = false;
@@ -2130,12 +2084,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // FBO's texture attachments - onto the backend, through the two borrowed-pair memos
         // documented at their definitions. Declared here so tests can drive those memos directly.
         void SyncNeccessaryTextures();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Every texture of this session bound to a shared image with sub-data still pending is
-        // synced now, so the uploads are in the images before a flush publishes them (an X
-        // server's PutImage into a window pixmap no later draw of its own samples).
-        void WritePendingSharedImageUploads();
-#endif
         extern Array<Array<BackendTextureObject*, (SizeT)TextureTarget::TextureTargetCount>,
                      MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;

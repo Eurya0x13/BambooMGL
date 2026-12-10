@@ -172,53 +172,6 @@ namespace MobileGL::MG_Impl::GLXImpl {
             return *functions;
         }
 
-        // ---- X11 presentation of a remote drawable (libxcb through libX11's own connection,
-        //      dlopen'd like the rest; xcb's request is plain arguments, no struct layouts) ----
-        struct XcbVoidCookie {
-            unsigned int Sequence;
-        };
-        struct XcbFunctions {
-            void* (*GetXCBConnection)(Display*) = nullptr;
-            Uint32 (*GenerateId)(void*) = nullptr;
-            XcbVoidCookie (*CreateGC)(void*, Uint32, Uint32, Uint32, const void*) = nullptr;
-            XcbVoidCookie (*FreeGC)(void*, Uint32) = nullptr;
-            XcbVoidCookie (*PutImage)(void*, Uint8, Uint32, Uint32, Uint16, Uint16, Int16, Int16, Uint8, Uint8, Uint32,
-                                      const Uint8*) = nullptr;
-            Uint32 (*MaximumRequestLength)(void*) = nullptr;
-            int (*Flush)(void*) = nullptr;
-
-            Bool Valid() const {
-                return GetXCBConnection && GenerateId && CreateGC && FreeGC && PutImage && MaximumRequestLength &&
-                       Flush;
-            }
-        };
-
-        const XcbFunctions& Xcb() {
-            static const XcbFunctions* functions = [] {
-                auto* fns = new XcbFunctions();
-                void* x11xcb = dlopen("libX11-xcb.so.1", RTLD_LOCAL | RTLD_NOW);
-                void* xcb = dlopen("libxcb.so.1", RTLD_LOCAL | RTLD_NOW);
-                if (x11xcb && xcb) {
-                    fns->GetXCBConnection =
-                        reinterpret_cast<decltype(fns->GetXCBConnection)>(dlsym(x11xcb, "XGetXCBConnection"));
-                    fns->GenerateId = reinterpret_cast<decltype(fns->GenerateId)>(dlsym(xcb, "xcb_generate_id"));
-                    fns->CreateGC = reinterpret_cast<decltype(fns->CreateGC)>(dlsym(xcb, "xcb_create_gc"));
-                    fns->FreeGC = reinterpret_cast<decltype(fns->FreeGC)>(dlsym(xcb, "xcb_free_gc"));
-                    fns->PutImage = reinterpret_cast<decltype(fns->PutImage)>(dlsym(xcb, "xcb_put_image"));
-                    fns->MaximumRequestLength = reinterpret_cast<decltype(fns->MaximumRequestLength)>(
-                        dlsym(xcb, "xcb_get_maximum_request_length"));
-                    fns->Flush = reinterpret_cast<decltype(fns->Flush)>(dlsym(xcb, "xcb_flush"));
-                }
-                if (!fns->Valid()) {
-                    MGLOG_E_ONCE("glx: libX11-xcb/libxcb entry points missing; remote windows are not shown");
-                }
-                return fns;
-            }();
-            return *functions;
-        }
-
-        constexpr Uint8 kXcbImageFormatZPixmap = 2;
-
         // ---- FBConfigs: mirror the two EGLState configs, stencil-8 first so
         //      stencil-wanting choosers (GLFW's default hints) match config 1 ----
         struct FBConfigInfo {
@@ -244,56 +197,12 @@ namespace MobileGL::MG_Impl::GLXImpl {
             const FBConfigInfo* FBConfig = nullptr;
         };
 
-        // The server's shared images, as X11Present's chain uses them (the GL stream's verbs: the
-        // caller holds the stream lock, as every GLX entry point does).
-        class BackendImageSource final : public X11Present::ImageSource {
-        public:
-            Bool Allocate(Uint32 width, Uint32 height, Uint32 fourcc, X11Present::Image* out) override {
-                auto* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get());
-                MG_Backend::SharedImageExport image;
-                if (client == nullptr || !client->AllocateSharedImage(width, height, fourcc, &image)) return false;
-                out->Id = image.Id;
-                out->Fd = image.Fd;
-                out->Width = image.Width;
-                out->Height = image.Height;
-                out->Stride = image.Stride;
-                out->Offset = image.Offset;
-                out->Fourcc = image.Fourcc;
-                out->Modifier = image.Modifier;
-                return true;
-            }
-            void Release(Uint64 id) override {
-                if (auto* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get()))
-                    (void)client->ReleaseSharedImage(id);
-            }
-            Bool CopyFrame(Uint64 id, const MG_Util::Damage::Region& region) override {
-                auto* client = MG_Backend::ClientHooksOf(MG_Backend::pActiveBackendObject.get());
-                return client != nullptr && client->PresentToSharedImage(id, region);
-            }
-        };
-
         struct DrawableSurface {
             EGLDisplay Display = EGL_NO_DISPLAY;
             EGLSurface Surface = EGL_NO_SURFACE;
             Uint32 Width = 0;
             Uint32 Height = 0;
             std::chrono::steady_clock::time_point LastSizePoll{};
-            Bool RemotePbuffer = false;
-            // A remote drawable's presentation: the window's depth, the GC its frames are put
-            // with (0 until the first one) and the readback buffers.
-            ::Display* XDisplay = nullptr;
-            Uint32 Depth = 0;
-            Uint32 Gc = 0;
-            Vector<Uint8> Scratch;
-            Vector<Uint8> Image;
-            // How its frames reach the window (chosen at the first swap, X11Present::SelectPath):
-            // DRI3+Present shared images, or the readback put with MIT-SHM or plain PutImage.
-            Bool PathChosen = false;
-            X11Present::Path Path = X11Present::Path::PutImage;
-            UniquePtr<X11Present::Connection> PresentConnection;
-            UniquePtr<BackendImageSource> Images;
-            UniquePtr<X11Present::Chain> Chain;
-            UniquePtr<X11Present::ShmPresenter> Shm;
         };
 
         std::recursive_mutex& RegistryMutex() {
@@ -396,129 +305,7 @@ namespace MobileGL::MG_Impl::GLXImpl {
 
         Int& SwapIntervalShadow();
 
-        Int64 SteadyNowMs() {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        }
-
-        // Which way this drawable's frames go, decided once (X11Present::SelectPath), with the
-        // DRI3 chain set up when that is the way. A chain that cannot be set up falls through to
-        // the readback paths.
-        void ChoosePresentPath(GLXDrawableHandle drawable, DrawableSurface& surface, void* connection) {
-            surface.PathChosen = true;
-            X11Present::ConnectionCaps caps = X11Present::QueryConnectionCaps(connection);
-            caps.SharedImages = EGLImpl::SharedImagesAvailable();
-            const char* override = std::getenv("MOBILEGL_GLX_PRESENT");
-            surface.Path = X11Present::SelectPath(caps, surface.Depth, override);
-            if (surface.Path == X11Present::Path::Dri3Present) {
-                surface.PresentConnection =
-                    X11Present::CreateXcbConnection(connection, static_cast<Uint32>(drawable), caps);
-                if (surface.PresentConnection) {
-                    surface.Images = MakeUnique<BackendImageSource>();
-                    surface.Chain = MakeUnique<X11Present::Chain>(*surface.PresentConnection, *surface.Images,
-                                                                  surface.Depth, static_cast<Int32>(surface.Width),
-                                                                  static_cast<Int32>(surface.Height), &SteadyNowMs);
-                } else {
-                    caps.Dri3Major = 0;
-                    surface.Path = X11Present::SelectPath(caps, surface.Depth, override);
-                }
-            }
-            if (surface.Path == X11Present::Path::ShmPutImage) {
-                surface.Shm = X11Present::CreateShmPresenter(connection);
-                if (!surface.Shm) surface.Path = X11Present::Path::PutImage;
-            }
-            MGLOG_I("glx: window 0x%lx (%ux%u, depth %u) presented through %s (DRI3 %u.%u, Present %u.%u, MIT-SHM "
-                    "%u.%u, %s connection, shared images %s)",
-                    drawable, surface.Width, surface.Height, surface.Depth, X11Present::PathName(surface.Path),
-                    caps.Dri3Major, caps.Dri3Minor, caps.PresentMajor, caps.PresentMinor, caps.ShmMajor, caps.ShmMinor,
-                    caps.LocalConnection ? "local" : "remote", caps.SharedImages ? "yes" : "no");
-        }
-
-        // The chain's resources go (pixmaps freed, images released); the drawable keeps whatever
-        // readback path is left.
-        void DropChain(DrawableSurface& surface) {
-            surface.Chain.reset();
-            surface.PresentConnection.reset();
-            surface.Images.reset();
-        }
-
-        // A REMOTE DRAWABLE IS A PBUFFER, AND NOTHING OF IT REACHES THE X WINDOW BY ITSELF: the
-        // backend draws in another process (another OS), where an XID means nothing. So at every
-        // swap the frame goes to the window one of three ways (X11Present.h): copied GPU-side into
-        // a shared image the X server has as a DRI3 pixmap and presented with PresentPixmap - no
-        // CPU copy at all; or read back and put with MIT-SHM; or read back and put with PutImage,
-        // the same contract as the Wayland windows' wl_shm presentation. Called with the drawable
-        // current.
-        void PresentRemoteDrawable(GLXDrawableHandle drawable, DrawableSurface& surface) {
-            const EGLImpl::GLStreamScope stream; // the readback is GL records of this thread's context
-            const auto& xcb = Xcb();
-            if (!xcb.Valid() || !surface.XDisplay) return;
-            if (surface.Depth != 24 && surface.Depth != 32) {
-                MGLOG_W_ONCE("glx: a depth-%u window cannot be shown (24/32-bit only)", surface.Depth);
-                return;
-            }
-            void* connection = xcb.GetXCBConnection(surface.XDisplay);
-            if (!connection) return;
-            if (!surface.PathChosen) ChoosePresentPath(drawable, surface, connection);
-            if (surface.Chain) {
-                if (surface.Chain->Present(MG_Util::Damage::Region::Full(), SwapIntervalShadow())) return;
-                if (!surface.Chain->Broken()) return; // the frame is dropped; the chain goes on
-                MGLOG_I("glx: window 0x%lx leaves DRI3+Present: %s; its frames are read back from now on", drawable,
-                        surface.Chain->BrokenReason());
-                DropChain(surface);
-                X11Present::ConnectionCaps caps = X11Present::QueryConnectionCaps(connection);
-                surface.Path = X11Present::SelectPath(caps, surface.Depth, "readback");
-                if (surface.Path == X11Present::Path::ShmPutImage) {
-                    surface.Shm = X11Present::CreateShmPresenter(connection);
-                    if (!surface.Shm) surface.Path = X11Present::Path::PutImage;
-                }
-            }
-            if (surface.Gc == 0) {
-                surface.Gc = xcb.GenerateId(connection);
-                (void)xcb.CreateGC(connection, surface.Gc, static_cast<Uint32>(drawable), 0, nullptr);
-            }
-            const EGLint width = static_cast<EGLint>(surface.Width);
-            const EGLint height = static_cast<EGLint>(surface.Height);
-            const SizeT rowBytes = static_cast<SizeT>(width) * 4;
-            if (surface.Shm) {
-                const Bool put =
-                    surface.Shm->Put(static_cast<Uint32>(drawable), surface.Gc, surface.Depth, width, height,
-                                     [&](Uint8* rows, SizeT stride) {
-                                         EGLImpl::ReadBackFrameBGRA(width, height, surface.Scratch, rows, stride);
-                                     });
-                if (put) return;
-                MGLOG_I("glx: window 0x%lx: MIT-SHM put failed; PutImage from now on", drawable);
-                surface.Shm.reset();
-                surface.Path = X11Present::Path::PutImage;
-            }
-            surface.Image.resize(rowBytes * static_cast<SizeT>(height));
-            EGLImpl::ReadBackFrameBGRA(width, height, surface.Scratch, surface.Image.data(), rowBytes);
-
-            // A request over the server's maximum length closes the connection, so the image goes
-            // in bands of whole rows that each fit (the request header is 24 bytes).
-            const SizeT maxBytes = static_cast<SizeT>(xcb.MaximumRequestLength(connection)) * 4;
-            const SizeT budget = maxBytes > 64 ? maxBytes - 64 : rowBytes;
-            const EGLint bandRows = std::max<EGLint>(1, static_cast<EGLint>(budget / rowBytes));
-            for (EGLint y = 0; y < height; y += bandRows) {
-                const EGLint rows = std::min(bandRows, height - y);
-                (void)xcb.PutImage(connection, kXcbImageFormatZPixmap, static_cast<Uint32>(drawable), surface.Gc,
-                                   static_cast<Uint16>(width), static_cast<Uint16>(rows), 0, static_cast<Int16>(y), 0,
-                                   static_cast<Uint8>(surface.Depth), static_cast<Uint32>(rowBytes * rows),
-                                   surface.Image.data() + rowBytes * static_cast<SizeT>(y));
-            }
-            (void)xcb.Flush(connection);
-        }
-
         void ReleaseDrawableSurface(DrawableSurface& surface) {
-            DropChain(surface);
-            surface.Shm.reset();
-            if (surface.Gc != 0 && surface.XDisplay) {
-                const auto& xcb = Xcb();
-                if (void* connection = xcb.Valid() ? xcb.GetXCBConnection(surface.XDisplay) : nullptr) {
-                    (void)xcb.FreeGC(connection, surface.Gc);
-                }
-            }
             EGLImpl::DestroySurface(surface.Display, surface.Surface);
         }
 
@@ -540,13 +327,11 @@ namespace MobileGL::MG_Impl::GLXImpl {
             if (width == surface.Width && height == surface.Height) {
                 return;
             }
-            // A remote X drawable is a pbuffer; resizing it gives it a new one at the new size.
             if (EGLImpl::ResizePlatformWindowSurface(surface.Display, surface.Surface, static_cast<EGLint>(width),
                                                      static_cast<EGLint>(height))) {
                 surface.Width = width;
                 surface.Height = height;
-                // The shared images follow: the next frame goes into ones of the new size.
-                if (surface.Chain) surface.Chain->Resize(static_cast<Int32>(width), static_cast<Int32>(height));
+
             }
         }
 
@@ -569,14 +354,8 @@ namespace MobileGL::MG_Impl::GLXImpl {
             const EGLAttrib attribs[] = {
                 EGL_WIDTH, static_cast<EGLAttrib>(width), EGL_HEIGHT, static_cast<EGLAttrib>(height), EGL_NONE,
             };
-            const Bool remotePbuffer = MG_Config::Transport == MG_Config::TransportMode::Spawn ||
-                                       MG_Config::Transport == MG_Config::TransportMode::UnixSocket;
-            const EGLint pbufferAttribs[] = {EGL_WIDTH, static_cast<EGLint>(width), EGL_HEIGHT,
-                                             static_cast<EGLint>(height), EGL_NONE};
-            EGLSurface surface = remotePbuffer
-                                     ? EGLImpl::CreatePbufferSurface(context.Display, context.Config, pbufferAttribs)
-                                     : EGLImpl::CreatePlatformWindowSurface(context.Display, context.Config,
-                                                                            reinterpret_cast<void*>(drawable), attribs);
+            EGLSurface surface = EGLImpl::CreatePlatformWindowSurface(context.Display, context.Config,
+                                                                      reinterpret_cast<void*>(drawable), attribs);
             if (surface == EGL_NO_SURFACE) {
                 MGLOG_E_ONCE("glx: failed to create window surface for drawable 0x%lx (%ux%u)", drawable, width,
                              height);
@@ -588,9 +367,8 @@ namespace MobileGL::MG_Impl::GLXImpl {
             record.Surface = surface;
             record.Width = width;
             record.Height = height;
-            record.RemotePbuffer = remotePbuffer;
-            record.XDisplay = dpy;
-            record.Depth = depth;
+
+
             record.LastSizePoll = std::chrono::steady_clock::now();
             auto [inserted, _] = surfaces.emplace(drawable, std::move(record));
             return &inserted->second;
@@ -1223,21 +1001,8 @@ namespace MobileGL::MG_Impl::GLXImpl {
             MGLOG_W_ONCE("glx: glXSwapBuffers with no surface for drawable 0x%lx", drawable);
             return;
         }
-        // What the window shows is the frame the swap finishes, read back while it is still the
-        // drawable's content (only from the thread it is current to: the readback is a GL call).
-        if (it->second.RemotePbuffer && t_current.Draw == drawable && t_current.Context) {
-            PresentRemoteDrawable(drawable, it->second);
-        }
         EGLImpl::SwapBuffers(it->second.Display, it->second.Surface);
-        // A resize takes effect for the next frame: at once when Present reported one, else at the
-        // next throttled geometry poll.
-        Int32 configuredWidth = 0;
-        Int32 configuredHeight = 0;
-        const Bool configured = it->second.Chain &&
-                                it->second.Chain->TakeConfiguredSize(&configuredWidth, &configuredHeight) &&
-                                (static_cast<Uint32>(configuredWidth) != it->second.Width ||
-                                 static_cast<Uint32>(configuredHeight) != it->second.Height);
-        SyncSurfaceSize(dpy, drawable, it->second, configured);
+        SyncSurfaceSize(dpy, drawable, it->second);
     }
 
     GLXDrawableHandle CreateWindow(Display*, GLXFBConfigHandle config, GLXDrawableHandle window, const int*) {

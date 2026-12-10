@@ -7,7 +7,7 @@
 // End of Source File Header
 
 // P13 W5: THE VERB SINK AND ITS REPLIES, WITHOUT THE WIRE. These were the wire codec's
-// (MG_Remote/Wire/PipeWireCodec.h, which keeps their old names as aliases): the decoder hands each
+
 // validated verb to a sink, and the sink answers through a reply sink. The record arm's in-process
 // port does exactly the same in a library that has no wire, so the interfaces live here.
 

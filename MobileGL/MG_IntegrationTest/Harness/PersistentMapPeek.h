@@ -23,7 +23,7 @@
 //
 // Every entry point returns FALSE, touching nothing, where the state is out of reach - on Android
 // this module links the shipping libMobileGL.so built -fvisibility=hidden, so no internal symbol
-// resolves, and the tracker half additionally needs a build that compiled MG_Remote/Client. A
+
 // caller that gets false must SKIP rather than pass: "could not look" is not "it was emulated".
 
 #pragma once
@@ -45,7 +45,7 @@ namespace MGITest {
     bool PeekBufferIsAdoptedPersistentMap(unsigned int bufferName, bool* outAdopted);
 
     // True when this build compiled package b1's client-side persistent-map tracker, so the
-    // membership predicate below means something. CMake answers it, by probing MG_Remote/Client
+
     // for the symbol: a build that never compiled MG_Remote cannot link the call, so the decision
     // has to be made before the compiler sees it rather than by __has_include.
     bool PersistentMapTrackerAvailable();

@@ -41,7 +41,6 @@
 // client under split - it becomes a caps-mirror read. SlotCaps.h carries the rule and the test
 // that decides which of its two spellings a site takes; in a pull build both expand to exactly
 // the check they replaced.
-#include <MG_Remote/Client/SlotCaps.h>
 // P4a, ID-18 M2. The ONE door MG_State and MG_Impl have into the client's emitters; the three
 // call sites below are declarations only, exactly as the frontend's mutators are.
 #include <MG_Pipe/PipeMutation.h>
@@ -5834,7 +5833,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // bound" cannot take it from there without either over-walking (a texture bind at unit
         // 31 with no image bound anywhere) or, worse, under-walking if that line ever moves. The
         // split client's per-draw writable-image sweep is that reader
-        // (MG_Remote/Client/GpuWritePending.cpp). Push builds only, so the pull build's bytes do
+
         // not move (G1).
         MG_State::pGLContext->NoteImageUnitTouched(static_cast<Int>(unit));
         MGP_FILL(BindImageTexture);

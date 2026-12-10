@@ -21,7 +21,6 @@
 // that decides which of its two spellings a site takes; in a pull build both expand to exactly
 // the check they replaced. P5b t2 converts ONE site in this file - the capture-ownership probe
 // in FixupGsStripCaptureOrder - for the reason CONTRACT-P5B.md §6.5 gives.
-#include <MG_Remote/Client/SlotCaps.h>
 #include "../Getter/GL_Getter.h"
 #include "../Framebuffer/GL_Framebuffer.h"
 
@@ -1218,9 +1217,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         if (BambooMGL_Backend::IndexedDrawBatch::TryDraw(mode, count, type, indices, basevertex)) return;
-#endif
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
@@ -1285,9 +1282,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         if (BambooMGL_Backend::IndexedDrawBatch::TryDraw(mode, count, type, indices, 0)) return;
-#endif
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
@@ -1361,7 +1356,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // is about the SERVER's table, so it is answered from the bit the server publishes.
         // Under monolith (and in a pull build) this expands to the null check it replaced,
         // character for character.
-        if (MGL_BACKEND_SLOT_CAP(EndTransformFeedback, MG_Pipe::kCapBackendOwnsXfbCapture)) {
+        if ((MG_Backend::gBackendFunctionsTable.GL.EndTransformFeedback != nullptr)) {
             return;
         }
         if (program == nullptr || !program->HasGsTriangleStripCaptureFixup() || inputPrimitives == 0) {
@@ -1460,7 +1455,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         // shape a verb barrier cannot make cheap, because it is the driver's wait and not the
         // barrier's.
         auto& backendGL = MG_Backend::gBackendFunctionsTable.GL;
-        const Bool waitForTheCapture = MG_Config::Transport == MG_Config::TransportMode::Monolith;
+        const Bool waitForTheCapture = true;
         if (waitForTheCapture && backendGL.FenceSync && backendGL.ClientWaitSync) {
             MGP_FILL(FenceSync);
             if (auto sync = backendGL.FenceSync()) {

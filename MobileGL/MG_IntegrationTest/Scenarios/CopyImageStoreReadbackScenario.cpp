@@ -46,7 +46,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -131,9 +130,7 @@ namespace MGITest {
             void SetUp() override {
                 ScenarioTest::SetUp();
                 if (!Ready()) return;
-                m_wire = SplitRuntimeSkipReason().empty();
                 // P13 W4b: monolith on the record arm reads back through the server's store route.
-                m_recordArm = m_wire || PeekSplitRuntime().dataArmIsRecord;
                 m_espryt = Gl().BackendName() == "DirectGLES";
                 if (const char* knob = std::getenv(kRefuseExtentKnob)) {
                     int width = 0, height = 0;
@@ -217,8 +214,8 @@ namespace MGITest {
                         wantHex += buffer;
                     }
                     ADD_FAILURE() << what << " (" << format.name << ", " << Gl().BackendName() << ", "
-                                  << (m_wire ? "split" : "monolith") << (m_forced ? ", store read forced" : "")
-                                  << "): texel (" << x << ", " << y << ") reads " << gotHex << ", want " << wantHex;
+                                  << (m_forced ? ", store read forced" : "") << "): texel (" << x << ", " << y
+                                  << ") reads " << gotHex << ", want " << wantHex;
                     return;
                 }
             }
@@ -227,9 +224,8 @@ namespace MGITest {
             // otherwise the entry proves nothing about that route. On monolith's record arm (P13
             // W4b) that server code runs in this process and logs into the whole lane log.
             void ExpectStoreReadNamedSince(const PipeStatsWindow::LogMark& mark) {
-                if (!m_forced || !m_espryt || !m_recordArm) return;
-                const std::string log =
-                    m_wire ? PipeStatsWindow::ReadServerLogSince(mark) : PipeStatsWindow::ReadLaneLogSince(mark);
+                if (!m_forced || !m_espryt) return;
+                const std::string log = PipeStatsWindow::ReadLaneLogSince(mark);
                 EXPECT_NE(log.find(kStoreReadMarker), std::string::npos)
                     << kRefuseExtentKnob << " is set but the server log carries no '" << kStoreReadMarker
                     << "' line: the knob did not reach the server, or no read took the store route";
@@ -244,8 +240,6 @@ namespace MGITest {
                                    kDstY, 0, kCopyW, kCopyH, 1);
             }
 
-            bool m_wire = false;
-            bool m_recordArm = false;
             bool m_espryt = false;
             bool m_forced = false;
             int m_width = kDefaultWidth;

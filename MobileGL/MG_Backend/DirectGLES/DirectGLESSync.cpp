@@ -588,71 +588,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return CompletedFrameSerial() >= serial;
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    namespace {
-        // Once per thread: a latched session declines everything after this verb anyway, and the
-        // apply thread is the session's own.
-        thread_local Bool t_deviceLossLatched = false;
-
-        Bool LatchOnResetStatus(const char* site, GLenum status) {
-            if (status == GL_NO_ERROR) return false;
-            // ONLY THE GUILTY CONTEXT ENDS ITS SESSION. The contexts ask for reset notification
-            // (EnsureNativeContext) so the driver can name the context whose work hung or faulted the
-            // GPU; a reset it reports to an INNOCENT context - one whose work only waited behind the
-            // stall, the compositor's above all - is noted and the session goes on as it did before
-            // contexts were told. Adreno 750 measured: the guilty context reads GUILTY once, after
-            // which the driver drops everything it submits; innocent ones read NO_ERROR.
-            static thread_local Bool innocentNoted = false;
-            if (status == GL_INNOCENT_CONTEXT_RESET) {
-                if (!innocentNoted) {
-                    innocentNoted = true;
-                    MGLOG_W("Espryt:%s - the driver reports a GPU reset this session's context did not cause "
-                            "(GL_INNOCENT_CONTEXT_RESET); the session goes on",
-                            site != nullptr ? site : "?");
-                }
-                return false;
-            }
-            t_deviceLossLatched = true;
-            BufferImpl::RevokeResidentBuffersForCurrentSession();
-            (void)MG_Pipe::MGPipeSessionLatch(MG_Pipe::MGPipeFatalFamily::DeviceLost,
-                                              "MGPipe: Fatal{BackendDeviceLost, \"Espryt:%s\"} - this session's EGL "
-                                              "context was reset (glGetGraphicsResetStatus 0x%x); the session ends "
-                                              "and its client reads a lost context, every other session keeps running",
-                                              site != nullptr ? site : "?", static_cast<unsigned>(status));
-            return true;
-        }
-    } // namespace
-
-    Bool LatchIfDeviceLost(const char* site, Bool debugKnob) {
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return false;
-        if (t_deviceLossLatched) return true;
-        GLenum status = GL_NO_ERROR;
-        if (g_GLESFuncs.glGetGraphicsResetStatus != nullptr && IsBackendContextCurrentOnThisThread()) {
-            status = g_GLESFuncs.glGetGraphicsResetStatus();
-        }
-        if (status == GL_NO_ERROR && debugKnob && MG_Pipe::MGPipeDebugDeviceLossDue())
-            status = GL_UNKNOWN_CONTEXT_RESET;
-        return LatchOnResetStatus(site, status);
-    }
-
-    Bool LatchIfGuiltyBeforeApply() {
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return false;
-        if (t_deviceLossLatched) return true;
-        // Asked every time the apply thread wakes, so it must leave nothing behind: not
-        // IsBackendContextCurrentOnThisThread, whose once-per-frame EGL verification stamp it would
-        // spend at the top of the loop (where the session may be between two of its contexts) - only
-        // whether this thread holds a native context and the backend's ownership.
-        if (g_GLESFuncs.glGetGraphicsResetStatus == nullptr || t_native.boundContext == EGL_NO_CONTEXT ||
-            g_backendContextOwnerThread.load(std::memory_order_acquire) != std::this_thread::get_id())
-            return false;
-        return LatchOnResetStatus("apply", g_GLESFuncs.glGetGraphicsResetStatus());
-    }
-#endif
 
     void Present() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (LatchIfDeviceLost("present", /*debugKnob=*/false)) return;
-#endif
         // Damage rectangles are supported only on window surfaces.
         NativeSessionState& session = ActiveNativeSession();
         const EGLSurface drawSurface = CurrentContextDrawSurface();
@@ -668,19 +605,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Bool canFence = contextCurrent && g_GLESFuncs.glFenceSync;
         if (canFence) TextureImpl::ReclaimPackedDrawFramebuffers();
         NativePresentFence native;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const Bool publishBeforeFence = canFence && g_GLESCapabilities.IsMaliGRenderer;
-        if (publishBeforeFence) SharedImageImpl::PublishPendingReadsForPresent(native);
-#endif
         Uint64 presentedSerial = 0;
         if (canFence) {
             presentedSerial = g_currentFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
             RecordFrameFence(presentedSerial, Move(native));
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (!publishBeforeFence) SharedImageImpl::PublishPendingReads();
-#endif
 
         // P14 S4: the session's surface, not the process's.
         //

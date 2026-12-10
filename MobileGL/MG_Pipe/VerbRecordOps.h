@@ -102,16 +102,16 @@
 
 namespace MobileGL::MG_Pipe {
     // The op a verb names when it publishes no record at all.
-    inline constexpr MGPWireOp kMGPipeNoRecord = MGPWireOp::kOpCount;
+    inline constexpr MGPipeOp kMGPipeNoRecord = MGPipeOp::kOpCount;
 
     struct MGPipeVerbRecordOpRow {
         MGPipeVerb Verb;
-        MGPWireOp Op;
+        MGPipeOp Op;
     };
 
     namespace VerbRecordOpsDetail {
         constexpr auto MakeRows() {
-            using enum MGPWireOp;
+            using enum MGPipeOp;
             return std::array{
 #define MGP_VERB_RECORD_OP_ROW(Verb, Op) MGPipeVerbRecordOpRow{MGPipeVerb::Verb, Op},
                 MGP_VERB_RECORD_OP_LIST(MGP_VERB_RECORD_OP_ROW)
@@ -139,7 +139,7 @@ namespace MobileGL::MG_Pipe {
                       "its emitter publishes");
 
         constexpr auto MakeTable() {
-            Array<MGPWireOp, static_cast<SizeT>(MGPipeVerb::kVerbCount)> table{};
+            Array<MGPipeOp, static_cast<SizeT>(MGPipeVerb::kVerbCount)> table{};
             for (const auto& row : kRows)
                 table[static_cast<SizeT>(row.Verb)] = row.Op;
             return table;
@@ -148,7 +148,7 @@ namespace MobileGL::MG_Pipe {
     } // namespace VerbRecordOpsDetail
 
     // The record op `verb` publishes (kMGPipeNoRecord: none).
-    constexpr MGPWireOp MGPipeRecordOpForVerb(MGPipeVerb verb) {
+    constexpr MGPipeOp MGPipeRecordOpForVerb(MGPipeVerb verb) {
         return VerbRecordOpsDetail::kTable[static_cast<SizeT>(verb)];
     }
 } // namespace MobileGL::MG_Pipe

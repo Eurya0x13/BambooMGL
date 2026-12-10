@@ -16,7 +16,7 @@ endif()
 option(MOBILEGL_TRACE_SOFTWARE_RENDERING "Force host software rendering (llvmpipe) for trace tests" ON)
 
 set(MOBILEGL_TRACE_ROOT "${CMAKE_CURRENT_LIST_DIR}")
-set(MOBILEGL_TRACE_SHARED_CPP_DIR "${CMAKE_SOURCE_DIR}/android-plugin/app/src/trace/cpp")
+set(MOBILEGL_TRACE_SHARED_CPP_DIR "${MOBILEGL_TRACE_ROOT}")
 set(APITRACE_ROOT "${CMAKE_SOURCE_DIR}/3rdparty/apitrace")
 set(APITRACE_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/apitrace")
 set(APITRACE_VERSION "mobilegl-trace")
@@ -337,9 +337,8 @@ else()
 endif()
 
 enable_testing()
-set(MOBILEGL_TRACE_TCP_ENDPOINT "" CACHE STRING "Optional TCP supervisor endpoint for the CI split trace subset")
-set(MOBILEGL_TRACE_TCP_TOKEN "" CACHE STRING "Token for the TCP trace supervisor")
-function(add_trace_replay_test CASE_NAME BACKEND)
+function(add_trace_replay_test CASE_NAME)
+    set(BACKEND DirectGLES)
     set(oneValueArgs
             TRACE_ARCHIVE
             TRACE_FILE
@@ -353,16 +352,7 @@ function(add_trace_replay_test CASE_NAME BACKEND)
             CROP_Y
             CROP_WIDTH
             CROP_HEIGHT
-            COHERENT_AS_FLUSH
-            # P5. VARIANT is a NAME SUFFIX and TRANSPORT is what the variant runs with; passing
-            # TRANSPORT without VARIANT is a configure error below, because add_test with a
-            # duplicate NAME is a hard CMake error and the collision is with the very case this
-            # entry is a second arm of.
-            VARIANT
-            TRANSPORT
-            IPC_SERVER_PATH
-            IPC_CONTROL
-            IPC_TOKEN)
+            COHERENT_AS_FLUSH)
     cmake_parse_arguments(TRACE_CASE "" "${oneValueArgs}" "" ${ARGN})
     foreach(required TRACE_ARCHIVE GOLDEN TARGET_CALL WIDTH HEIGHT)
         if(NOT TRACE_CASE_${required})
@@ -388,34 +378,7 @@ function(add_trace_replay_test CASE_NAME BACKEND)
         set(TRACE_CASE_CROP_HEIGHT 0)
     endif()
 
-    # --- P5: the variant suffix, and why the OUTPUT DIRECTORIES have to carry it too ----------
-    #
-    # ARCHITECTURE.md §16 asks for the SPLIT suffix because without it the entry collides with
-    # the same case+backend and add_test with a duplicate NAME is a hard CMake error.
-    #
-    # THE DIRECTORIES ARE THE HALF THAT IS EASY TO FORGET AND EXPENSIVE TO GET WRONG. Both arms
-    # of a case write output/mobilegl.log, and run_trace_case.cmake deletes TRACE_OUTPUT_DIR
-    # before every run - so two arms sharing one directory means the second arm's run erases the
-    # first arm's log while `ctest -j` may still be reading it, and, worse, the SPLIT arm's
-    # refusal census is then a census of whichever arm happened to finish last. That log is the
-    # ONLY valid census: the console sink is compiled out of these configurations, so a `ctest -V`
-    # transcript reports a FALSE ZERO for Fatal{ lines. P4a shipped exactly that defect once
-    # already, in a different place. Same argument for TRACE_ARTIFACT_DIR, which is what CI
-    # uploads.
-    set(trace_case_suffix "")
-    set(trace_case_output_tag "${BACKEND}")
-    set(trace_case_artifact_tag "actual-images")
-    if(TRACE_CASE_VARIANT)
-        set(trace_case_suffix ".${TRACE_CASE_VARIANT}")
-        set(trace_case_output_tag "${BACKEND}-${TRACE_CASE_VARIANT}")
-        set(trace_case_artifact_tag "actual-images-${TRACE_CASE_VARIANT}")
-    elseif(TRACE_CASE_TRANSPORT)
-        message(FATAL_ERROR
-                "add_trace_replay_test(${CASE_NAME} ${BACKEND} TRANSPORT ${TRACE_CASE_TRANSPORT}) with no "
-                "VARIANT: the entry would collide with the monolith arm of the same case and backend, and "
-                "a duplicate add_test NAME is a hard error")
-    endif()
-    set(trace_case_name "MobileGLTraceReplay.${CASE_NAME}.${BACKEND}${trace_case_suffix}")
+    set(trace_case_name "MobileGLTraceReplay.${CASE_NAME}.${BACKEND}")
 
     add_test(
             NAME ${trace_case_name}
@@ -437,24 +400,10 @@ function(add_trace_replay_test CASE_NAME BACKEND)
             -DTRACE_CROP_WIDTH=${TRACE_CASE_CROP_WIDTH}
             -DTRACE_CROP_HEIGHT=${TRACE_CASE_CROP_HEIGHT}
             -DTRACE_COHERENT_AS_FLUSH=${TRACE_CASE_COHERENT_AS_FLUSH}
-            -DTRACE_TRANSPORT=${TRACE_CASE_TRANSPORT}
-            -DTRACE_IPC_SERVER_PATH=${TRACE_CASE_IPC_SERVER_PATH}
-            -DTRACE_IPC_CONTROL=${TRACE_CASE_IPC_CONTROL}
-            -DTRACE_IPC_TOKEN=${TRACE_CASE_IPC_TOKEN}
-            -DTRACE_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/${CASE_NAME}/${trace_case_output_tag}
-            -DTRACE_ARTIFACT_DIR=${CMAKE_CURRENT_BINARY_DIR}/${CASE_NAME}/${trace_case_artifact_tag}
+            -DTRACE_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/${CASE_NAME}/${BACKEND}
+            -DTRACE_ARTIFACT_DIR=${CMAKE_CURRENT_BINARY_DIR}/${CASE_NAME}/actual-images
             -P ${MOBILEGL_TRACE_ROOT}/run_trace_case.cmake)
 
-    # The label list gains `retrace-split` on a variant arm, for the same reason
-    # integration-split exists: a private second label is what lets `ctest -L retrace-split
-    # --no-tests=error` go RED in a build that never registered the arm, instead of greenly
-    # running nothing. `retrace` stays so the existing whole-label selections keep describing the
-    # whole set. A `;` inside a property value has to be escaped.
-    set(trace_case_labels retrace)
-    if(TRACE_CASE_VARIANT)
-        set(trace_case_labels "retrace\;retrace-${TRACE_CASE_VARIANT}")
-        string(TOLOWER "${trace_case_labels}" trace_case_labels)
-    endif()
     set(trace_case_environment "")
     if(MOBILEGL_TRACE_SOFTWARE_RENDERING)
         list(APPEND trace_case_environment LIBGL_ALWAYS_SOFTWARE=1
@@ -464,67 +413,11 @@ function(add_trace_replay_test CASE_NAME BACKEND)
         list(APPEND trace_case_environment EGL_PLATFORM=surfaceless)
     endif()
     set_tests_properties(${trace_case_name} PROPERTIES
-        ENVIRONMENT "${trace_case_environment}" LABELS "${trace_case_labels}")
-    if(TRACE_CASE_IPC_CONTROL)
-        set_tests_properties(${trace_case_name} PROPERTIES RESOURCE_LOCK mobilegl-tcp-trace)
-    endif()
-endfunction()
-
-function(add_trace_replay_test_for_backends CASE_NAME)
-    add_trace_replay_test(${CASE_NAME} DirectGLES ${ARGN})
-    add_trace_replay_test(${CASE_NAME} DirectVulkan ${ARGN})
+        ENVIRONMENT "${trace_case_environment}" LABELS retrace)
 endfunction()
 
 # --- P5: the SPLIT arm of the retrace matrix -------------------------------------------------
 #
-# One variant entry per case that trace_cases.json marks `split: true`.
-#
-# BOTH BACKENDS, as of P6. The DirectGLES-only note this comment used to carry -
-# "a DirectVulkan arm would be measuring a server nobody has written yet" - was
-# true when P5 wrote it and stopped being true at P5f/P7, which landed Magma's
-# server consumers and its run-ahead readiness gate. Leaving it would have meant
-# shipping a split shape whose second backend nothing ever ran, which is the
-# same class of hole as a lane that runs monolith under a name that says split.
-#
-# REGISTERED ONLY UNDER MOBILEGL_BUILD_DISAGGREGATED, because the arm is a statement about a
-# library that compiled MG_Remote. A build without the option accepts MOBILEGL_TRANSPORT=inproc
-# and silently ignores it (CONTRACT-P5 5), so an unconditional registration would be an entry
-# that passes by running monolith - and run_trace_case.cmake's split block would then be the only
-# thing standing between that and a green, which is one guard too few for a name that says SPLIT.
-function(add_trace_replay_split_test CASE_NAME)
-    if(NOT MOBILEGL_BUILD_DISAGGREGATED)
-        return()
-    endif()
-    # --- P6: TWO TRANSPORTS x TWO BACKENDS, four entries per case ---------------------------
-    #
-    # TWO TRANSPORTS, NOT ONE RENAMED. The inproc arm is the CONTROL: same
-    # library, same codec, same applier, same picture, with the only difference
-    # being which PROCESS the server role runs in. A spawn arm that had replaced
-    # it would leave "did the transport break it?" and "did the phase break it?"
-    # answerable only together.
-    #
-    # TWO BACKENDS, because every bug this phase found so far was a question
-    # about the SERVER's process rather than about Espryt - the child loading no
-    # config, Transport reading as Monolith there, a doorbell that could not wake
-    # its own thread. None of those is backend-shaped, and all of them would have
-    # been just as invisible on a Magma server nobody ran.
-    #
-    # G14 is satisfied by construction - names are added, none removed - and the
-    # VARIANT gives each entry its own output and artifact directories, which is
-    # the half that is easy to forget: all four write output/mobilegl.log, and
-    # that log is the ONLY valid refusal census because the console sink is
-    # compiled out of these configurations.
-    foreach(backend DirectGLES DirectVulkan)
-        add_trace_replay_test(${CASE_NAME} ${backend} VARIANT SPLIT TRANSPORT inproc
-                IPC_SERVER_PATH "${CMAKE_BINARY_DIR}/libMobileGLServer.so" ${ARGN})
-        add_trace_replay_test(${CASE_NAME} ${backend} VARIANT SPAWN TRANSPORT spawn
-                IPC_SERVER_PATH "${CMAKE_BINARY_DIR}/libMobileGLServer.so" ${ARGN})
-        if(MOBILEGL_TRACE_TCP_ENDPOINT)
-            add_trace_replay_test(${CASE_NAME} ${backend} VARIANT TCP TRANSPORT spawn
-                IPC_CONTROL "${MOBILEGL_TRACE_TCP_ENDPOINT}" IPC_TOKEN "${MOBILEGL_TRACE_TCP_TOKEN}" ${ARGN})
-        endif()
-    endforeach()
-endfunction()
 
 set(MOBILEGL_TRACE_CASES_CMAKE "${CMAKE_CURRENT_BINARY_DIR}/trace_cases.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MOBILEGL_TRACE_ROOT}/trace_cases.json")

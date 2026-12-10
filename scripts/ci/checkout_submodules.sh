@@ -13,9 +13,7 @@
 #   retrace  the library set plus the trace replay tool's: apitrace and the eight directories
 #            its thirdparty/CMakeLists.txt requires.
 # Each row names a submodule and one file the build reads from it. A row whose file is missing
-# after the update fails the script: the configure would otherwise go on without it, and for
-# 3rdparty/flatbuffers the root CMakeLists.txt then builds a library without MG_Remote instead
-# of stopping. A submodule the build starts to use needs a row here.
+# after the update fails the script.
 #
 # usage: checkout_submodules.sh <library|retrace>      (from the repository root)
 #        checkout_submodules.sh --list <library|retrace>   prints the rows, checks out nothing
@@ -35,12 +33,8 @@ library=(
   "3rdparty/glslang CMakeLists.txt"
   "3rdparty/SPIRV-Cross CMakeLists.txt"
   "3rdparty/SPIRV-Reflect CMakeLists.txt"
-  "3rdparty/VulkanMemoryAllocator CMakeLists.txt"
-  "3rdparty/Vulkan-Headers CMakeLists.txt"
-  "3rdparty/Vulkan-Utility-Libraries CMakeLists.txt"
   "3rdparty/xxHash build/cmake/CMakeLists.txt"
   "3rdparty/asio include/asio.hpp"
-  "3rdparty/flatbuffers include/flatbuffers/flatbuffers.h"
   "include/ska flat_hash_map.hpp"
 )
 retrace=(

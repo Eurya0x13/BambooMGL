@@ -66,8 +66,8 @@ Example:
 - Modules are layered. A file includes files of its own layer and of the layers below it, never above:
   1. the root headers (`Includes.h`, `Config.h`), `MG_Util` and `MG_State`;
   2. `MG_Pipe`;
-  3. `MG_Backend`, `MG_Remote` and `MG_Impl`;
-  4. the root `.cpp` files and `MG_Gbm`;
+  3. `MG_Backend` and `MG_Impl`;
+  4. the root `.cpp` files ;
   5. `MG_Test`, `MG_IntegrationTest` and `MG_Benchmark`.
 - Each backend is isolated. Files under `MG_Backend/DirectGLES/` or `MG_Backend/DirectVulkan/` are included only by the same backend, by the registry files directly in `MG_Backend/`, by the root `.cpp` files and by tests.
 - Platform-specific APIs stay behind an abstraction, never raw in logic code.
@@ -122,9 +122,6 @@ that commit, with the release notes as the tag message. Push main before pushing
 the tag. Use v26.11 for a stable release, or a suffix such as -alpha.1 or -rc.1
 for a prerelease.
 
-The Release workflow requires Test and MobileGL APK to succeed at the tagged
-commit. It reuses matching runs and dispatches missing ones. After reviewing
-the linked runs in its summary, rerun a failed validation before retrying
-Release. Use a new tag if a fix changes the release commit.
-
-The release includes the signed launcher plugin APK from the passing APK run.
+The Release workflow requires Test to succeed at the tagged commit. It reuses matching runs
+and dispatches a missing run. Review the linked run in its summary. After a fix, use a new tag
+if the tagged commit changed.

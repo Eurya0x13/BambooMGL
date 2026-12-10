@@ -29,11 +29,7 @@
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace {
         Bool UsesLocalEGLContexts() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            return MG_Config::Transport == MG_Config::TransportMode::Monolith;
-#else
             return true;
-#endif
         }
 
         Bool IsReleaseCurrentRequest(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
@@ -963,19 +959,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     BackendObject_DirectGLES::~BackendObject_DirectGLES() {
         DestroyEGLContext();
-#if MOBILEGL_BUILD_DISAGGREGATED
-        NoteNativeContextGone();
-        // P12: under a transport this object is the SERVER's backend and its destruction is the
-        // end of a session (ServerLoop's apply thread, after the final drain). The in-process
-        // display server runs the next session in this same process, so the twins this one built
-        // - naming ids of the context just destroyed - must not answer for the next client's
-        // handles (Managers.h, DropEveryTwinForEndedServerSession). Monolith keeps its twins.
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DropEveryTwinForEndedServerSession();
-            // Review fix: and the swap interval it asked for (DirectGLES.h).
-            ForgetRequestedSwapInterval();
-        }
-#endif
     }
 
     Bool BackendObject_DirectGLES::RebindNativeSurfaceFor(EGLSurface surface) {
@@ -1038,11 +1021,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     Bool BackendObject_DirectGLES::LatchIfGpuFaulted() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return LatchIfGuiltyBeforeApply();
-#else
         return false;
-#endif
     }
 
     void BackendObject_DirectGLES::Initialize() {
@@ -1121,27 +1100,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // bookkeeping (which surface is active, which threads made it current) does describe the
         // surface that is being replaced.
         if (UsesLocalEGLContexts()) return BackendObject::CreateEGLWindowSurface(surface, handle);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const EGLSurface previous = egl.HasActiveSurface() ? egl.ActiveSurface() : EGL_NO_SURFACE;
-        const EGLSurface previousNativeDraw = DirectGLES::CurrentContextDrawSurface();
-        // ID-54 / ID-67: the surface's creation bound natively (InitWindowSurface -> MakeCurrent);
-        // the first virtual tuple adopts that bind. On failure nothing is known to be bound. The
-        // pull arm below is the original statement, byte for byte (G1).
-        const Bool created = BackendObject::CreateEGLWindowSurface(surface, handle);
-        if (created && previous != EGL_NO_SURFACE && previous != surface) {
-            // Another surface was current: the creation must not leave the context that held it
-            // drawing to the new one (P14 multi-window clients).
-            RestoreSurfaceAfterCreation(previousNativeDraw);
-            NoteNativeContextGone();
-        } else if (created) {
-            NoteNativeContextFreshFromSurfaceCreation();
-        } else {
-            NoteNativeContextGone();
-        }
-        return created;
-#else
         return BackendObject::CreateEGLWindowSurface(surface, handle);
-#endif
     }
 
     Bool BackendObject_DirectGLES::CreateEGLPbufferSurface(EGLSurface surface, EGLint width, EGLint height) {
@@ -1295,53 +1254,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return false;
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // ID-54 / C7, the native half of "bind once per tuple" (v1, under ID-52/ID-59's grant for
-        // this file; #if-guarded so the pull build is byte-identical). Under an active transport
-        // this runs on the apply thread, which is the ONLY thread that ever binds the server's
-        // context, and the surface it is asked for was made natively current on this very thread
-        // by its own creation (InitPbufferSurface / InitWindowSurface -> DirectGLES::MakeCurrent).
-        // A second native eglMakeCurrent for the same surface is then a repeat: it rewrites the
-        // owner with the same thread, re-registers the same op table and invalidates seven caches
-        // that describe a context that did not change - the per-client-make-current storm the
-        // v2 review measured as "2 native binds per process, unchanged". So when the requested
-        // draw surface IS the active one and EGL itself says this thread holds the context
-        // (IsBackendContextCurrentOnThisThread re-verifies against eglGetCurrentContext), the
-        // native call is skipped and only the base class's bookkeeping below runs - which is
-        // still required: it is what InitCapabilities and SwapEGLBuffers' current-thread record
-        // hang off. Monolith transport in this build, and the pull build, bind exactly as before.
-        //
-        // AND ONLY FOR THE SAME VIRTUAL TUPLE (ID-67). The skip is keyed on NativeBindCanBeSkippedFor:
-        // the surface's own creation bind is adopted by the FIRST tuple, an identical tuple skips,
-        // and a DIFFERENT tuple - a second MobileGL context onto the same surface - runs the native
-        // call again even though the driver's triple is the same, because MakeCurrent's seven
-        // invalidations describe the frontend context that is changing. Red once, two ways:
-        // make this arm unconditional (ServerLoopTest's C7 control reads 2 native binds at the EGL
-        // function table instead of 1), or make NativeBindCanBeSkippedFor answer true for any tuple
-        // (the ID-67 control's different tuple stays at 1 native bind where 2 are required).
-        const Bool nativelyCurrentAlready = MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-                                            egl.HasActiveSurface() && egl.ActiveSurface() == draw &&
-                                            DirectGLES::IsBackendContextCurrentOnThisThread() &&
-                                            NativeBindCanBeSkippedFor(dpy, draw, read, ctx);
-        // The draw surface's own native surface (P14 multi-window): a known one is re-bound, so the
-        // bind goes to it and not to whichever surface the session drew to last.
-        // The real bind still runs whenever the skip above says so (ID-67: a different tuple onto
-        // the same surface needs MakeCurrent's invalidations even though the driver triple is equal).
-        const auto nativeDraw = m_nativeSurfaces.find(draw);
-        if (!nativelyCurrentAlready && nativeDraw != m_nativeSurfaces.end()) {
-            (void)DirectGLES::SelectSessionSurface(nativeDraw->second);
-        }
-        const Bool bound = nativelyCurrentAlready || DirectGLES::MakeCurrent();
-        if (!bound) {
-            NoteNativeContextGone();
-            return false;
-        }
-        NoteNativeBoundFor(dpy, draw, read, ctx);
-#else
         if (!DirectGLES::MakeCurrent()) {
             return false;
         }
-#endif
 
         if (!BackendObject::MakeEGLCurrent(dpy, draw, read, ctx)) {
             (void)DirectGLES::ReleaseCurrent();
@@ -1353,12 +1268,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Bool BackendObject_DirectGLES::BlitDefaultFramebufferToSharedImage(const SharedImageView& image,
                                                                        const MG_Util::Damage::Region& region) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return DirectGLES::SharedImageImpl::BlitDefaultFramebufferTo(image, region);
-#else
         (void)image, (void)region;
         return false;
-#endif
     }
 
     Int32 BackendObject_DirectGLES::QueryCurrentBufferAge(Bool damageRegionFollows) {
@@ -1370,20 +1281,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     Bool BackendObject_DirectGLES::PublishSharedImageAccesses() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return DirectGLES::SharedImageImpl::PublishPendingAccesses();
-#else
         return true;
-#endif
     }
 
     Bool BackendObject_DirectGLES::ExportNativeFence(int* fence) {
         *fence = -1;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        return DirectGLES::SharedImageImpl::ExportNativeFence(fence);
-#else
         return true;
-#endif
     }
 
     Bool BackendObject_DirectGLES::SwapEGLBuffers(EGLDisplay dpy, EGLSurface draw) {

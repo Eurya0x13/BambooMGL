@@ -24,19 +24,6 @@
 // why GLESBufferResource does not simply gain a member.
 #include <MG_Backend/Record/StagedShadow.h>
 #include <MG_Backend/Record/StagedTextureStore.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Remote/Server/ServerLoop.h>
-// P5c (ct): object_death's producer (CONTRACT-P5C.md §5.2) - the death notice's split arm
-// emits the record through the client's emit helper instead of hopping a stack struct to the
-// apply thread.
-#include <MG_Remote/Client/WireTables.h>
-// P11 B2 (T0): the client's AHardwareBuffer store - its reference counting and, on Android, the
-// allocation the POST self-test makes.
-#include <MG_Remote/Transport/AdoptT0.h>
-#if defined(__ANDROID__)
-#include <android/hardware_buffer.h>
-#endif
-#endif
 
 #include "Utils.h"
 #include "DirectGLES.h"
@@ -69,7 +56,6 @@
 #include <mutex>
 #include <cstring>
 #include <regex>
-#include "ContextEpoch.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     constexpr const char* BASE_INSTANCE_UNIFORM_NAME = "mg_BaseInstance";
@@ -346,9 +332,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
-#if MOBILEGL_BUILD_DISAGGREGATED && defined(__ANDROID__)
-        using MG_Util::BackendLoader::HasExtensionWord;
-#endif // MOBILEGL_BUILD_DISAGGREGATED && __ANDROID__
 
         const Vector<TextureUploadTarget>& StagedUploadTargetsForPipeTarget(Uint8 pipeResourceTarget);
 
@@ -428,28 +411,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool PipeTwinHandleIsAdoptable(Registry& registry, MG_Pipe::MGPipeHandle handle, const char* kindName) {
         if (MG_Pipe::MGPipeHandleIsNull(handle)) return false;
         if (handle.Slot >= Registry::SlotTable::kMaxHandleSlot) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            MG_Pipe::MGPipeSessionFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                MG_Pipe::MGPipeFatalFamily::ProtocolCorruption,
-                "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.HandleSlot\"} - "
-                "%s handle slot %u is past this table's %u bound",
-                kindName, handle.Slot, Registry::SlotTable::kMaxHandleSlot);
-#else
             MGLOG_E_ONCE("MGPipe: %s handle slot %u is past the backend table's %u bound - "
                          "refusing to twin it",
                          kindName, handle.Slot, Registry::SlotTable::kMaxHandleSlot);
             return false;
-#endif
         }
         const Uint32 liveGen = registry.LiveGenAt(handle.Slot);
         if (liveGen != 0 && liveGen > handle.Gen) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            MG_Pipe::MGPipeSessionFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                MG_Pipe::MGPipeFatalFamily::ProtocolCorruption,
-                "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.Generation\"} - "
-                "%s handle {%u, %u} names generation behind live generation %u",
-                kindName, handle.Slot, handle.Gen, liveGen);
-#else
             // SlotTables.h:301-321: forward is a recycle and resets the twin, BACKWARD is
             // refused, because adopting it would release the incumbent LIVE twin's driver
             // id and then stamp the slot back to the dead object's generation, after which
@@ -461,7 +429,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                          "object",
                          kindName, handle.Slot, handle.Gen, liveGen);
             return false;
-#endif
         }
         return true;
     }
@@ -541,13 +508,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         private:
             static void EnsureShadowSynced() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                const auto epoch = CurrentContextEpoch();
-                if (s_epoch != epoch) {
-                    s_synced = false;
-                    s_epoch = epoch;
-                }
-#endif
                 if (s_synced) {
                     return;
                 }
@@ -603,9 +563,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             // Shadow of the backend GL unpack state (GL defaults). See class comment.
             static inline Bool s_synced = false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            static inline ContextEpoch s_epoch{};
-#endif
             static inline GLint s_alignment = 4;
             static inline GLint s_rowLength = 0;
             static inline GLint s_skipRows = 0;

@@ -59,7 +59,7 @@
 // MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
-// -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
+
 // one arming condition that lives behind the header, so a split build is the first place
 // the refusals below stop being fatal while the expectations still say they are.
 #include <MG_Backend/MGPipe/PipeInputs.h>
@@ -68,14 +68,6 @@
 #include <MG_Impl/Pipe/VertexInputEmit.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-// The two arms a split-only case has to raise: the caps mirror that the client's liveness gates
-// read instead of the server's op table (R-8), and the stage chunk the content walks are capped
-// with.
-#include <MG_Remote/CapsCodec.h>
-#include <MG_Remote/Client/CapsMirror.h>
-#include <MG_Remote/Client/GpuWritePending.h>
-#endif
 
 #include <vector>
 
@@ -97,7 +89,7 @@ namespace {
         // BOTH ROLES' LOGS (P6). A death test asserts that the CHILD said something; which
         // role's thread said it is not what these cases are about, and refusals raised on the
         // apply thread are written under the SERVER role by construction.
-        return MobileGL::MG_Util::Debug::ReadRoleLogs(g_logPath.c_str());
+        return MobileGL::MG_Util::Debug::ReadLogFile(g_logPath.c_str());
     }
 
     // The op table is INSTALLED BY A BACKEND, at its own bring-up, and uninstalled at its
@@ -631,7 +623,7 @@ namespace {
         pastTheEnd.Res = res;
         ASSERT_TRUE(MGPipeSetSubDataBufferRange(pastTheEnd, 200, 64));
 
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #if MGTEST_HAVE_FORK
         const ChildResult child =
             RunInChild([&pastTheEnd, &bytes]() { MGPipeApplyResourceSubData(pastTheEnd, bytes); });
@@ -770,7 +762,7 @@ namespace {
     // in process and the caller goes on to assert that nothing moved.
     template <class Body>
     void ExpectRefusedNaming(const char* needle, Body body) {
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #if MGTEST_HAVE_FORK
         const std::string tagged = std::string("Fatal{ProtocolCorruption} ") + needle;
         const ChildResult child = RunInChild(body);
@@ -1250,25 +1242,6 @@ namespace {
     // that cannot go red, which is the mistake the wire's own justification is avoiding. The
     // flag is set here by hand, which is exactly what the phase that pushes persistent-mapped
     // host writes will do, and map_persistent is the call it will do it on.
-    TEST(ResourceEmit, TheLiveHostWritesWireFiresOnTheCallAPersistentMapProducerWouldSetItOn) {
-#if !MOBILEGL_PIPE_VERIFY
-        GTEST_SKIP() << "Fatal{PipeLiveHostWrites} is a MOBILEGL_PIPE_VERIFY wire and is compiled out here";
-        // P5 b1: AND IT IS RETIRED IN A SPLIT BUILD, because this is the phase the wire was
-        // waiting for. "HasLiveHostWrites is always false and is written by nobody" cannot
-        // survive the producer it exists to announce - MGPSubData::HasLiveHostWrites, set by
-        // MGPipeEmitResourceSubData - so under MOBILEGL_BUILD_DISAGGREGATED the always-false
-        // pin is gone and two other things carry the invariant instead:
-        // PinLiveHostWritesNamesABuffer (the bit is buffer-family only, and that IS still
-        // always true) and the production-path probe pair in MG_Test/SanityTest.cpp and
-        // MG_Test/Buffer/SplitBufferTest.cpp, both of which go red when the producer is
-        // deleted. This skip is what the build-verify-split lane exists to make visible.
-#else
-        // P13 W5: the producer is the record arm's (BufferObject::NotePersistentMapStateChanged),
-        // so the wire is retired wherever that arm is built (PipeApply.cpp's pin follows it).
-        GTEST_SKIP() << "P5 gave HasLiveHostWrites a producer, so the always-false wire is retired "
-                        "wherever the record arm is built; PinLiveHostWritesNamesABuffer replaces it";
-#endif
-    }
 
     // ------------------------------------------------------------------------------------
     // P7 wave 3 (CONTRACT-P7 §6): the respecify SCOPE pin, relaxed and still falsifiable.
@@ -1397,55 +1370,6 @@ namespace {
     // pointer takes the whole-resource arm and eats every other level's texels, and a pointer
     // naming a different pair erases the wrong key and keeps the one the client stopped owing.
     // Neither is visible as anything but missing pixels one frame later.
-    TEST(ResourceEmit, APerLevelRespecifyThatDoesNotCoverItsDeclaredRangeIsRefusedByName) {
-#if !MOBILEGL_PIPE_VERIFY
-        // MOBILEGL_PIPE_VERIFY alone, NOT `POISON || VERIFY`, for PinNoLiveHostWrites' reason
-        // above: PinRespecifyScopeCoversItsDeclaration is compiled under `#if
-        // MOBILEGL_PIPE_VERIFY` only, so in a plain split build the wire genuinely is compiled
-        // out and this case must skip rather than expect a death that cannot happen.
-        GTEST_SKIP() << "Fatal{PipeRespecifyScope} is a MOBILEGL_PIPE_VERIFY wire and is compiled out here";
-#elif !MGTEST_HAVE_FORK
-        GTEST_SKIP() << "no fork on this platform; the wire's verdict is std::abort()";
-#else
-        ApplierGuard guard;
-        ScopedResourceOps consumer;
-
-        const MGPipeHandle res{13, 2};
-        ASSERT_TRUE(MGPipeApplyResourceCreate(Tex2DDesc(res, 4, 2, 92)));
-
-        struct Drive {
-            const char* What;
-            bool HasPointer;
-            Uint16 PointerTarget;
-            Uint16 PointerLevel;
-            const char* Wanted;
-        };
-        // Declared: (kTex2DUpload, 1). Covered: nothing, the wrong level, the wrong face.
-        const Drive drives[] = {
-            {"a null pointer", false, 0, 0, "covers NOTHING (target=0, level=0)"},
-            {"the wrong level", true, kTex2DUpload, 0, "covers (target=258, level=0)"},
-            {"the wrong upload target", true, static_cast<Uint16>(kTex2DUpload + 0x0100u), 1,
-             "covers (target=514, level=1)"},
-        };
-        for (const Drive& drive : drives) {
-            const ChildResult child = RunInChild([&res, &drive]() {
-                MGPResourceDesc perLevel = Tex2DDesc(res, 4, 2, 92);
-                MGPipeSetRespecifiedLevel(perLevel, kTex2DUpload, 1, 2, 2, 1);
-                const MGPRespecifiedLevel named =
-                    MGPipeMakeRespecifiedLevel(drive.PointerTarget, drive.PointerLevel, 2, 2, 1);
-                MGPipeApplyResourceRespecify(perLevel, nullptr, drive.HasPointer ? &named : nullptr);
-            });
-            EXPECT_TRUE(DiedOfAbort(child)) << drive.What << ": " << DescribeStatus(child) << "; log: " << child.Log;
-            const std::string named = "Fatal{PipeRespecifyScope} resource_respecify {slot=13, gen=2}";
-            EXPECT_NE(child.Log.find(named), std::string::npos)
-                << drive.What << ": wanted \"" << named << "\"; log: " << child.Log;
-            EXPECT_NE(child.Log.find("declares a per-level respecify scope (target=258, level=1)"), std::string::npos)
-                << drive.What << ": the refusal must print the DECLARED range; log: " << child.Log;
-            EXPECT_NE(child.Log.find(drive.Wanted), std::string::npos)
-                << drive.What << ": wanted \"" << drive.Wanted << "\"; log: " << child.Log;
-        }
-#endif
-    }
 
     // M-D. The slot is the one number in the family that reaches an ALLOCATOR, so it is
     // policed like every other: a slot outside the table's bound is Fatal{ProtocolCorruption}
@@ -2159,81 +2083,7 @@ namespace {
     // record's own bound" - and that is asserted here as its own property rather than assumed
     // away. What makes the split reachable in a real lane is the clamp, and the clamp is a pure
     // function of the segment's size, which is what the walk below is driven at.
-    TEST(ResourceEmit, AWideBufferSubDataSplitsAtTheStageChunkBytes) {
-#if !MOBILEGL_BUILD_DISAGGREGATED
-        GTEST_SKIP() << "there is no stage segment to size a content chunk against without the "
-                        "transport built in";
-#else
-        EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytes(), 0u)
-            << "a unit process has no ClientSession, so the emitter must keep the record's own "
-               "bound rather than invent a cap";
-        EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytesFor(0), 0u);
 
-        // SessionSegmentSizes::StageBytes' default segment, and the three shapes the clamp has to get right:
-        // an ordinary arena, a segment below the floor, and a segment equal to it.
-        constexpr Uint64 kStage = 32ull * 1024ull * 1024ull;
-        constexpr Uint64 kChunk = kStage / 4;
-        EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytesFor(kStage), kChunk);
-        EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytesFor(4096), 4096u);
-        // The floor may NEVER lift the cap above the arena itself: a 4096-byte cap over a 1 KiB
-        // segment would stage the very blob the encoder refuses.
-        EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytesFor(1024), 1024u);
-
-        std::vector<std::pair<Uint64, Uint64>> pieces;
-        const auto collect = [&](Uint64 at, Uint64 length) { pieces.emplace_back(at, length); };
-        const auto checkCoverage = [&](Uint64 whole, Uint64 cap) {
-            EXPECT_GE(pieces.size(), 4u) << "a range of " << whole << " bytes was not cut at a " << cap << " byte cap";
-            Uint64 covered = 0;
-            Uint64 expectedAt = 0;
-            for (const auto& piece : pieces) {
-                EXPECT_EQ(piece.first, expectedAt) << "the pieces are not contiguous and ascending";
-                EXPECT_LE(piece.second, cap) << "a piece is bigger than the stage chunk";
-                EXPECT_GT(piece.second, 0u);
-                covered += piece.second;
-                expectedAt += piece.second;
-                // And every piece the walk produced has to be encodable by the record builder -
-                // a piece the box refuses is a record the applier's bounds gate would abort on.
-                MGPSubData record{};
-                EXPECT_TRUE(MGPipeBuildSubDataRecord(MGPipeHandle{1, 1}, piece.first, piece.second, record,
-                                                     /*verbatimShadow=*/true))
-                    << "a piece the splitter produced does not fit one record";
-                EXPECT_EQ(MGPipeSubDataBufferOffset(record), piece.first);
-                EXPECT_EQ(MGPipeSubDataBufferSize(record), piece.second);
-            }
-            EXPECT_EQ(covered, whole) << "the split covered the range more or less than exactly once";
-        };
-
-        // Three chunks and a remainder: the smallest range that says the cap is being honored
-        // rather than the record's own bound - and at that bound the same range is ONE record,
-        // so what cuts it below is the stage chunk and nothing else.
-        constexpr Uint64 kThreeChunks = kChunk * 3 + 7;
-        pieces.clear();
-        ASSERT_TRUE(MGPipeForEachSubDataRecordRange(0, kThreeChunks, collect));
-        ASSERT_EQ(pieces.size(), 1u);
-        pieces.clear();
-        ASSERT_TRUE(MGPipeForEachSubDataRecordRange(0, kThreeChunks, collect, kChunk));
-        checkCoverage(kThreeChunks, kChunk);
-
-        // AND THE SHAPE THE TRACE PRODUCED: a whole 128 MiB arena - the size
-        // BufferObject::TryAdoptLargeStorage maps persistently - against the default 32 MiB
-        // segment. Sixteen pieces, every one of them smaller than the arena it is staged in.
-        constexpr Uint64 kArena = 128ull * 1024ull * 1024ull;
-        pieces.clear();
-        ASSERT_TRUE(MGPipeForEachSubDataRecordRange(0, kArena, collect, kChunk));
-        EXPECT_EQ(pieces.size(), kArena / kChunk);
-        checkCoverage(kArena, kChunk);
-
-        // A range that starts at a non-zero offset splits from there, as the plain-cap case
-        // above pins: the first piece is not special.
-        pieces.clear();
-        ASSERT_TRUE(MGPipeForEachSubDataRecordRange(1024, kChunk + 1, collect, kChunk));
-        ASSERT_EQ(pieces.size(), 2u);
-        EXPECT_EQ(pieces[0].first, 1024u);
-        EXPECT_EQ(pieces[0].second, kChunk);
-        EXPECT_EQ(pieces[1].first, 1024u + kChunk);
-        EXPECT_EQ(pieces[1].second, 1u);
-#endif
-    }
 
     // glBufferData(target, 0, NULL, usage): THE STORE IS DEFINED BY ITS SIZE ALONE. That is not
     // the orphaning idiom - the store exists and it is empty - so the respecify must define it
@@ -2255,67 +2105,7 @@ namespace {
     // THE DRIVE RUNS IN A CHILD, because the defect's verdict is std::abort() and a case that
     // aborts its own binary reports nothing. The child's three observations come back through a
     // probe file rather than through gtest, whose state a forked child must not be trusted with.
-    TEST(ResourceEmit, AZeroByteRespecifyDefinesTheStoreAndCarriesNoContent) {
-#if !MOBILEGL_BUILD_DISAGGREGATED
-        GTEST_SKIP() << "the arm that reads MappedData() as 'bytes to carry' is the split one; "
-                        "without the transport the respecify has no follow-up to get wrong";
-#elif !MGTEST_HAVE_FORK
-        GTEST_SKIP() << "no fork on this platform; the defect's verdict is std::abort()";
-#else
-        const std::string probePath = g_logPath + ".zerobyte-probe";
-        std::error_code ec;
-        std::filesystem::remove(probePath, ec);
-        std::fflush(nullptr);
-        const pid_t pid = ::fork();
-        ASSERT_GE(pid, 0);
-        if (pid == 0) {
-            PushArm arm;
-            // The transport is what puts this call on the split arm at all, and R-8's second
-            // half is the caps mirror: under split the resource family's liveness gate reads the
-            // mirror rather than the server's op table, and a placeholder mirror consumes
-            // nothing - so without this the create never goes out and there is no record for the
-            // respecify to land in.
-            MG_Config::Transport = MG_Config::TransportMode::InProcess;
-            MG_Pipe::MGPCaps caps{};
-            caps.CallMask = MG_Remote::MGCapsConsumerBits(MG_Pipe::kMGPipeSubsystemResources);
-            MG_Remote::Client::CapsMirrorInstance().Adopt(caps, MG_Backend::FormatCapabilityCache{},
-                                                          MobileGL::RendererInfo{}, String{}, BackendType::DirectGLES);
-            // The spy IS the applier's consumer here, so "no resource_subdata followed" is
-            // counted rather than inferred from a missing log line.
-            g_spy = SpyState{};
-            MG_Pipe::MGPipeSetResourceOps(&kSpyOps);
 
-            const SharedPtr<BufferObject> owner = MakeBuffer(1);
-            owner->Respecify(0, nullptr);
-
-            String observed = "no-handle";
-            const MGPipeHandle res = MGPipeResourceTrackerInstance().Find(*owner);
-            if (!MGPipeHandleIsNull(res) && MGPipeApplier().Resources.size() > static_cast<SizeT>(res.Slot)) {
-                const MGPipeResourceRecord& record = MGPipeApplier().Resources[res.Slot];
-                observed = "live=" + std::to_string(record.Live ? 1 : 0) +
-                           " width=" + std::to_string(record.Desc.Width) +
-                           " defined=" + std::to_string(record.Desc.HasDefinedContent) +
-                           " subdatas=" + std::to_string(g_spy.SubDatas);
-            }
-            std::ofstream out(probePath, std::ios::binary);
-            out << observed;
-            out.close();
-            ::_exit(0);
-        }
-        int status = 0;
-        ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-        const ChildResult child{status, ReadLog()};
-        ASSERT_FALSE(DiedOfAbort(child))
-            << "a zero-byte respecify aborted - the split arm carried an empty shadow as initial "
-               "content and the follow-up emitted nothing: "
-            << DescribeStatus(child) << "; log: " << child.Log;
-        std::ifstream in(probePath, std::ios::binary);
-        std::ostringstream probe;
-        probe << in.rdbuf();
-        EXPECT_EQ(probe.str(), "live=1 width=0 defined=1 subdatas=0")
-            << "the child observed \"" << probe.str() << "\"; log: " << child.Log;
-#endif
-    }
 
     // B-C2 FROM THE CLIENT'S SIDE, with a real BufferObject rather than a synthetic handle.
     // ResourceEmit.TheObjectRecordsSurviveAMakeCurrentAndOnlyTheWorkingStateIsReset drives the

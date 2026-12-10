@@ -34,7 +34,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -429,37 +428,7 @@ namespace MGITest {
         // GPU-written, once per read. MOBILEGL_IPC_PBO_READBACK_SYNC=1 puts the reply form back,
         // and this case must then fail on both counters - that is its red-once, recorded in
         // docs/archive/notes/p9/.
-        TEST_F(PackBufferReadbackScenario, APackBufferReadPostsNoReplyAndMarksTheBuffer) {
-            if (!Ready()) return;
-            const std::string split = SplitRuntimeSkipReason();
-            if (!split.empty()) GTEST_SKIP() << split;
-            constexpr int kWidth = 24, kHeight = 12;
-            AttachPatternRgba8(kWidth, kHeight);
-            if (HasFatalFailure()) return;
-            NewBuffer(GL_PIXEL_PACK_BUFFER, static_cast<std::size_t>(kWidth) * kHeight * 4, kFill);
-            // A warm-up read, so every state record the read's fill has to publish once is out
-            // of the way before the counted window opens.
-            glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            ASSERT_EQ(FirstGLError(), static_cast<GLenum>(GL_NO_ERROR));
-            constexpr int kReads = 4;
-            const SplitRuntimeState before = PeekSplitRuntime();
-            for (int i = 0; i < kReads; ++i)
-                glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            const SplitRuntimeState after = PeekSplitRuntime();
-            ASSERT_EQ(FirstGLError(), static_cast<GLenum>(GL_NO_ERROR));
-            EXPECT_EQ(after.replyPostings - before.replyPostings, 0u)
-                << "a read into a pack buffer published a reply-slot record: it took the reply form "
-                   "(MOBILEGL_IPC_PBO_READBACK_SYNC=1 does this on purpose)";
-            EXPECT_EQ(after.packBufferReadbackMarks - before.packBufferReadbackMarks,
-                      static_cast<unsigned long long>(kReads + 1))
-                << "every pack-buffer read marks its buffer GPU-written exactly once";
-            // And the bytes are still right after all of that.
-            std::vector<GLubyte> actual(static_cast<std::size_t>(kWidth) * kHeight * 4, 0);
-            glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(actual.size()), actual.data());
-            const auto corner = PatternRgba8(kWidth - 1, kHeight - 1, 0);
-            EXPECT_EQ(std::memcmp(actual.data() + actual.size() - 4, corner.data(), 4), 0);
-        }
+
 
     } // namespace
 } // namespace MGITest

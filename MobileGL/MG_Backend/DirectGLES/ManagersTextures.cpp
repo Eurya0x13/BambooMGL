@@ -443,10 +443,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // A shared image's EGLImage lives exactly as long as the name it was bound to.
-            m_sharedImage = nullptr;
-#endif
             g_GLESFuncs.glGenTextures(1, &m_backendTextureId);
             m_contextGeneration = g_backendContextGeneration;
             if (m_backendTextureId == 0) {
@@ -651,166 +647,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_syncedResourceSerial = storageSerial;
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // SHARED IMAGES. The client defined
-        // level 0 as WxH RGBA8 with no data and then attached the image; the record's descriptor
-        // still says so, but the texels are the image's, so nothing below may allocate or upload.
-        Bool BackendTextureObject::SyncSharedImageStorage(const MG_Pipe::MGPipeResourceRecord& record) {
-            const Uint64 imageId = record.SharedImageId;
-            if (imageId == 0) {
-                // Respecified away from the image. The ES name is an EGLImage sibling, which must not
-                // be redefined in place: the immutable flag sends the normal path through
-                // RecreateBackendTexture, and the EGLImage goes with the name it was bound to.
-                m_sharedImageId = 0;
-                m_isInitialized = false;
-                m_backendStorageImmutable = true;
-                return false;
-            }
-
-            // Steady state: bound to this image already (the serial moves with sub-data and with a
-            // metadata respecify, neither of which changes what the name samples). A failed bind is
-            // retried only once the record moves. Pending sub-data is the caller's
-            // (ReplaySharedImageUploads), after the image's sync state has been acquired.
-            if (m_sharedImageId == imageId && m_isInitialized &&
-                (m_sharedImage != nullptr || m_syncedResourceSerial == record.Serial)) {
-                m_syncedResourceSerial = record.Serial;
-                return true;
-            }
-
-            // A fresh mutable name: the current one may hold immutable storage (which no EGLImage
-            // can replace) or another image's sibling. RecreateBackendTexture also moves the FBO
-            // twins' attachment generation and forces the parameter resync the new name needs.
-            RecreateBackendTexture();
-            m_sharedImage = nullptr;
-            m_sharedImageId = imageId;
-            m_isInitialized = true;
-            // Whatever comes next redefines storage through a re-mint (see the imageId == 0 arm).
-            m_backendStorageImmutable = true;
-            m_syncedResourceSerial = record.Serial;
-
-            const TextureTarget target = BufferImpl::StagedTextureTargetForPipeTarget(record.Desc.Target);
-            if (ConvertTextureTargetToBackendGLEnum(target) != GL_TEXTURE_2D) {
-                MGLOG_E_ONCE("Shared image texture %u: target %s cannot take an EGLImage; left empty",
-                             record.Desc.GlNameForDiag, MG_Util::ConvertTextureTargetToString(target).c_str());
-                return true;
-            }
-            String why;
-            SharedImageImpl::EglImageRef image = SharedImageImpl::CreateEglImage(imageId, why);
-            if (image == nullptr) {
-                MGLOG_E_ONCE("Shared image texture %u: image %llu cannot be bound (%s); left empty",
-                             record.Desc.GlNameForDiag, static_cast<unsigned long long>(imageId), why.c_str());
-                return true;
-            }
-            Bind(GL_TEXTURE_2D);
-            if (SharedImageImpl::IsYuv(image)) {
-                // A YUV image is CONVERTED into the name's own RGBA8 level at each frame's first use
-                // (SharedImageImpl::ConvertYuvForSampling), never made its storage.
-                while (g_GLESFuncs.glGetError() != GL_NO_ERROR) {}
-                g_GLESFuncs.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, static_cast<GLsizei>(record.Desc.Width),
-                                           static_cast<GLsizei>(record.Desc.Height));
-                if (g_GLESFuncs.glGetError() != GL_NO_ERROR) {
-                    MGLOG_E_ONCE("Shared image texture %u: no %ux%u RGBA8 storage for YUV image %llu; left empty",
-                                 record.Desc.GlNameForDiag, record.Desc.Width, record.Desc.Height,
-                                 static_cast<unsigned long long>(imageId));
-                    return true;
-                }
-            } else if (!SharedImageImpl::TargetBoundTexture2D(image)) {
-                MGLOG_E_ONCE("Shared image texture %u: glEGLImageTargetTexture2DOES refused image %llu; left empty",
-                             record.Desc.GlNameForDiag, static_cast<unsigned long long>(imageId));
-                return true;
-            }
-            m_sharedImage = std::move(image);
-            m_sharedImageUploadsRgb = false;
-            // The shape the name now has: the descriptor's level 0, and that one level only.
-            m_prevTextureInfo = {static_cast<TextureInternalFormat>(record.Desc.InternalFormat),
-                                 record.Desc.Width,
-                                 record.Desc.Height,
-                                 record.Desc.Depth,
-                                 1,
-                                 0,
-                                 record.Desc.Samples,
-                                 record.Desc.FixedSampleLocations != 0};
-            return true;
-        }
-
-        // SUB-DATA ON A SHARED IMAGE IS WRITTEN INTO IT. An X server drawing with glamor uploads
-        // its clients' pixels (MIT-SHM / PutImage) into window pixmaps whose level 0 is a shared
-        // image, with glTexSubImage2D: the texels are in the staged store (the client defined the
-        // level without data, so only the uploaded boxes are covered), and they go into the
-        // EGLImage-backed name box by box. Every pending entry leaves the set either way, or the
-        // per-draw clean gate would never close. Called after AcquireForSampling, so the upload is
-        // ordered after the image's pending reads and writes like any other use.
-        void BackendTextureObject::ReplaySharedImageUploads(const MG_Pipe::MGPipeResourceRecord& record) {
-            if (record.PendingUploads.empty()) return;
-            Vector<std::pair<Uint16, Uint16>> keys;
-            Vector<std::pair<Uint16, MG_Pipe::MGPBox>> boxes;
-            keys.reserve(record.PendingUploads.size());
-            for (const auto& pending : record.PendingUploads) {
-                const Uint16 uploadHalf = MG_Pipe::MGPipeSubDataUploadTargetOf(pending.UploadTarget);
-                keys.emplace_back(uploadHalf, pending.Level);
-                if (pending.Level != 0) continue; // an image has one level
-                if (pending.Regions.empty()) {
-                    boxes.emplace_back(uploadHalf, pending.UnionBox);
-                } else {
-                    for (const auto& region : pending.Regions)
-                        boxes.emplace_back(uploadHalf,
-                                           MG_Pipe::MGPBox{region.X, region.Y, region.Z, region.W, region.H, region.D});
-                }
-            }
-            if (m_sharedImage != nullptr && !boxes.empty()) {
-                auto& store = MG_Record::ServerStagedTexture();
-                const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(record.Desc.Resource);
-                Bind(GL_TEXTURE_2D);
-                ScopedDefaultUnpackState unpackState;
-                BufferImpl::BindPixelUnpackBufferId(0);
-                for (const auto& [uploadHalf, box] : boxes) {
-                    Int rowTexels = 0;
-                    // A shared image is RGBA8 to every client that names it (the level the client
-                    // defined over it): four bytes a texel.
-                    const Uint8* bytes =
-                        store.CoveredBoxBytes(key, uploadHalf, 0, box.X, box.Y, box.W, box.H, 4, &rowTexels);
-                    if (bytes == nullptr) {
-                        MGLOG_E_ONCE("Shared image texture %u: an upload of %ux%u at (%d,%d) has no staged texels; "
-                                     "not written",
-                                     record.Desc.GlNameForDiag, box.W, box.H, box.X, box.Y);
-                        continue;
-                    }
-                    const Uint8* origin =
-                        bytes +
-                        (static_cast<SizeT>(box.Y) * static_cast<SizeT>(rowTexels) + static_cast<SizeT>(box.X)) * 4;
-                    if (!m_sharedImageUploadsRgb) {
-                        while (g_GLESFuncs.glGetError() != GL_NO_ERROR) {}
-                        g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, rowTexels);
-                        g_GLESFuncs.glTexSubImage2D(GL_TEXTURE_2D, 0, box.X, box.Y, static_cast<GLsizei>(box.W),
-                                                    static_cast<GLsizei>(box.H), GL_RGBA, GL_UNSIGNED_BYTE, origin);
-                        g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-                        // An image of an X format (no alpha) is an RGB8 texture to the driver, which
-                        // takes only RGB texels: this image's uploads are converted from now on.
-                        if (g_GLESFuncs.glGetError() != GL_INVALID_OPERATION) continue;
-                        m_sharedImageUploadsRgb = true;
-                    }
-                    Vector<Uint8> rgb(static_cast<SizeT>(box.W) * box.H * 3);
-                    for (Uint32 row = 0; row < box.H; ++row) {
-                        const Uint8* src = origin + static_cast<SizeT>(row) * static_cast<SizeT>(rowTexels) * 4;
-                        Uint8* dst = rgb.data() + static_cast<SizeT>(row) * box.W * 3;
-                        for (Uint32 x = 0; x < box.W; ++x) {
-                            dst[x * 3 + 0] = src[x * 4 + 0];
-                            dst[x * 3 + 1] = src[x * 4 + 1];
-                            dst[x * 3 + 2] = src[x * 4 + 2];
-                        }
-                    }
-                    g_GLESFuncs.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                    g_GLESFuncs.glTexSubImage2D(GL_TEXTURE_2D, 0, box.X, box.Y, static_cast<GLsizei>(box.W),
-                                                static_cast<GLsizei>(box.H), GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
-                    g_GLESFuncs.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-                }
-                MGLOG_I_ONCE("Shared image texture %u: sub-data written into its image (%s texels)",
-                             record.Desc.GlNameForDiag, m_sharedImageUploadsRgb ? "RGB" : "RGBA");
-            }
-            for (const auto& [uploadHalf, level] : keys)
-                ConsumePipeTextureUpload(record.Desc.Resource, uploadHalf, level);
-        }
-#endif
 
         // Stamps the same per-draw clean-gate keys a completed storage sync stamps, so a view
         // that needs no work costs the same nothing per draw that any other synced texture does.
@@ -1348,19 +1184,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         TwinRegistry<MG_State::GLState::ITextureObject, BackendTextureObject, MG_Pipe::MGPipeKind::Texture>
             g_backendTextureObjects;
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        void WritePendingSharedImageUploads() {
-            auto& applier = MG_Pipe::MGPipeApplier();
-            for (SizeT slot = 0; slot < applier.TextureResources.size(); ++slot) {
-                const auto& record = applier.TextureResources[slot];
-                if (!record.Live || record.SharedImageId == 0 || record.PendingUploads.empty()) continue;
-                const MG_Pipe::MGPipeHandle handle{static_cast<Uint32>(slot), record.Gen};
-                auto* twin = g_backendTextureObjects.FindByHandle(handle);
-                if (twin == nullptr || !*twin) continue;
-                (*twin)->SyncMipmapsToBackendByHandle(handle);
-            }
-        }
-#endif
 
         // P5e (id), CONTRACT-P5E §4.1. See Managers.h for the contract.
         BackendTextureObject* ResolveTextureTwin(MG_Pipe::MGPipeHandle res) {
@@ -1561,10 +1384,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // PipeTextureStorageRecordForRecord and CONTRACT-P5E.md §5.2.
             const MG_Pipe::MGPipeResourceRecord* storage = PipeTextureStorageRecordForRecord(record);
             if (storage == nullptr) return false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // Never clean while bound to a shared image: see IsDrawSyncClean.
-            if (m_sharedImage != nullptr) return false;
-#endif
             // SyncMipmapsToBackend's own early-out, verbatim.
             if (!m_isInitialized || m_syncedResourceSerial == 0 || m_syncedResourceSerial != storage->Serial ||
                 !storage->PendingUploads.empty()) {

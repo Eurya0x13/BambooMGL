@@ -93,7 +93,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // P13 W4a (§1.4): an ALIASING store (monolith's record arm) is refreshed through
                 // the frontend - the writeback lands in the shadow the base points into. Any other
                 // non-copying store has no marks to answer.
-                if (MG_Config::RecordArmAliasesFrontend()) return RefreshAliasedStoreFromGpu(resource, res, site);
+                return RefreshAliasedStoreFromGpu(resource, res, site);
                 return SplitHostBytes(resource);
             }
             if (!CanTouchGLNow() || resource.id == 0 || !resource.storageInitialized || resource.pendingRespecify ||
@@ -252,14 +252,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
         std::atomic<Uint64> g_vaoTwinDestructionGeneration{0};
-#endif
 
         BackendVertexArrayObject::~BackendVertexArrayObject() {
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             g_vaoTwinDestructionGeneration.fetch_add(1, std::memory_order_relaxed);
-#endif
             if (InProcessTeardown()) {
                 return; // see InProcessTeardown(): the driver may be unloaded already
             }
@@ -561,9 +557,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (!emitAttributes && !indexBufferDirty) {
                 return;
             }
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             ++m_nativeBindingRevision;
-#endif
             // P14: ONLY THE BUFFER SET MOVED (a Minecraft chunk draw: same layout, next chunk's
             // buffer). The driver VAO's enable flags are a function of the configuration alone,
             // and the last full walk left them exactly as this configuration wants them, so the

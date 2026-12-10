@@ -168,7 +168,6 @@ namespace MobileGL::MG_Util::PipeStats {
         Counter g_frameCount{0};
         // P6 gate 8's second histogram, and push-only for the same reason its accessor is: its
         // only sampler is the wire encoder, which a pull build does not compile.
-        Counter g_totalStagedBlobBuckets[kStagedBlobHistogramBuckets];
 
         // Window bases: the run totals as of the previous summary line. Only ever touched
         // from OnPresent()/Shutdown() (the present thread), so plain integers.
@@ -181,8 +180,6 @@ namespace MobileGL::MG_Util::PipeStats {
         // The gauges' storage. Relaxed atomics like every other counter here: the publisher is
         // the GL thread at a frame boundary and the reader is whoever formats the line, which
         // under split can be the apply thread.
-        Counter g_gauges[static_cast<Uint32>(Gauge::Count)] = {};
-        constexpr Uint32 kGaugeCount = static_cast<Uint32>(Gauge::Count);
 
         // Frames per summary line, latched by Init() from MOBILEGL_PIPE_STATS_PERIOD.
         Uint64 g_summaryPeriod = kDefaultSummaryFramePeriod;
@@ -222,9 +219,9 @@ namespace MobileGL::MG_Util::PipeStats {
         }
 
         const char* const kByteClassNames[kByteClassCount] = {
-            "stage-buffer",         "stage-texture",      "stage-ubo-global",    "stage-ubo-named",
-            "stage-vertex-client",  "stage-index-client", "stage-indirect-cmd",  "persistent-map-push",
-            "residual-value-block", "cso-blob-bytes",     "stage-segment-bytes",
+            "stage-buffer",         "stage-texture",      "stage-ubo-global",   "stage-ubo-named",
+            "stage-vertex-client",  "stage-index-client", "stage-indirect-cmd", "persistent-map-push",
+            "residual-value-block", "cso-blob-bytes",
         };
         const char* const kCallClassNames[kCallClassCount] = {
             "draws",
@@ -243,19 +240,7 @@ namespace MobileGL::MG_Util::PipeStats {
             "client-tex-upload-emissions",
             "tex-remint-pulls",
             "resident-subdata-emissions",
-            "residual-pulls",
-            "server-verb-boundaries",
-            "wire-records",
-            "wire-indirect-native-draws",
-            "wire-indirect-cpu-expansions",
-            "wire-indirect-barriers",
-            "wire-host-waits",
-            "wire-host-waits-indirect",
-            "wire-host-wait-us",
-            "wire-indirect-native-dispatches",
             "resource-readbacks",
-            "applier-resets",
-            "object-deaths",
         };
         const char* const kGateNames[kGateCount] = {
             "espryt-render-state", "espryt-texture-sync-list", "espryt-unit-bindings-epoch",
@@ -277,7 +262,7 @@ namespace MobileGL::MG_Util::PipeStats {
         // render-state CSO BIND count, and two different numbers under one grep is how a
         // recorded baseline stops meaning anything.
         const char* const kByteClassShort[kByteClassCount] = {
-            "buf", "tex", "ubog", "ubon", "vtxc", "idxc", "icmd", "pmap", "resid", "csob-blob", "seg",
+            "buf", "tex", "ubog", "ubon", "vtxc", "idxc", "icmd", "pmap", "resid", "csob-blob",
         };
         const char* const kGateShort[kGateCount] = {"ers", "etl", "eub", "mfp", "mpm", "mdt"};
 
@@ -305,12 +290,6 @@ namespace MobileGL::MG_Util::PipeStats {
             }
             g_frameCount.store(0, std::memory_order_relaxed);
             g_windowBaseFrames = 0;
-            for (Uint32 i = 0; i < kStagedBlobHistogramBuckets; ++i) {
-                g_totalStagedBlobBuckets[i].store(0, std::memory_order_relaxed);
-            }
-            for (Uint32 i = 0; i < kGaugeCount; ++i) {
-                g_gauges[i].store(0, std::memory_order_relaxed);
-            }
         }
 
         void EmitSummaryLine() {
@@ -325,53 +304,11 @@ namespace MobileGL::MG_Util::PipeStats {
         }
 
         void WriteJsonDump() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // ---- THE DUMP PATH IS ROLE-DERIVED, AND THIS BLOCK IS WHY IT IS INSIDE A GUARD ----
-            //
-            // Same reason as the log path it mirrors: under `spawn` there are two processes with
-            // two independent sets of counters, each reaching PipeStats::Shutdown(), and one
-            // configured path would have the second truncate and overwrite the first. A reader
-            // would then hold one role's numbers under a name that claims to be the run's, which is
-            // worse than a missing file because nothing about it looks wrong.
-            //
-            // THE BASE NAME RESOLVES TO NO FILE, deliberately. `<base>.client.json` and
-            // `<base>.server.json` are what exist; opening the bare configured name fails loudly.
-            // That is the log sink's own design ("with both names moved, an un-updated reader gets
-            // ENOENT and says so") and it is the right trade here too: a caller that has not been
-            // updated gets an error it must look at, rather than a file that is silently half a run.
-            //
-            // THE RULE IS NOT COPIED. MG_Util/Debug/Log.cpp owns `<stem>.<role><ext>` and exports
-            // it; a second implementation is a second thing to keep in step, and the one that falls
-            // behind opens a path nothing writes and reads as "the counters never dumped".
-            //
-            // ---- AND G1 IS WHY THE PULL ARM BELOW IS THE ORIGINAL, STATEMENT FOR STATEMENT ----
-            //
-            // A monolith build has exactly ONE role, so deriving the path there is a no-op - but
-            // "a no-op" is not "no bytes", and the gate caught three separate leaks as this was
-            // written. They are worth recording because none is guessable from the code:
-            //
-            //   1. deriving UNCONDITIONALLY put a std::string temporary and a call into the
-            //      monolith body: .text +24 bytes.
-            //   2. guarding it but keeping ONE shared `String` local in both arms still reds: the
-            //      two arms are different code even when they compute the same value, and
-            //      `Shutdown()` came out one byte different.
-            //   3. rewriting the two MGLOG_W format strings to name both the base and the derived
-            //      path moved .rodata by 64 bytes, because a literal is a literal in whichever
-            //      branch it sits and .rodata is measured too.
-            //
-            // So the rule for this file is stronger than "guard the new code": the OLD code must be
-            // left alone, character for character, and every addition lives inside the `#if`.
-            const String path = RoleDerivedJsonDumpPathForTesting();
-            if (path.empty()) {
-                return;
-            }
-#else
             // The monolith arm, byte for byte as it was. Do not "tidy" this into the arm above.
             const String& path = MG_Config::Features.PipeStatsFile;
             if (path.empty()) {
                 return;
             }
-#endif
             std::ofstream out(path, std::ios::out | std::ios::trunc);
             if (!out) {
                 MGLOG_W("PipeStats: could not open MOBILEGL_PIPE_STATS_FILE='%s' for writing", path.c_str());
@@ -395,27 +332,10 @@ namespace MobileGL::MG_Util::PipeStats {
                               ? kDefaultSummaryFramePeriod
                               : static_cast<Uint64>(MG_Config::Features.PipeStatsPeriod);
         if (g_pipeStatsEnabled) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // THE ROLE-DERIVED PATH IS WHAT IS PRINTED, not the base name. An operator reading
-            // this banner wants to know which file the run will write, and under split the base
-            // name is not it - printing the base would send them to a path that is deliberately
-            // never opened (see WriteJsonDump).
-            //
-            // THE PULL ARM OF THIS `#if` IS THE ORIGINAL LINE, and the split arm repeats the same
-            // format literal rather than sharing one, for the reason WriteJsonDump's header spells
-            // out: a shared literal or a shared temporary is a byte the monolith build gains for a
-            // branch it can never take. Two copies of one format string in two arms of one `#if` is
-            // the price G1 charges for adding anything to this file at all.
-            const String dumpPath = RoleDerivedJsonDumpPathForTesting();
-            MGLOG_I("MGPipe stats: counters ON (MOBILEGL_PIPE_STATS), summary every %llu frames%s%s",
-                    static_cast<unsigned long long>(g_summaryPeriod), dumpPath.empty() ? "" : ", JSON dump to ",
-                    dumpPath.c_str());
-#else
             MGLOG_I("MGPipe stats: counters ON (MOBILEGL_PIPE_STATS), summary every %llu frames%s%s",
                     static_cast<unsigned long long>(g_summaryPeriod),
                     MG_Config::Features.PipeStatsFile.empty() ? "" : ", JSON dump to ",
                     MG_Config::Features.PipeStatsFile.c_str());
-#endif
         }
     }
 
@@ -444,18 +364,9 @@ namespace MobileGL::MG_Util::PipeStats {
         Bump(g_totalCalls[index], count);
     }
 
-    // A STORE, NOT A BUMP, and the difference is the whole reason these are a separate kind.
-    // The publisher hands over its OWN run total (a maximum, or a count it has been keeping
-    // since the session opened), so accumulating deltas here would double every reading; and a
-    // maximum is not additive at all. Publishing the same value twice is a no-op, which is
-    // what makes it safe to call at every frame boundary.
-    void PublishGauge(Gauge gauge, Uint64 value) {
-        g_gauges[static_cast<Uint32>(gauge)].store(value, std::memory_order_relaxed);
-    }
 
-    Uint64 GaugeValue(Gauge gauge) {
-        return Read(g_gauges[static_cast<Uint32>(gauge)]);
-    }
+
+
 
     void CountGate(Gate gate, Bool hit) {
         const Uint32 index = static_cast<Uint32>(gate);
@@ -472,12 +383,7 @@ namespace MobileGL::MG_Util::PipeStats {
         Bump(g_totalPayloadBuckets[PayloadBucketOf(bytes)], 1);
     }
 
-    // P6 gate 8's staged-blob distribution. A count, not a sum: the bytes already have a home
-    // in stage-segment-bytes, and what this exists to answer is the SHAPE (how many blobs there
-    // were and how big each one was), which a total cannot express.
-    void RecordStagedBlobBytes(Uint64 bytes) {
-        Bump(g_totalStagedBlobBuckets[PayloadBucketOf(bytes)], 1);
-    }
+
 
     void OnPresent() {
         // Every frame accumulator is EXCHANGED for zero, and the exchanged value is what gets
@@ -546,9 +452,7 @@ namespace MobileGL::MG_Util::PipeStats {
     Uint64 TotalPayloadBucket(Uint32 bucket) {
         return bucket < kPayloadHistogramBuckets ? Read(g_totalPayloadBuckets[bucket]) : 0;
     }
-    Uint64 TotalStagedBlobBucket(Uint32 bucket) {
-        return bucket < kStagedBlobHistogramBuckets ? Read(g_totalStagedBlobBuckets[bucket]) : 0;
-    }
+
     Uint64 FrameCount() {
         return Read(g_frameCount);
     }
@@ -648,84 +552,6 @@ namespace MobileGL::MG_Util::PipeStats {
         // monolith by construction, and zero under split too until the server publishes
         // kCapResidentSubData off its own wire resource table (MG_Backend/Init.cpp).
         line += " rsd=" + std::to_string(calls[static_cast<Uint32>(CallClass::ResidentSubDataEmissions)]);
-        // rsp is P5's residual-pull count: reads, on the server side, of a PipeInputs field no
-        // pushed record supplies, answered out of the client's residual fill under the verb
-        // barrier. It is the SIZE OF THE P6/P7/P8 DEBT and it is published on this line rather
-        // than only at teardown because the number an operator needs is per frame: a debt that
-        // tracks the draw count is a pull inside a loop, and one that tracks the frame count is
-        // a pull per verb. Zero in every monolith lane by construction.
-        line += " rsp=" + std::to_string(calls[static_cast<Uint32>(CallClass::ResidualPulls)]);
-        // P5e (gl), ID-115: `vbs` is the server's verb-boundary stamp count, and it is on this
-        // line so that "strict was armed on this entry" is a number a lane can read rather than
-        // an inference from an absence. Everything strict checks is downstream of that stamp and
-        // the monolith arm never stamps, so a green lane with vbs=0 says only that the mechanism
-        // never ran. It is deliberately NOT rsp: rsp reaches zero when the phase SUCCEEDS, so a
-        // positive control built on it would fail on the day the debt is paid.
-        line += " vbs=" + std::to_string(calls[static_cast<Uint32>(CallClass::ServerVerbBoundaries)]);
-        // The control records the server applied in this window (see the CallClass enum).
-        line += " ar=" + std::to_string(calls[static_cast<Uint32>(CallClass::ApplierResets)]);
-        line += " od=" + std::to_string(calls[static_cast<Uint32>(CallClass::ObjectDeaths)]);
-        // P6 GATE 8's SECOND NUMBER (CONTRACT-P6.md §9 item 8): records/frame AFTER chunking, i.e.
-        // the count of records the wire encoder actually committed this window rather than the
-        // number of times an emitter was asked for one. The gap between the two is the whole
-        // point of the counter: once the stage chunk budget landed, one application call can
-        // produce several records, so `wrec` is what a frame really costs SEG_CMD and the
-        // emitter-side counts can no longer answer it. It follows the line's ordinary
-        // per-frame/window rule - the run total when the window held no Present - like every
-        // field that is not one of the gauges, and the label says which it is.
-        //
-        // `wrec/f` AND NOT `wrec` ALONE, so the deliverable reads off the line directly. Both are
-        // printed because the pair is self-checking: a per-frame figure whose window total is not
-        // its numerator times the frame count is a formatting bug, and a per-frame figure over a
-        // window with no Present in it is the 47x overstatement PipeStatsTest already pins.
-        line += " wrec=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireRecords)]);
-        line += " wrec/f=" + (perFrame ? FormatFixed2(calls[static_cast<Uint32>(CallClass::WireRecords)], windowFrames)
-                                       : std::to_string(calls[static_cast<Uint32>(CallClass::WireRecords)]));
-        // P5's three wire gauges, and THEY ARE RUN TOTALS on a line whose every other field is
-        // a window - see the Gauge enum for the argument. `maxrec` is R-10's proof obligation
-        // (BRIEF 8 item 3): the largest single record this run wrote, in BYTES, beside the cap
-        // it has to stay under so nobody has to multiply MOBILEGL_IPC_RING_MB by hand. `maxcap`
-        // reads 0 when this process has no wire producer, which is what a monolith lane prints
-        // and is NOT the same statement as "the cap is zero".
-        //
-        // ringwraps / ringwaits are R-9's: SEG_CMD wrap pads and SEG_STAGE waits on retiredSeq.
-        // A small-ring lane whose ringwraps stays 0 ran the default lane's workload under a
-        // different environment block, which is exactly what exit gate E3(e) was recorded as
-        // NOT having proved (joint-v1.md 6).
-        line += " maxrec=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::MaxRecordBytes)]));
-        line += " maxcap=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::MaxRecordBytesCap)]));
-        line += " ringwraps=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWraps)]));
-        line += " ringpads=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWrapPads)]));
-        line += " ringwaits=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWaits)]));
-        // P5d round 3's wait ledger, on a bracket of its own so one grep reads the whole
-        // family, and RUN TOTALS like the gauges above it for the same reason: both sides
-        // publish a monotone counter of their own, and a windowed difference of two counters
-        // published by two threads at two different moments is not a quantity either of them
-        // ever held. `srv`/`cli` are entries into Doorbell::Wait; `srvpark`/`clipark` are the
-        // subset that stopped spinning and blocked. Read them as a ratio: parks near zero means
-        // the spin budget is covering the handoff, parks tracking the waits means it is not and
-        // every verb is paying a futex round trip.
-        line += "] wait[srv=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ServerWaits)]));
-        line += " srvpark=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ServerParks)]));
-        line += " cli=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ClientWaits)]));
-        line += " clipark=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ClientParks)]));
-        // P7 wave 4 M2: the Magma wire arm's buffer stores (see the Gauge enum). RUN MAXIMA on
-        // a windowed line for the wait ledger's reason and one more: the number that matters is
-        // the peak INSIDE a frame, which no swap-time sample can see.
-        line += "] wbuf[wbufs=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireBuffers)]));
-        line += " wlivepk=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireStoresPeak)]));
-        line += " wdefpk=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireDeferredBytesPeak)]));
-        line += " wdefsync=" + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireDeferredSyncs)]));
-        // P8-D: the Magma wire arm's indirect draws and its host-access waits, windowed like the
-        // other CallClass fields (per window, not per frame: the create fixtures hold one frame).
-        line += "] windr[wind=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireIndirectNativeDraws)]);
-        line += " wixp=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireIndirectCpuExpansions)]);
-        line += " wibar=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireIndirectBarriers)]);
-        line += " whw=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireHostWaits)]);
-        line += " whwi=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireHostWaitsIndirect)]);
-        line += " whwus=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireHostWaitMicros)]);
-        // P8-SV: the indirect dispatches, on the same bracket (their barriers are in `wibar`).
-        line += " wdsp=" + std::to_string(calls[static_cast<Uint32>(CallClass::WireIndirectNativeDispatches)]);
         line += "] gates[";
         for (Uint32 i = 0; i < kGateCount; ++i) {
             if (i != 0) {
@@ -780,57 +606,12 @@ namespace MobileGL::MG_Util::PipeStats {
                     ", \"miss\": " + std::to_string(Read(g_totalGateMiss[i])) + "}";
             json += (i + 1 == kGateCount) ? "\n" : ",\n";
         }
-        // The gauges, under their long names. Run totals here as on the summary line.
-        json += "  },\n  \"wire\": {\n";
-        json +=
-            "    \"max-record-bytes\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::MaxRecordBytes)])) +
-            ",\n";
-        json += "    \"max-record-bytes-cap\": " +
-                std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::MaxRecordBytesCap)])) + ",\n";
-        json += "    \"ring-wraps\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWraps)])) + ",\n";
-        json += "    \"ring-wrap-pads\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWrapPads)])) +
-                ",\n";
-        json += "    \"ring-waits\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::RingWaits)])) + ",\n";
-        // The wait ledger under its long names, same run totals as the summary line's wait[].
-        json +=
-            "    \"server-waits\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ServerWaits)])) + ",\n";
-        json +=
-            "    \"server-parks\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ServerParks)])) + ",\n";
-        json +=
-            "    \"client-waits\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ClientWaits)])) + ",\n";
-        json +=
-            "    \"client-parks\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::ClientParks)])) + ",\n";
-        // P7 wave 4 M2's four, run maxima / a run count as on the summary line's wbuf[].
-        json +=
-            "    \"wire-buffers\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireBuffers)])) + ",\n";
-        json +=
-            "    \"wire-stores-peak\": " + std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireStoresPeak)])) +
-            ",\n";
-        json += "    \"wire-deferred-bytes-peak\": " +
-                std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireDeferredBytesPeak)])) + ",\n";
-        json += "    \"wire-deferred-syncs\": " +
-                std::to_string(Read(g_gauges[static_cast<Uint32>(Gauge::WireDeferredSyncs)])) + "\n";
         json += "  },\n  \"cmd-bytes-per-draw-histogram\": [";
         for (Uint32 i = 0; i < kPayloadHistogramBuckets; ++i) {
             if (i != 0) {
                 json += ", ";
             }
             json += std::to_string(Read(g_totalPayloadBuckets[i]));
-        }
-        // P6 gate 8's two per-frame numbers have their JSON homes where every other ByteClass and
-        // CallClass already does - the `bytes` and `calls` blocks above, under their long names
-        // (stage-segment-bytes, wire-records) - so there is nothing to add for them here. The
-        // staged-blob DISTRIBUTION does need one: it is the per-blob distribution after chunking,
-        // first measured through this dump, and like the draw-payload histogram above it is a run-total
-        // distribution, which is exactly what Tracy cannot plot and this dump exists to carry.
-        // Bucket 0 is "0 bytes" and bucket n>0 is [2^(n-1), 2^n): the same edges PayloadBucketOf
-        // gives both histograms, so the two are read the same way.
-        json += "],\n  \"staged-blob-bytes-histogram\": [";
-        for (Uint32 i = 0; i < kStagedBlobHistogramBuckets; ++i) {
-            if (i != 0) {
-                json += ", ";
-            }
-            json += std::to_string(Read(g_totalStagedBlobBuckets[i]));
         }
         json += "]\n}\n";
         return json;
@@ -844,18 +625,5 @@ namespace MobileGL::MG_Util::PipeStats {
         ResetCounters();
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    String RoleDerivedJsonDumpPathForTesting() {
-        // The SAME expression WriteJsonDump and the Init banner use, reached through the same
-        // helper - so a change that stopped deriving at either site has to change this too, and the
-        // test reds. That is the whole point: see the header for why asserting on RoleLogPath
-        // directly was not a control.
-        if (MG_Config::Features.PipeStatsFile.empty()) {
-            return String();
-        }
-        return MG_Util::Debug::RoleLogPath(MG_Config::Features.PipeStatsFile.c_str(),
-                                           MG_Util::Debug::CurrentThreadRole());
-    }
-#endif
 
 } // namespace MobileGL::MG_Util::PipeStats

@@ -21,37 +21,12 @@
 // emulation site whether it is running inside a server or in the monolith it was written for.
 #include <Config.h>
 
-#if MOBILEGL_PIPE_VERIFY
-// THE ONE PLACE THE PROGRAM ARCHIVE'S CODEC IS CALLED, and it is compiled into the VERIFY
-// build only. In monolith the archive does not travel - MGPProgramDesc's seven blob refs are
-// declared with Size 0 and the two structs ride beside the record through the entry point's
-// companion pointers - so a push build pays nothing for it and the header keeps its forward
-// declarations. The verify build serializes, deserializes and compares before storing, which
-// makes the codec LIVE CODE WITH A GATE rather than dead code with a unit test.
-#include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
-#endif
 
 // P7 wave 0: the seam the Magma wire funnels in MG_Backend die through. Declared in MG_Pipe and
 // DEFINED below, so MG_Backend names no MG_Remote symbol of its own to reach Session::Fail. P13 W5:
 // in every build, for the record arm's fail / latch half.
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Pipe/PipeClientSeam.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-// R-6's tier gate. One spelling, asked at the one place the decline is decided. Outside the
-// MOBILEGL_PIPE_VERIFY block above on purpose: the tier is a property of the BUILD, not of the
-// comparator, and a split build without the comparator still declines every acquisition.
-#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
-#include <MG_Remote/Client/AdoptTierChoice.h>
-// P5c (ct), CONTRACT-P5C.md §6 layer 2: MGPipeApplierReset's role guard asks
-// ServerLoop::OnApplyThread() - the one predicate that tells the GL thread from the thread
-// that owns g_applier under an active transport - and ClientSession::Active(), which is what
-// tells a live wire from a configured-but-wireless one (the bring-up window and the
-// server-role-only fixture: there the direct call is the only reset that exists).
-#include <MG_Remote/Client/ClientSession.h>
-#include <MG_Remote/Server/ServerLoop.h>
-#include <MG_Remote/Server/ServerSession.h>
-#include <MG_Remote/CapsCodec.h>
-#endif
 #include <MG_Backend/Record/StagedTextureStore.h>
 
 #include <algorithm>
@@ -71,7 +46,7 @@
 // shipped push build logs at error level and carries on from a DEFINED state, and the
 // applier counts the divergence so a unit case can see the wire fire there too. Only the
 // poison/verify arm writes the "Fatal{...}" marker G4 greps the retrace logs for.
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
 #define MGP_TRIP_WIRE_TAG(name) "Fatal{" name "}"
 #define MGP_TRIP_WIRE_REPORT(...)                                                                                      \
     do {                                                                                                               \
@@ -419,7 +394,7 @@ namespace MobileGL::MG_Pipe {
         // The PipeInputs fields that are pure functions of RenderStateParameters. The applier
         // derives them from the assembled working block instead of copying them from GLContext:
         // each line transcribes the RenderState getter of the same name (RenderState.cpp), which
-        // GLContext's accessors forward to. MOBILEGL_PIPE_VERIFY's compare-at-read and
+
         // RenderStateSpans.DerivationMatchesTheFrontendGetters catch a transcription error.
         // ----------------------------------------------------------------------------
 
@@ -613,7 +588,6 @@ namespace MobileGL::MG_Pipe {
         MGPipeObjectRecords& g_defaultObjects = *new MGPipeObjectRecords{};
         MGPipeApplierState& g_defaultApplier = *new MGPipeApplierState(g_defaultObjects);
 
-        // Installed once by the session registry (MG_Remote/Server/SessionRuntime.cpp), never
         // replaced. Null in every process that serves no session, which is what keeps the
         // monolith's `MGPipeApplier()` a load and a branch.
         MGPipeApplierKeyResolver g_applierKeyResolver = nullptr;
@@ -1223,64 +1197,10 @@ namespace MobileGL::MG_Pipe {
 
         void PinNoLiveHostWrites(const MGPipeResourceRecord&, MGPipeHandle, const char*) {}
 
-#if MOBILEGL_PIPE_VERIFY
-        // Verify builds: a per-level respecify scope declared in the descriptor must match the
-        // `level` pointer. The wire escape (MG_Remote/Client/WireTables.cpp) writes the carrier
-        // from the pointer and the codec rebuilds the pointer from it. The applier drops pending
-        // uploads by the pointer, so a declared scope with a null pointer would take the
-        // whole-resource arm and eat every other level's texels, and a different pair would drop
-        // the wrong key; both show up only as missing pixels. One-directional: in-process emission
-        // (MG_Impl/Pipe/TextureEmit.h) leaves the carrier clear and states the scope in the
-        // pointer alone, which is legal.
-        void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc& desc, const MGPRespecifiedLevel* level,
-                                                   MGPipeHandle res, const char* call) {
-            if (MGPipeRespecifyIsWholeResource(desc)) return;
-            const Uint16 declaredTarget = MGPipeRespecifiedUploadTargetOf(desc);
-            const Uint16 declaredLevel = MGPipeRespecifiedLevelOf(desc);
-            if (level != nullptr && level->UploadTarget == declaredTarget && level->Level == declaredLevel) {
-                return;
-            }
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "PipeRespecifyScope") " %s {slot=%u, gen=%u}: the descriptor declares a per-level respecify "
-                                          "scope (target=%u, level=%u) and this call covers %s(target=%u, "
-                                          "level=%u), so a per-level producer is not covering the range it "
-                                          "declares",
-                call, res.Slot, res.Gen, static_cast<unsigned>(declaredTarget), static_cast<unsigned>(declaredLevel),
-                level == nullptr ? "NOTHING " : "", level == nullptr ? 0u : static_cast<unsigned>(level->UploadTarget),
-                level == nullptr ? 0u : static_cast<unsigned>(level->Level));
-        }
-#else
         void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc&, const MGPRespecifiedLevel*, MGPipeHandle,
                                                    const char*) {}
-#endif
 
-#if MOBILEGL_PIPE_VERIFY
-        // P5 b1's wire, and the one statement about HasLiveHostWrites that IS still always
-        // true once the field has a producer: the bit is the BUFFER family's. It answers "does
-        // this resource have a live host writer right now", which only a buffer can have - a
-        // texture's host writes are the unpack path's and are announced by the upload itself -
-        // and the two emitters that set it (MGPipeEmitResourceSubData,
-        // MGPipeEmitBufferSubDataResident) are both buffer-only. A texture sub-data carrying
-        // it is therefore an encoder that copied a field across payload halves, which is
-        // precisely the class of defect a shared record type invites.
-        //
-        // It replaces the always-false pin in a split build. That pin could not survive the
-        // producer it existed to announce; this one can, and unlike that one it is compiled in
-        // EVERY verify build, including build-verify-split - the matrix cell where the field
-        // can actually be non-zero.
-        void PinLiveHostWritesNamesABuffer(const MGPSubData& record, const char* call) {
-            if (record.HasLiveHostWrites == 0) return;
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "PipeLiveHostWritesTarget") " %s {slot=%u, gen=%u}: a record whose resource target is not a "
-                                                "buffer (target=%u) declares live host writes, and only the buffer "
-                                                "family has any",
-                call, record.Res.Slot, record.Res.Gen, record.Target);
-        }
-#else
         void PinLiveHostWritesNamesABuffer(const MGPSubData&, const char*) {}
-#endif
 
         // The one gate every content-carrying buffer write goes through. resource_subdata and
         // buffer_subdata_resident differ only in which backend hook takes the bytes and in the
@@ -1574,47 +1494,6 @@ namespace MobileGL::MG_Pipe {
             return record;
         }
 
-#if MOBILEGL_PIPE_VERIFY
-        // THE ARCHIVE'S ROUND TRIP, and it is a VERIFY-ONLY gate on a path that does not
-        // serialize anything in a shipped build. What it asks is the question a transport will
-        // ask on the first day it exists and nobody can ask afterwards: does the archive this
-        // client is publishing survive being turned into bytes and back? A field the codec
-        // skips in BOTH directions round-trips perfectly, which is why the unit suite reads the
-        // members back explicitly; what THIS adds is that it runs over every real program the
-        // verify lane links rather than over one hand-built instance.
-        void PinProgramArchiveRoundTrip(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts& link,
-                                        const MG_State::GLState::SpirvArtifacts& spirv) {
-            Vector<Uint8> encoded;
-            MG_State::GLState::EncodeProgramArtifacts(link, spirv, encoded);
-            MG_State::GLState::LinkArtifacts decodedLink;
-            MG_State::GLState::SpirvArtifacts decodedSpirv;
-            Vector<Uint8> reencoded;
-            const char* fault = nullptr;
-            if (encoded.empty()) {
-                fault = "the encoder produced no bytes for a program that has artifacts";
-            } else if (!MG_State::GLState::DecodeProgramArtifacts(encoded.data(), encoded.size(), decodedLink,
-                                                                  decodedSpirv)) {
-                fault = "the archive this client would put on the wire does not decode";
-            } else {
-                MG_State::GLState::EncodeProgramArtifacts(decodedLink, decodedSpirv, reencoded);
-                if (reencoded != encoded) {
-                    fault = "the archive does not survive its own round trip";
-                } else if (decodedLink.program != nullptr) {
-                    // The live glslang TProgram is the one member the tables deliberately omit;
-                    // a decode that reconstructed one would be carrying the compiler front end
-                    // across a boundary that exists to keep it on this side.
-                    fault = "the decoded archive carries a live program object";
-                }
-            }
-            if (fault == nullptr) return;
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "PipeVerifyDiffer") " program-archive create_shader_state {slot=%u, gen=%u}: %s (%llu bytes "
-                                        "encoded, %llu re-encoded)",
-                desc.Cso.Slot, desc.Cso.Gen, fault, static_cast<unsigned long long>(encoded.size()),
-                static_cast<unsigned long long>(reencoded.size()));
-        }
-#endif
     } // namespace
 
     // MGPipeApplier() is defined with the registry at the top of this file: it is the one
@@ -1650,14 +1529,6 @@ namespace MobileGL::MG_Pipe {
         // shape checks (a malformed record is Fatal on every backend) and before anything moves;
         // calls that start with a resolution, and the unit sets, ask first.
         Bool NoP4aConsumer() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-                const auto* session = MG_Remote::Server::ServerSession::Active();
-                if (session && session->CallMaskIsSet() &&
-                    MG_Remote::MGCapsServerConsumes(session->CallMask(), kMGPipeSubsystemTextureResources))
-                    return false;
-            }
-#endif
             if (g_resourceOps != nullptr) return false;
             ++MGPipeApplier().RefusedNoConsumer;
             return true;
@@ -1681,24 +1552,6 @@ namespace MobileGL::MG_Pipe {
     } // namespace
 
     void MGPipeApplierReset() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Under a transport the applier is server-private: the GL thread's reset crosses as the
-        // applier_reset record, and ServerVerbSink::OnApplierReset runs this on the apply thread.
-        // A direct call from a client-role thread (not the apply thread, not MGPipeServerArm())
-        // while a session is live writes server memory with no record behind it: a named Fatal.
-        // Before a session exists (before ClientSession::Start, or a ServerLoop fixture with no
-        // client) the direct call is the only reset there is. MGPipeSessionLive() and
-        // MGPipeServerArm() sit beside ClientSession::Active() and OnApplyThread(), not in their
-        // place: fixtures without a full session have only the latter two.
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-            (MG_Remote::Client::ClientSession::Active() != nullptr || MG_Pipe::MGPipeSessionLive()) &&
-            !MG_Remote::Server::ServerLoop::OnApplyThread() && !MG_Pipe::MGPipeServerArm()) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"g_applier\"} - MGPipeApplierReset() called "
-                    "off the apply thread with an active transport; under split the reset "
-                    "crosses as the applier_reset record (CONTRACT-P5C.md §5.1)");
-            std::abort();
-        }
-#endif
         MGPipeApplier().RenderStateCsos.clear();
         MGPipeApplier().BoundRenderStateCso = kMGPipeNullHandle;
         MGPipeApplier().ScatteredChunkBits = 0;
@@ -1912,17 +1765,10 @@ namespace MobileGL::MG_Pipe {
         MGPipeRenderStateCsoRecord* recordAt =
             RecordAt(MGPipeApplier().RenderStateCsos, desc.Cso.Slot, kMGPipeMaxRenderStateCsoSlots);
         if (recordAt == nullptr) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            MGPipeSessionFail(MGPipeFatalFamily::ProtocolCorruption,
-                              "MGPipe: Fatal{ProtocolCorruption, \"CreateRenderState.Cso.Slot\"} - "
-                              "create_render_state {slot=%u, gen=%u} is outside the record table bound (%u)",
-                              desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxRenderStateCsoSlots);
-#else
             MGP_TRIP_WIRE_REPORT(
                 "MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption") " create_render_state {slot=%u, gen=%u} is outside "
                                                                    "the record table bound (%u)",
                 desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxRenderStateCsoSlots);
-#endif
             return;
         }
         MGPipeRenderStateCsoRecord& record = *recordAt;
@@ -2011,9 +1857,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeApplySetPixelPackState(const MGPPixelPackState& pack) {
-#if MOBILEGL_PIPE_VERIFY
-        MGPipeApplier().VerifyPixelPack = pack.Pack;
-#endif
         MGPipeApplyAccess::PackState(gPipeInputs) = pack.Pack;
     }
 
@@ -2421,8 +2264,7 @@ namespace MobileGL::MG_Pipe {
         // `&& true` there and the codegen is unchanged). This was the only seam between the joint
         // inproc lane's 14/21 and 21/21: all seven PersistentCoherentMapScenario entries aborted
         // here (c1-v2.md 6).
-        if (fault == nullptr && record.Size != 0 && bytes == nullptr &&
-            MG_Config::Transport == MG_Config::TransportMode::Monolith) {
+        if (fault == nullptr && record.Size != 0 && bytes == nullptr && true) {
             fault = "a non-empty flush carries no bytes";
         }
         if (fault != nullptr) {
@@ -2541,12 +2383,6 @@ namespace MobileGL::MG_Pipe {
         // the flag exists to announce, and the wire is what refuses to let it arrive unnamed.
         PinNoLiveHostWrites(*record, handle.Handle, "map_persistent");
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // The emulated tier has its own shadow and never borrows a backend pointer.
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith && MG_Remote::Client::AdoptTierIsEmulate()) {
-            return nullptr;
-        }
-#endif
 
         // NO SERIAL MOVES and NO DESCRIPTOR CHANGES: the donation re-mints the backend's own
         // driver object, which is a server-local event that the backend's own id generation
@@ -2596,55 +2432,6 @@ namespace MobileGL::MG_Pipe {
         }
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    Bool MGPipeApplyAdoptExternal(const MGPHandleOnly& handle, void* ahb, Uint64 size) {
-        // The same kind verdict unmap_persistent gives: a store is the buffer family's.
-        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " adopt_external {slot=%u, gen=%u}: a T0 store is the buffer family's "
-                                          "and the handle names another kind (%u)",
-                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
-            return false;
-        }
-        MGPipeResourceRecord* record = ResolveResource("adopt_external", handle.Handle);
-        if (record == nullptr) return false;
-        // The store the AHB replaces is the record's whole extent; a handle whose width moved
-        // (a respecify the client has not caught up with) is not this store any more.
-        if (size == 0 || size != record->Desc.Width) return false;
-        // The same pin map_persistent takes: adoption is where a producer of live host writes
-        // would attach, and T0 attaches none - the client writes the AHB through its lock, as a
-        // monolith client writes its adopted map, and the applier is told nothing either way.
-        PinNoLiveHostWrites(*record, handle.Handle, "adopt_external");
-        if (g_resourceOps == nullptr || g_resourceOps->ImportExternal == nullptr) return false;
-        if (!g_resourceOps->ImportExternal(handle.Handle, ahb, size)) return false;
-        record->HasLiveHostWrites = false; // as map_persistent's mint: the adoption ends the state
-        return true;
-    }
-
-    void* MGPipeApplyDonateInProcess(const MGPHandleOnly& handle) {
-        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
-            MGP_TRIP_WIRE_REPORT(
-                "MGPipe: " MGP_TRIP_WIRE_TAG(
-                    "ProtocolCorruption") " donate_in_process {slot=%u, gen=%u}: a T0 store is the buffer family's "
-                                          "and the handle names another kind (%u)",
-                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
-            return nullptr;
-        }
-        MGPipeResourceRecord* record = ResolveResource("donate_in_process", handle.Handle);
-        if (record == nullptr || record->Desc.Width == 0) return nullptr;
-        // adopt_external's pin, for adopt_external's reason: the client writes the donated store
-        // directly, as a monolith client writes its adopted map.
-        PinNoLiveHostWrites(*record, handle.Handle, "donate_in_process");
-        if (g_resourceOps == nullptr || g_resourceOps->DonateInProcess == nullptr) return nullptr;
-        void* base = g_resourceOps->DonateInProcess(handle.Handle, record->Desc.Width);
-        if (base != nullptr) {
-            record->HasLiveHostWrites = false;
-            MGPipeNoteResidentMapBase(handle.Handle, base);
-        }
-        return base;
-    }
-#endif
 
     // ================================================================================
     // The five vertex-input entry points.
@@ -3080,7 +2867,7 @@ namespace MobileGL::MG_Pipe {
         // BY VALUE, INCLUDING borderColorForm. All three border representations are always
         // numerically populated, so the value alone cannot say which driver entry point to use,
         // and the backend's redundancy filter compares all four. The three trailing padding
-        // bytes are why MOBILEGL_PIPE_VERIFY compares this FIELD BY FIELD through
+
         // PipeFields.def's MGP_FIELDS_SamplerParameters rather than as bytes.
         record.Params = *parameters;
     }
@@ -3408,72 +3195,6 @@ namespace MobileGL::MG_Pipe {
         ++record->BindingsSerial;
     }
 
-    // ---------------------------------------------------------------------------------
-    // P5e: the barriered predicate and the applier's current-record flag (§2.1, §4.4)
-    // ---------------------------------------------------------------------------------
-
-    Bool MGPipeBarriered(MGPWireOp op, const void* payload, const MGPipeApplierState& st) {
-        // 1. The static column. Every reply row, present, and the rows whose apply still pulls
-        //    a BARRIER_PULLED field or probes the client allocator.
-        if (MGPipeWaitClassFor(op) != kWaitNone) return true;
-        // 2. Escalation (i): an open transform-feedback span makes every verb inside it
-        //    barriered. XFB is not migrated by P5e - StartPendingTransformFeedback holds
-        //    frontend SharedPtrs across two verbs, which rule C forbids an applier entry point
-        //    outright - so the span keeps P5C's semantics and the cost on the steady Espryt
-        //    path is one bool test per draw.
-        if (MGPipeCallClassFor(op) == kCtxVerb && st.IsTransformFeedbackActive) return true;
-        // 3. Escalation (ii): a draw whose enabled attributes include a client-memory array.
-        //    The server uploads those bytes by dereferencing a raw client pointer, so the draw
-        //    cannot run ahead. Under run-ahead the client refuses it before it is published
-        //    (§5.1), so this clause is what the LOCKSTEP arm - where the draw is legal - uses.
-        if (op == MGPWireOp::DrawVbo && payload != nullptr) {
-            const auto& draw = *static_cast<const MGPDrawInfo*>(payload);
-            if ((draw.Flags & static_cast<Uint8>(kDrawClientArrays)) != 0) return true;
-            // A plain multi-draw is not escalated. Espryt's indirect multi-draw tiers resolve the
-            // GL_DRAW_INDIRECT_BUFFER binding from a handle (MultiDraw.cpp's
-            // BoundDrawIndirectBufferId) instead of reading client state, and the tier is chosen on
-            // the server per batch, so no clause both roles can compute would name the arm that
-            // needs it. Judge a new escalation by which arm pays for it (see MGPipeBarriered's
-            // declaration in PipeApply.h).
-        }
-        return false;
-    }
-
-    // Server-private and deliberately NOT a member of MGPipeApplierState: it is not per-context
-    // state the applier owns, it is "which record is the apply thread inside right now", and a
-    // reader (the allocator guard) that had to find the right context's applier first would be
-    // asking a harder question than the one it needs answered.
-    //
-    // TRUE IS THE DEFAULT AND THE LOCKSTEP ANSWER. On a server that does not publish
-    // kCapRunAheadApply every record is barriered, the client is parked in its own wait for
-    // each of them, and the two named exemption scopes of CONTRACT-P5C §3.1 keep working
-    // exactly as they do today. Nothing writes this until package id sets it from
-    // MGPipeBarriered in the sink's ApplyOne.
-    namespace {
-        thread_local Bool g_currentRecordBarriered = true;
-        // P5e (gl), ID-128. FALSE IS THE DEFAULT AND IT IS THE STRICT ANSWER: "this record was
-        // barriered by escalation" admits a pull that neither the wait class nor the retiring
-        // phase admits, so a reader that runs before any writer must say no. The stamp above
-        // defaults the other way because ITS safe answer is "the client is parked".
-        thread_local Bool g_currentRecordBarrieredByEscalation = false;
-    } // namespace
-
-    Bool MGPipeApplierCurrentRecordIsBarriered() {
-        return g_currentRecordBarriered;
-    }
-
-    void MGPipeApplierSetCurrentRecordBarriered(Bool barriered) {
-        g_currentRecordBarriered = barriered;
-    }
-
-    Bool MGPipeApplierCurrentRecordIsBarrieredByEscalation() {
-        return g_currentRecordBarrieredByEscalation;
-    }
-
-    void MGPipeApplierSetCurrentRecordBarrieredByEscalation(Bool escalated) {
-        g_currentRecordBarrieredByEscalation = escalated;
-    }
-
     // ================================================================================
     // The shader CSO, the two program bindings and the default uniform block.
     //
@@ -3522,11 +3243,6 @@ namespace MobileGL::MG_Pipe {
             return;
         }
 
-#if MOBILEGL_PIPE_VERIFY
-        // BEFORE STORING, so a lane that aborts here aborts on the record that was wrong rather
-        // than on the next one that reads it.
-        PinProgramArchiveRoundTrip(desc, *link, *spirv);
-#endif
 
         // P4a's belt, after the blob rule, the slot bound and the verify round trip - all three
         // are checks on the RECORD and stay honest on every backend - and before it is stored.
@@ -3760,12 +3476,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeUnmigratedEmulation(const char* name) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            MGLOG_F("MGPipe: Fatal{UnmigratedEmulation, \"%s\"}", name != nullptr ? name : "<null>");
-            std::abort();
-        }
-#endif
         (void)name;
     }
 } // namespace MobileGL::MG_Pipe

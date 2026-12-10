@@ -9,7 +9,7 @@
 // P13 W5: THE FATAL VOCABULARY WITHOUT THE WIRE. The record arm runs in a library that has no
 // MG_Remote (the FCL shape), and its deaths still need their family words: a staged store that
 // cannot answer, a record whose bounds are wrong. So the enum and its names are generated here
-// from FatalFamilies.def, and MG_Remote/FatalFamily.h keeps only what needs the protocol - the
+
 // projection of a family onto the seven-value wire FatalCode - and re-exports these names.
 
 #pragma once

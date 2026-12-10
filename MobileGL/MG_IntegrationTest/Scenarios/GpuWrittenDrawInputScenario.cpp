@@ -41,8 +41,6 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
-#include "../Harness/WireIndirectPeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -235,19 +233,7 @@ void main() {
                 for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
             }
 
-            // THE ARMS THIS FILE SKIPS, BY NAME: the monolith arm of a backend whose reason is
-            // non-null. Every split arm, and the inproc A/B, runs the case.
-            bool SkipBrokenMonolith(const char* espryt, const char* magma) {
-                // P13 W4a: a monolith on the record arm runs the split arm's code, so it runs the case.
-                const SplitRuntimeState runtime = PeekSplitRuntime();
-                if (runtime.transportName != "monolith" || runtime.dataArmIsRecord) return false;
-                const std::string backend = Gl().BackendName();
-                const char* why = backend == "DirectGLES" ? espryt : backend == "DirectVulkan" ? magma : nullptr;
-                if (why == nullptr) return false;
-                m_skipReason =
-                    "monolith " + backend + ": " + why + " (dev's fix, ID-P8-3) - this case gates the split arms";
-                return true;
-            }
+
             static constexpr const char* kUnsyncedCount =
                 "the *IndirectCount count is read from the frontend shadow without SyncGpuWrites "
                 "(OPEN-QUESTIONS 15)";
@@ -432,7 +418,6 @@ void main() {
 
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesAComputeShaderWroteSplitTheStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         BuildRestartScene(/*orphaned=*/false);
@@ -446,7 +431,6 @@ void main() {
     // ever staged for it, so the only copy of its bytes is the one the GPU holds.
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesAComputeShaderWroteIntoAnOrphanedStoreSplitTheStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         BuildRestartScene(/*orphaned=*/true);
@@ -463,7 +447,6 @@ void main() {
     // left triangle); sub-draw 1 is {7,3,4,5} (a restart, then the right triangle).
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesAComputeShaderWroteSplitEveryMultiDrawStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         BuildRestartScene(/*orphaned=*/false);
@@ -482,7 +465,6 @@ void main() {
     // nothing either.
     TEST_F(GpuWrittenDrawInputScenario, ACountAComputeShaderWroteDrivesMultiDrawElementsIndirectCount) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(kUnsyncedCount, nullptr)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const std::vector<GLfloat> vertices = HalvesVertices();
@@ -518,7 +500,6 @@ void main() {
 
     TEST_F(GpuWrittenDrawInputScenario, ACountAComputeShaderWroteDrivesMultiDrawArraysIndirectCount) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(kUnsyncedCount, kUnsyncedCount)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const std::vector<GLfloat> vertices = HalvesVertices();
@@ -555,7 +536,6 @@ void main() {
     // the left half (baseVertex 3), the compute shader moves it to the right half (9).
     TEST_F(GpuWrittenDrawInputScenario, ABaseVertexAComputeShaderWroteReachesGlBaseVertex) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(kUnsyncedBaseVertex, nullptr)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kBaseVertexVertex, kBaseVertexFragment);
         ASSERT_NE(program, 0u);
         const std::vector<GLfloat> vertices = HalvesVertices();
@@ -619,7 +599,6 @@ void main() { command[0] = 6u; command[1] = 1u; command[2] = 0u; command[3] = 3u
     // back at glEndTransformFeedback for the client; the server's own copy has to take it too.
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesATransformFeedbackCapturedSplitTheStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const char* varyings[] = {"idx"};
@@ -639,7 +618,6 @@ void main() { command[0] = 6u; command[1] = 1u; command[2] = 0u; command[3] = 3u
     // from its pre-capture bytes and the captured words, and its own copy has to keep the result.
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesAScatteredTransformFeedbackCapturedSplitTheStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const char* varyings[] = {"idx", "gl_SkipComponents1"};
@@ -658,7 +636,6 @@ void main() { command[0] = 6u; command[1] = 1u; command[2] = 0u; command[3] = 3u
     // ...and over indices IMAGE STORES wrote through a buffer texture on the element buffer.
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesImageStoresWroteSplitTheStrip) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(nullptr, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const GLuint compute = ComputeProgram(kImageStoreRestartIndices);
@@ -686,7 +663,6 @@ void main() { command[0] = 6u; command[1] = 1u; command[2] = 0u; command[3] = 3u
     // shader bumped once per surviving command, and that counter buffer is the parameter buffer.
     TEST_F(GpuWrittenDrawInputScenario, ACountAnAtomicCounterProducedDrivesMultiDrawElementsIndirectCount) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(kUnsyncedCount, nullptr)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         const GLuint compute = ComputeProgram(R"(#version 430 core
@@ -742,7 +718,6 @@ void main() {
     // writes each double as its two IEEE-754 words (low word 0), so it needs no fp64 itself.
     TEST_F(GpuWrittenDrawInputScenario, DoubleVerticesAComputeShaderWroteAreNarrowedFromTheWrittenBytes) {
         if (!Ready()) return;
-        if (SkipBrokenMonolith(kUnsyncedDoubles, kSyncMidRecording)) GTEST_SKIP() << m_skipReason;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
         // Four vertices, x then y, all 100.0: a strip wholly off the surface.
@@ -791,68 +766,6 @@ void main() {
     // memory, which is the only reason the words are read on the CPU at all. On a phone that was a
     // multi-minute hang (62bfe461). The positive control is the same draw with a client-memory
     // attribute: there the words ARE needed, so the readback must still happen and still draw.
-    TEST_F(GpuWrittenDrawInputScenario, AnIndirectDrawWithNoClientArrayReadsNothingBack) {
-        if (!Ready()) return;
-        WireIndirectCounters before{};
-        if (!PeekWireIndirectCounters(&before)) GTEST_SKIP() << "no in-process counter peek on this platform";
-        const GLuint program = Program(kFlatVertex, kFlatFragment);
-        ASSERT_NE(program, 0u);
-        const std::vector<GLfloat> vertices = HalvesVertices();
-        BindVertices(vertices.data(), static_cast<GLsizeiptr>(vertices.size() * sizeof(GLfloat)));
-        constexpr int kCommands = 4;
-        Store(m_commands, GL_DRAW_INDIRECT_BUFFER, kCommands * sizeof(ArraysCommand), nullptr);
-        // Four copies of {6, 1, 3, 0}: the left half, four times.
-        WriteWithCompute(R"(#version 430 core
-layout(local_size_x = 1) in;
-layout(std430, binding = 0) buffer Commands { uint command[]; };
-void main() {
-    for (int i = 0; i < 4; ++i) {
-        command[4 * i + 0] = 6u; command[4 * i + 1] = 1u; command[4 * i + 2] = 3u; command[4 * i + 3] = 0u;
-    }
-}
-)",
-                         m_commands, 0, GL_COMMAND_BARRIER_BIT);
-        glBindVertexArray(m_vao);
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, m_commands);
-        PeekWireIndirectCounters(&before);
-        Image image = Render(program, [] { glMultiDrawArraysIndirect(GL_TRIANGLES, nullptr, kCommands, 0); });
-        WireIndirectCounters after{};
-        ASSERT_TRUE(PeekWireIndirectCounters(&after));
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(IsGreen(Half(image, 0))) << "the compute-written commands did not draw (" << Half(image, 0) << ")";
-        EXPECT_FALSE(IsGreen(Half(image, 1))) << "the right half drew: the commands were not the ones written";
-        EXPECT_EQ(after.resourceReadbacks - before.resourceReadbacks, 0u)
-            << "an indirect draw whose attributes all come from buffers read a buffer back into its "
-               "shadow; nothing on the CPU needs the command words for it";
 
-        // The positive control: attribute 0 from client memory, so the words size a snapshot.
-        WriteWithCompute(R"(#version 430 core
-layout(local_size_x = 1) in;
-layout(std430, binding = 0) buffer Commands { uint command[]; };
-void main() { command[0] = 6u; command[1] = 1u; command[2] = 3u; command[3] = 0u; }
-)",
-                         m_commands, 0, GL_COMMAND_BARRIER_BIT);
-        glBindVertexArray(m_vao);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(GLfloat), vertices.data());
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, m_commands);
-        if (FirstGLError() != 0u) {
-            // A context that refuses client-memory arrays has no snapshot for the control to need.
-            GTEST_SKIP() << "client-memory vertex arrays are refused here; the positive control has no subject";
-        }
-        PeekWireIndirectCounters(&before);
-        image = Render(program, [] { glMultiDrawArraysIndirect(GL_TRIANGLES, nullptr, 1, 0); });
-        ASSERT_TRUE(PeekWireIndirectCounters(&after));
-        EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(IsGreen(Half(image, 0))) << "the client-array control did not draw (" << Half(image, 0) << ")";
-        // The words are read from the frontend SHADOW by Espryt (and by every client that
-        // snapshots), so there the readback is required; Magma's monolith arm reads them from its
-        // own host-visible store and needs none, and asserting one there would be asserting a cost.
-        if (Gl().BackendName() == "DirectGLES" || PeekSplitRuntime().transportName != "monolith") {
-            EXPECT_GE(after.resourceReadbacks - before.resourceReadbacks, 1u)
-                << "the positive control read nothing back: either the counter is dead or the command "
-                   "words a client-array snapshot needs were taken from a stale shadow";
-        }
-    }
 
 } // namespace MGITest

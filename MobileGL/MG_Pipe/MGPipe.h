@@ -231,11 +231,14 @@ namespace MobileGL::MG_Pipe {
     // gBackendFunctionsTable.GL.* one name at a time.
 #include "generated/PipeThunks.inc"
 
-    // G3: wire records, their size assertions, and the applier's bounds precondition.
-#include "generated/PipeWire.inc"
-
-    // G4: the MOBILEGL_PIPE_VERIFY field-wise comparators.
-#include "generated/PipeVerify.inc"
+    // The in-process verb port uses the shared call catalog as its dispatch key.
+    enum class MGPipeOp : Uint16 {
+        kInvalid = 0,
+#define MGP_LOCAL_OP(name, payload, callClass, flags, waitClass) name,
+        MGP_CALL_LIST(MGP_LOCAL_OP)
+#undef MGP_LOCAL_OP
+        kOpCount,
+    };
 
     // G5: PipeInputs field ids and the per-verb poison generations.
 #include "generated/PipeFilled.inc"

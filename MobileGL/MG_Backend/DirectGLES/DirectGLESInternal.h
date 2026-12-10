@@ -9,7 +9,6 @@
 
 #pragma once
 #include "DirectGLES.h"
-#include "ContextEpoch.h"
 #include "MG_Util/X11/DisplayGuard.h"
 #include "EGL/egl.h"
 #include "MG_Util/Types.h"
@@ -35,16 +34,6 @@
 #include <MG_Backend/Record/StagedTextureStore.h>
 // The record arm's deaths and latches (MGPipeRecordFail / MGPipeRecordLatch), in every build.
 #include <MG_Pipe/PipeSessionFail.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-// Shared images: the registry the EGLImages are built from (SharedImageImpl below).
-#include <MG_Remote/Server/SharedImageRegistry.h>
-// Device loss ends the session through MG_Pipe's latch seam (LatchIfDeviceLost).
-#include <MG_Pipe/PipeSessionFail.h>
-#if defined(__ANDROID__)
-#include <android/hardware_buffer.h>
-#include <unistd.h>
-#endif
-#endif
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
@@ -404,9 +393,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys);
 
     void PrepareForDraw(DrawSyncFlags syncBit);
-#if !MOBILEGL_PIPE_VERIFY
     Bool TryPrepareIndexedDraw();
-#endif
 
     Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);
 
@@ -1036,11 +1023,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Bool Wait(Uint64 timeoutNs) const;
     };
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    namespace SharedImageImpl {
-        void PublishPendingReadsForPresent(NativePresentFence& fence);
-    } // namespace SharedImageImpl
-#endif
 
     // Deep enough for several sessions presenting in turn: a slot is only reused once its
     // fence has signaled (InsertFrameFence waits for it rather than dropping it).
@@ -1069,15 +1051,5 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Uint64 CurrentFrameSerial();
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    Bool LatchIfDeviceLost(const char* site, Bool debugKnob);
-#endif
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    namespace SharedImageImpl {
-#if defined(__ANDROID__)
-        using MG_Util::BackendLoader::HasExtensionWord;
-#endif
-    } // namespace SharedImageImpl
-#endif
 } // namespace MobileGL::MG_Backend::DirectGLES

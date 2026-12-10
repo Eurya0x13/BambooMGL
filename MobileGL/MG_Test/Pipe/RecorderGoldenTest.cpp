@@ -318,10 +318,10 @@ namespace {
 
     // ---- the verb session ------------------------------------------------------------------------
 
-    const char* WireOpName(MGPWireOp op) {
+    const char* OpName(MGPipeOp op) {
         switch (op) {
 #define MGL_REC_OP_NAME(Name, Payload, Class, Flags, Wait)                                                             \
-    case MGPWireOp::Name:                                                                                              \
+    case MGPipeOp::Name:                                                                                               \
         return #Name;
             MGP_CALL_LIST(MGL_REC_OP_NAME)
 #undef MGL_REC_OP_NAME
@@ -332,14 +332,14 @@ namespace {
 
     class RecordingVerbSession final : public MG_Record::VerbSession {
     public:
-        Uint64 EmitAndWait(MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
+        Uint64 EmitAndWait(MGPipeOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
                            Uint64 varTailBytes, void* replyOut, Uint64 replyBytes, Int32* statusOut,
                            Uint64* replySizeOut) override {
             const MGPipeVerbTail tail{varTail, varTailBytes};
             return EmitAndWaitTails(op, payload, payloadBytes, &tail, varTail != nullptr ? 1u : 0u, replyOut,
                                     replyBytes, statusOut, replySizeOut);
         }
-        Uint64 EmitAndWaitTails(MGPWireOp op, const void* payload, Uint64 payloadBytes, const MGPipeVerbTail* tails,
+        Uint64 EmitAndWaitTails(MGPipeOp op, const void* payload, Uint64 payloadBytes, const MGPipeVerbTail* tails,
                                 Uint32 tailCount, void* replyOut, Uint64 replyBytes, Int32* statusOut,
                                 Uint64* replySizeOut) override {
             Fnv hash;
@@ -351,7 +351,7 @@ namespace {
                     hash.Add(tails[i].Bytes, static_cast<SizeT>(tails[i].Size));
                 bytes += tails[i].Size;
             }
-            Note(WireOpName(op), hash, bytes);
+            Note(OpName(op), hash, bytes);
             // No backend lives here: every verb is answered ok, with zeroed reply bytes.
             if (replyOut != nullptr && replyBytes != 0) std::memset(replyOut, 0, static_cast<SizeT>(replyBytes));
             if (statusOut != nullptr) *statusOut = MGPipeReplySink::kStatusOk;
@@ -372,9 +372,9 @@ namespace {
         }
 
     private:
-        static void HashVerbPayload(Fnv& hash, MGPWireOp op, const void* payload, Uint64 payloadBytes) {
+        static void HashVerbPayload(Fnv& hash, MGPipeOp op, const void* payload, Uint64 payloadBytes) {
             if (payload == nullptr || payloadBytes == 0) return;
-            if (op == MGPWireOp::SetStorageBlockBinding && payloadBytes == sizeof(MGPStorageBlockBinding)) {
+            if (op == MGPipeOp::SetStorageBlockBinding && payloadBytes == sizeof(MGPStorageBlockBinding)) {
                 HashPayload(hash, static_cast<const MGPStorageBlockBinding*>(payload));
                 return;
             }

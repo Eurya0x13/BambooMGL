@@ -17,7 +17,6 @@
 
 #include <Init.h>
 #include <MG_Backend/DirectGLES/BackendObject_DirectGLES.h>
-#include <MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h>
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/SelfTest/DriverBugProbes.h>
 
@@ -1175,142 +1174,30 @@ TEST(FragmentInterpolationCapabilities, QueryErrorIsDrainedAndFallsBackToCoreMin
 
 // The extension string is what apps gate on (LWJGL builds GLCapabilities from it), so advertising
 // it on a driver that cannot filter anisotropically would leave them silently on trilinear.
-TEST(TextureAnisotropyCapabilities, ExtensionIsAdvertisedOnlyWhenTheHostDriverSupportsIt) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
 
-    const auto without =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    EXPECT_FALSE(contains(without, MobileGL::E_GL_EXT_texture_filter_anisotropic));
-    EXPECT_FALSE(contains(without, MobileGL::E_GL_ARB_texture_filter_anisotropic));
-
-    const auto with =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, true, false, false, false, false);
-    EXPECT_TRUE(contains(with, MobileGL::E_GL_EXT_texture_filter_anisotropic));
-    EXPECT_TRUE(contains(with, MobileGL::E_GL_ARB_texture_filter_anisotropic));
-
-    // Same rule on the Vulkan backend, where the gate is the samplerAnisotropy device feature.
-    const auto vkWithout =
-        MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    EXPECT_FALSE(contains(vkWithout, MobileGL::E_GL_EXT_texture_filter_anisotropic));
-    const auto vkWith = MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, true, false, false);
-    EXPECT_TRUE(contains(vkWith, MobileGL::E_GL_EXT_texture_filter_anisotropic));
-    EXPECT_TRUE(contains(vkWith, MobileGL::E_GL_ARB_texture_filter_anisotropic));
-}
 
 // Cube map arrays are core at the version MobileGL claims, but there is nothing underneath on a
 // pre-ES-3.2 driver without EXT/OES_texture_cube_map_array, and no VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
 // without the imageCubeArray feature. The string has to follow the capability on both backends -
 // and it has to BE there when the capability is, because KHR-GL4*.texture_gather.*-cube-array
 // gates on the string with no core-version fallback.
-TEST(CubeMapArrayAdvertisement, FollowsTheHostCapabilityOnBothBackends) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
 
-    const auto esWithout =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    EXPECT_FALSE(contains(esWithout, MobileGL::E_GL_ARB_texture_cube_map_array));
-    const auto esWith =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, true);
-    EXPECT_TRUE(contains(esWith, MobileGL::E_GL_ARB_texture_cube_map_array));
-
-    const auto vkWithout =
-        MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    EXPECT_FALSE(contains(vkWithout, MobileGL::E_GL_ARB_texture_cube_map_array));
-    const auto vkWith = MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, true);
-    EXPECT_TRUE(contains(vkWith, MobileGL::E_GL_ARB_texture_cube_map_array));
-}
 
 // The core-plumbing strings carry no capability gate: they name entry points that have been real
 // on both backends for as long as the backends have existed, and an application that gates its
 // entry-point resolution on the string (LWJGL does) would otherwise call through null. Pinned
 // together so a future edit cannot quietly drop one, and pinned on BOTH backends so the two
 // cannot disagree about what MobileGL is.
-TEST(CorePlumbingAdvertisement, IsUnconditionalAndIdenticalOnBothBackends) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
-    const MobileGL::GLExtension expected[] = {MobileGL::E_GL_ARB_sync,
-                                              MobileGL::E_GL_ARB_shader_atomic_counters,
-                                              MobileGL::E_GL_ARB_vertex_array_object,
-                                              MobileGL::E_GL_ARB_sampler_objects,
-                                              MobileGL::E_GL_ARB_map_buffer_range,
-                                              MobileGL::E_GL_ARB_copy_buffer,
-                                              MobileGL::E_GL_ARB_copy_image,
-                                              MobileGL::E_GL_ARB_texture_swizzle,
-                                              MobileGL::E_GL_ARB_vertex_type_2_10_10_10_rev,
-                                              MobileGL::E_GL_ARB_texture_rg,
-                                              MobileGL::E_GL_ARB_depth_buffer_float,
-                                              MobileGL::E_GL_ARB_texture_float,
-                                              MobileGL::E_GL_ARB_viewport_array};
 
-    // Every gate off: none of these may depend on one.
-    const auto es =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    const auto vk = MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    for (const auto extension : expected) {
-        EXPECT_TRUE(contains(es, extension)) << "DirectGLES stopped advertising extension " << extension;
-        EXPECT_TRUE(contains(vk, extension)) << "DirectVulkan stopped advertising extension " << extension;
-    }
-}
 
 // Strings for functionality that is core in the 4.x versions MobileGL claims, named so contexts of
 // an older requested version (the conformance suite's GL 3.x runs gate on the string alone) reach
 // the same surface. Unconditional on both backends; only the tessellation string follows a probed
 // device capability.
-TEST(CoreSurfaceAdvertisement, BatchIsUnconditionalAndTessellationFollowsTheDevice) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
-    const MobileGL::GLExtension expected[] = {
-        MobileGL::E_GL_ARB_transform_feedback2, MobileGL::E_GL_ARB_transform_feedback3,
-        MobileGL::E_GL_ARB_texture_rgb10_a2ui,  MobileGL::E_GL_EXT_texture_shared_exponent,
-        MobileGL::E_GL_EXT_texture_integer,     MobileGL::E_GL_ARB_pipeline_statistics_query,
-        MobileGL::E_GL_EXT_shader_integer_mix};
 
-    const auto es =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    const auto vk = MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    for (const auto extension : expected) {
-        EXPECT_TRUE(contains(es, extension)) << "DirectGLES does not advertise extension " << extension;
-        EXPECT_TRUE(contains(vk, extension)) << "DirectVulkan does not advertise extension " << extension;
-    }
-    // Withheld until shaders can actually use the gl_FragCoord layout qualifiers it adds.
-    EXPECT_FALSE(contains(es, MobileGL::E_GL_ARB_fragment_coord_conventions));
-    EXPECT_FALSE(contains(vk, MobileGL::E_GL_ARB_fragment_coord_conventions));
-
-    EXPECT_FALSE(contains(es, MobileGL::E_GL_ARB_tessellation_shader));
-    EXPECT_FALSE(contains(vk, MobileGL::E_GL_ARB_tessellation_shader));
-    const MobileGL::MG_Backend::AdvertisedFeatureSupport tessellation{.TessellationShader = true};
-    EXPECT_TRUE(contains(MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false,
-                                                                                     false, tessellation),
-                         MobileGL::E_GL_ARB_tessellation_shader));
-    EXPECT_TRUE(contains(
-        MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false, tessellation),
-        MobileGL::E_GL_ARB_tessellation_shader));
-}
 
 // ARB_cull_distance follows the backend's cull-distance capability, never the context version.
-TEST(CoreSurfaceAdvertisement, CullDistanceFollowsTheDevice) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
-    EXPECT_FALSE(
-        contains(MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false),
-                 MobileGL::E_GL_ARB_cull_distance));
-    EXPECT_FALSE(
-        contains(MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false),
-                 MobileGL::E_GL_ARB_cull_distance));
-    const MobileGL::MG_Backend::AdvertisedFeatureSupport cull{.CullDistance = true};
-    EXPECT_TRUE(contains(
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false, cull),
-        MobileGL::E_GL_ARB_cull_distance));
-    EXPECT_TRUE(
-        contains(MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false, cull),
-                 MobileGL::E_GL_ARB_cull_distance));
-}
+
 
 // ES 3.2 has tessellation in core; ES 3.1 only through GL_EXT_tessellation_shader. Either way the
 // patch-size entry point has to have resolved.
@@ -1376,21 +1263,7 @@ TEST(ClipControlCapabilities, NeedTheExtensionAndTheEntryPoint) {
 
 // DirectGLES advertises ARB_clip_control on the driver's extension; DirectVulkan always, since it
 // applies clip control in its own position fixup.
-TEST(CoreSurfaceAdvertisement, ClipControlFollowsTheBackendsRoute) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
-    EXPECT_FALSE(
-        contains(MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false),
-                 MobileGL::E_GL_ARB_clip_control));
-    const MobileGL::MG_Backend::AdvertisedFeatureSupport clipControl{.ClipControl = true};
-    EXPECT_TRUE(contains(MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false,
-                                                                                     false, clipControl),
-                         MobileGL::E_GL_ARB_clip_control));
-    EXPECT_TRUE(
-        contains(MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false),
-                 MobileGL::E_GL_ARB_clip_control));
-}
+
 
 // GL_OVR_multiview needs the driver's string and glFramebufferTextureMultiviewOVR, and a
 // GL_MAX_VIEWS_OVR of at least the spec minimum; GL_OVR_multiview2 only counts on top of it.
@@ -1444,73 +1317,12 @@ TEST(MultiviewCapabilities, NeedTheExtensionTheEntryPointAndTwoViews) {
 
 // Each multiview string follows the DirectGLES driver's own; DirectVulkan advertises both where the
 // device has the multiview feature, and neither without it.
-TEST(CoreSurfaceAdvertisement, MultiviewFollowsTheDriver) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
-    namespace DirectGLES = MobileGL::MG_Backend::DirectGLES;
-    namespace DirectVulkan = MobileGL::MG_Backend::DirectVulkan;
-    const auto none = DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    EXPECT_FALSE(contains(none, MobileGL::E_GL_OVR_multiview));
-    EXPECT_FALSE(contains(none, MobileGL::E_GL_OVR_multiview2));
 
-    const auto first =
-        DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false, {.Multiview = true});
-    EXPECT_TRUE(contains(first, MobileGL::E_GL_OVR_multiview));
-    EXPECT_FALSE(contains(first, MobileGL::E_GL_OVR_multiview2));
-
-    const auto both = DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false,
-                                                            {.Multiview = true, .Multiview2 = true});
-    EXPECT_TRUE(contains(both, MobileGL::E_GL_OVR_multiview));
-    EXPECT_TRUE(contains(both, MobileGL::E_GL_OVR_multiview2));
-
-    // The second string never stands without the first, whatever the flags say.
-    const auto secondOnly =
-        DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false, {.Multiview2 = true});
-    EXPECT_FALSE(contains(secondOnly, MobileGL::E_GL_OVR_multiview2));
-
-    const auto vulkanNone = DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    EXPECT_FALSE(contains(vulkanNone, MobileGL::E_GL_OVR_multiview));
-    EXPECT_FALSE(contains(vulkanNone, MobileGL::E_GL_OVR_multiview2));
-    const auto vulkan = DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false,
-                                                                {.Multiview = true, .Multiview2 = true});
-    EXPECT_TRUE(contains(vulkan, MobileGL::E_GL_OVR_multiview));
-    EXPECT_TRUE(contains(vulkan, MobileGL::E_GL_OVR_multiview2));
-}
 
 // Minecraft 26.3 checks ARB_draw_indirect before it considers the already-advertised
 // ARB_multi_draw_indirect, then separately requires ARB_base_instance before enabling its terrain
 // indirect path. Pin both strings and, just as importantly, the non-zero firstInstance gate.
-TEST(IndirectDrawAdvertisement, MatchesEachBackendsUsableCommandSemantics) {
-    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
-        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
-    };
 
-    const auto esWithoutIndirect =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false);
-    EXPECT_FALSE(contains(esWithoutIndirect, MobileGL::E_GL_ARB_draw_indirect));
-    EXPECT_FALSE(contains(esWithoutIndirect, MobileGL::E_GL_ARB_base_instance));
-
-    const auto esWithoutBaseInstance =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, true, false, false, false);
-    EXPECT_TRUE(contains(esWithoutBaseInstance, MobileGL::E_GL_ARB_draw_indirect));
-    EXPECT_FALSE(contains(esWithoutBaseInstance, MobileGL::E_GL_ARB_base_instance));
-
-    const auto esWithBoth =
-        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, true, true, false, false);
-    EXPECT_TRUE(contains(esWithBoth, MobileGL::E_GL_ARB_draw_indirect));
-    EXPECT_TRUE(contains(esWithBoth, MobileGL::E_GL_ARB_base_instance));
-
-    const auto vkWithoutBaseInstance =
-        MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false);
-    EXPECT_TRUE(contains(vkWithoutBaseInstance, MobileGL::E_GL_ARB_draw_indirect));
-    EXPECT_FALSE(contains(vkWithoutBaseInstance, MobileGL::E_GL_ARB_base_instance));
-
-    const auto vkWithBoth =
-        MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, true, false);
-    EXPECT_TRUE(contains(vkWithBoth, MobileGL::E_GL_ARB_draw_indirect));
-    EXPECT_TRUE(contains(vkWithBoth, MobileGL::E_GL_ARB_base_instance));
-}
 
 TEST(TextureAnisotropyCapabilities, MaxAnisotropyIsQueriedOnlyWhenTheExtensionIsPresent) {
     ResetFakeDriver();

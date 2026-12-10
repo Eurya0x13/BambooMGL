@@ -2,25 +2,16 @@ cmake_minimum_required(VERSION 3.22.1)
 
 project("MobileGL")
 
-set(MOBILEGL_BACKEND "BOTH" CACHE STRING "Renderer backends to compile")
-set_property(CACHE MOBILEGL_BACKEND PROPERTY STRINGS BOTH GLES VULKAN)
-if (NOT MOBILEGL_BACKEND MATCHES "^(BOTH|GLES|VULKAN)$")
-    message(FATAL_ERROR "MOBILEGL_BACKEND must be BOTH, GLES, or VULKAN")
+set(MOBILEGL_BACKEND "GLES" CACHE STRING "Renderer backend")
+set_property(CACHE MOBILEGL_BACKEND PROPERTY STRINGS GLES)
+if (NOT MOBILEGL_BACKEND STREQUAL "GLES")
+    message(FATAL_ERROR "BambooMGL supports only MOBILEGL_BACKEND=GLES")
 endif()
 set(MOBILEGL_HAS_DIRECT_GLES 1)
-set(MOBILEGL_HAS_DIRECT_VULKAN 1)
-if (MOBILEGL_BACKEND STREQUAL "GLES")
-    set(MOBILEGL_HAS_DIRECT_VULKAN 0)
-elseif (MOBILEGL_BACKEND STREQUAL "VULKAN")
-    set(MOBILEGL_HAS_DIRECT_GLES 0)
-endif()
+set(MOBILEGL_HAS_DIRECT_VULKAN 0)
 
-set(MOBILEGL_DEVELOPER_SUITE_DEFAULT OFF)
-if (MOBILEGL_BACKEND STREQUAL "BOTH")
-    set(MOBILEGL_DEVELOPER_SUITE_DEFAULT ON)
-endif()
-option(MOBILEGL_BUILD_TEST "Build MobileGL tests" ${MOBILEGL_DEVELOPER_SUITE_DEFAULT})
-option(MOBILEGL_BUILD_BENCHMARK "Build MobileGL benchmarks" ${MOBILEGL_DEVELOPER_SUITE_DEFAULT})
+option(MOBILEGL_BUILD_TEST "Build MobileGL tests" OFF)
+option(MOBILEGL_BUILD_BENCHMARK "Build MobileGL benchmarks" OFF)
 # Headless end-to-end GPU scenarios (MobileGL/MG_IntegrationTest). They need a
 # real GPU/ICD to do anything, so they are off by default for CI; every scenario
 # skips cleanly where there is none. Registered under the `integration-gpu`
@@ -31,23 +22,6 @@ option(MOBILEGL_ENABLE_TRACY      "Enable tracy for profiling"                  
 option(MOBILEGL_BUILD_TRACE_REPLAY "Build desktop apitrace replay runner"            OFF)
 option(MOBILEGL_TRACE_ANGLE_VARIANTS "Enable signed trace-APK ANGLE variant loading" OFF)
 option(MOBILEGL_IOS               "Build MobileGL for iOS instead of macOS when APPLE is set" OFF)
-# The disaggregated (two-process) shape, ON by default: the split is the development default and
-# the shipping library configures with -DMOBILEGL_BUILD_DISAGGREGATED=OFF. That OFF build must
-# stay byte-comparable to a tree without MG_Remote at all: nothing under MobileGL/MG_Remote/ is
-# compiled, no include path is added, and no library is linked, so
-# `nm --defined-only libMobileGL.so | grep -i MG_Remote` is empty. That emptiness is one of the
-# two byte-level equalities the plan's validation gates keep (section 10.3).
-option(MOBILEGL_BUILD_DISAGGREGATED "Build the MG_Remote transport layer (two-process shape)" ON)
-# The in-process split shape (ARCHITECTURE.md §16), ON by default with the option above: both
-# roles in ONE process, talking over the same SEG_CMD ring and the same G3 codec a spawned server
-# would use. It IMPLIES MOBILEGL_BUILD_DISAGGREGATED (below) and additionally admits the
-# role-isolation shims that only make sense when the two roles share an address space. It is a
-# SUPERSET, never a substitute: MOBILEGL_TRANSPORT=inproc is what selects the shape at run time,
-# and this option only decides whether the shims are compiled in.
-option(MOBILEGL_BUILD_DISAGGREGATED_INPROC "Compile the in-process (one-process, two-role) split shims; implies MOBILEGL_BUILD_DISAGGREGATED" ON)
-option(MOBILEGL_BUILD_SERVER_SPIKE "Build the P0 spike-A MobileGLServer delivery-chain executable (Android only)" OFF)
-option(MOBILEGL_BUILD_EXTMEM_PROBE "Package tools/spikes/extmem_probe as libMobileGLExtmemProbe.so for the trace APK's exec hook (P11 A3, Android only)" OFF)
-option(MOBILEGL_EXTMEM_PROBE_AS_SERVER "Spike only (P11 B2 step 1): also package the probe as libMobileGLServer.so, the real server as libMobileGLServerReal.so" OFF)
 # The PipeInputs strangler (ARCHITECTURE.md 9.2) is finished: since P13 every build pushes, and
 # there is neither an option nor a macro for it (W3a removed the option, W3b the `#if` guards and
 # the definition). A -DMOBILEGL_PIPE_PUSH=OFF (or the OFF that every pre-P13 build tree holds in its
@@ -58,7 +32,6 @@ if (DEFINED CACHE{MOBILEGL_PIPE_PUSH} AND NOT "$CACHE{MOBILEGL_PIPE_PUSH}")
                     "ignored - every build pushes now")
 endif()
 unset(MOBILEGL_PIPE_PUSH CACHE)
-option(MOBILEGL_PIPE_VERIFY "Compile SnapshotFromGLContext() and the G4 per-verb shadow comparator; never shipped" OFF)
 # Track H's old-versus-new arm (ARCHITECTURE.md 9.6) - MOBILEGL_PIPE_LEGACY_MEMOS - retired with the
 # pull path in P13 W3b: the pre-handle memo arm is no longer compiled anywhere. Named and dropped,
 # like MOBILEGL_PIPE_PUSH=OFF above (every pre-P13 tree holds the old default ON in its cache).
@@ -68,7 +41,6 @@ if (DEFINED CACHE{MOBILEGL_PIPE_LEGACY_MEMOS} AND "$CACHE{MOBILEGL_PIPE_LEGACY_M
 endif()
 unset(MOBILEGL_PIPE_LEGACY_MEMOS CACHE)
 set(MOBILEGL_LOG_ACTIVE_LEVEL "MOBILEGL_LOG_LEVEL_INFO" CACHE STRING "MobileGL active log level macro")
-set(MOBILEGL_VULKAN_LIBRARY "" CACHE FILEPATH "Vulkan loader/MoltenVK library to link for iOS builds")
 
 if (ANDROID)
     set(MOBILEGL_BUILD_TEST       OFF CACHE BOOL "Build MobileGL tests"      FORCE)
@@ -270,44 +242,6 @@ execute_process(
 
 string(SUBSTRING "${GIT_COMMIT_HASH_FULL}" 0 7 GIT_COMMIT_HASH_SHORT)
 
-# --- the BUILD STAMP, and why it is a second pair rather than a fix to the first -------------
-#
-# GIT_COMMIT_HASH_SHORT MAY NOT MOVE. It is baked into glGetString(GL_VERSION)
-# (MG_Impl/GLImpl/Getter/GL_Getter.cpp), so redefining it changes an APPLICATION-VISIBLE GL
-# string and the pull build's .rodata - a behavior leak and a G1 break at once. The handshake
-# gets its own pair instead, consumed only by the ABI fingerprint, which no pull build compiles.
-#
-# PRESENT IS A FIRST-CLASS INPUT, not the emptiness of VALUE. "this build has no stamp" and
-# "this build's stamp is the empty string" are different claims, and a fingerprint that could
-# not tell them apart is how two unrelated builds agreed in the first place.
-#
-# -DMOBILEGL_BUILD_STAMP=<anything> (or the environment variable) overrides, because a tree git
-# cannot read is not always a tree whose commit is unknown - CI has ${GITHUB_SHA} in hand.
-set(MOBILEGL_BUILD_STAMP "" CACHE STRING "Explicit ABI-fingerprint build stamp when git cannot be read")
-set(MOBILEGL_BUILD_STAMP_VALUE "")
-if(NOT "${MOBILEGL_BUILD_STAMP}" STREQUAL "")
-    set(MOBILEGL_BUILD_STAMP_VALUE "${MOBILEGL_BUILD_STAMP}")
-elseif(NOT "$ENV{MOBILEGL_BUILD_STAMP}" STREQUAL "")
-    set(MOBILEGL_BUILD_STAMP_VALUE "$ENV{MOBILEGL_BUILD_STAMP}")
-elseif(MOBILEGL_GIT_STAMP_RESULT EQUAL 0 AND NOT "${GIT_COMMIT_HASH_FULL}" STREQUAL "")
-    set(MOBILEGL_BUILD_STAMP_VALUE "${GIT_COMMIT_HASH_FULL}")
-endif()
-
-if("${MOBILEGL_BUILD_STAMP_VALUE}" STREQUAL "")
-    set(MOBILEGL_BUILD_STAMP_PRESENT 0)
-    # A WARNING AND NOT A FATAL: a build with no stamp is still a usable build, it just cannot
-    # prove that a peer was built from the same tree. Saying so once at configure time is the
-    # difference between a known limitation and the silent one 4.2 found.
-    message(WARNING
-        "MobileGL: no build stamp. `git rev-parse HEAD` failed (result "
-        "'${MOBILEGL_GIT_STAMP_RESULT}') and MOBILEGL_BUILD_STAMP was not set, so the ABI "
-        "fingerprint cannot distinguish two builds of the same sizes from different commits - "
-        "which is exactly what a stale MOBILEGL_IPC_SERVER_PATH looks like. Pass "
-        "-DMOBILEGL_BUILD_STAMP=<commit> to restore it.")
-else()
-    set(MOBILEGL_BUILD_STAMP_PRESENT 1)
-endif()
-
 configure_file(
     ${CMAKE_SOURCE_DIR}/MobileGL/MG_Util/Miscellany/MGGitHash.h.in
     ${CMAKE_BINARY_DIR}/generated/MGGitHash.h
@@ -343,11 +277,6 @@ set(SPIRV_REFLECT_INSTALL        OFF CACHE BOOL "Whether to install" FORCE)
 # add_subdirectory(3rdparty/DiligentCore)
 add_subdirectory(3rdparty/glslang)
 add_subdirectory(3rdparty/SPIRV-Cross)
-add_subdirectory(3rdparty/Vulkan-Headers)
-if (MOBILEGL_HAS_DIRECT_VULKAN)
-    add_subdirectory(3rdparty/VulkanMemoryAllocator)
-    add_subdirectory(3rdparty/Vulkan-Utility-Libraries)
-endif()
 add_subdirectory(3rdparty/SPIRV-Reflect)
 
 set(XXHASH_BUILD_XXHSUM OFF)
@@ -407,8 +336,6 @@ set(SOURCE_FILES
     MobileGL/MG_Util/Converters/GLToMG/RenderStateEnumConverter.cpp
     MobileGL/MG_Util/Converters/GLToMG/ProgramEnumConverter.cpp
     MobileGL/MG_Util/Converters/MGToMG/TextureEnumConverter.cpp
-    MobileGL/MG_Util/Converters/MGToVk/RenderStateEnumConverter.cpp
-    MobileGL/MG_Util/Converters/MGToVk/TextureEnumConverter.cpp
 
     MobileGL/MG_Util/Classifiers/TextureEnumClassifier.cpp
 
@@ -466,11 +393,10 @@ set(SOURCE_FILES
     MobileGL/MG_Util/ShaderTranspiler/SpirvPasses/EmulateClipDistancePass.cpp
 
     MobileGL/MG_Util/BackendLoaders/OpenGL/Loader.cpp
-    MobileGL/MG_Util/BackendLoaders/Vulkan/Loader.cpp
 
-    MobileGL/MG_Util/SelfTest/DriverBugProbes.cpp
     MobileGL/MG_Util/SelfTest/PersistentBufferOrderingProbe.cpp
     MobileGL/MG_Util/SelfTest/DriverPost.cpp
+    MobileGL/MG_Util/SelfTest/DriverBugProbes.cpp
     MobileGL/MG_Util/SelfTest/DriverPostClipDistance.cpp
     MobileGL/MG_Util/SelfTest/DriverPostIterationRPWitness.cpp
     MobileGL/MG_Util/SelfTest/PrimitivesGeneratedNoXfbProbe.cpp
@@ -554,41 +480,6 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/MultiDraw.cpp
     MobileGL/MG_Backend/DirectGLES/NarrowIntegerSeeds.cpp
 
-    MobileGL/MG_Backend/DirectVulkan/DirectVulkan.cpp
-    MobileGL/MG_Backend/DirectVulkan/BackendObject_DirectVulkan.cpp
-    MobileGL/MG_Backend/DirectVulkan/MagmaSession.cpp
-    MobileGL/MG_Backend/DirectVulkan/VmaImpl.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRenderer.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererCopy.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererDevice.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererDraw.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererPipeline.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererPresent.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VulkanRendererSubmit.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireColorBlit.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmap.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireDraw.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireFramebuffer.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireMultisampleResolve.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireSharedImage.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireYuvImage.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/SwapchainObject.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/FrameContext.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/PipelineFactory.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/ProgramFactory.cpp
-        MobileGL/MG_Backend/DirectVulkan/Renderer/UniformManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/BufferArena.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkBufferManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VertexInputStateBuilder.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VertexInputStateFactory.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkBufferObject.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkTextureManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkTimerQueryManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkSamplerManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkClearManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/VkRenderPassManager.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/GpuProgressMarkers.cpp
-
     MobileGL/MG_State/GLState/Core.cpp
     MobileGL/MG_State/GLState/ShareGroupState.cpp
     MobileGL/MG_State/EGLState/Core.cpp
@@ -625,49 +516,6 @@ set(SOURCE_FILES
     MobileGL/MG_State/GLState/RenderbufferState/RenderbufferState.cpp
 )
 
-# ---------------------------------------------------------------------------
-# MG_Remote (disaggregated transport). Everything below is gated: with the
-# option OFF not one file here is compiled and no include path is added.
-# ---------------------------------------------------------------------------
-
-# MOBILEGL_BUILD_DISAGGREGATED_INPROC implies MOBILEGL_BUILD_DISAGGREGATED. A normal
-# variable, not a forced cache write, for the reason the two implications below give: an
-# operator's cache entry stays theirs and only this configure is shadowed. Ordered BEFORE the
-# flatbuffers guard so that a missing submodule turns BOTH off together - an INPROC build
-# with the transport shadowed off would compile a role-isolation shim over no roles.
-if (MOBILEGL_BUILD_DISAGGREGATED_INPROC AND NOT MOBILEGL_BUILD_DISAGGREGATED)
-    message(STATUS "MobileGL: MOBILEGL_BUILD_DISAGGREGATED_INPROC=ON forces "
-                   "MOBILEGL_BUILD_DISAGGREGATED ON for this configure")
-    set(MOBILEGL_BUILD_DISAGGREGATED ON)
-endif()
-
-# FlatBuffers is a submodule and its runtime is header-only. Guard both ways:
-# a checkout without the submodule must configure and build, just without the
-# disaggregated shape, rather than fail with a missing-header error a hundred
-# lines later. Note this only checks for the RUNTIME headers - flatc is never
-# built here (see scripts/gen_protocol.py).
-if (MOBILEGL_BUILD_DISAGGREGATED AND
-    NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/flatbuffers/include/flatbuffers/flatbuffers.h")
-    message(WARNING
-        "MOBILEGL_BUILD_DISAGGREGATED=ON but 3rdparty/flatbuffers/include is missing. "
-        "Run `git submodule update --init 3rdparty/flatbuffers`. Building without the "
-        "disaggregated shape for this configure; the cached ON takes effect once the "
-        "submodule is present.")
-    # A NORMAL variable, deliberately not `CACHE BOOL ... FORCE`: forcing OFF into the cache
-    # made the plain re-configure after `git submodule update` stay OFF with no message at
-    # all. Shadowing the cache entry for this configure only keeps the operator's ON where it
-    # was, so the next configure - with the submodule there - honors it.
-    set(MOBILEGL_BUILD_DISAGGREGATED OFF)
-    # And with it the shim option, or the `-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=1` below
-    # would still be defined over a build with no MG_Remote in it at all.
-    set(MOBILEGL_BUILD_DISAGGREGATED_INPROC OFF)
-endif()
-
-# P13 W5 (docs/archive/notes/p13/W5-DESIGN.md): the record arm is part of every library - the one without
-# MG_Remote (FCL's) runs it too. Its temporary guard, MOBILEGL_BUILD_RECORD_ARM, was folded away at
-# S8 (scripts/ci/retired_switches.py keeps it from coming back).
-
-message(STATUS "MobileGL: PipeInputs push ON, appending the MGPipe fill sources")
 list(APPEND SOURCE_FILES
     MobileGL/MG_Backend/MGPipe/PipeInputs.cpp
     MobileGL/MG_Impl/Pipe/PipeFill.cpp
@@ -694,121 +542,10 @@ list(APPEND SOURCE_FILES
     MobileGL/MG_Pipe/PipeRoute.cpp
 )
 
-if (MOBILEGL_BUILD_DISAGGREGATED)
-    message(STATUS "MobileGL: disaggregated transport ON, appending MG_Remote sources")
-    list(APPEND SOURCE_FILES
-        MobileGL/MG_Remote/Transport/ShmLink.cpp
-        MobileGL/MG_Remote/Transport/LinkMetrics.cpp
-        MobileGL/MG_Remote/Transport/StreamLink.cpp
-        MobileGL/MG_Remote/Transport/Ring.cpp
-        MobileGL/MG_Remote/Transport/Doorbell.cpp
-        MobileGL/MG_Remote/Transport/ShmSegment.cpp
-        # Both platform halves are listed unconditionally and each is empty on
-        # the other OS, so neither can rot behind an `if (WIN32)` nobody
-        # configures.
-        MobileGL/MG_Remote/Transport/ShmSegmentPosix.cpp
-        MobileGL/MG_Remote/Transport/ShmSegmentWin32.cpp
-        MobileGL/MG_Remote/Transport/FdPassing.cpp
-        MobileGL/MG_Remote/Transport/InProcessTransport.cpp
-        MobileGL/MG_Remote/Transport/SocketTransport.cpp
-        MobileGL/MG_Remote/Transport/ControlInbox.cpp
-        # P9 W3: the server's log forward - a queue and a sender thread, graded by severity
-        # (<= WARN lossy, >= ERROR lossless and paced), so no logging thread writes the socket.
-        MobileGL/MG_Remote/Transport/LogForward.cpp
-        # Keeps MG_Util/Debug/Log.h - and through it the GL frontend's
-        # umbrella header - out of the header-only wire code (WireLog.h).
-        MobileGL/MG_Remote/Transport/WireLog.cpp
-        # P11 A1: the adopt tier settled at the handshake from the knob and the data plane, by
-        # both roles (so SERVER-partition code in the link ratchet, not the client's tracker).
-        MobileGL/MG_Remote/Transport/AdoptTier.cpp
-        # P11 B2: T0 - the client's AHardwareBuffer store and its hop descriptor (both roles).
-        MobileGL/MG_Remote/Transport/AdoptT0.cpp
-        # ---- P5: the three new directories ------------------------------
-        # Wire/   the G3 codec: MGPWireRec_* in and out of SEG_CMD, blobs and
-        #         var-tails in and out of SEG_STAGE.                    [w1]
-        # Client/ the emitting role: session, the 69-slot emit table, the
-        #         caps mirror.                                          [c1]
-        # Server/ the applying role: session, the applier bridge onto the
-        #         existing MGPipeApply* free functions, the apply thread. [v1]
-        #
-        # Every file below lands in P5 as a HEADER plus a .cpp of named
-        # Fatal stubs, so that all seven P5 packages compile and link on day
-        # one against signatures that cannot then move under them. A stub is
-        # MGLOG_F + std::abort, never a silent no-op: an unimplemented
-        # emitter that returns quietly is how a split lane runs monolith and
-        # goes green (ARCHITECTURE.md 10.3).
-        MobileGL/MG_Remote/CapsCodec.cpp
-        # P6 dl: the one place a session dies - Session::Fail's funnel (Fatal-family aware,
-        # publishes SessionFault, one telemetry point).
-        MobileGL/MG_Remote/FatalFunnel.cpp
-        MobileGL/MG_Remote/Wire/PipeWireCodec.cpp
-        MobileGL/MG_Remote/Client/ClientSession.cpp
-        # Whether the configured server is there at all, asked before a display is offered so the
-        # system's EGL/GLX/GBM loaders can move on to another implementation when it is not.
-        MobileGL/MG_Remote/Client/ServerProbe.cpp
-        MobileGL/MG_Remote/Client/EmitTables.cpp
-        MobileGL/MG_Remote/Client/CapsMirror.cpp
-        # P5 c1: the client role's BackendObject. pActiveBackendObject holds one of these
-        # under split (table 3); the hook that installs it is v1's, in MG_Backend/Init.cpp.
-        MobileGL/MG_Remote/Client/BackendObject_Remote.cpp
-        # P5 c1, ruling R-17: the ENCODE TWIN of gMGPipeWireRecordApply - the thirty-seven
-        # emitters installed over the two generated tables, which is what stops every
-        # resource/CSO/texture/program record executing synchronously on the GL thread under
-        # inproc. The monolith arm of the same routing is MG_Pipe/PipeRoute.cpp, in the
-        # PIPE_PUSH list above, because it must exist in a push build that has no MG_Remote.
-        MobileGL/MG_Remote/Client/WireTables.cpp
-        # P5 b1's two: the conservative GPU-write set the client must build because all six
-        # MarkGpuWritten producers are on the server's side of the line, and the
-        # block-granularity persistent-map push that tier T2 makes mandatory.
-        MobileGL/MG_Remote/Client/GpuWritePending.cpp
-        # P13 W5: the adoption tier's verdict (the tracker itself moved to the record arm below).
-        MobileGL/MG_Remote/Client/AdoptTierChoice.cpp
-        MobileGL/MG_Remote/Server/ServerSession.cpp
-        MobileGL/MG_Remote/Server/PipeApplier.cpp
-        MobileGL/MG_Remote/Server/ServerLoop.cpp
-        # P14 S2: the per-session runtime and the thread routing that lets one process serve
-        # several sessions (the real session a singleton accessor answers with on that
-        # session's own threads).
-        MobileGL/MG_Remote/Server/SessionRuntime.cpp
-        MobileGL/MG_Remote/Server/ServerMain.cpp
-        # P11 PAIR: a socket client's control and aux connections paired by the nonce each
-        # presents first (PairBind), not by arrival order - both unix supervisors take pairs here.
-        MobileGL/MG_Remote/Server/PairAcceptor.cpp
-        # P11 B2: T0's Offers on the aux socket, matched to their map_persistent records by seq.
-        MobileGL/MG_Remote/Server/AdoptInbox.cpp
-        # Shared images: server-allocated AHardwareBuffers exported to clients as dma-buf descriptors
-        # (docs/archive/notes/anland/plan-ahb-dmabuf.md).
-        MobileGL/MG_Remote/Server/SharedImageRegistry.cpp
-        MobileGL/MG_Remote/Server/ServerSpawn.cpp
-        # P5f fc: the value frame that replaced the control mailbox's function-pointer payload,
-        # and its codec against protocol.fbs's SurfaceOp/SurfaceReply (the spawn arm's seam).
-        MobileGL/MG_Remote/Server/SurfaceControlFrame.cpp
-        MobileGL/MG_Remote/Protocol/SurfaceOpCodec.cpp
-        # P12 (on-screen server window): the process-wide holder of the server's own window
-        # (the display Activity's SurfaceView on Android; nobody installs one on the host, so a
-        # ServerOwned request is refused by name there).
-        MobileGL/MG_Remote/Server/ServerDisplay.cpp
-        # Package-neutral C ABI for an APK that owns the server and its ANativeWindow.
-        MobileGL/MG_Remote/Server/EmbeddedServer.cpp
-    )
-endif()
-
-# P13 W5: the record arm's own sources, compiled into every library (MG_Remote or not).
 list(APPEND SOURCE_FILES
-    # P7 gate 5 (g5-msprobe): the Magma wire arm's two multisample depth/stencil resolve
-    # arms and the probe that measures the first against the second, shared by the
-    # renderer's bring-up and the Vulkan POST.
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthResolveProbe.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireE5RawCopy.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireCopySliceProbe.cpp
-    MobileGL/MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbe.cpp
-    # P5 b1: the block-granularity persistent-map push the record arm makes mandatory (T2).
     MobileGL/MG_State/GLState/BufferState/PersistentMapTracker.cpp
-    # P13 W5: the verb emitters and the monolith verb port, and the client GPU-write set
-    # they mark before a draw or a dispatch (MG_Record; EmitTables.cpp resolves the session).
     MobileGL/MG_Impl/Pipe/Verb/VerbPort.cpp
     MobileGL/MG_Impl/Pipe/Verb/GpuWriteSet.cpp
-    # The record verbs' consumer (ServerVerbSink under a transport is this plus the session's).
     MobileGL/MG_Backend/Record/RecordVerbSink.cpp
 )
 
@@ -827,14 +564,6 @@ if (ANDROID)
         MobileGL/MG_Util/SelfTest/DriverBenchJni.cpp
         MobileGL/AndroidTestScenes.cpp
     )
-    if (MOBILEGL_BUILD_DISAGGREGATED)
-        # P12 (on-screen server window): the APK's MobileGLDisplayActivity - the in-process
-        # display server's thread, its SurfaceView's ANativeWindow in and out of ServerDisplay, and
-        # the geometry up-call. Split build only: nothing else has an in-process server to drive.
-        list(APPEND SOURCE_FILES
-            MobileGL/MG_Remote/Server/DisplayServerJni.cpp
-        )
-    endif()
 endif()
 
 if (WIN32)
@@ -844,17 +573,6 @@ if (WIN32)
     )
 endif()
 
-if (NOT MOBILEGL_HAS_DIRECT_GLES)
-    list(FILTER SOURCE_FILES EXCLUDE REGEX "^MobileGL/MG_Backend/DirectGLES/")
-endif()
-if (NOT MOBILEGL_HAS_DIRECT_VULKAN)
-    list(FILTER SOURCE_FILES EXCLUDE REGEX "^MobileGL/MG_Backend/DirectVulkan/")
-    list(REMOVE_ITEM SOURCE_FILES MobileGL/MG_Util/BackendLoaders/Vulkan/Loader.cpp)
-endif()
-
-# The shader-compile pool runs standalone Asio on real threads. This host's glibc (>= 2.34)
-# merged pthread into libc, so it links without asking, but the NDK and musl are not
-# guaranteed to be as forgiving - ask for it explicitly rather than rely on the accident.
 find_package(Threads REQUIRED)
 
 set(MOBILEGL_LINK_LIBRARIES
@@ -863,14 +581,10 @@ set(MOBILEGL_LINK_LIBRARIES
         SPIRV-Tools-opt
         SPIRV-Tools
         xxHash::xxhash
-        Vulkan::Headers
+
         spirv-reflect-static
         Threads::Threads
 )
-
-if (MOBILEGL_HAS_DIRECT_VULKAN)
-    list(APPEND MOBILEGL_LINK_LIBRARIES GPUOpen::VulkanMemoryAllocator Vulkan::UtilityHeaders)
-endif()
 
 set(MOBILEGL_COMPILE_DEF
         -DMOBILEGL_HAS_DIRECT_GLES=${MOBILEGL_HAS_DIRECT_GLES}
@@ -881,26 +595,13 @@ set(MOBILEGL_COMPILE_DEF
         -DASIO_NO_DEPRECATED
 )
 
-if (MOBILEGL_HAS_DIRECT_VULKAN)
-    list(APPEND MOBILEGL_COMPILE_DEF
-        -DVMA_STATIC_VULKAN_FUNCTIONS=0 -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1 -DVMA_VULKAN_VERSION=1001000)
-endif()
-
-if (MOBILEGL_BUILD_DISAGGREGATED)
-    list(APPEND MOBILEGL_COMPILE_DEF -DMOBILEGL_BUILD_DISAGGREGATED=1)
-endif()
-
-if (MOBILEGL_PIPE_VERIFY)
-    list(APPEND MOBILEGL_COMPILE_DEF -DMOBILEGL_PIPE_VERIFY=1)
-endif()
-
 message(STATUS "MOBILEGL_COMPILE_DEF=${MOBILEGL_COMPILE_DEF}")
 
 set(MOBILEGL_INCLUDE_DIR
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/MobileGL
         # The MGPipe boundary headers. They are reachable as <MG_Pipe/MGPipe.h> through the
-        # line above too; this entry lets the client, the backends and MG_Remote spell them
+        # line above too; this entry allows short include paths
         # as <MGPipe.h> once MG_Pipe stops being a leaf of the frontend tree.
         ${CMAKE_SOURCE_DIR}/MobileGL/MG_Pipe
         ${spirv-tools_SOURCE_DIR}
@@ -913,36 +614,8 @@ set(MOBILEGL_INCLUDE_DIR
         ${CMAKE_SOURCE_DIR}/3rdparty/asio/include
 )
 
-if (MOBILEGL_BUILD_DISAGGREGATED)
-    # Header-only runtime: an include path, no add_subdirectory, no link
-    # target, and above all no flatc in the build graph. protocol_generated.h
-    # is committed and regenerated by scripts/gen_protocol.py.
-    list(APPEND MOBILEGL_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/flatbuffers/include)
-endif()
-# The vendored glvnd vendor-ABI headers (3rdparty/glvnd): the entry point a vendor library exposes so
-# the system libEGL - which IS glvnd - can dispatch to it. Every build compiles the two GlvndVendor.cpp
-# files, so the path is every build's (P13 W5: the Android library without MG_Remote - FCL's - did not
-# find <glvnd/libeglabi.h>; a Linux host only built because its system has the header).
 list(APPEND MOBILEGL_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/glvnd/include)
 
-# ---- P13 W7 (D12): MODULE TARGETS ------------------------------------------------------------
-#
-# One flat SOURCE_FILES list used to feed MobileGL and MobileGL_s separately (every file compiled
-# twice). It is split here into OBJECT libraries along the link ratchet's partition
-# (scripts/link_ratchet.py PARTITION, which is the written form of these boundaries):
-#
-#   mg_util            MG_Util, Init / GlobalObjects / ConfigLoader, MG_Remote/FatalFunnel   SHARED
-#   mg_pipe            MG_Pipe                                                             SERVER
-#   mg_backend         MG_Backend (both backends, the record arm's staged stores)          SERVER
-#   mg_frontend        MG_Impl + MG_State                                                  FRONTEND
-#   mg_remote_transport MG_Remote/{Transport,Protocol,Wire}, CapsCodec                      SERVER
-#   mg_remote_client   MG_Remote/Client                                                    FRONTEND
-#   mg_remote_server   MG_Remote/Server                                                    SERVER
-#
-# Both MobileGL and MobileGL_s link the same objects. mgl_build_iface carries every compile-side
-# usage requirement (include directories, definitions, the link libraries whose headers the
-# sources include), so a property set on it reaches every module and both libraries; a property
-# that only matters at link time may still be set on the libraries themselves.
 add_library(mgl_build_iface INTERFACE)
 target_include_directories(mgl_build_iface INTERFACE ${MOBILEGL_INCLUDE_DIR})
 target_link_libraries(mgl_build_iface INTERFACE ${MOBILEGL_LINK_LIBRARIES})
@@ -952,19 +625,12 @@ target_compile_definitions(mgl_build_iface INTERFACE
         $<$<BOOL:${MOBILEGL_TRACE_ANGLE_VARIANTS}>:MOBILEGL_TRACE_ANGLE_VARIANTS=1>
 )
 
-set(MGL_MODULES util pipe backend frontend remote_transport remote_client remote_server)
+set(MGL_MODULES util pipe backend frontend)
 foreach(MGL_MODULE IN LISTS MGL_MODULES)
     set(MGL_MODULE_SOURCES_${MGL_MODULE})
 endforeach()
 foreach(MGL_SOURCE IN LISTS SOURCE_FILES)
-    if (MGL_SOURCE MATCHES "^MobileGL/MG_Remote/Client/")
-        list(APPEND MGL_MODULE_SOURCES_remote_client ${MGL_SOURCE})
-    elseif (MGL_SOURCE MATCHES "^MobileGL/MG_Remote/Server/")
-        list(APPEND MGL_MODULE_SOURCES_remote_server ${MGL_SOURCE})
-    elseif (MGL_SOURCE MATCHES "^MobileGL/MG_Remote/(Transport|Protocol|Wire)/" OR
-            MGL_SOURCE STREQUAL "MobileGL/MG_Remote/CapsCodec.cpp")
-        list(APPEND MGL_MODULE_SOURCES_remote_transport ${MGL_SOURCE})
-    elseif (MGL_SOURCE MATCHES "^MobileGL/MG_(Impl|State)/")
+    if (MGL_SOURCE MATCHES "^MobileGL/MG_(Impl|State)/")
         list(APPEND MGL_MODULE_SOURCES_frontend ${MGL_SOURCE})
     elseif (MGL_SOURCE MATCHES "^MobileGL/MG_Backend/")
         list(APPEND MGL_MODULE_SOURCES_backend ${MGL_SOURCE})
@@ -976,10 +642,9 @@ foreach(MGL_SOURCE IN LISTS SOURCE_FILES)
 endforeach()
 
 set(MGL_MODULE_OBJECTS)
-set(MGL_SERVER_MODULE_OBJECTS)
 foreach(MGL_MODULE IN LISTS MGL_MODULES)
     if (NOT MGL_MODULE_SOURCES_${MGL_MODULE})
-        continue()  # MG_Remote's modules are empty without MOBILEGL_BUILD_DISAGGREGATED
+        continue()
     endif()
     add_library(mg_${MGL_MODULE} OBJECT ${MGL_MODULE_SOURCES_${MGL_MODULE}})
     target_link_libraries(mg_${MGL_MODULE} PUBLIC mgl_build_iface)
@@ -992,9 +657,6 @@ foreach(MGL_MODULE IN LISTS MGL_MODULES)
             C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     endif()
     list(APPEND MGL_MODULE_OBJECTS $<TARGET_OBJECTS:mg_${MGL_MODULE}>)
-    if (NOT MGL_MODULE STREQUAL "frontend" AND NOT MGL_MODULE STREQUAL "remote_client")
-        list(APPEND MGL_SERVER_MODULE_OBJECTS $<TARGET_OBJECTS:mg_${MGL_MODULE}>)
-    endif()
 endforeach()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
@@ -1089,68 +751,11 @@ if (UNIX AND NOT APPLE)
     target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "LINKER:-Bsymbolic-functions")
 endif()
 
-# ---- Shared images outside GL: the C ABI and the GBM backend (Linux client, split builds) ----
-# docs/archive/notes/anland/plan-ahb-dmabuf.md. libMobileGL.so exports the shared-image C ABI
-# (MG_Impl/SharedImageApi.h); mobilegl_gbm.so (MG_Gbm/) is a separate GBM loader module that reaches
-# it through dlsym. Self-contained: nothing outside this block refers to either.
-if (MOBILEGL_BUILD_DISAGGREGATED AND UNIX AND NOT APPLE AND NOT ANDROID)
-    target_sources(${CMAKE_PROJECT_NAME} PRIVATE MobileGL/MG_Impl/SharedImageApi.cpp)
-    add_subdirectory(MobileGL/MG_Gbm)
-endif()
-
-# ---- P13 W7 (D12): THE SERVER-ONLY LINK CHECK ---------------------------------------------------
-# The server and shared modules linked WITHOUT mg_frontend / mg_remote_client, with --no-undefined:
-# the server half has to link from its own half of the tree. The frontend references it still makes
-# are the link ratchet's baseline, each a named exemption that resolves to an aborting stub through
-# a generated linker response file (scripts/ci/server_link_check.py refuses, before the link, any
-# server reference the baseline does not name). Built with the split shape on Linux hosts; never
-# installed or loaded. NOT in a verify build: the G4 comparator reads both halves by design (its
-# MGPipeVerifyReadHook and the program-artifact codec are frontend code the server half calls), the
-# baseline is the shipped split shape's, and a verify build never ships.
-if (MOBILEGL_BUILD_DISAGGREGATED AND NOT MOBILEGL_PIPE_VERIFY AND UNIX AND NOT APPLE AND NOT ANDROID)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if (Python3_Interpreter_FOUND)
-        set(MGL_SERVER_LINK_RSP "${CMAKE_BINARY_DIR}/mgl_server_link_exemptions.rsp")
-        set(MGL_ALL_MODULE_OBJECT_DEPS)
-        foreach(MGL_MODULE IN LISTS MGL_MODULES)
-            if (TARGET mg_${MGL_MODULE})
-                list(APPEND MGL_ALL_MODULE_OBJECT_DEPS $<TARGET_OBJECTS:mg_${MGL_MODULE}>)
-            endif()
-        endforeach()
-        add_custom_command(
-            OUTPUT "${MGL_SERVER_LINK_RSP}"
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/ci/server_link_check.py"
-                    --build-dir "${CMAKE_BINARY_DIR}"
-                    --baseline "${CMAKE_SOURCE_DIR}/scripts/data/link_ratchet_baseline.txt"
-                    --out "${MGL_SERVER_LINK_RSP}"
-            DEPENDS ${MGL_ALL_MODULE_OBJECT_DEPS}
-                    "${CMAKE_SOURCE_DIR}/scripts/ci/server_link_check.py"
-                    "${CMAKE_SOURCE_DIR}/scripts/link_ratchet.py"
-                    "${CMAKE_SOURCE_DIR}/scripts/data/link_ratchet_baseline.txt"
-            COMMENT "Server-only link check: naming the frontend references the baseline exempts"
-            VERBATIM)
-        add_custom_target(mgl_server_link_exemptions DEPENDS "${MGL_SERVER_LINK_RSP}")
-        add_library(MobileGL_server_linkcheck SHARED
-            ${MGL_SERVER_MODULE_OBJECTS}
-            tools/server_link_check/Exempt.cpp)
-        target_link_libraries(MobileGL_server_linkcheck PRIVATE mgl_build_iface)
-        target_link_options(MobileGL_server_linkcheck PRIVATE
-            "LINKER:--no-undefined" "@${MGL_SERVER_LINK_RSP}")
-        set_property(TARGET MobileGL_server_linkcheck APPEND PROPERTY LINK_DEPENDS "${MGL_SERVER_LINK_RSP}")
-        add_dependencies(MobileGL_server_linkcheck mgl_server_link_exemptions)
-    else()
-        message(STATUS "MobileGL: no Python3 interpreter - the server-only link check target is not configured")
-    endif()
-endif()
-
 if (ANDROID)
     target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC
         android
         log
     )
-    if (MOBILEGL_HAS_DIRECT_VULKAN)
-        target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC vulkan)
-    endif()
 endif()
 
 if (APPLE AND NOT MOBILEGL_IOS)
@@ -1191,9 +796,6 @@ if (APPLE AND MOBILEGL_IOS)
         "-framework Foundation"
         "-framework QuartzCore"
         objc)
-    if (MOBILEGL_HAS_DIRECT_VULKAN AND MOBILEGL_VULKAN_LIBRARY)
-        target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC "${MOBILEGL_VULKAN_LIBRARY}")
-    endif()
 
     if(TARGET ${CMAKE_PROJECT_NAME}_s)
         target_link_libraries(${CMAKE_PROJECT_NAME}_s PUBLIC
@@ -1201,24 +803,8 @@ if (APPLE AND MOBILEGL_IOS)
             "-framework Foundation"
             "-framework QuartzCore"
             objc)
-        if (MOBILEGL_HAS_DIRECT_VULKAN AND MOBILEGL_VULKAN_LIBRARY)
-            target_link_libraries(${CMAKE_PROJECT_NAME}_s PUBLIC "${MOBILEGL_VULKAN_LIBRARY}")
-        endif()
     endif()
 endif()
-
-if (MOBILEGL_HAS_DIRECT_VULKAN AND NOT ANDROID AND NOT MOBILEGL_IOS)
-    find_package(Vulkan QUIET)
-    if (Vulkan_FOUND)
-        target_link_libraries(mgl_build_iface INTERFACE Vulkan::Vulkan Vulkan::Headers)
-        target_include_directories(mgl_build_iface INTERFACE ${Vulkan_INCLUDE_DIR})
-    else()
-        find_library(MOBILEGL_VULKAN_LOADER NAMES vulkan vulkan-1 libvulkan.so.1 MoltenVK)
-        if (MOBILEGL_VULKAN_LOADER)
-            target_link_libraries(mgl_build_iface INTERFACE "${MOBILEGL_VULKAN_LOADER}")
-        endif()
-    endif ()
-endif ()
 
 # Discover gtest cases when ctest starts, one binary after another, instead of in a post-build
 # step. The post-build discovery of the CMake releases that never pass the target name down
@@ -1271,158 +857,4 @@ endif()
 # dial a render server on the device (unix or TCP) without any Activity.
 if (ANDROID AND MOBILEGL_BUILD_TRACE_REPLAY)
     add_subdirectory(tools/trace_replay)
-endif()
-
-# ---------------------------------------------------------------------------
-# P0 spike A: the Android delivery chain for a second native executable.
-#
-# The disaggregated design needs a server process on Android (PLAN-B.md §8.1,
-# inheriting PLAN.md §11.1-§11.6). An APK's only exec-able install location is
-# lib/<abi>/, and the packager only puts a file there if it is named lib*.so -
-# so a second executable has to be built with an .so name and exec'd out of
-# getApplicationInfo().nativeLibraryDir. This target is the stub that proves the
-# chain end to end: it is packaged like a library, exec'd from the app's own
-# untrusted_app process, and writes a marker the parent reads back.
-#
-# Off by default and ANDROID-only, so no shipping configuration builds it. The
-# trace flavour of the plugin APK turns it on (android-plugin/build.gradle).
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# P6 `sm`: the REAL server image. Unlike MOBILEGL_BUILD_SERVER_SPIKE below - the
-# P0 spike, which links no MobileGL library and exists only to prove the Android
-# delivery chain - this one links the library and runs mobilegl_server_main.
-#
-# ARCHITECTURE.md §15.2 called for a ~30-line stub that dlopen's libMobileGL.so and
-# dlsym's the entry point, so one shared library serves both roles. On a desktop
-# configure we link it directly instead: there is no APK packaging rule to satisfy
-# and a direct link is what makes an undefined symbol a BUILD error rather than a
-# runtime dlsym failure in a child whose stderr is /dev/null.
-#
-# Android keeps the lib*.so naming and the nativeLibraryDir output the spike
-# proved is the only exec-able location in an APK.
-if (MOBILEGL_BUILD_DISAGGREGATED AND NOT WIN32)
-    add_executable(MobileGLServer
-        ${CMAKE_CURRENT_SOURCE_DIR}/MobileGL/MG_Remote/Server/ServerEntry.cpp)
-
-    target_include_directories(MobileGLServer PRIVATE
-        ${MOBILEGL_INCLUDE_DIR})
-
-    target_link_libraries(MobileGLServer PRIVATE ${CMAKE_PROJECT_NAME})
-
-    set_target_properties(MobileGLServer PROPERTIES
-        POSITION_INDEPENDENT_CODE ON)
-    target_compile_options(MobileGLServer PRIVATE -fPIE)
-    target_link_options(MobileGLServer PRIVATE -pie)
-
-    # $ORIGIN, OR THE SERVER CANNOT START AT ALL ON ANDROID.
-    #
-    # This executable links libMobileGL.so, and it is EXEC'd rather than dlopen'd - so it gets a
-    # fresh linker namespace with the default search path, not the app's. An APK's lib/<abi>/ is
-    # not on that path, and the failure is the bluntest one there is:
-    #
-    #   F linker: CANNOT LINK EXECUTABLE ".../lib/arm64/libMobileGLServer.so":
-    #             library "libMobileGL.so" not found: needed by main executable
-    #
-    # It cost a device run to find because it is invisible on desktop: CMake gives build-tree
-    # targets an absolute RPATH automatically, so the WSL server resolved its dependency through a
-    # path that does not exist on a phone. $ORIGIN says "beside me", which is true in the APK, true
-    # in the build tree, and true wherever somebody copies the pair - and it is what makes a
-    # deployment that is NOT a build tree work at all, which the end state is.
-    # THE PROPERTIES, NOT target_link_options. A raw `-Wl,-rpath,$ORIGIN` reaches the generator
-    # unquoted and the SHELL expands $ORIGIN to nothing - measured on device, where the linker
-    # said `normalize_path - invalid input: "$"` and then failed to find libMobileGL.so anyway.
-    # BUILD_RPATH / INSTALL_RPATH are the supported spelling and CMake escapes them correctly.
-    set_target_properties(MobileGLServer PROPERTIES
-        BUILD_RPATH "$ORIGIN"
-        INSTALL_RPATH "$ORIGIN"
-        BUILD_WITH_INSTALL_RPATH TRUE)
-
-    if (ANDROID)
-        # An APK's only exec-able install location is lib/<abi>/, and the packager
-        # only puts a file there if it is named lib*.so. P0 spike A proved this
-        # works from the app's own untrusted_app domain on two devices.
-        set_target_properties(MobileGLServer PROPERTIES
-            PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "MobileGLServer")
-        if (CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-            set_target_properties(MobileGLServer PROPERTIES
-                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
-        endif()
-    else()
-        # Desktop: the name the dladdr fallback looks for beside libMobileGL.so.
-        set_target_properties(MobileGLServer PROPERTIES
-            PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "MobileGLServer"
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-    endif()
-endif()
-
-if (ANDROID AND MOBILEGL_BUILD_SERVER_SPIKE)
-    # Renamed by P6 sm: the real server took the name it had been holding.
-    add_executable(MobileGLServerSpike
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/spikes/server_stub/main.cpp)
-
-    # An executable that is named like a shared library still has to be a real
-    # PIE executable: Android has refused non-PIE executables since API 21, and
-    # the name alone does not change what the loader demands of the file.
-    set_target_properties(MobileGLServerSpike PROPERTIES
-        PREFIX "lib"
-        SUFFIX ".so"
-        OUTPUT_NAME "MobileGLServerSpike"
-        POSITION_INDEPENDENT_CODE ON)
-    target_compile_options(MobileGLServerSpike PRIVATE -fPIE)
-    target_link_options(MobileGLServerSpike PRIVATE -pie)
-
-    # AGP packages what the external native build drops into the per-ABI output
-    # directory, and it selects by the .so extension. CMake puts executables in
-    # CMAKE_RUNTIME_OUTPUT_DIRECTORY, which is not the directory AGP hands to
-    # CMAKE_LIBRARY_OUTPUT_DIRECTORY, so point this target's runtime output at
-    # the library directory when the generator gave us one.
-    if (CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-        set_target_properties(MobileGLServerSpike PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
-    endif()
-endif()
-
-if (ANDROID AND MOBILEGL_BUILD_EXTMEM_PROBE)
-    # P11 A3 (open question 3): the spike-B external-memory probe, exec'd from the trace
-    # app's own process by the spike hook (`--es mobilegl_spike_spawn
-    # libMobileGLExtmemProbe.so`), so its rows answer for the untrusted_app domain. The
-    # same PIE-executable-named-like-a-library shape as MobileGLServerSpike above; it
-    # links nothing from MobileGL.
-    add_executable(MobileGLExtmemProbe
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/spikes/extmem_probe/extmem_probe.cpp)
-    set_target_properties(MobileGLExtmemProbe PROPERTIES
-        PREFIX "lib"
-        SUFFIX ".so"
-        OUTPUT_NAME "MobileGLExtmemProbe"
-        POSITION_INDEPENDENT_CODE ON)
-    target_compile_options(MobileGLExtmemProbe PRIVATE -fPIE)
-    target_link_options(MobileGLExtmemProbe PRIVATE -pie)
-    target_link_libraries(MobileGLExtmemProbe PRIVATE vulkan EGL GLESv3 android log)
-    if (CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-        set_target_properties(MobileGLExtmemProbe PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
-    endif()
-    if (MOBILEGL_EXTMEM_PROBE_AS_SERVER)
-        # P11 B2 step 1, spike APKs only: MobileGLServerService execs `libMobileGLServer.so
-        # <endpoint> --serve` and B1's broker connects to whatever that listens on, so the probe
-        # takes the server's file name and answers "does a client's AHardwareBuffer cross this
-        # route into the server app" on the real route (tools/spikes/extmem_probe, route mode).
-        if (TARGET MobileGLServer)
-            set_target_properties(MobileGLServer PROPERTIES OUTPUT_NAME "MobileGLServerReal")
-        endif()
-        add_executable(MobileGLExtmemProbeAsServer
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/spikes/extmem_probe/extmem_probe.cpp)
-        set_target_properties(MobileGLExtmemProbeAsServer PROPERTIES
-            PREFIX "lib"
-            SUFFIX ".so"
-            OUTPUT_NAME "MobileGLServer"
-            POSITION_INDEPENDENT_CODE ON)
-        target_compile_options(MobileGLExtmemProbeAsServer PRIVATE -fPIE)
-        target_link_options(MobileGLExtmemProbeAsServer PRIVATE -pie)
-        target_link_libraries(MobileGLExtmemProbeAsServer PRIVATE vulkan EGL GLESv3 android log)
-        if (CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-            set_target_properties(MobileGLExtmemProbeAsServer PROPERTIES
-                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
-        endif()
-    endif()
 endif()

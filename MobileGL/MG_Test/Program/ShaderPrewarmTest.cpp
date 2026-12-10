@@ -98,9 +98,7 @@ namespace {
         PrivateLog(const PrivateLog&) = delete;
         PrivateLog& operator=(const PrivateLog&) = delete;
 
-        std::string Path() const {
-            return MG_Util::Debug::RoleLogPath(m_base.c_str(), MG_Util::Debug::LogRole::Client);
-        }
+        std::string Path() const { return m_base; }
 
         std::string Log() const {
             std::ifstream in(Path());

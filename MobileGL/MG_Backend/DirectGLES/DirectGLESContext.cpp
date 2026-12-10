@@ -63,18 +63,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // its EGLImage itself only while this has not moved since the image was made.
     std::atomic<Uint64> g_displayTerminations{0};
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    namespace SharedImageImpl {
-        // The display (and every EGLImage and renderbuffer made on it) is gone: forget the present
-        // targets without calling into the driver, releasing the images they held.
-        void ForgetPresentTargetsAfterTerminate();
-    } // namespace SharedImageImpl
-#endif
     static void NoteDisplayTerminated() {
         g_displayTerminations.fetch_add(1, std::memory_order_acq_rel);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        SharedImageImpl::ForgetPresentTargetsAfterTerminate();
-#endif
     }
 
     std::mutex g_nativeRegistryMutex;
@@ -296,12 +286,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return true;
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // P12 (on-screen server window), D3: true only while InitWindowSurface publishes the default
-    // framebuffer's shape, so that publish - and no pbuffer's - may carry the surface's extent.
-    // Split builds only: the pull build's publish is unchanged (G1).
-    static Bool g_publishWindowExtent = false;
-#endif
 
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight) {
         outWidth = 0;
@@ -463,26 +447,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MG_Pipe::MGPSurfaceInfo info{};
             info.InternalFormat = static_cast<Uint32>(depthFormat);
             info.IsDefault = 1;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // P12 (on-screen server window), D3: A WINDOW SURFACE OF A REMOTE SESSION ALSO SAYS HOW
-            // BIG IT IS. Under spawn / tcp (this server process set Transport=Spawn in RunSession)
-            // the only window surface is the server's own - a headless client's ServerOwned one -
-            // and that client learns its extent here and from the reply, as Magma's swapchain
-            // already tells it. An extent switches the client's consumer to the reallocating arm
-            // (ClientSession.cpp ApplySurfaceChangedToClient), so it is deliberately NOT published
-            // for a pbuffer, nor under inproc / monolith: those keep the format-only shape above.
-            if (g_publishWindowExtent && MG_Config::Transport == MG_Config::TransportMode::Spawn) {
-                // THE DISPLAY'S EXTENT, NEVER THE SURFACE'S: eglQuerySurface answers the buffer last
-                // dequeued, which after a resize is still the old size - publishing it told the client a
-                // size the window no longer had.
-                Uint32 extentWidth = 0;
-                Uint32 extentHeight = 0;
-                if (MG_Pipe::MGPipeServerOwnedWindowExtent(&extentWidth, &extentHeight)) {
-                    info.Width = extentWidth;
-                    info.Height = extentHeight;
-                }
-            }
-#endif
             MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged(&info);
         } else {
             if (depthTexture) depthTexture->SetInternalFormat(depthFormat);
@@ -831,62 +795,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return verified;
     }
 
-    // Split native contexts agree on one reset strategy. Monolith leaves the driver default.
-
-    namespace {
-        // EGL_EXT_create_context_robustness (eglext.h is not part of this file's include set).
-        constexpr EGLint kEglResetNotificationStrategyExt = 0x3138;
-        constexpr EGLint kEglLoseContextOnResetExt = 0x31BF;
-        enum class ResetNotification : Uint8 {
-            Undecided,
-            On,
-            Off
-        };
-        std::atomic<ResetNotification> g_resetNotification{ResetNotification::Undecided};
-
-        Bool ResetNotificationWanted() {
-            if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return false;
-            const ResetNotification decided = g_resetNotification.load(std::memory_order_acquire);
-            if (decided != ResetNotification::Undecided) return decided == ResetNotification::On;
-            if (const char* value = std::getenv("MOBILEGL_ESPRYT_RESET_NOTIFICATION");
-                value != nullptr && value[0] == '0')
-                return false;
-            if (g_Display == EGL_NO_DISPLAY || !g_EGLFuncs.eglQueryString) return false;
-            const char* extensions = g_EGLFuncs.eglQueryString(g_Display, EGL_EXTENSIONS);
-            if (extensions == nullptr) return false;
-            constexpr const char kWord[] = "EGL_EXT_create_context_robustness";
-            for (const char* at = std::strstr(extensions, kWord); at != nullptr; at = std::strstr(at + 1, kWord)) {
-                const char after = at[sizeof(kWord) - 1];
-                if ((at == extensions || at[-1] == ' ') && (after == '\0' || after == ' ')) return true;
-            }
-            return false;
-        }
-
-        void NoteResetNotificationRefused() {
-            ResetNotification expected = ResetNotification::Undecided;
-            if (g_resetNotification.compare_exchange_strong(expected, ResetNotification::Off,
-                                                            std::memory_order_acq_rel))
-                MGLOG_W("DirectGLES: the driver refused EGL_LOSE_CONTEXT_ON_RESET; a context that hangs the GPU is "
-                        "not told, and its session cannot be ended for it");
-        }
-
-        void NoteResetNotificationDecided(Bool used) {
-            if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-            ResetNotification expected = ResetNotification::Undecided;
-            const ResetNotification decided = used ? ResetNotification::On : ResetNotification::Off;
-            if (g_resetNotification.compare_exchange_strong(expected, decided, std::memory_order_acq_rel))
-                MGLOG_I("DirectGLES: native contexts %s reset notification (EGL_LOSE_CONTEXT_ON_RESET): a context "
-                        "whose work hangs or faults the GPU %s",
-                        used ? "ask for" : "do not ask for",
-                        used ? "is named by the driver and ends its own session" : "is not told");
-        }
-    } // namespace
-
-    Bool NativeContextsNotifyResets() {
-        return MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-               g_resetNotification.load(std::memory_order_acquire) == ResetNotification::On;
-    }
-
     static Bool EnsureNativeContext(NativeContextTuple& tuple, EGLint surfaceBit, NativeWindowType window) {
         if (!EnsureDisplayInitialized()) {
             MGLOG_E("EnsureNativeContext: the EGL display did not initialize");
@@ -941,48 +849,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // request yields a 3.0 context that lacks the 3.1/3.2 texture targets the
         // capability probes exercise; mobile drivers ignore the minor and hand out
         // their maximum either way.
-        //
-        // RESET NOTIFICATION. With the driver's default strategy a context whose work hung the GPU
-        // is never told: after Adreno's ~2 s timeout reset it silently drops everything that context
-        // submits (the client's window just stops), and its client never learns it should recreate.
-        // Asking for EGL_LOSE_CONTEXT_ON_RESET lets the driver name the guilty context
-        // (glGetGraphicsResetStatus answers GUILTY, once) and LatchIfDeviceLost ends that session
-        // alone, so the client reads a lost context and can recover. (A ~10 s reset that a failed
-        // preemption ends was not reported to the server's contexts in measurement - see
-        // GpuHangWatch.h.) Every context of the process shares one group, and contexts that share
-        // must agree on the strategy, so it is decided once, by the first context, and kept.
         for (const EGLint minorVersion : {2, 1, 0}) {
-            const Bool notify = ResetNotificationWanted();
-            const EGLint contextAttribs[] = {EGL_CONTEXT_MAJOR_VERSION,
-                                             3,
-                                             EGL_CONTEXT_MINOR_VERSION,
-                                             minorVersion,
-                                             notify ? kEglResetNotificationStrategyExt : EGL_NONE,
-                                             kEglLoseContextOnResetExt,
+            const EGLint contextAttribs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, minorVersion,
                                              EGL_NONE};
             tuple.Context = g_EGLFuncs.eglCreateContext(g_Display, tuple.Config, share, contextAttribs);
-            if (tuple.Context == EGL_NO_CONTEXT && notify && share == EGL_NO_CONTEXT) {
-                // The process's first context: if the same version WITHOUT the strategy is accepted,
-                // it was the strategy the driver refused, and no context of the process asks for it.
-                const EGLint plainAttribs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, minorVersion,
-                                               EGL_NONE};
-                tuple.Context = g_EGLFuncs.eglCreateContext(g_Display, tuple.Config, share, plainAttribs);
-                if (tuple.Context != EGL_NO_CONTEXT) NoteResetNotificationRefused();
-            }
             if (tuple.Context != EGL_NO_CONTEXT) {
-                NoteResetNotificationDecided(notify);
                 recordCreation();
                 return true;
             }
         }
 
-        const Bool notify = ResetNotificationWanted();
-        const EGLint legacyContextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3,
-                                               notify ? kEglResetNotificationStrategyExt : EGL_NONE,
-                                               kEglLoseContextOnResetExt, EGL_NONE};
+        const EGLint legacyContextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
         tuple.Context = g_EGLFuncs.eglCreateContext(g_Display, tuple.Config, share, legacyContextAttribs);
         if (tuple.Context == EGL_NO_CONTEXT) return false;
-        NoteResetNotificationDecided(notify);
         recordCreation();
         return true;
     }
@@ -1052,10 +931,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_nativeRegistryEpoch.fetch_add(1, std::memory_order_acq_rel);
             return;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Its last shared-image reads, fenced while it is still current.
-        if (t_native.boundContext == tuple->Context) SharedImageImpl::PublishPendingReads();
-#endif
         if (g_EGLFuncs.eglDestroyContext && g_Display != EGL_NO_DISPLAY) {
             // The context may be current on this very thread; unbinding first is what EGL requires
             // (eglDestroyContext of a current context is EGL_BAD_ACCESS).
@@ -1415,11 +1290,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         ApplyRequestedSwapInterval();
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    void ForgetRequestedSwapInterval() {
-        g_requestedSwapInterval = -1;
-    }
-#endif
 
     // A crashed predecessor session may have left its surface bound to this window (the
     // server-owned display window is one ANativeWindow for the process's lifetime, and
@@ -1447,18 +1317,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // The default framebuffer's shape after a window surface was bound - with its extent when the
     // window is the server's own (see the push arm of the publish).
     static void PublishWindowSurfaceShape(NativeWindowType window) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P12 (D3): this publish may carry the window's extent (see the push arm of the publish) -
-        // review fix: only when the window is the SERVER's own (a headless client's ServerOwned
-        // surface). A window the client named keeps the format-only publish without the knob.
-        g_publishWindowExtent = MG_Pipe::MGPipeServerOwnedWindow() != nullptr &&
-                                reinterpret_cast<const void*>(window) == MG_Pipe::MGPipeServerOwnedWindow();
-        PublishDefaultFramebufferDepthStencilFormat();
-        g_publishWindowExtent = false;
-#else
         (void)window;
         PublishDefaultFramebufferDepthStencilFormat();
-#endif
     }
 
     // THE SERVER WINDOW CHANGED SIZE (the app's layout moved the view: a bar shown or hidden, a
@@ -1674,12 +1534,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_E_ONCE("DirectGLES::MakeCurrent failed: EGL display/surface/context is not initialized");
             return false;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Shared-image reads can only be fenced from the context that made them.
-        if (t_native.boundContext != EGL_NO_CONTEXT && t_native.boundContext != tuple.Context) {
-            SharedImageImpl::PublishPendingReads();
-        }
-#endif
         if (!g_EGLFuncs.eglMakeCurrent(g_Display, draw, draw, tuple.Context)) {
             const EGLint error = g_EGLFuncs.eglGetError ? g_EGLFuncs.eglGetError() : EGL_SUCCESS;
             MGLOG_E_ONCE("DirectGLES::MakeCurrent failed: native eglMakeCurrent returned error 0x%04x", error);
@@ -1739,9 +1593,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_backendContextOwnerThread.store(std::thread::id{}, std::memory_order_release);
             return true;
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (t_native.boundContext != EGL_NO_CONTEXT) SharedImageImpl::PublishPendingReads();
-#endif
         if (!g_EGLFuncs.eglMakeCurrent(g_Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
             const EGLint error = g_EGLFuncs.eglGetError ? g_EGLFuncs.eglGetError() : EGL_SUCCESS;
             MGLOG_E_ONCE("DirectGLES::ReleaseCurrent failed: native eglMakeCurrent returned error 0x%04x", error);
@@ -1781,9 +1632,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     static void DestroyNativeStateOfSession(Uint64 sessionKey);
 
     void DestroyEGLContext() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) MG_Pipe::MGPipeServerSetContextLive(false);
-#endif
         // P14: ANOTHER SESSION'S CONTEXT STILL LIVES. Every native context is in one share group, so
         // the buffers, textures and syncs this process's backend holds outlive this session's
         // contexts: bumping the process-wide generations here told every live session that its
@@ -1836,9 +1684,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // This session's native contexts and surfaces, and the display when they were the last.
     static void DestroyNativeStateOfSession(Uint64 sessionKey) {
         if (g_Display == EGL_NO_DISPLAY) return;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (t_native.boundContext != EGL_NO_CONTEXT) SharedImageImpl::PublishPendingReads();
-#endif
         {
             const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
             if (g_EGLFuncs.eglMakeCurrent) {

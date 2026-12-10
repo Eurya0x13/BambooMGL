@@ -12,9 +12,7 @@
 #include <EGL/eglext.h>
 
 #include <mutex>
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
 #include <MG_Backend/IndexedDrawBatch.h>
-#endif
 
 namespace MobileGL::MG_Impl::EGLImpl {
     EGLSurface CreateWindowSurface(EGLDisplay dpy, EGLConfig config, NativeWindowType window,
@@ -99,28 +97,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
     EGLBoolean WaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags);
     __eglMustCastToProperFunctionPointerType GetProcAddress(const char* name);
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // THE CLIENT'S STREAM GATE. Under a split transport every thread of the process writes into
-    // ONE ring, and the server attributes each record to the context the last applied
-    // `bind_context` named - one current context per SESSION. A context, though, is current per
-    // THREAD, and Qt renders each window on its own QSGRenderThread: two threads' records then
-    // interleave on the ring with no binding between them and land in the wrong context's
-    // applier (empty sampler windows at a Clear, another context's buffers under an upload).
-    //
-    // So every GL entry point and every EGL operation that writes to the stream runs under one
-    // process-wide lock (EGLOperationMutex, which the EGL side already held), and before it
-    // writes, the server is re-bound to the CALLING thread's context whenever the last binding
-    // actually sent names a different one. A no-op scope on a monolith transport and on the
-    // server's own apply thread.
-    Bool StreamGateActive();
-    std::recursive_mutex& StreamMutex();
-    void StreamBindCallingThreadLocked();
-    // P14: the share-group token of the context the stream is bound to - the group whose object
-    // records anything written right now lands in on the server. False while the gate is inactive
-    // (a monolith, the server's own apply thread), where no binding crosses. Read under
-    // StreamMutex(), like the binding itself.
-    Bool StreamBoundShareGroupToken(Uint64* outToken);
-#endif
 
     Bool HasLocalCurrentContext();
     // Serialize commands that use the same backend binding shadows.
@@ -129,7 +105,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
     class GLStreamScope {
     public:
         explicit GLStreamScope(Bool keepIndexedDrawBatch = false) {
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             namespace batch = BambooMGL_Backend::IndexedDrawBatch;
             if (keepIndexedDrawBatch && batch::indexedDraw.nativeBindingsReady) {
                 auto* mutex = batch::indexedDraw.commandMutex;
@@ -142,7 +117,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
                     mutex->unlock();
                 }
             }
-#endif
             m_mutex = LockGLCommands(true, keepIndexedDrawBatch);
         }
         ~GLStreamScope() {

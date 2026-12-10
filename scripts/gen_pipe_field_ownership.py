@@ -46,7 +46,7 @@ FILL_POINTS = os.path.join(PIPE_DIR, "FillPoints.def")
 # restated - the whole point of ID-116 is that the allowlist is derived from the tables that
 # already exist, so that retiring a verb's wait class narrows it and adding a BARRIER_PULLED row
 # widens it only on barriered verbs, with no third place to keep in step.
-PIPE_WIRE_INC = os.path.join(GENERATED_DIR, "PipeWire.inc")
+PIPE_CALLS_DEF = os.path.join(os.path.dirname(GENERATED_DIR), "PipeCalls.def")
 FILL_POINTS_INC = os.path.join(GENERATED_DIR, "PipeFillPoints.inc")
 OUT_NAME = "PipeFieldOwnership.inc"
 
@@ -197,7 +197,7 @@ def parse_ownership(text=None):
 
 def parse_ops_and_verbs(calls_text=None, fill_points_text=None):
     """The two name spaces the stamp map joins, read from the files that define them: the
-    catalog's calls (PipeCalls.def, which IS the MGPWireOp enum, with each call's KIND) and
+    catalog's calls (PipeCalls.def, which IS the MGPipeOp enum, with each call's KIND) and
     the verb set (FillPoints.def, which IS MG_Backend::GLFunctionsTable's member list)."""
     calls_text = read(PIPE_CALLS) if calls_text is None else calls_text
     fill_points_text = read(FILL_POINTS) if fill_points_text is None else fill_points_text
@@ -239,26 +239,15 @@ def array_block(text, declaration):
     sys.exit("gen_pipe_field_ownership: %r never closes its initializer" % declaration)
 
 
-WAIT_ROW_RE = re.compile(r"/\*\s*\d+\s+(\w+)\s*\*/\s*static_cast<Uint8>\(\s*(k\w+)\s*\)")
-
+WAIT_ROW_RE = re.compile(r"\bX\(\s*(\w+)\s*,[^,]+,[^,]+,[^,]+,\s*(kWait\w+)\s*\)")
 
 def parse_wait_classes(text=None):
-    """{op name: wait class enumerator} out of generated/PipeWire.inc's kMGPipeWaitClasses.
-
-    This is the STATIC half of MGPipeBarriered - the same column the emit table and the sink
-    both compute from - and it is what decides whether a record is one the client is parked
-    behind. A pair may only be admitted on a verb whose op is in it and is not kWaitNone."""
-    text = read(PIPE_WIRE_INC) if text is None else text
-    block = array_block(text, "kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] =")
-    rows = WAIT_ROW_RE.findall(block)
+    """Read the call metadata from the catalog rather than a serialized table."""
+    text = read(PIPE_CALLS_DEF) if text is None else text
+    rows = WAIT_ROW_RE.findall(text)
     if not rows:
-        sys.exit("gen_pipe_field_ownership: kMGPipeWaitClasses did not parse - with no wait "
-                 "column every op would look unbarriered and the admitted set would be silently "
-                 "empty, which reads as 'the lane is clean' (ID-116)")
-    waits = {}
-    for op, wait in rows:
-        waits[op] = wait
-    return waits
+        sys.exit("gen_pipe_field_ownership: no wait classes found in PipeCalls.def")
+    return dict(rows)
 
 
 VERB_CLASS_ROW_RE = re.compile(r"MGPipeVerbClass::(\w+)\s*,\s*//\s*(\w+)")
@@ -637,10 +626,10 @@ static_assert(MGPipeEveryFieldIsClassified(),
 // verb's value - the one silent failure this table has. The exemptions:""")
     for op in sorted(exemptMap):
         add("//   %-16s %s" % (op, exemptMap[op]))
-    add("""constexpr MGPipeVerb MGPipeVerbForWireOp(MGPWireOp op) {
+    add("""constexpr MGPipeVerb MGPipeVerbForOp(MGPipeOp op) {
     switch (op) {""")
     for op, verb in verb_ops:
-        add("    case MGPWireOp::%s: return MGPipeVerb::%s;" % (op, verb))
+        add("    case MGPipeOp::%s: return MGPipeVerb::%s;" % (op, verb))
     add("""    default:
         return MGPipeVerb::kVerbCount;
     }
@@ -800,7 +789,7 @@ def self_test():
     refused = parse_supplies_whole_field(fill)
 
     calls, verbs = parse_ops_and_verbs()
-    wire_inc = read(PIPE_WIRE_INC)
+    wire_inc = read(PIPE_CALLS_DEF)
     points_inc = read(FILL_POINTS_INC)
 
     def run(own_text=None, cov=None, fill_text=None, calls_text=None):
@@ -966,10 +955,9 @@ def self_test():
         return build_admitted(accessors, own, ph, verbs, verb_ops_now, waits_now, verb_class_now,
                               class_mask_now)[1]
 
-    no_waits = wire_inc.replace("kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] =",
-                                "kMGPipeWaitClassesXX[static_cast<SizeT>(MGPWireOp::kOpCount)] =", 1)
+    no_waits = re.sub(r"kWait\w+", "no_wait", wire_inc)
     controls.append(("the wait-class column renamed away",
-                     "kMGPipeWaitClasses",
+                     "no wait classes found in PipeCalls.def",
                      lambda: admitted_pairs_for(wire_text=no_waits)))
     no_verb_class = points_inc.replace("kMGPipeVerbClass[kMGPipeVerbCount] =",
                                        "kMGPipeVerbClassXX[kMGPipeVerbCount] =", 1)
@@ -1071,11 +1059,11 @@ def self_test():
     # different reason. What has to hold is that the row was FOUND.
     def set_wait(op, wait_class, text=None):
         edited, count = re.subn(
-            r"(/\*\s*\d+\s+" + op + r"\s*\*/\s*static_cast<Uint8>\()kWait\w+(\))",
+            r"(\bX\(\s*" + op + r"\s*,[^,]+,[^,]+,[^,]+,\s*)kWait\w+(\s*\))",
             r"\g<1>" + wait_class + r"\2", wire_inc if text is None else text, count=1)
         if count != 1:
             sys.exit("gen_pipe_field_ownership: self-test: could not set %s's wait class - the "
-                     "control's own edit no longer matches generated/PipeWire.inc" % op)
+                     "control's own edit no longer matches PipeCalls.def" % op)
         return edited
 
     def unbarrier(op, text=None):

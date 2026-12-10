@@ -22,7 +22,6 @@ and P7 have to be able to sever. So the arbiter here is the preprocessor's own
     artifacts-header MG_State/.../ProgramState/ProgramArtifacts.h  ShaderObject.h, ShaderTranspiler/,
                                                                    Config.h, MG_Backend/, BufferState/,
                                                                    ProgramState/Shader*  (+ <= 2 `glslang::`)
-    wire-header      MG_Remote/Transport/ITransport.h              MobileGL/Includes.h
     record-core      MG_Impl/Pipe/Verb/VerbPort.h (+ the record core) MG_Remote/ 3rdparty/flatbuffers/
 
 The forbidden sets deliberately say nothing about glslang, spirv-cross or vulkan:
@@ -134,23 +133,12 @@ PROBES = [
                "asserts MGPipeValueTypes.h rather than MGPipeTypes.h.",
     },
     {
-        "Name": "wire-header",
-        "Header": "MobileGL/MG_Remote/Transport/ITransport.h",
-        "Tu": "#include <MG_Remote/Transport/ITransport.h>\n",
-        "Forbidden": ["MobileGL/Includes.h"],
-        "Allow": [],
-        "TextLimits": {},
-        "Why": "ITransport.h's file comment states the rule: nothing about a byte pipe needs the GL "
-               "frontend's umbrella header. Green today - it is the gate's own canary.",
-    },
-    {
         "Name": "record-core",
         "Header": "MobileGL/MG_Impl/Pipe/Verb/VerbPort.h",
         "Tu": "#include <MG_Impl/Pipe/Verb/VerbPort.h>\n"
               "#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>\n"
               "#include <MG_Backend/Record/RecordVerbSink.h>\n"
               "#include <MG_Backend/Record/StagedTextureStore.h>\n"
-              "#include <MG_Backend/Record/ApplyRoleBackend.h>\n"
               "#include <MG_State/GLState/BufferState/PersistentMapTracker.h>\n"
               "#include <MG_Pipe/PipeVerbSink.h>\n"
               "#include <MG_Pipe/PipeSessionFail.h>\n"
@@ -166,7 +154,6 @@ PROBES = [
                "build), so the record core - the verb port, the record verb sink, the staged "
                "stores, the persistent-map tracker and the MG_Pipe seams they die and latch "
                "through - may not reach MG_Remote or the wire's serializer even under an #if; "
-               "the seams (PipeSessionFail.h, PipeClientSeam.h, ApplyRoleBackend.h) are the "
                "only way across.",
     },
 ]
@@ -182,14 +169,12 @@ DEFAULT_CLANG_FLAGS = [
     "-IMobileGL",
     "-IMobileGL/MG_Pipe",
     "-I3rdparty/xxHash",
-    "-I3rdparty/Vulkan-Headers/include",
 ]
 
 # The only submodule headers Includes.h reaches; glslang and spirv_cross are vendored.
 CLANG_MODE_PREREQS = [
     "include/ska/flat_hash_map.hpp",
     "3rdparty/xxHash/xxhash.h",
-    "3rdparty/Vulkan-Headers/include/vulkan/vulkan.h",
 ]
 
 COMPILER_CANDIDATES = ["clang++-20", "clang++", "c++", "g++"]
@@ -201,7 +186,6 @@ SEARCH_DIRS = [
     "MobileGL",
     "MobileGL/MG_Pipe",
     "3rdparty/xxHash",
-    "3rdparty/Vulkan-Headers/include",
 ]
 
 # `-H` writes to stderr, one line per file actually opened: dots for depth, then the path
@@ -401,7 +385,7 @@ def check_clang_prereqs():
     missing = [p for p in CLANG_MODE_PREREQS if not os.path.isfile(os.path.join(REPO_ROOT, p))]
     if missing:
         error("clang mode needs " + ", ".join(missing) + " - run from a full checkout: "
-              "git submodule update --init include/ska 3rdparty/xxHash 3rdparty/Vulkan-Headers")
+              "git submodule update --init include/ska 3rdparty/xxHash")
         sys.exit(1)
 
 

@@ -16,7 +16,6 @@
 // CONTRACT-P5.md §7 / ID-14: a null check on a GLFunctionsTable slot may not survive into the
 // client under split - it becomes a caps-mirror read, whatever class the slot itself is in.
 // The two macros carry that rule; in a pull build each expands to exactly the check it replaced.
-#include <MG_Remote/Client/SlotCaps.h>
 
 namespace MobileGL::MG_Impl::GLImpl {
     namespace {
@@ -478,7 +477,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || target == GL_PRIMITIVES_GENERATED;
         const Bool isOcclusionQuery = (target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED ||
                                        target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE) &&
-                                      MGL_BACKEND_SLOT_CAP(BeginOcclusionQuery, MG_Pipe::kCapOcclusionQuery);
+                                      (MG_Backend::gBackendFunctionsTable.GL.BeginOcclusionQuery != nullptr);
         const Bool isPipelineStatisticsQuery = IsPipelineStatisticsQueryTarget(target);
         if (target != GL_TIME_ELAPSED && !isTransformFeedbackQuery && !isOcclusionQuery && !isPipelineStatisticsQuery) {
             // GL_TIMESTAMP is not a valid BeginQuery target; the occlusion targets
@@ -527,8 +526,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         } else if (isTransformFeedbackQuery) {
             // Prefer real GPU transform-feedback queries (exact with geometry shaders);
             // the CPU accounting delta stays as the fallback when the backend lacks them.
-            const Bool xfbQuerySupported =
-                MGL_BACKEND_SLOT_CAP(BeginXfbPrimitivesQuery, MG_Pipe::kCapXfbPrimitivesQuery);
+            const Bool xfbQuerySupported = (MG_Backend::gBackendFunctionsTable.GL.BeginXfbPrimitivesQuery != nullptr);
             const auto beginXfbPrimitivesQuery = MG_Backend::gBackendFunctionsTable.GL.BeginXfbPrimitivesQuery;
             MGP_FILL(BeginXfbPrimitivesQuery);
             queryObject->backendHandle =
@@ -541,7 +539,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             MGP_FILL(BeginOcclusionQuery);
             queryObject->backendHandle = MG_Backend::gBackendFunctionsTable.GL.BeginOcclusionQuery();
         } else {
-            const Bool timerQuerySupported = MGL_BACKEND_SLOT_CAP(BeginTimeElapsedQuery, MG_Pipe::kCapTimerQuery);
+            const Bool timerQuerySupported = (MG_Backend::gBackendFunctionsTable.GL.BeginTimeElapsedQuery != nullptr);
             const auto beginTimeElapsedQuery = MG_Backend::gBackendFunctionsTable.GL.BeginTimeElapsedQuery;
             MGP_FILL(BeginTimeElapsedQuery);
             queryObject->backendHandle =
@@ -555,7 +553,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || target == GL_PRIMITIVES_GENERATED;
         const Bool isOcclusionQuery = (target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED ||
                                        target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE) &&
-                                      MGL_BACKEND_SLOT_CAP(BeginOcclusionQuery, MG_Pipe::kCapOcclusionQuery);
+                                      (MG_Backend::gBackendFunctionsTable.GL.BeginOcclusionQuery != nullptr);
         const Bool isPipelineStatisticsQuery = IsPipelineStatisticsQueryTarget(target);
         if (target != GL_TIME_ELAPSED && !isTransformFeedbackQuery && !isOcclusionQuery && !isPipelineStatisticsQuery) {
             RecordQueryError(ErrorCode::InvalidEnum, __FUNCTION__, "Query target is not supported.");
@@ -657,7 +655,7 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         ResetQueryObjectLocked(queryObject); // discard any previous result
         queryObject->target = target;
-        const Bool timerQuerySupported = MGL_BACKEND_SLOT_CAP(QueryCounterTimestamp, MG_Pipe::kCapTimerQuery);
+        const Bool timerQuerySupported = (MG_Backend::gBackendFunctionsTable.GL.QueryCounterTimestamp != nullptr);
         const auto queryCounterTimestamp =
             timerQuerySupported ? MG_Backend::gBackendFunctionsTable.GL.QueryCounterTimestamp : nullptr;
         MGP_FILL(QueryCounterTimestamp);
@@ -769,15 +767,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         case GL_QUERY_COUNTER_BITS: {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-                (target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || target == GL_PRIMITIVES_GENERATED)) {
-                // Both wire query paths now return native GPU counters. GLES'
-                // core counter has 32 bits, so advertise that shared lower bound.
-                *params = MGL_BACKEND_SLOT_CAP(BeginXfbPrimitivesQuery, MG_Pipe::kCapXfbPrimitivesQuery) ? 32 : 0;
-                return;
-            }
-#endif
             // 64 bits are advertised only while the live backend can actually
             // time: IsTimerQuerySupported is the dynamic truth (extension /
             // entry points / timestamp valid bits at call time, not at table
@@ -793,7 +782,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
             if (target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED ||
                 target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE) {
-                const Bool occlusionSupported = MGL_BACKEND_SLOT_CAP(BeginOcclusionQuery, MG_Pipe::kCapOcclusionQuery);
+                const Bool occlusionSupported = (MG_Backend::gBackendFunctionsTable.GL.BeginOcclusionQuery != nullptr);
                 *params = occlusionSupported ? (target == GL_SAMPLES_PASSED ? 32 : 1) : 0;
                 return;
             }

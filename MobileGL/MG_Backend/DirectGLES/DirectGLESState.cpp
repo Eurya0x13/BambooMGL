@@ -355,10 +355,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         static Array<PerBufferBlendState, MG_State::GLState::FramebufferObject::MAX_DRAW_BUFFERS>
             g_dualSourceDeclinedBlendStates;
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // The context epoch the shadow was last synced in (SyncRenderState).
-        static ContextEpoch g_syncedRenderStateEpoch{};
-#endif
         void InvalidateSyncedRenderState() {
             g_forceFullRenderStateResync = true;
             g_hasSyncedRenderState = false;
@@ -371,9 +367,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // bits stay, and they are then another context's.
         static Bool SyncedRenderStateDescribesCurrentContext() {
             if (!g_hasSyncedRenderState || g_forceFullRenderStateResync) return false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (g_syncedRenderStateEpoch != CurrentContextEpoch()) return false;
-#endif
             return true;
         }
 
@@ -393,19 +386,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_syncedRenderStateParameters.ScissorTestEnabledMask = enabled ? 1u : 0u;
             g_hasSyncedRenderState = true;
             g_forceFullRenderStateResync = false;
-#if MOBILEGL_BUILD_DISAGGREGATED
-            g_syncedRenderStateEpoch = CurrentContextEpoch();
-#endif
         }
 
         void SyncRenderState(Bool forColorClear) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            const auto epoch = CurrentContextEpoch();
-            if (g_syncedRenderStateEpoch != epoch) {
-                InvalidateSyncedRenderState();
-                g_syncedRenderStateEpoch = epoch;
-            }
-#endif
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
@@ -1306,7 +1289,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             //   not abort a running game over a client-side bug. If the integrator wants the
             //   stop on every arm, it is one #if away and this comment is where to say so.
             if (record->GlobalConstants.size() < static_cast<SizeT>(uboSize)) {
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
+#if MOBILEGL_PIPE_POISON
                 MGLOG_F("MGPipe: Fatal{ProtocolCorruption} "
                         "A program record does not describe the binding it names: the ShaderCso "
                         "record {slot %u, gen %u} carries a %llu-byte global-constant block for a "

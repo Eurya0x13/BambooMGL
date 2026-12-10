@@ -138,26 +138,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // True when the backend ES context is current on the calling thread, i.e.
     // immediate buffer ops may issue GL calls right now.
     Bool IsBackendContextCurrentOnThisThread();
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // DEVICE LOSS, Espryt's half (Magma's is VulkanRenderer::LatchWireDeviceLoss). Asks the
-    // driver whether the calling thread's context was reset (glGetGraphicsResetStatus); a reset -
-    // or the debug knob MGPipeDebugDeviceLossDue - latches THIS session through
-    // MGPipeSessionLatch and answers true, and the caller returns from its verb without issuing
-    // more GL. Asked at the frame boundaries (Present, a shared-image present), before a readback,
-    // and by the apply loop each time it wakes (LatchIfGpuFaulted), never per draw. The contexts ask
-    // for reset notification (NativeContextsNotifyResets) so the driver can name the GUILTY one;
-    // only GUILTY (or a reset of unknown cause) ends the session - an INNOCENT report, a context
-    // whose work merely waited behind another's hang (the compositor's among them), is only noted.
-    // `debugKnob` false: the knob is not consulted here (the on-screen Present, so an injected loss
-    // lands on an offscreen client's shared-image present or readback, never on the compositor's).
-    Bool LatchIfDeviceLost(const char* site, Bool debugKnob = true);
-    // The apply loop's form of it (ServerHooks::LatchIfGpuFaulted), asked each time the apply thread
-    // wakes: the driver's report only, no debug knob, and no EGL ground-truth verification spent.
-    Bool LatchIfGuiltyBeforeApply();
-#endif
-    // True once the process's native contexts were created with EGL_LOSE_CONTEXT_ON_RESET (decided
-    // by the first one; the driver must offer EGL_EXT_create_context_robustness).
-    Bool NativeContextsNotifyResets();
     // GL fence sync objects, backed by native ES fences. FenceSync returns null
     // (the frontend then falls back to an always-signaled sync) when the calling
     // thread does not own the ES context. Waits/queries degrade to "signaled" in
@@ -236,13 +216,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // Applies (or defers until the window surface exists) the app-requested
     // eglSwapInterval on the native EGL surface.
     void SetSwapInterval(Int interval);
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // P12 review fix: the swap interval an ended server session asked for is not the next one's.
-    // The request outlives the context on purpose (a surface re-created mid-session re-applies it),
-    // so the in-process display server's session end forgets it: the next session starts at the
-    // driver's default until it asks (BackendObject_DirectGLES's destructor under a transport).
-    void ForgetRequestedSwapInterval();
-#endif
     void SetEGLFuncsTable(const MG_External::EGLFunctionsTable& eglFuncs);
     void SetGLESFuncsTable(const MG_External::GLESFunctionsTable& glesFuncs);
     void SetGLESCapabilities(const MG_External::GLESCapabilities& capabilities);
@@ -521,59 +494,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void RunScissorDisabledForTesting(void (*inside)(void*), void* data);
     } // namespace RenderStateImpl
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // ---- SHARED IMAGES ----
-    //
-    // A shared image reaches the driver only through the Android import path: its AHardwareBuffer
-    // becomes an EGLImage (EGL_ANDROID_get_native_client_buffer + EGL_ANDROID_image_native_buffer)
-    // and that EGLImage the storage of a texture or renderbuffer (GL_OES_EGL_image). On a host
-    // build there is no such path and every entry below declines.
-    namespace SharedImageImpl {
-        // One EGLImage over one shared image, holding the image's registry reference for as long
-        // as the EGLImage lives (SharedImageRegistry.h's lifetime rule). The last reference
-        // destroys the EGLImage, unless the display that made it has been terminated since (which
-        // destroyed it already). Opaque outside DirectGLES.cpp.
-        struct EglImage;
-        using EglImageRef = SharedPtr<EglImage>;
-
-        // An EGLImage for the live shared image `id`, or null with `why`. Needs a current context
-        // (the first call resolves the extension entry points).
-        EglImageRef CreateEglImage(Uint64 id, String& why);
-        // glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image) on what the active unit has bound to
-        // GL_TEXTURE_2D. False when the driver refused it (its GL error is consumed).
-        Bool TargetBoundTexture2D(const EglImageRef& image);
-        // ServerHooks::BlitDefaultFramebufferToSharedImage, for the calling thread's context.
-        Bool BlitDefaultFramebufferTo(const SharedImageView& image, const MG_Util::Damage::Region& region);
-
-        // THE READER'S HALF of the image's sync state (SharedImageRegistry.h). Called on every use
-        // of a name whose level 0 is `image`, before the command that samples it: when a write
-        // landed since this context last waited, the context's later commands wait for its fence
-        // on the GPU; and the image is noted as read by the calling session's current frame.
-        void AcquireForSampling(const EglImageRef& image);
-        // YUV IMAGES (NV12/P010, MG_Remote/Server/SharedImageYuv.h) are never a name's level 0: the
-        // name keeps its own RGBA8 storage `target` (width x height), into which the image is
-        // converted at its first use in each of the calling session's frames - the image bound as
-        // an external texture, one triangle drawn - after the registry's CPU copy for a foreign
-        // buffer. Every touched binding is put back. Called after AcquireForSampling.
-        Bool IsYuv(const EglImageRef& image);
-        void ConvertYuvForSampling(const EglImageRef& image, GLuint target, Uint32 width, Uint32 height);
-        // The calling session's frame boundary for what it has read: hands a fence for everything
-        // the current context has submitted to every image noted since the last boundary. Called
-        // at Present and wherever the current native context stops being current (its reads can
-        // only be fenced from it). Nothing noted = nothing done.
-        void PublishPendingReads();
-        // IMPLICIT SYNC BY FLUSH (ServerHooks::PublishSharedImageAccesses): everything the
-        // calling session used since its last boundary is published as written and read by one
-        // fence, and the session's first use of an image in each frame from now on also waits for
-        // the image's pending reads.
-        Bool PublishPendingAccesses();
-        // EGL_ANDROID_native_fence_sync's fence command (ServerHooks::ExportNativeFence): a
-        // sync_file of everything the current context submitted in `*fence` (-1: none, and the work
-        // is waited out here), and - for a session that writes images - the boundary
-        // PublishPendingAccesses makes.
-        Bool ExportNativeFence(int* fence);
-    } // namespace SharedImageImpl
-#endif
 
     extern MG_External::EGLFunctionsTable g_EGLFuncs;
     extern MG_External::GLESFunctionsTable g_GLESFuncs;

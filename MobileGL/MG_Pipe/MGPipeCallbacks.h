@@ -17,7 +17,7 @@
 // interface has no names for. Installed at context creation; direct calls in a monolith,
 // records on the reverse channel under split, where their order relative to the command stream
 // is a correctness requirement (§8.2). Server log lines travel the control plane as LogLine
-// frames (MG_Remote/Transport/LogForward.h), not this channel.
+
 namespace MobileGL::MG_Pipe {
     struct MGPipeCallbacks {
         // A driver-detected GL error that only the server could have seen. The text is
@@ -68,7 +68,7 @@ namespace MobileGL::MG_Pipe {
     // no ring under it and cutting the range would only multiply the calls.
     //
     // A QUARTER of the ring rather than the MaxRecordBytes half, which is the same number and
-    // the same reasoning the client side uses (MG_Remote/Client/GpuWritePending.cpp): the record
+
     // carries its own header and an EventBufferWritebackHead beside the payload, and the ring may
     // still hold small events posted earlier in the same verb's apply. The 4 KiB floor is there so
     // that a pathologically small operator-supplied ring cannot make a slicing loop spin at zero

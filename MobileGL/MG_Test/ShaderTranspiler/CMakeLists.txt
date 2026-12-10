@@ -24,7 +24,6 @@ add_executable(
         LowerViewportIndexTest.cpp
         DeferGeometryEmitsTest.cpp
         RetainGeometryOutputsTest.cpp
-        PositionFixupSitesTest.cpp
         ClampMultisampleFetchTest.cpp
         LegalizeResourceArrayIndexTest.cpp
         FlattenAtomicCounterBlockTest.cpp
@@ -32,7 +31,6 @@ add_executable(
         GlslangCaptureTest.cpp
         DemotePointSizeTest.cpp
         EmulateClipDistanceTest.cpp
-        FragCoordYFlipTest.cpp
         PixelCenterIntegerTest.cpp
         ZeroLayerOutputTest.cpp
         FullCoverageSampleMaskTest.cpp

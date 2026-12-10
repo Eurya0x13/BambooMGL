@@ -9,11 +9,9 @@
 
 #include "DirectGLESInternal.h"
 #include <MG_Backend/IndexedDrawBatch.h>
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
 #include <MG_Impl/Pipe/Verb/GpuWriteSet.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/Core.h>
-#endif
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
@@ -119,9 +117,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
             ProcessDeferredBufferReleases();
-#if MOBILEGL_BUILD_DISAGGREGATED
-            ProcessDeferredT0Retires(); // P11 B2
-#endif
 
             // All buffers we need are:
             //   1.VBO 2.IBO (if needed) 3.UBO 4.IndirectBuffer (if needed)
@@ -844,9 +839,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return;
     }
 
-#if !MOBILEGL_PIPE_VERIFY
     static void RememberIndexedDrawPreparation(VertexArrayImpl::BackendVertexArrayObject* vao);
-#endif
 
     void PrepareForDraw(DrawSyncFlags syncBit) {
 #ifdef TRACY_ENABLE
@@ -902,9 +895,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Last: opening the capture span needs the program current and the capture
         // buffers bound, and ES rejects most binding changes once it is open.
         XfbImpl::StartPendingTransformFeedback();
-#if !MOBILEGL_PIPE_VERIFY
         if (syncBit & DrawSyncBit::IndexBuffer) RememberIndexedDrawPreparation(vaoTwin);
-#endif
     }
 
     // Resolves every frontend texture unit's textures onto the backend context. Returns
@@ -1253,10 +1244,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void* write = nullptr;
         Uint ringId = 0;
         const auto state = [&] {
-#if !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
             if constexpr (usePreparedRing)
                 return BufferImpl::UboRingPrepareSlot(nativeRing, slot, version, frameSerial, bindSize, write, ringId);
-#endif
             return BufferImpl::UboRingPrepareSlot(slot, version, frameSerial, bindSize, write, ringId);
         }();
         if (state == BufferImpl::UboRingSlotState::Allocated || state == BufferImpl::UboRingSlotState::Reused) {
@@ -1301,7 +1290,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                   bindSize, CurrentFrameSerial());
     }
 
-#if !MOBILEGL_PIPE_VERIFY
     namespace {
         using namespace BambooMGL_Backend::IndexedDrawBatch;
 
@@ -1315,7 +1303,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MG_Pipe::MGPipeHandle vertexElements{};
             MG_Pipe::MGPipeHandle program{};
             Uint contextGeneration = 0;
-#if !MOBILEGL_HAS_DIRECT_VULKAN
             MG_State::GLState::GLContext* frontendContext = nullptr;
             MG_State::GLState::ProgramObject* frontendProgram = nullptr;
             PrgramImpl::BackendProgramObjectImpl* backendProgram = nullptr;
@@ -1329,15 +1316,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BufferImpl::PersistentRing* globalUboRing = nullptr;
             Uint32 uboVersion = 0;
             Bool hasGpuWriteTargets = false;
-#endif
         };
         thread_local PreparedIndexedDraw g_preparedIndexedDraw;
 
-#if !MOBILEGL_HAS_DIRECT_VULKAN
         void RememberNativeIndexedVao(VertexArrayImpl::BackendVertexArrayObject* twin) {
             auto* context = MG_State::pGLContext.get();
-            if (!MG_Config::RecordArmAliasesFrontend() || !context || context->GetShareGroup()->HasSeveralContexts() ||
-                !twin || !twin->CanBindForNativeIndexedDraw())
+            if (!context || context->GetShareGroup()->HasSeveralContexts() || !twin ||
+                !twin->CanBindForNativeIndexedDraw())
                 return;
             const auto* vao = context->GetBoundVertexArray().get();
             const auto* program = context->GetCurrentProgram().get();
@@ -1450,7 +1435,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-#endif
 
         Bool DrawTextureReady(MG_Pipe::MGPipeHandle handle) {
             if (MG_Pipe::MGPipeHandleIsNull(handle)) return true;
@@ -1474,9 +1458,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     static void RememberIndexedDrawPreparation([[maybe_unused]] VertexArrayImpl::BackendVertexArrayObject* vao) {
         indexedDraw.nativeBindingsReady = false;
-#if !MOBILEGL_HAS_DIRECT_VULKAN
         indexedDraw.tryNativeDraw = nullptr;
-#endif
         if (!std::exchange(indexedDraw.canRememberBindings, false)) return;
         const auto& state = MG_Pipe::MGPipeApplier();
         auto* program = GetCurrentBackendProgram();
@@ -1497,7 +1479,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             CurrentNativeContextSerial(), CurrentFrameSerial(),    BufferImpl::CurrentBufferMutationEpoch(),
             state.VertexBuffersSerial,    state.IndexBufferSerial, record->GlobalConstantsSerial,
             state.BoundVertexElements,    state.DrawProgram,       g_backendContextGeneration};
-#if !MOBILEGL_HAS_DIRECT_VULKAN
         auto* context = MG_State::pGLContext.get();
         auto* frontendProgram = context ? context->GetCurrentProgram().get() : nullptr;
         if (frontendProgram && !context->GetShareGroup()->HasSeveralContexts() &&
@@ -1528,7 +1509,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             indexedDraw.nativeDrawState = &prepared;
             indexedDraw.tryNativeDraw = TryNativeIndexedDraw;
         }
-#endif
         indexedDraw.nativeBindingsReady = true;
     }
 
@@ -1558,9 +1538,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             VertexArrayImpl::SyncCurrentVAOFromRecords(vao, plan);
             vao->Bind();
             VertexArrayImpl::SyncCurrentVertexAttributeValues(vao, state.DrawProgram);
-#if !MOBILEGL_HAS_DIRECT_VULKAN
             RememberNativeIndexedVao(vao);
-#endif
             prepared.vertexElements = state.BoundVertexElements;
             prepared.vertexBuffers = state.VertexBuffersSerial;
             prepared.indexBuffer = state.IndexBufferSerial;
@@ -1568,13 +1546,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (prepared.constants != record->GlobalConstantsSerial) {
             SyncDrawGlobalConstants(*program, state.DrawProgram, *record);
             prepared.constants = record->GlobalConstantsSerial;
-#if !MOBILEGL_HAS_DIRECT_VULKAN
             prepared.uboVersion = record->GlobalConstantsVersion;
-#endif
         }
         return true;
     }
-#endif
 
     // Binds the current program's backend object and re-establishes its per-program
     // resources: global UBO contents, uniform-block bindings, and sampler uniform

@@ -596,7 +596,7 @@ namespace MobileGL::MG_Record {
                 // It used to, and that is what let glMapBufferRange hand the application a
                 // pointer it could not write: AcquireMemoryRange sets m_isMapped, calls
                 // NotePersistentMapStateChanged - which lands here - and only THEN returns
-                // Bytes() + range.start (BufferObject.cpp:913-965). With an mprotect on this
+                // Bytes() + range.start. With an mprotect on this
                 // line, the returned range was PROT_READ before the caller ever saw it, and
                 // the application's first write was a fault that only the handler could
                 // rescue. A client may not hand out a pointer whose writability depends on a
@@ -728,17 +728,6 @@ namespace MobileGL::MG_Record {
         // P13 W4a: the record arm's buffer reads never ask the frontend object to sync a map, so
         // the client pushes the mapped span wherever that arm runs - monolith's included.
         return MG_Config::DataArmIsRecord();
-    }
-
-    // P5d round 3 (package D): the body this forwards to is now one relaxed load of the apply
-    // thread's key and one thread-pointer compare (ServerLoop.h), instead of a function-static
-    // guard, two acquire loads and an out-of-line thread::id comparison. It stays out of line
-    // here for WireTables.cpp's reason beside RunsAsTheServerRole: inlining it would put a
-    // server header inside PersistentMapTracker.h, which MG_State's BufferObject.cpp includes.
-    // P13 W5: the apply-thread question through MG_Pipe's role probe (MG_Remote installs it; a library
-    // without a transport has no server role, so it is false there).
-    Bool PersistentMapTracker::OnServerRole() {
-        return MG_Pipe::MGPipeServerArm();
     }
 
     // SyncPersistentMappedRange's early-out chain (BufferObject.cpp:341-353), in its order,
@@ -887,11 +876,6 @@ namespace MobileGL::MG_Record {
 
     void PersistentMapTracker::PushBlocksFor(BufferObject& buffer) {
         if (!PushIsArmed()) return;
-        if (OnServerRole()) {
-            MG_Pipe::MGPipeRecordFail(MG_Pipe::MGFatalFamily::RoleViolation,
-                                      "MGPipe: Fatal{RoleViolation, \"PushBlocksFor\"} - the persistent-map "
-                                      "producer belongs to the client; the server consumes transported bytes");
-        }
         PushBlocksForChecked(buffer);
     }
 
@@ -1073,11 +1057,6 @@ namespace MobileGL::MG_Record {
 
     void PersistentMapTracker::PushAllMembers() {
         if (!PushIsArmed()) return;
-        if (OnServerRole()) {
-            MG_Pipe::MGPipeRecordFail(MG_Pipe::MGFatalFamily::RoleViolation,
-                                      "MGPipe: Fatal{RoleViolation, \"PushAllMembers\"} - the persistent-map "
-                                      "producer belongs to the client; the server consumes transported bytes");
-        }
         if (m_livePersistentMaps.empty()) return;
         // Copied out first: PushBlocksFor can erase its own entry (a member that stopped
         // being one), and ska::flat_hash_map invalidates on erase.
@@ -1092,11 +1071,6 @@ namespace MobileGL::MG_Record {
 
     void PersistentMapTracker::PushDrawConsumers() {
         if (!PushIsArmed()) return;
-        if (OnServerRole()) {
-            MG_Pipe::MGPipeRecordFail(MG_Pipe::MGFatalFamily::RoleViolation,
-                                      "MGPipe: Fatal{RoleViolation, \"PushDrawConsumers\"} - the persistent-map "
-                                      "producer belongs to the client; the server consumes transported bytes");
-        }
         if (m_livePersistentMaps.empty()) return;
         // THE EPOCH SKIP, AND WHAT IT RESTS ON. A page of a tracked map is marked by
         // exactly two events - the handler answering a write fault, and TrackWriteMap

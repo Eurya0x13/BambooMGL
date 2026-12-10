@@ -16,9 +16,6 @@
 #include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_State/GLState/ErrorState/Error.h>
 #include <MG_Impl/Pipe/PipeFill.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Remote/Client/GpuWritePending.h>
-#endif
 // P4a, ID-19(c). This file is the ONLY place every DSA framebuffer entry point lives, and the
 // emitter it reaches is this package's own header rather than a declaration in one of the
 // contract's: MG_Pipe/PipeMutation.h is the door MG_State has into the client and carries no

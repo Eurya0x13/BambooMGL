@@ -15,11 +15,6 @@
 #include <atomic>
 #include <mutex>
 #include <MG_Pipe/PipeMutation.h>
-#if MOBILEGL_BUILD_DISAGGREGATED
-// MG_State reaching into MG_Remote/Client is the layering ARCHITECTURE.md §16 names - the CLIENT
-// role IS MG_State plus MG_Impl - and the edge exists only in a build that has the transport at all.
-#include <MG_Remote/Client/GpuWritePending.h>
-#endif
 // The client role's persistent-map tracker (P13 W5: the record arm's, so beside this file).
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_Util/Debug/Log.h>
@@ -29,45 +24,7 @@
 
 namespace MobileGL::MG_State::GLState {
     namespace {
-        // Starts at 1 so a zero-initialized cache slot can never carry a live buffer's id.
         std::atomic<Uint64> g_nextBufferLifetimeId{1};
-
-        // P5c (hd, CONTRACT-P5C §3.8 / §6 layer 1): the frontend BufferObject's legacy
-        // accessors are a layer-1 surface. With an active transport, the pre-handle buffer
-        // arm that reads them (Managers.cpp's RespecifyStorageNow / UploadRangeNow /
-        // IsBufferDrawClean / the old EnsureBufferResource body) stays compiled but may not
-        // run: the apply thread calling one is Fatal{RoleViolation, "buffer-legacy-arm"} -
-        // the same shape as Fatal{PipeLegacyMemosDisabled} - so a cleared subsystem bit 7 no
-        // longer leaves the arm silently readable. Client-thread callers (the GL thread's
-        // own state) are unaffected.
-        // The refusal's BODY, split out from its two probes (P5d round 3, package D). A caller
-        // that has already asked "am I the server role" for its own reasons -
-        // SyncPersistentMappedRange does, one line later - calls this and pays for
-        // ServerLoop::OnApplyThread() once instead of twice. It is a Fatal, so it never
-        // returns; the probes live in RefuseLegacyBufferArmFromApplyThread below.
-        [[noreturn]] void FatalLegacyBufferArmFromApplyThread(const char* accessor) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"buffer-legacy-arm\"} - the apply thread "
-                    "called BufferObject::%s on a frontend object. With an active transport "
-                    "the server reads the applier's resource record and its own staged shadow; "
-                    "a frontend object is client memory (rule E) and the pre-handle buffer arm "
-                    "is monolith-only",
-                    accessor);
-            std::abort();
-        }
-
-        // The accessors' own guard: two loads and two branches on the client thread, which is
-        // where MappedData/IsMapped/GetChangeSerial/HasDefinedContent are called from per draw
-        // (IsLivePersistentMap reads two of them for every live map). PushIsArmed() is a read
-        // of MG_Config::Transport and OnServerRole() is now one relaxed load of the apply
-        // thread's key (ServerLoop.h), so the monolith answer costs a load each.
-        void RefuseLegacyBufferArmFromApplyThread(const char* accessor) {
-            if (!MG_Record::PersistentMapTracker::PushIsArmed()) return;
-            if (!MG_Record::PersistentMapTracker::OnServerRole()) return;
-            FatalLegacyBufferArmFromApplyThread(accessor);
-        }
-    } // namespace
-
-    namespace {
         // The live persistent READ maps, keyed on the never-reused lifetime id. Recursive
         // because SyncGpuWrites runs under it and must stay free to reach map-state code.
         std::recursive_mutex g_persistentReadMapsMutex;
@@ -422,41 +379,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void BufferObject::SyncPersistentMappedRange() {
-        // P5c (hd): the named refusal comes FIRST - a silent return here used to let a
-        // server-side caller slip through with one MGLOG_D's worth of evidence (B3).
-        //
-        // ONE ROLE PROBE, NOT TWO (P5d round 3, package D). This used to call
-        // RefuseLegacyBufferArmFromApplyThread and then re-ask PushIsArmed()/OnServerRole()
-        // for the early-out below - the same two questions, answered twice on the same line of
-        // execution, on a function the draw path reaches per mapped buffer. The refusal's
-        // condition and the early-out's condition were already IDENTICAL, which is why the
-        // early-out's `return` was unreachable: with the push armed, the apply thread aborts
-        // in the refusal and never gets there. Folding them keeps the refusal first and drops
-        // the duplicate probe rather than the guard.
-        //
-        // Split's client pre-verb hook publishes these bytes. The retained backend sync
-        // sites must do nothing on the apply thread: re-entering this producer there would
-        // overwrite the server shadow through the monolith adapter without crossing the wire -
-        // and "do nothing" is spelled Fatal, not `return`, because a server-side caller here
-        // is a role violation and not a shape the design tolerates.
-        if (MG_Record::PersistentMapTracker::PushIsArmed()) {
-            if (MG_Record::PersistentMapTracker::OnServerRole()) {
-                FatalLegacyBufferArmFromApplyThread("SyncPersistentMappedRange");
-            }
-            MG_Record::PersistentMapTracker::Instance().PushBlocksFor(*this);
-            return;
-        }
-        if (!m_isMapped || HasLostMapping()) return;
-        // GPU-resident: the app already wrote directly into coherent GPU memory. This is
-        // the whole point of the persistent-map path - the per-draw whole-buffer re-upload
-        // that used to run here is gone.
-        if (m_resource.IsGpuResident()) return;
-        if (!(m_mappingAccess & BufferMappingAccessBit::Persistent)) return;
-        if (!(m_mappingAccess & BufferMappingAccessBit::Write)) return;
-        if (m_mappingAccess & BufferMappingAccessBit::FlushExplicit) return;
-        if (m_mappedRange.start >= m_mappedRange.end) return;
-
-        NotifySubData(m_mappedRange.start, m_mappedRange.end - m_mappedRange.start);
+        MG_Record::PersistentMapTracker::Instance().PushBlocksFor(*this);
     }
 
     void BufferObject::PushMappedSpanBlock(SizeT offset, SizeT size) {
@@ -464,16 +387,6 @@ namespace MobileGL::MG_State::GLState {
         // defined-content promotion and the legacy-ops fallback are what the monolith span
         // push does, and a second route to the same record is a second thing to keep in step.
         if (size == 0) return;
-        // Assert ownership at the final producer entry too, before serial/aggregate updates.
-        if (MG_Record::PersistentMapTracker::OnServerRole()) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"PushMappedSpanBlock\"} - the server role (the apply "
-                    "thread) reached the CLIENT persistent-map producer for buffer lifetime %llu "
-                    "[%zu, +%zu). Under an active transport the server's staged copy is the draw's "
-                    "only base (ID-52); a push from here would replace the transported bytes with "
-                    "client memory through the monolith adapter",
-                    static_cast<unsigned long long>(m_lifetimeId), offset, size);
-            std::abort();
-        }
         NotifySubData(offset, size);
         if (MG_Util::PipeStats::Enabled()) {
             // THE persistent-map-push SITE: the bytes an application wrote through a map with
@@ -495,7 +408,6 @@ namespace MobileGL::MG_State::GLState {
         if (!MG_Record::PersistentMapTracker::PushIsArmed()) return;
         MG_Record::PersistentMapTracker::Instance().NoteMapStateChanged(*this);
         // Teardown must retire membership, but only the client publishes live-host-write state.
-        if (MG_Record::PersistentMapTracker::OnServerRole()) return;
 
         // THE LIVE-HOST-WRITES BIT (ARCHITECTURE.md 12, CONTRACT-P5.md section 3). A live
         // WRITE map - persistent or not - mutates the shadow with no call, no serial and no
@@ -565,11 +477,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void BufferObject::MarkGpuWritten() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        MarkGpuWrittenAfter(MG_Remote::Client::GpuWriteOrderSeq());
-#else
         MarkGpuWrittenAfter(0);
-#endif
     }
 
     void BufferObject::MarkGpuWrittenInChannelOrder() {
@@ -600,12 +508,6 @@ namespace MobileGL::MG_State::GLState {
 
         const Bool resident = m_resource.IsGpuResident();
         SizeT slice = m_size;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (!resident && MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            const SizeT limit = MG_Remote::Client::BufferWritebackSliceBytes();
-            if (limit != 0) slice = std::min(limit, m_size);
-        }
-#endif
         m_readbackVisibleEnd = 0;
         for (SizeT offset = 0; offset < m_size;) {
             const SizeT size = std::min(slice, m_size - offset);
@@ -614,9 +516,6 @@ namespace MobileGL::MG_State::GLState {
             // A resident mapping already holds the bytes. A shadow also needs every requested byte delivered.
             if (!accepted || (!resident && m_readbackVisibleEnd < offset)) {
                 m_gpuWritePending = true;
-#if MOBILEGL_BUILD_DISAGGREGATED
-                if (MG_Remote::Client::BufferReadbackDeviceLost() && CurrentContextNotifiesReset()) return false;
-#endif
                 if (pGLContext) {
                     pGLContext->RecordError(
                         ErrorCode::InvalidOperation,
@@ -898,9 +797,6 @@ namespace MobileGL::MG_State::GLState {
     }
 
     const Uint8* BufferObject::MappedData() const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        RefuseLegacyBufferArmFromApplyThread("MappedData");
-#endif
         CheckResidentStorage();
         return m_resource.Bytes();
     }
@@ -909,7 +805,6 @@ namespace MobileGL::MG_State::GLState {
         // The extent of the very pointer MappedData() hands out, read by the same caller
         // (the tracker's registration) on the same thread: the same rule-E surface, the
         // same refusal.
-        RefuseLegacyBufferArmFromApplyThread("ShadowAllocationBytes");
         return m_resource.ShadowAllocationBytes();
     }
 
@@ -934,25 +829,14 @@ namespace MobileGL::MG_State::GLState {
     }
 
     Uint64 BufferObject::GetChangeSerial() const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        RefuseLegacyBufferArmFromApplyThread("GetChangeSerial");
-#endif
         return m_changeSerial;
     }
 
     Bool BufferObject::HasDefinedContent() const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // §3.6's surface as well as §3.8's: the descriptor's bit and the staged coverage
-        // answer on this side; the frontend flag is client memory.
-        RefuseLegacyBufferArmFromApplyThread("HasDefinedContent");
-#endif
         return m_hasDefinedContent && !m_resource.IsResidentMapRevoked();
     }
 
     Bool BufferObject::IsMapped() const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        RefuseLegacyBufferArmFromApplyThread("IsMapped");
-#endif
         return m_isMapped;
     }
 

@@ -17,9 +17,6 @@
 // translation units that include it without copying Managers.h's include order.
 #include "DirectGLES.h"
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Pipe/PipeSessionFail.h>
-#endif
 
 // Espryt 0b, the first Track H slice: the DENSE, {slot, gen}-keyed twin table that replaces
 // StateBackendObjectRegistry's UnorderedMap<StateObject*, Entry>.
@@ -37,7 +34,7 @@
 //    on the table. That kills the hazard Managers.h documents at length, and with it the
 //    by-value copy plus second Find that SyncTextureObjectToBackend paid to survive it.
 //  * Slots are dense per kind, which is what lets the server side (ARCHITECTURE.md 10.1,
-//    MG_Remote/Server/PipeObjectTables) be an array rather than an object graph.
+
 //
 // Death is ANNOUNCED, and that is what lets this table have no garbage collector - the
 // one the slot-table plan lists for deletion as "GC" and the one D13 makes a precondition of the switch-
@@ -458,19 +455,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // already orders of magnitude past any real GL object count, while a corrupt 32-bit
             // slot asks for a four-billion-entry resize.
             if (handle.Slot >= kMaxHandleSlot) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // PH-2: handle.Slot is peer supplied on the disaggregated arm. Release builds
-                // must publish a named protocol fault instead of silently returning m_nullTwin.
-                MG_Pipe::MGPipeSessionFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                    MG_Pipe::MGPipeFatalFamily::ProtocolCorruption,
-                    "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.HandleSlot\"} - "
-                    "GetOrCreate(handle) named slot %u, past this table's %u bound",
-                    handle.Slot, kMaxHandleSlot);
-#else
                 MOBILEGL_ASSERT(false, "GetOrCreate(handle) named slot %u, past this table's %u bound", handle.Slot,
                                 kMaxHandleSlot);
                 return m_nullTwin;
-#endif
             }
 
             // Twin creation is the moment a driver-owned id starts needing a guarded destructor.
@@ -486,21 +473,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // BACKWARD is refused - which is the same answer FindByHandle below already gives the same input.
             Entry& entry = EntryAt(handle.Slot);
             if (entry.Live && entry.Gen > handle.Gen) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // PH-2: a stale peer generation must not silently shed the incumbent twin in a
-                // release server. The funnel names the exact identity fault and notifies the peer.
-                MG_Pipe::MGPipeSessionFail( // @Ph-declined (ID-P7-1): PH-2 stays Fatal, CONTRACT-P7 §12
-                    MG_Pipe::MGPipeFatalFamily::ProtocolCorruption,
-                    "MGPipe: Fatal{ProtocolCorruption, \"BackendSlotTable.Generation\"} - "
-                    "GetOrCreate(handle) named generation %u at slot %u, behind live generation %u",
-                    handle.Gen, handle.Slot, entry.Gen);
-#else
                 MOBILEGL_ASSERT(false,
                                 "GetOrCreate(handle) named generation %u at slot %u, which is BEHIND "
                                 "the live entry's %u - refusing rather than destroying the incumbent",
                                 handle.Gen, handle.Slot, entry.Gen);
                 return m_nullTwin;
-#endif
             }
             if (entry.Live && entry.Gen != handle.Gen) entry.backend.reset();
             entry.Gen = handle.Gen;

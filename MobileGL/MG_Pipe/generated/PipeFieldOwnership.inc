@@ -266,42 +266,42 @@ static_assert(MGPipeEveryFieldIsClassified(),
 //   Flush            not a verb at all: the verb census (BRIEF §12 C-3) found Flush is not a GLFunctionsTable 
 //   Present          Present and SetSwapInterval go through BackendObject virtuals and 
 //   SetSwapInterval  not a verb for the same reason as Present, and it is class C besides
-constexpr MGPipeVerb MGPipeVerbForWireOp(MGPWireOp op) {
+constexpr MGPipeVerb MGPipeVerbForOp(MGPipeOp op) {
     switch (op) {
-    case MGPWireOp::Clear: return MGPipeVerb::Clear;
-    case MGPWireOp::DrawVbo: return MGPipeVerb::DrawArrays;
-    case MGPWireOp::ReadPixels: return MGPipeVerb::ReadPixels;
-    case MGPWireOp::Blit: return MGPipeVerb::BlitFramebuffer;
-    case MGPWireOp::LaunchGrid: return MGPipeVerb::DispatchCompute;
-    case MGPWireOp::MemoryBarrier: return MGPipeVerb::MemoryBarrier;
-    case MGPWireOp::BeginStreamOutput: return MGPipeVerb::BeginTransformFeedback;
-    case MGPWireOp::EndStreamOutput: return MGPipeVerb::EndTransformFeedback;
-    case MGPWireOp::PauseStreamOutput: return MGPipeVerb::PauseTransformFeedback;
-    case MGPWireOp::ResumeStreamOutput: return MGPipeVerb::ResumeTransformFeedback;
-    case MGPWireOp::GenerateMipmap: return MGPipeVerb::GenerateMipmap;
-    case MGPWireOp::GetTextureImage: return MGPipeVerb::GetTextureImage;
-    case MGPWireOp::ResourceCopyRegion: return MGPipeVerb::CopyImageSubData;
-    case MGPWireOp::BindShaderImage: return MGPipeVerb::BindImageTexture;
-    case MGPWireOp::PatchParameter: return MGPipeVerb::PatchParameteri;
-    case MGPWireOp::BindStreamOutput: return MGPipeVerb::BindTransformFeedback;
-    case MGPWireOp::SetStorageBlockBinding: return MGPipeVerb::ShaderStorageBlockBinding;
-    case MGPWireOp::CopyFramebufferToTexture: return MGPipeVerb::CopyTexImage2D;
-    case MGPWireOp::FenceCreate: return MGPipeVerb::FenceSync;
-    case MGPWireOp::FenceStatus: return MGPipeVerb::GetSyncStatus;
-    case MGPWireOp::FenceWait: return MGPipeVerb::ClientWaitSync;
-    case MGPWireOp::FenceDestroy: return MGPipeVerb::DeleteSync;
-    case MGPWireOp::FenceWaitServer: return MGPipeVerb::WaitSync;
-    case MGPWireOp::QueryCreate: return MGPipeVerb::BeginXfbPrimitivesQuery;
-    case MGPWireOp::QueryBegin: return MGPipeVerb::BeginXfbPrimitivesQuery;
-    case MGPWireOp::QueryEnd: return MGPipeVerb::EndXfbPrimitivesQuery;
-    case MGPWireOp::QueryAvailable: return MGPipeVerb::IsQueryResultAvailable;
-    case MGPWireOp::QueryResult: return MGPipeVerb::GetQueryResult64;
-    case MGPWireOp::QueryDestroy: return MGPipeVerb::DeleteBackendQuery;
-    case MGPWireOp::QueryCounter: return MGPipeVerb::QueryCounterTimestamp;
-    case MGPWireOp::QueryTimestamp: return MGPipeVerb::GetGpuTimestampNs;
-    case MGPWireOp::DeleteStreamOutput: return MGPipeVerb::DeleteTransformFeedback;
-    case MGPWireOp::ReadPixelsToBuffer: return MGPipeVerb::ReadPixels;
-    case MGPWireOp::GetTextureImageToBuffer: return MGPipeVerb::GetTextureImage;
+    case MGPipeOp::Clear: return MGPipeVerb::Clear;
+    case MGPipeOp::DrawVbo: return MGPipeVerb::DrawArrays;
+    case MGPipeOp::ReadPixels: return MGPipeVerb::ReadPixels;
+    case MGPipeOp::Blit: return MGPipeVerb::BlitFramebuffer;
+    case MGPipeOp::LaunchGrid: return MGPipeVerb::DispatchCompute;
+    case MGPipeOp::MemoryBarrier: return MGPipeVerb::MemoryBarrier;
+    case MGPipeOp::BeginStreamOutput: return MGPipeVerb::BeginTransformFeedback;
+    case MGPipeOp::EndStreamOutput: return MGPipeVerb::EndTransformFeedback;
+    case MGPipeOp::PauseStreamOutput: return MGPipeVerb::PauseTransformFeedback;
+    case MGPipeOp::ResumeStreamOutput: return MGPipeVerb::ResumeTransformFeedback;
+    case MGPipeOp::GenerateMipmap: return MGPipeVerb::GenerateMipmap;
+    case MGPipeOp::GetTextureImage: return MGPipeVerb::GetTextureImage;
+    case MGPipeOp::ResourceCopyRegion: return MGPipeVerb::CopyImageSubData;
+    case MGPipeOp::BindShaderImage: return MGPipeVerb::BindImageTexture;
+    case MGPipeOp::PatchParameter: return MGPipeVerb::PatchParameteri;
+    case MGPipeOp::BindStreamOutput: return MGPipeVerb::BindTransformFeedback;
+    case MGPipeOp::SetStorageBlockBinding: return MGPipeVerb::ShaderStorageBlockBinding;
+    case MGPipeOp::CopyFramebufferToTexture: return MGPipeVerb::CopyTexImage2D;
+    case MGPipeOp::FenceCreate: return MGPipeVerb::FenceSync;
+    case MGPipeOp::FenceStatus: return MGPipeVerb::GetSyncStatus;
+    case MGPipeOp::FenceWait: return MGPipeVerb::ClientWaitSync;
+    case MGPipeOp::FenceDestroy: return MGPipeVerb::DeleteSync;
+    case MGPipeOp::FenceWaitServer: return MGPipeVerb::WaitSync;
+    case MGPipeOp::QueryCreate: return MGPipeVerb::BeginXfbPrimitivesQuery;
+    case MGPipeOp::QueryBegin: return MGPipeVerb::BeginXfbPrimitivesQuery;
+    case MGPipeOp::QueryEnd: return MGPipeVerb::EndXfbPrimitivesQuery;
+    case MGPipeOp::QueryAvailable: return MGPipeVerb::IsQueryResultAvailable;
+    case MGPipeOp::QueryResult: return MGPipeVerb::GetQueryResult64;
+    case MGPipeOp::QueryDestroy: return MGPipeVerb::DeleteBackendQuery;
+    case MGPipeOp::QueryCounter: return MGPipeVerb::QueryCounterTimestamp;
+    case MGPipeOp::QueryTimestamp: return MGPipeVerb::GetGpuTimestampNs;
+    case MGPipeOp::DeleteStreamOutput: return MGPipeVerb::DeleteTransformFeedback;
+    case MGPipeOp::ReadPixelsToBuffer: return MGPipeVerb::ReadPixels;
+    case MGPipeOp::GetTextureImageToBuffer: return MGPipeVerb::GetTextureImage;
     default:
         return MGPipeVerb::kVerbCount;
     }

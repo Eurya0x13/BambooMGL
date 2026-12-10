@@ -26,10 +26,10 @@ namespace MobileGL::MG_Record {
     // it. Only MG_Remote implements it; a library without a transport never resolves one.
     class VerbSession {
     public:
-        virtual Uint64 EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
+        virtual Uint64 EmitAndWait(MG_Pipe::MGPipeOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
                                    Uint64 varTailBytes, void* replyOut, Uint64 replyBytes, Int32* statusOut,
                                    Uint64* replySizeOut) = 0;
-        virtual Uint64 EmitAndWaitTails(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
+        virtual Uint64 EmitAndWaitTails(MG_Pipe::MGPipeOp op, const void* payload, Uint64 payloadBytes,
                                         const MG_Pipe::MGPipeVerbTail* tails, Uint32 tailCount, void* replyOut,
                                         Uint64 replyBytes, Int32* statusOut, Uint64* replySizeOut) = 0;
         virtual Uint32 MaxReplyBytes() const = 0;
@@ -53,13 +53,6 @@ namespace MobileGL::MG_Record {
     // persistent-map push and the deferred destroys, before its record.
     void BeforeReadOnlyVerb();
 
-#if MOBILEGL_PIPE_VERIFY
-    // True while the monolith verb port applies a record on this thread. The verify read hook
-    // answers a pack-state read inside that window from the applied pack payload, as it does for a
-    // server-stamped verb: the record verb sink forces the neutral pack around its readback, so
-    // the live context is not the oracle there (PipeFill.cpp MGPipeVerifyReadHook).
-    Bool MonolithPortApplyingForVerify();
-#endif
 
     // Called by the Fatal slots. Named separately so a death test can filter on it and so
     // that the message wording lives in exactly one place.
@@ -68,7 +61,7 @@ namespace MobileGL::MG_Record {
     // P13 W4: monolith's record arm. Overwrites the ported verb slots of the backend's own
     // table with this file's emitters, which hand their planned record to an in-process
     // RecordVerbSink instead of a session (VerbPort.cpp, "THE MONOLITH VERB PORT"). Installed
-    // by the library's bring-up when MG_Config::RecordArmAliasesFrontend() holds.
+    // by the library's bring-up when true holds.
     void InstallMonolithVerbPort(MG_Backend::GlobalBackendFunctionsTable& table);
     Bool MonolithVerbPortInstalled();
     // Tests only (MG_Test/Pipe/RecorderGoldenTest.cpp): send the ported slots to the verb session

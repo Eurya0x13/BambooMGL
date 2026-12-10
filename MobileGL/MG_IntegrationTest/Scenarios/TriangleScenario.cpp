@@ -49,9 +49,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitLane.h"
-#include "../Harness/SplitRuntimePeek.h"
-#include "../Harness/WireLedgerChecks.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -167,31 +164,6 @@ void main() { oColor = vec4(vColor, 1.0); }
                 EXPECT_TRUE(RegionIsMostly(image, 0, (w * 5) / 100, 0, (h * 5) / 100, color, 0.0, when));
             }
 
-            // EXIT GATE E3(e)'s DRIVE LOOP. Ordinary GL through this scenario's own objects -
-            // a clear and a VBO-backed draw per iteration, no readback (a readback is a
-            // SEG_REPLY round trip per iteration and would make this cost seconds rather than
-            // milliseconds) - repeated until the producer has written more bytes into SEG_CMD
-            // than the lane's ring holds. Returns the bytes this loop drove.
-            //
-            // NOTHING HERE TOUCHES THE RING DIRECTLY. The loop's only input is the producer's
-            // own head cursor, read through Harness/SplitRuntimePeek, and its only output is
-            // GL calls the scenario already makes. R-16: an assertion may not construct the
-            // state it observes, and "the workload makes the ring wrap" is a different claim
-            // from "a test can make the ring wrap".
-            unsigned long long DriveUntilSmallRingOverruns() {
-                const unsigned long long before = WireLedger::CmdBytesWritten();
-                unsigned long long driven = 0;
-                for (unsigned int i = 0; i < WireLedger::kSmallRingLaneMaxIterations; ++i) {
-                    ClearTo(0.0f, 0.0f, (i & 1u) ? 1.0f : 0.0f, 1.0f);
-                    glUseProgram(m_program);
-                    glBindVertexArray(m_vao);
-                    glDrawArrays(GL_TRIANGLES, 0, 3);
-                    // Cheap: this is a member read on the encoder, not a wire round trip.
-                    driven = WireLedger::CmdBytesWritten() - before;
-                    if (driven > WireLedger::kSmallRingLaneCmdByteTarget) break;
-                }
-                return driven;
-            }
 
             unsigned int m_program = 0;
             unsigned int m_vao = 0;
@@ -235,155 +207,6 @@ void main() { oColor = vec4(vColor, 1.0); }
                                "re-specification of either");
         ExpectClearedCorner(second, "black", "frame 1's clear, which is the only thing that changed");
         Gl().EndFrame();
-
-        // ---- the split lanes' two readings of the wire producer's ledger --------------------
-        //
-        // They are HERE, at the end of the steady-state case, and not in a case of their own,
-        // for a reason that is about the gate and not about tidiness: `integration-split` is a
-        // NAMED census (19 ran / 2 skipped by design) and a new entry moves it, so the phase
-        // would have to re-baseline a number the joint gate just pinned. The measurement wants
-        // this workload anyway - BRIEF 8 item 3 names this case - and a reading taken after the
-        // case's own pixel assertions is a reading over a run that is known to have been
-        // correct.
-        //
-        // Both are skipped, loudly and by the same predicate every other split-only assertion
-        // uses, in the monolith lanes: there is no encoder there, and every field of the
-        // ledger reads 0.
-        const std::string skip = SplitLane::SkipReasonForSplitOnlyAssertions();
-        if (!skip.empty()) {
-            RecordProperty("wire_ledger_skip_reason", skip);
-            return;
-        }
-
-        // R-10's proof obligation over target B. Published in every split lane, small ring
-        // included - the cap moves with MOBILEGL_IPC_RING_MB, so the SmallRing lane is also the
-        // arm where a record closest to its cap would show up first.
-        WireLedger::ExpectMaxRecordBytesUnderCap("TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary");
-
-        // Exit gate E3(e). Only the small-ring lane drives the overrun: at the default 8 MiB
-        // the same loop would take eight times as long to say the same thing, and the point of
-        // the lane is that IT is the arm with a ring the workload can fill.
-        if (SplitLane::IsSmallRingLane()) {
-            const unsigned long long driven = DriveUntilSmallRingOverruns();
-            // Ordinary uploads, each fitting by itself, jointly exceed the lane's 1 MiB
-            // staging segment. Delay only scheduling between applied and retired: the
-            // production allocator, not this test, must observe capacity and wait.
-            GLuint pressureBuffer = 0;
-            glGenBuffers(1, &pressureBuffer);
-            glBindBuffer(GL_COPY_WRITE_BUFFER, pressureBuffer);
-            std::vector<unsigned char> upload(768 * 1024, 0x5a);
-            glBufferData(GL_COPY_WRITE_BUFFER, upload.size(), nullptr, GL_DYNAMIC_DRAW);
-            DelaySplitRetirementForTesting(true);
-            glBufferSubData(GL_COPY_WRITE_BUFFER, 0, upload.size(), upload.data());
-            upload[0] = 0xa5;
-            glBufferSubData(GL_COPY_WRITE_BUFFER, 0, upload.size(), upload.data());
-            DelaySplitRetirementForTesting(false);
-            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-            glDeleteBuffers(1, &pressureBuffer);
-            Gl().EndFrame();
-            WireLedger::ExpectSmallRingWrappedAtLeastOnce("TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary",
-                                                          driven);
-        }
-    }
-
-    // ===================================================================================
-    // P5e (gl), ID-115 / ID-119: THE STRICT LANE'S POSITIVE CONTROL
-    // ===================================================================================
-    //
-    // WHY THE LANE NEEDS ONE AT ALL. Of the seven entries that passed `integration-split` under
-    // MOBILEGL_IPC_STRICT_ERRORS=1 before this phase, three were MOBILEGL_TRANSPORT=monolith -
-    // where the server never stamps a verb boundary, so the entire strict mechanism is
-    // structurally unreachable - two self-skipped, one was a death test and one was a Python
-    // check. Not one was a record-carrying split GL scenario. So "116/116 under strict" and
-    // "strict was never armed on anything that draws" were indistinguishable from outside, and
-    // a gate that cannot tell those apart is not a gate (ID-115).
-    //
-    // WHAT IT ASSERTS, AND WHY EACH PART IS NECESSARY.
-    //   `vbs` > 0   - the server stamped at least one verb boundary IN THIS ENTRY. Everything
-    //                 strict checks is downstream of that stamp. This is the arming proof and
-    //                 it is deliberately not rsp: rsp goes to ZERO exactly when the phase
-    //                 SUCCEEDS, so a control built on it would start failing on the day the
-    //                 debt is paid.
-    //   `draws` > 0 - and the entry really drew, so "armed" is not "armed on a clear".
-    //   rsp vs draws (ID-119) - the old pin, "rsp = 0 on unbarriered records", was VACUOUS: the
-    //                 unbarriered arm of CountBarrierPull is [[noreturn]] and runs before the
-    //                 counter, so no implementation could ever have made it false. What is
-    //                 checkable is the SHAPE: while the draw path's debt is unretired every draw
-    //                 pulls, so rsp scales with draws; when it retires, rsp goes to 0. The
-    //                 measured device numbers are the same statement - rsp was ~852 (the draw
-    //                 count) under inproc and 0 under monolith. So the assertion is "rsp is 0 or
-    //                 it scales with draws", and the retirement is visible as the transition.
-    //
-    // THE WINDOW IS READ, NOT INFERRED. `found == false` means the stats channel never reached
-    // this process, which is a DIFFERENT failure from "the counter read zero" and is reported as
-    // one - otherwise a lane that lost MOBILEGL_PIPE_STATS would report the arming proof as a
-    // clean zero. The lane entry that runs this case owns its own MOBILEGL_LOG_FILE_PATH for
-    // PipeStatsWindow.h's reason: the library opens it "w", so two entries sharing a path under
-    // `ctest -j` race into an empty read that looks exactly like "never emitted".
-    TEST_F(TriangleScenario, TheServerStampedAVerbBoundaryOnThisDrawingFrame) {
-        if (!Ready() || IsSkipped()) return;
-
-        const std::string skip = SplitLane::SkipReasonForSplitOnlyAssertions();
-        if (!skip.empty()) {
-            // The monolith arms' skip twin (G2/G14), and it is LOUD rather than silent because
-            // this case's whole subject is a counter that is zero there BY CONSTRUCTION -
-            // nothing stamps a verb boundary in a monolith build, and a case that "passed"
-            // by reading that zero would be the exact confusion it exists to prevent.
-            RecordProperty("strict_arming_skip_reason", skip);
-            GTEST_SKIP() << "the server verb stamp exists only under split: " << skip;
-            return;
-        }
-        // ONE LANE OWNS THIS CASE, and it declares itself by name the way MGITEST_PMAP_LANE does.
-        // TriangleScenario.* is discovered by several blocks (the plain split lane, the small-ring
-        // lane, the monolith lanes), and every one of them gives its entries a private
-        // MOBILEGL_LOG_FILE_PATH - so "is there a log path" cannot distinguish the lane that
-        // asked for counters from the lanes that merely have somewhere to log. Reading the window
-        // in those would assert on a summary line nobody enabled.
-        if (!SplitLane::MarkerIsOne("MGITEST_STRICT_ARMING_LANE")) {
-            GTEST_SKIP() << "not the strict-arming lane: this case reads a PipeStats window and "
-                            "only DirectGLES.Split.StrictArming. sets MOBILEGL_PIPE_STATS=1, "
-                            "MOBILEGL_PIPE_STATS_PERIOD=1 and a log path of its own";
-            return;
-        }
-        if (PipeStatsWindow::LibraryLogPath().empty()) {
-            GTEST_SKIP() << "the lane configured no MOBILEGL_LOG_FILE_PATH, and the library's "
-                            "summary line is the only channel this module has for PipeStats";
-            return;
-        }
-
-        // Close the setup window, run the workload, close it again: the LAST line then covers
-        // the draw and nothing else (PipeStatsWindow.h's "since the previous line").
-        Gl().EndFrame();
-        const Image image = ClearThenDrawThenRead(0.0f, 0.0f, 1.0f);
-        EXPECT_EQ(FirstGLError(), 0u);
-        ExpectTriangleInterior(image, "green", "the drawing frame the counters are taken over");
-        Gl().EndFrame();
-        // Run-ahead returns from Present before its stats window is published.
-        // Wait for this emitted Present, so a fast client cannot sample the
-        // preceding empty setup frame and falsely report an unarmed server.
-        ASSERT_TRUE(WaitForSplitAppliedForTesting(PeekSplitRuntime().emitSeq));
-
-        const PipeStatsWindow::Window window = PipeStatsWindow::LastFromLaneLog();
-        ASSERT_TRUE(window.found) << "the library emitted no `MGPipe stats:` line, so this lane's arming proof is "
-                                     "MISSING rather than zero - check MOBILEGL_PIPE_STATS=1, "
-                                     "MOBILEGL_PIPE_STATS_PERIOD=1 and this entry's private MOBILEGL_LOG_FILE_PATH";
-
-        const long long draws = PipeStatsWindow::CounterOrAbsent(window, "draws");
-        const long long stamps = PipeStatsWindow::CounterOrAbsent(window, "vbs");
-        const long long residual = PipeStatsWindow::CounterOrAbsent(window, "rsp");
-        RecordProperty("pipe_stats_window", window.line);
-        RecordProperty("server_verb_boundaries", std::to_string(stamps));
-        RecordProperty("residual_pulls", std::to_string(residual));
-
-        EXPECT_GT(draws, 0) << "no draw reached the instrumented entry point in the window this "
-                               "case took, so there is nothing for the arming proof to be about: "
-                            << window.line;
-        EXPECT_GT(stamps, 0) << "the server stamped NO verb boundary on a drawing split entry. Every strict check "
-                                "- the poison, rsp, the BARRIER-PULLED verdict - is downstream of that stamp, so "
-                                "a green strict lane containing only entries like this one would mean the knob "
-                                "was never armed rather than that the debt was paid (ID-115): "
-                             << window.line;
-        EXPECT_EQ(residual, 0) << "P5f exit: a drawing frame still reads client residual state: " << window.line;
     }
 
 } // namespace MGITest

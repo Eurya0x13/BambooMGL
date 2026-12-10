@@ -11,87 +11,11 @@
 #include <bit>
 #include <utility>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <Config.h>
-#include <MG_Remote/Server/ServerLoop.h>
-#include <MG_Util/Debug/Log.h>
-
-#include <cstdlib>
-#endif
 
 namespace MobileGL {
     namespace MG_State {
         namespace GLState {
             namespace {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                // P5c (gt, CONTRACT-P5C §6 layer 1): the frontend TextureObjectMipmap's
-                // mutable surfaces - the maps, the storage (re)definitions and the
-                // storage-dirty model - are a layer-1 surface, and MipmapStorage is the one
-                // funnel every concrete texture class reaches them through (the cube's six
-                // faces included, and a view's forwards land on its owner's storage). With an
-                // active transport the apply thread calling one is
-                // Fatal{RoleViolation, "texture-legacy-arm"} - the texture twin of hd's
-                // BufferObject guard (BufferObject.cpp): the server reads its own staged
-                // texture shadow and the descriptor (tx), never this memory. Client-thread
-                // callers (the GL thread's own state) are unaffected, and the guard compiles
-                // out of every non-split build, so the pull build's bytes do not move (G1).
-                //
-                // The message names the TEXTURE-side method, not this storage's: the pinned
-                // surface list (MG_Test/Wire/RemoteClientTest.cpp's RemoteGuards) is written
-                // in TextureObjectMipmap's vocabulary.
-                //
-                // P5e (tx2): THE READ-ONLY SHAPE ACCESSORS JOIN THE LIST. P5c guarded the
-                // MUTATORS and deliberately exempted the shape reads, with the reason written
-                // into RemoteClientTest: "the per-draw binding walk reads them every draw", so
-                // guarding them would have aborted a lane that was still correct. P5e is the
-                // commit that makes that untrue - the unit work list, the clean gate and the
-                // three sync bodies read the resource RECORD and the server's staged-texture
-                // store, and nothing on the draw path asks the frontend object for a level count,
-                // a level extent, a level byte size or a compressed level again. So the exemption
-                // becomes a guard, and reverting any handle arm aborts here BY ACCESSOR NAME
-                // instead of rendering from client memory.
-                //
-                // A client-thread caller is unaffected (this is the frontend's own state, and the
-                // guard returns unless ServerLoop::OnApplyThread()); the pull build compiles none
-                // of it.
-                //
-                // P7 (ratchet88): NO EXEMPTION IS LEFT. P5c gave Magma's texture sync a named
-                // scope (MGPipeTextureLegacyArmScope) that waived this guard around
-                // VkTextureManager::SyncTexture on the apply thread. Since P5f's handle-keyed arm
-                // the wire draw, blit, copy, clear, mipmap and readback verbs sync from the
-                // applier's resource record and the staged-texture store, and SyncTexture - the
-                // frontend-object sync - is monolith-only: a probe that aborted whenever the scope
-                // armed on the apply thread stayed silent across the Magma split / spawn / tcp
-                // lanes and their full-binary variants. The scope was retired with it, so a
-                // regression that routes a wire verb back through the frontend object aborts
-                // here BY ACCESSOR NAME rather than being waived.
-                void RefuseLegacyTextureArmFromApplyThread(const char* surface) {
-                    if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-                    if (!MG_Remote::Server::ServerLoop::OnApplyThread()) return;
-                    MGLOG_F("MGPipe: Fatal{RoleViolation, \"texture-legacy-arm\"} - the apply thread "
-                            "called TextureObjectMipmap::%s on a frontend object. With an active "
-                            "transport the server reads the staged-texture store and the resource "
-                            "descriptor (CONTRACT-P5C §2, rule E); a frontend texture's level "
-                            "storage is client memory and this arm is monolith-only",
-                            surface);
-                    std::abort();
-                }
-
-                // P5e (tx2), ruling 12's shape (ID-90): THE NEW READ-ONLY ROWS ARE KEYED ON THE
-                // BACKEND KIND, and that is not a softening - it is the same line §6 draws for
-                // every other P5e guard. MAGMA KEEPS THE LOCKSTEP: a DirectVulkan server's
-                // records are all barriered and its blit path still asks a frontend texture
-                // whether it IsComplete() (VulkanRenderer's ResolveColorBlitBinding), which is a
-                // P7 debt and legal under P5C's rules for a client parked in its own wait. What
-                // P5e retires is ESPRYT's per-draw shape reads, so the new rows abort on a
-                // DirectGLES server and are silent on a DirectVulkan one. The MUTATOR rows above
-                // stay unconditional: no backend may write a frontend texture's storage from the
-                // apply thread, and none does.
-                void RefuseLegacyTextureShapeReadFromApplyThread(const char* surface) {
-                    if (MG_Config::ActiveBackendType != BackendType::DirectGLES) return;
-                    RefuseLegacyTextureArmFromApplyThread(surface);
-                }
-#endif
 
                 // Overlapping OR abutting ([lo, hi) intervals meeting edge-to-edge) in
                 // every axis: merging abutting boxes keeps scanline/tile write patterns
@@ -240,16 +164,10 @@ namespace MobileGL {
             } // namespace
 
             SizeT MipmapStorage::GetLevelCount() const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetMipmapLevelCount");
-#endif
                 return m_data.size();
             }
 
             void MipmapStorage::AllocateLevel(Uint level, MipmapInput input) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("AllocateStorage");
-#endif
                 // Grow only. GL respecifies exactly the level it is handed, so allocating level 0
                 // must not disturb the levels above it - but resize() shrinks as readily as it
                 // grows, so this used to truncate the whole chain to a single level. Callers that
@@ -320,25 +238,16 @@ namespace MobileGL {
             }
 
             GLenum MipmapStorage::GetCompressedFormat(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetCompressedFormat");
-#endif
                 if (level >= m_compressedFormats.size()) return GL_NONE;
                 return m_compressedFormats[level];
             }
 
             SizeT MipmapStorage::GetCompressedByteSize(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetCompressedByteSize");
-#endif
                 if (level >= m_compressedData.size()) return 0;
                 return m_compressedData[level].size();
             }
 
             const void* MipmapStorage::MapCompressedData(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("MapCompressedMipmapData");
-#endif
                 if (level >= m_compressedData.size()) return nullptr;
                 return m_compressedData[level].data();
             }
@@ -349,17 +258,11 @@ namespace MobileGL {
             }
 
             GLenum MipmapStorage::GetRequestedCompressedFormat(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetRequestedCompressedFormat");
-#endif
                 if (level >= m_requestedCompressedFormats.size()) return GL_NONE;
                 return m_requestedCompressedFormats[level];
             }
 
             void MipmapStorage::TruncateToLevelCount(SizeT levelCount) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("TruncateMipmapLevels");
-#endif
                 if (levelCount >= m_data.size()) return;
 
                 m_data.resize(levelCount);
@@ -374,9 +277,6 @@ namespace MobileGL {
             }
 
             void MipmapStorage::UpdateSubData(Uint level, DataPtr input) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("UpdateMipmapSubData");
-#endif
                 auto& targetData = m_data;
                 MOBILEGL_ASSERT(level < targetData.size(), "UpdateSubData: level out of range");
                 auto& levelData = targetData[level];
@@ -391,9 +291,6 @@ namespace MobileGL {
             }
 
             void* MipmapStorage::MapData(Uint level) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("MapMipmapData");
-#endif
                 auto& targetData = m_data;
                 MOBILEGL_ASSERT(level < targetData.size(), "UpdateSubData: level out of range");
                 auto& levelData = targetData[level];
@@ -401,26 +298,17 @@ namespace MobileGL {
             }
 
             IntVec3 MipmapStorage::GetTexelSize(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetMipmapTexelSize");
-#endif
                 auto& targetTexelSizes = m_texelSizes;
                 if (level >= targetTexelSizes.size()) return {0, 0, 0};
                 return targetTexelSizes[level];
             }
 
             SizeT MipmapStorage::GetByteSize(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureShapeReadFromApplyThread("GetMipmapByteSize");
-#endif
                 if (level >= m_data.size()) return 0;
                 return m_data[level].size();
             }
 
             void MipmapStorage::MarkDirty(Uint level, bool dirty) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("MarkStorageDirty");
-#endif
                 MOBILEGL_ASSERT(level < m_isDirty.size(), "MarkDirty: level out of range");
                 m_isDirty[level] = dirty;
                 if (level < m_dirtyRegions.size()) {
@@ -444,17 +332,11 @@ namespace MobileGL {
             }
 
             bool MipmapStorage::IsDirty(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("IsStorageDirty");
-#endif
                 MOBILEGL_ASSERT(level < m_isDirty.size(), "IsDirty: level out of range");
                 return m_isDirty[level];
             }
 
             void MipmapStorage::MarkDirtyRegion(Uint level, IntVec3 offset, IntVec3 size) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("MarkStorageDirtyRegion");
-#endif
                 MOBILEGL_ASSERT(level < m_isDirty.size(), "MarkDirtyRegion: level out of range");
                 const IntVec3 levelSize = level < m_texelSizes.size() ? m_texelSizes[level] : IntVec3{0, 0, 0};
                 MipmapDirtyRegion incoming;
@@ -546,17 +428,11 @@ namespace MobileGL {
             }
 
             MipmapDirtyRegion MipmapStorage::GetDirtyRegion(Uint level) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("GetStorageDirtyRegion");
-#endif
                 if (level >= m_dirtyRegions.size()) return {};
                 return m_dirtyRegions[level];
             }
 
             SizeT MipmapStorage::GetDirtyRects(Uint level, MipmapDirtyRegion* outRects, SizeT maxRects) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("GetStorageDirtyRects");
-#endif
                 if (outRects == nullptr || level >= m_dirtyRects.size() || level >= m_dirtyRegions.size()) {
                     return 0;
                 }
@@ -591,9 +467,6 @@ namespace MobileGL {
             }
 
             void MipmapStorage::GetDirtyFootprint(Uint level, Vector<MipmapDirtyRegion>& outRects) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                RefuseLegacyTextureArmFromApplyThread("GetStorageDirtyFootprint");
-#endif
                 outRects.clear();
                 if (level >= m_isDirty.size() || !m_isDirty[level] || level >= m_dirtyRegions.size()) return;
                 if (level < m_footprintWrites.size() && !m_footprintWrites[level].empty()) {

@@ -8,7 +8,7 @@
 
 // Field lists for the G4 shadow comparator (plan B section 10.3-2). One macro per payload
 // in MGPipeTypes.h, listing the fields that carry MEANING - padding is deliberately absent,
-// because MOBILEGL_PIPE_VERIFY has to have ZERO false positives and a padding byte is
+
 // exactly what makes a memcmp of RenderStateParameters false-DIFFER
 // (DirectGLES.cpp documents that behavior where it does the same comparison itself).
 //
@@ -185,7 +185,7 @@
 // 40c5443f's four appended words, in declaration order. LevelWidth/Height/Depth carry the FULL
 // staged mip extent - "mutable GL images may define a lone mip or a noncanonical mip size", so
 // the dirty box below is what CHANGED, not what exists - which is what
-// MGPWireOp::ResourceSubData's "ResourceSubData.LevelExtent" arm holds the box inside
+// MGPipeOp::ResourceSubData's "ResourceSubData.LevelExtent" arm holds the box inside
 // (PipeWireCodec.cpp) and what StagedTextureStore derives the server row/slice strides from.
 //
 // LevelPad IS PADDING BY ROLE AND NOT BY NAME, and that is the whole reason it has a row here:
@@ -344,8 +344,8 @@
 
 // P4a, D-F1: THE PADDING TRAP. SamplerParameters is sizeof == 100 with THREE BYTES OF
 // TRAILING PADDING (96 bytes of members plus the 1-byte borderColorForm) and had no field
-// table and no MGP_VERIFY_PAYLOAD_LIST row at all, so MGPSamplerDesc's blob was compared as
-// BYTES and MOBILEGL_PIPE_VERIFY could false-differ on uninitialized padding - a coin flip
+// table and no MGP_CALL_PAYLOAD_LIST row at all, so MGPSamplerDesc's blob was compared as
+
 // rather than a gate. With this list the comparator sees the sixteen members and the three
 // bytes can never enter the answer. The client-side CSO cache hashes and memcmp-confirms over
 // a ZERO-INITIALIZED canonical copy for the same reason, which is the other half of D-F1.
@@ -421,7 +421,7 @@
 
 // Every payload above, in the order the comparator is generated. Keep in sync with the
 // macros; gen_pipe.py reads THIS list to know what to emit.
-#define MGP_VERIFY_PAYLOAD_LIST(P) \
+#define MGP_CALL_PAYLOAD_LIST(P) \
     P(MGPBlobRef) P(MGPRange) P(MGPBox) P(MGPReplySlot) P(MGPStateChunk) P(MGPHandleOnly) P(MGPCaps) \
     P(MGPResourceDesc) P(MGPFenceWait) P(MGPQueryDesc) P(MGPQueryResultRequest) P(MGPTimestampRequest) P(MGPRenderStateDesc) \
     P(MGPBindRenderState) P(MGPDynamicState) P(MGPVertexElements) P(MGPSamplerDesc) P(MGPSamplerView) \

@@ -9,41 +9,8 @@
 // SlotAllocator.h. Compiled only under MOBILEGL_PIPE_PUSH.
 #include <MG_Impl/Pipe/SlotAllocator.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <Config.h>
-#include <MG_Backend/MGPipe/PipeInputs.h> // D1c: MGPipeServerArm()
-#include <MG_Pipe/PipeApply.h>
-#include <MG_Remote/Server/ServerLoop.h>
-#include <MG_Util/Debug/Log.h>
-
-#include <cstdlib>
-#endif
 
 namespace MobileGL::MG_Pipe {
-#if MOBILEGL_BUILD_DISAGGREGATED
-    void MGPipeRefuseAllocatorFromApplyThread(const char* entry) {
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-        // D10: OR'd with the PROCESS-ROLE fact, not replaced by it. OnApplyThread() answers
-        // about the INPROC applier thread and is the only fact a ServerLoop fixture with no
-        // client session has; MGPipeServerArm() adds the spawn case, where EVERY thread is a
-        // server thread. Replacing the first with the second disarmed the refusal in every unit
-        // test that drives the apply thread directly - measured, 14 RemoteGuards cases went
-        // green-by-omission before this was put back as a disjunction.
-        if (!MG_Remote::Server::ServerLoop::OnApplyThread() && !MG_Pipe::MGPipeServerArm()) return;
-        // P5f (fr): all named allocator exemptions are retired. A barrier can
-        // stabilize a client allocator but cannot make it server-owned memory.
-        MGLOG_F("MGPipe: Fatal{RoleViolation, \"MGPipeSlots\"} - the apply thread called "
-                "MGPipeSlots().%s. With an active transport the client slot allocator is "
-                "client-only memory (CONTRACT-P5C §3.1, rule E; CONTRACT-P5E §4.4): a handle "
-                "arrives already minted in a record, and a server that resolves or mints one "
-                "off a frontend object's lifetime id is reading memory that will not exist on "
-                "its side of a real split. No scope or backend exempts a barriered record "
-                "(barriered=%d)",
-                entry, MGPipeApplierCurrentRecordIsBarriered() ? 1 : 0);
-        std::abort();
-    }
-
-#endif
 
     namespace {
         // The ShaderCso band the ordinary allocator must never enter: the top 1/16 of the
@@ -199,9 +166,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     MGPipeHandle MGPipeSlotAllocator::FindByLifetimeId(MGPipeKind kind, Uint64 lifetimeId) const {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        MGPipeRefuseAllocatorFromApplyThread("FindByLifetimeId");
-#endif
         if (lifetimeId == 0) return kMGPipeNullHandle;
         const KindState& state = StateOf(kind);
         // The direct-mapped front (SlotAllocator.h): a hit is only believed when the slot it
@@ -223,9 +187,6 @@ namespace MobileGL::MG_Pipe {
 
     MGPipeHandle MGPipeSlotAllocator::FindByLifetimeIdHinted(MGPipeKind kind, Uint64 lifetimeId, Uint64& hint) const {
         if (hint != 0 && lifetimeId != 0) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            MGPipeRefuseAllocatorFromApplyThread("FindByLifetimeIdHinted");
-#endif
             const Uint32 slot = static_cast<Uint32>(hint);
             const Uint32 gen = static_cast<Uint32>(hint >> 32);
             const SlotState* entry = EntryOf(StateOf(kind), kind, slot);
@@ -246,18 +207,12 @@ namespace MobileGL::MG_Pipe {
     }
 
     MGPipeHandle MGPipeSlotAllocator::Acquire(MGPipeKind kind, Uint64 lifetimeId) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        MGPipeRefuseAllocatorFromApplyThread("Acquire");
-#endif
         const MGPipeHandle existing = FindByLifetimeId(kind, lifetimeId);
         if (!MGPipeHandleIsNull(existing)) return existing;
         return AllocateFor(kind, lifetimeId);
     }
 
     void MGPipeSlotAllocator::Free(MGPipeKind kind, MGPipeHandle handle) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        MGPipeRefuseAllocatorFromApplyThread("Free");
-#endif
         KindState& state = StateOf(kind);
         SlotState* entry = EntryOf(state, kind, handle.Slot);
         if (entry == nullptr) return;
@@ -346,12 +301,6 @@ namespace MobileGL::MG_Pipe {
     }
 
     MGPipeSlotAllocator& MGPipeSlots() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // Guard the client singleton itself too: Allocate/IsLive/HighWater and the
-        // bookkeeping accessors must not bypass the original three method guards.
-        // Backend-private allocator instances do not use this accessor.
-        MGPipeRefuseAllocatorFromApplyThread("client-singleton");
-#endif
         // NEVER DESTROYED, deliberately (one allocation for the life of the process). A
         // frontend object's destructor reaches this allocator - ~BufferObject through
         // MGPipeEmitResourceDestroyAndFree, ~VertexArrayObject through the death notice - and

@@ -17,7 +17,7 @@ TRACE_CASES_JSON = Path(__file__).with_name("trace_cases.json")
 
 # The top-level keys of the manifest. An unknown one is refused, as an unknown case key is.
 KNOWN_MANIFEST_KEYS = frozenset({"defaults", "cases", "android_smoke"})
-CI_BACKENDS = ("DirectGLES", "DirectVulkan")
+CI_BACKENDS = ("DirectGLES",)
 
 # Every key a case or the defaults block may carry. An UNKNOWN key is a hard error rather than a
 # silent no-op, which is review finding N-4: `"split": true` mistyped as `"splitt": true` loaded
@@ -928,12 +928,7 @@ def emit_cmake(cases, fixture_root):
         lines.append("")
 
     for case in cases:
-        emit_one("add_trace_replay_test_for_backends", case)
-        # P5's split arm, emitted beside the monolith pair rather than in a block of its own so
-        # that a case and its variant always carry identical parameters. The CMake side is a
-        # no-op unless MOBILEGL_BUILD_DISAGGREGATED is ON.
-        if case.get("split", False):
-            emit_one("add_trace_replay_split_test", case)
+        emit_one("add_trace_replay_test", case)
     return "\n".join(lines)
 
 

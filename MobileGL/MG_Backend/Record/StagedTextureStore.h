@@ -301,7 +301,7 @@ namespace MobileGL::MG_Record {
         // what AdoptClientBoxes lands the client's later boxes on - exactly the split store's
         // shape for that level - and a copy it cannot follow marks the destination
         // driver-written, which sends its readers to the driver.
-        Bool Aliases() const { return !m_copies && MG_Config::RecordArmAliasesFrontend(); }
+        Bool Aliases() const { return !m_copies && true; }
         // Does this store answer at all: a copying store, or an aliasing one.
         Bool Holds() const { return m_copies || Aliases(); }
         void SetDeviceLimits(Int maxTextureSize, Int max3DTextureSize, Int maxCubeMapTextureSize,
@@ -1039,8 +1039,7 @@ namespace MobileGL::MG_Record {
     // (Managers.cpp) and Magma's T5 shadow writes (VulkanRenderer.cpp) must name the same
     // store, and an inline function's one static gives them exactly that.
     inline StagedTextureStore& ServerStagedTexture() {
-        static StagedTextureStore& store =
-            *new StagedTextureStore(MG_Config::Transport != MG_Config::TransportMode::Monolith);
+        static StagedTextureStore& store = *new StagedTextureStore(false);
         return store;
     }
 

@@ -10,9 +10,6 @@
 #include "Utils.h"
 #include "Managers.h"
 #include "MG_Backend/BackendObjects.h"
-#if MOBILEGL_BUILD_DISAGGREGATED
-#include <MG_Remote/Server/ServerLoop.h>
-#endif
 #include "MG_Util/Converters/GLToMG/FramebufferEnumConverter.h"
 #include "MG_Util/SelfTest/DriverBugProbes.h"
 #include "MG_Util/Texture/TextureFormatProcessor.h"
@@ -42,22 +39,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // apply thread (and these reads all run there), so its cache is the authoritative one.
         // Before the session lands, or under monolith transport in a disaggregated build, fall
         // back to the process global exactly as the monolith path always has.
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            if (MG_Backend::BackendObject* server = MG_Remote::Server::ServerLoopInstance().Backend()) {
-                return &server->GetFormatCapabilities();
-            }
-            // P5c (hd, CONTRACT-P5C §3.7): the mirror fallback is REFUSED with an active
-            // transport. The server's backend exists whenever the session does, so reaching
-            // here is a bring-up ordering defect, and a silent read of the client caps mirror
-            // (pActiveBackendObject is client memory, rule E) would hide it.
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"caps-mirror\"} - the format-capability "
-                    "fallback to the client caps mirror was reached with an active transport "
-                    "but no server backend; the server's own backend is the only legal source "
-                    "on the apply thread");
-            std::abort();
-        }
-#endif
         return pActiveBackendObject ? &pActiveBackendObject->GetFormatCapabilities() : nullptr;
     }
 

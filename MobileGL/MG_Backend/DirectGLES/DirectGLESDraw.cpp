@@ -124,15 +124,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         static void SyncClientSideVertexArraysForDrawArrays(GLint first, GLsizei count) {
             if (!BufferImpl::AnyClientSideVertexArrayInRecord()) return;
-            // P13: client-memory arrays are monolith-only - under a transport the client refuses
-            // them (Fatal{UnmigratedVerb, "DrawArrays+CLIENT_ARRAYS"}) before any record goes out,
-            // so a record naming one here means the bytes below belong to another process.
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-                MGLOG_F("MGPipe: Fatal{RoleViolation, \"ClientArrays\"} - a draw carrying a "
-                        "client-memory vertex array reached the backend under a transport; the "
-                        "client's refusal exists to make this unreachable");
-                std::abort();
-            }
+
             auto* twin = ResolveVaoTwin(MG_Pipe::MGPipeApplier().BoundVertexElements);
             if (twin == nullptr) return;
             const auto& currentVAO = MG_Pipe::gPipeInputs->GetBoundVertexArray();
@@ -993,13 +985,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-#if !MOBILEGL_PIPE_VERIFY
         if (count > 0 && TryPrepareIndexedDraw()) {
             TextureImpl::NoteDrawTextureReads();
             g_GLESFuncs.glDrawElements(mode, count, type, indices);
             return;
         }
-#endif
         if (!VertexArrayImpl::SyncClientSideVertexArraysForIndexedFetch(type, count, indices, 1, 0, 0)) return;
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
@@ -1023,7 +1013,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex) {
-#if !MOBILEGL_PIPE_VERIFY
         if (count > 0 && TryPrepareIndexedDraw()) {
             SetCurrentBaseVertex(basevertex);
             TextureImpl::NoteDrawTextureReads();
@@ -1031,7 +1020,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             SetCurrentBaseVertex(0);
             return;
         }
-#endif
         if (!VertexArrayImpl::SyncClientSideVertexArraysForIndexedFetch(type, count, indices, 1, basevertex, 0)) return;
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);

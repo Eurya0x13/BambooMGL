@@ -145,7 +145,6 @@ namespace MobileGL {
                 // "any vertex-input state changed" with one compare.
                 Uint32 GetConfigVersion() const { return m_configVersion; }
 
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
                 // The backend owns the twin. Its destruction generation guards this borrowed pointer.
                 struct NativeIndexedDraw {
                     void* Twin = nullptr;
@@ -169,7 +168,6 @@ namespace MobileGL {
                     Uint16 IndexSlotVersion = 0;
                 };
                 NativeIndexedDraw& GetNativeIndexedDraw() const { return m_nativeIndexedDraw; }
-#endif
                 // P15: moves with every bump EXCEPT a buffer change that keeps the attribute's
                 // buffer present (or absent) - a glBindVertexBuffer that only swaps the buffer.
                 // That is everything a vertex-elements record (formats, offsets, strides,
@@ -206,9 +204,7 @@ namespace MobileGL {
                 Uint32 m_elementsVersion = 0;
                 BindingSlot<BufferObject> m_indexBufferBindingSlot;
                 mutable PipeMemo m_pipeMemo{};
-#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
                 mutable NativeIndexedDraw m_nativeIndexedDraw{};
-#endif
 
                 Array<VertexAttribute, MAX_VERTEX_ATTRIBS> m_attributes;
                 Array<VertexAttributeVersion, MAX_VERTEX_ATTRIBS> m_attributeVersions;

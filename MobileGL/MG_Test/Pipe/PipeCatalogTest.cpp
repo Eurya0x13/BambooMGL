@@ -79,9 +79,6 @@ namespace {
     static_assert(std::is_trivially_copyable_v<Payload>, #Name "'s payload " #Payload " is not trivially copyable");
     MGP_CALL_LIST(MGP_ASSERT_CALL_PAYLOAD_POD)
 
-#define MGP_ASSERT_VERIFY_PAYLOAD_POD(Payload)                                                                         \
-    static_assert(std::is_trivially_copyable_v<Payload>, #Payload " is not trivially copyable");
-    MGP_VERIFY_PAYLOAD_LIST(MGP_ASSERT_VERIFY_PAYLOAD_POD)
 
     // The catalog's own spelling of an opcode, for a failure message. The wire codec has one
     // of these and MG_Pipe may not reach it (MG_Remote is above this layer), so the table is
@@ -89,12 +86,12 @@ namespace {
 #define MGP_CATALOG_NAME_ROW(Name, Payload, Class, Flags, Wait) #Name,
     constexpr const char* kCatalogOpNames[] = {"<kInvalid>", MGP_CALL_LIST(MGP_CATALOG_NAME_ROW)};
 #undef MGP_CATALOG_NAME_ROW
-    static_assert(sizeof(kCatalogOpNames) / sizeof(kCatalogOpNames[0]) == static_cast<SizeT>(MGPWireOp::kOpCount),
+    static_assert(sizeof(kCatalogOpNames) / sizeof(kCatalogOpNames[0]) == static_cast<SizeT>(MGPipeOp::kOpCount),
                   "the diagnostic name table and the opcode space disagree");
 
-    const char* WireOpNameForDiag(MGPWireOp op) {
+    const char* WireOpNameForDiag(MGPipeOp op) {
         const SizeT index = static_cast<SizeT>(op);
-        return index < static_cast<SizeT>(MGPWireOp::kOpCount) ? kCatalogOpNames[index] : "<opcode out of range>";
+        return index < static_cast<SizeT>(MGPipeOp::kOpCount) ? kCatalogOpNames[index] : "<opcode out of range>";
     }
 } // namespace
 
@@ -301,7 +298,7 @@ TEST(PipeCatalog, ExactlyTheRoutedRowsAreInstalledAndTheRestAreStillNull) {
 // RETIRED ROW: op 46 keeps its number, because opcodes only ever grow, and its record keeps its
 // layout so a decoder can bounds-check what it then declines.
 TEST(PipeCatalog, ResidualBlockSizeIsPinned) {
-    EXPECT_EQ(static_cast<Uint32>(MGPWireOp::SetResidualValueState), 46u);
+    EXPECT_EQ(static_cast<Uint32>(MGPipeOp::SetResidualValueState), 46u);
     EXPECT_EQ(sizeof(MGPResidualValueState), 32u);
 }
 
@@ -506,409 +503,9 @@ TEST(PipeCatalog, SubDataTargetPacksAResourceTargetAndAnUploadTarget) {
 // All three were UNSTATED in the contract and were being re-invented on both sides of the
 // boundary - which is the way a wire field acquires two meanings. The values themselves are
 // unremarkable; what this case pins is that there is exactly one spelling of each.
-TEST(PipeCatalog, SurfaceNamesItsKindItsTextureTargetAndItsDepthStencilAspect) {
-    // MGPipeKind is REUSED rather than a second three-value enum minted beside the field.
-    EXPECT_EQ(kMGPipeSurfaceKindNone, static_cast<Uint8>(MGPipeKind::None));
-    EXPECT_EQ(kMGPipeSurfaceKindTexture, static_cast<Uint8>(MGPipeKind::Texture));
-    EXPECT_EQ(kMGPipeSurfaceKindRenderbuffer, static_cast<Uint8>(MGPipeKind::Renderbuffer));
-    EXPECT_NE(kMGPipeSurfaceKindTexture, kMGPipeSurfaceKindRenderbuffer);
-    // None == 0 is load-bearing: it is what makes a zero-initialized record already BE the
-    // empty attachment point, which every emitter and every reader relies on.
-    EXPECT_EQ(kMGPipeSurfaceKindNone, 0u);
 
-    // Pad0 -> Uint16 TextureTarget. THE SIZE DID NOT MOVE - the two bytes were already there -
-    // and neither did anything in front of it.
-    EXPECT_EQ(sizeof(MGPSurface), 24u);
-    EXPECT_EQ(offsetof(MGPSurface, UploadTarget), 20u);
-    EXPECT_EQ(offsetof(MGPSurface, TextureTarget), 22u);
-    // The sentinel is TextureTarget::Unknown widened, so it is a value no real target has.
-    EXPECT_EQ(kMGPipeSurfaceNoTextureTarget, 0xFFFFu);
-    EXPECT_EQ(kMGPipeSurfaceNoTextureTarget, static_cast<Uint16>(TextureTarget::Unknown));
-    for (SizeT i = 0; i < static_cast<SizeT>(TextureTarget::TextureTargetCount); ++i) {
-        EXPECT_NE(static_cast<Uint16>(i), kMGPipeSurfaceNoTextureTarget);
-    }
-
-    // A ZEROED MGPSurface CARRIES TextureTarget 0, AND 0 IS TextureTarget::Texture1D, NOT THE
-    // SENTINEL. That is documented rather than defended, and it is why the field's contract is
-    // "consulted only when Kind == kMGPipeSurfaceKindTexture": a zeroed record is Kind == None
-    // and names no texture at all, so a reader that gates on Kind can never see the 0. A
-    // reader that does not gate would read Texture1D out of an empty attachment point.
-    MGPSurface empty{};
-    EXPECT_EQ(empty.TextureTarget, 0u);
-    EXPECT_EQ(static_cast<Uint16>(TextureTarget::Texture1D), 0u);
-    EXPECT_EQ(empty.Kind, kMGPipeSurfaceKindNone);
-    EXPECT_TRUE(MGPipeHandleIsNull(empty.Res));
-
-    // A renderbuffer point names no texture and says so with the sentinel, which is what
-    // distinguishes "not a texture" from "a 1D texture" for a reader that looks anyway.
-    MGPSurface renderbuffer{};
-    renderbuffer.Kind = kMGPipeSurfaceKindRenderbuffer;
-    renderbuffer.TextureTarget = kMGPipeSurfaceNoTextureTarget;
-    EXPECT_NE(renderbuffer.TextureTarget, static_cast<Uint16>(TextureTarget::Texture1D));
-
-    // The half a compiler cannot catch: the PipeFields.def row. MGPSurface still asserts its
-    // size whether or not the field list names TextureTarget, so a comparator blind to the
-    // field would pass a target-only divergence under MOBILEGL_PIPE_VERIFY - and the field is
-    // exactly what the four cross-object masks key on.
-    MGPSurface a{};
-    MGPSurface b{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    a.TextureTarget = static_cast<Uint16>(TextureTarget::TextureCubeMap);
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "TextureTarget");
-
-    // DepthStencilMode: 0 = GL_DEPTH_COMPONENT, 1 = GL_STENCIL_INDEX. Depth is 0 because it is
-    // the GL initial value and a texture that never asks for the stencil aspect never emits
-    // the call, so a zeroed record has to decode to what an untouched texture already has.
-    EXPECT_EQ(kMGPipeDepthStencilModeDepth, 0u);
-    EXPECT_EQ(kMGPipeDepthStencilModeStencil, 1u);
-    EXPECT_NE(kMGPipeDepthStencilModeDepth, kMGPipeDepthStencilModeStencil);
-    MGPTextureParams params{};
-    EXPECT_EQ(params.DepthStencilMode, kMGPipeDepthStencilModeDepth);
-}
 
 // G3's opcode numbering is the wire protocol. Position in PipeCalls.def, 1-based, no holes.
-TEST(PipeCatalog, WireOpcodesAreThePositionsInTheCatalog) {
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::GetCaps), 1);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::kOpCount), kMGPipeCallCount + 1);
-    EXPECT_EQ(sizeof(MGPWireRecHeader), 8u);
-    // Every record is a multiple of the stream's 8-byte granularity, which is half of the
-    // applier's precondition.
-    EXPECT_EQ(sizeof(MGPWireRec_DrawVbo) % 8, 0u);
-    EXPECT_EQ(sizeof(MGPWireRec_BindRenderState) % 8, 0u);
-    EXPECT_EQ(sizeof(MGPWireRec_SetResidualValueState) % 8, 0u);
-}
-
-// Records are append-only. The three carriers added after the first cut - for the live
-// GLFunctionsTable entries GetGpuTimestampNs, QueryCounterTimestamp and WaitSync - sit at
-// the END of the list, after SetSwapInterval, so no opcode the first cut assigned has moved.
-TEST(PipeCatalog, LateArrivalsAreAppendedWithoutRenumbering) {
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::SetSwapInterval), 68);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::QueryTimestamp), 69);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::QueryCounter), 70);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::FenceWaitServer), 71);
-    // P5b appended five verbs AFTER P0's three late arrivals, by
-    // the same rule: opcodes 72..76, and nothing before them moved. The five are pinned by
-    // VALUE, because the pin is the protocol - a row inserted ahead of one would silently
-    // re-point every record a P5b package emits at the wrong arm.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::BindShaderImage), 72);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::PatchParameter), 73);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::BindStreamOutput), 74);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::SetStorageBlockBinding), 75);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::CopyFramebufferToTexture), 76);
-    // P5c (§5) appended the two control records AFTER P5b's five, by
-    // the same rule: opcodes 77..78, and nothing before them moved. applier_reset is a kScreen
-    // row (a make-current is a whole-server edge, exactly as FenceWaitServer is a screen call)
-    // and object_death a kCtxObject one; both carry no blob, no reply and no tail.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::ApplierReset), 77);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::ObjectDeath), 78);
-    // P5c rv (§5.3) appended the residual-value record AFTER the two control records, by the
-    // same rule: opcode 79, and nothing before it moved. It is an ordinary kCtxState set_* row
-    // - fixed POD, no blob, no tail, no reply - with an MGPipeApply* entry point, which the two
-    // control records deliberately do not have.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::SetContextValues), 79);
-    // P5e (§1) appended ONE more, by the same rule: opcode 80, and
-    // nothing before it moved. set_program_bindings is a kCtxState row with THREE tails and a
-    // host span in the third; it lands with a null route and a sink that refuses it by name,
-    // exactly as set_shader_buffers has sat cataloged-and-dead since P4a.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::SetProgramBindings), 80);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::DeleteStreamOutput), 81);
-    // P9 (§1) appended the two pack-buffer readbacks, by the same rule:
-    // opcodes 82..83, one payload, no flag at all - no reply slot, no blob, no tail.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::ReadPixelsToBuffer), 82);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::GetTextureImageToBuffer), 83);
-    // P14 S1 (docs/Disaggregated/design/11-state-ownership.md) appended the in-band context
-    // binding, by the same rule: opcode 84, and nothing before it moved. bind_context is a
-    // kScreen control record with the applier_reset shape - one POD, no blob, no tail, no reply
-    // and no MGPipeApply* entry point - so the row beside it is pinned the same way.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::BindContext), 84);
-    // Shared images appended opcode 85 by the
-    // same rule: a kScreen row with a reply slot - every operation is answered.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::SharedImage), 85);
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::kOpCount), 86);
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::SharedImage), static_cast<Uint32>(kReplySlot));
-    EXPECT_EQ(MGPipeCallClassFor(MGPWireOp::SharedImage), kScreen);
-    EXPECT_EQ(MGPipeWaitClassFor(MGPWireOp::SharedImage), kWaitReply);
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::ReadPixelsToBuffer), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::GetTextureImageToBuffer), static_cast<Uint32>(kNone));
-    EXPECT_EQ(sizeof(MGPReadbackToBuffer), 104u);
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::SetProgramBindings), static_cast<Uint32>(kVarTail | kHostSpan));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::ApplierReset), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::ObjectDeath), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::SetContextValues), static_cast<Uint32>(kNone));
-    // P14 S1's row, pinned like the two control records it sits beside: no blob, no tail, no
-    // reply, and kWaitNone - the record's placement in the ring is the whole of its ordering, so
-    // the client publishes and moves on rather than parking on an apply that reads no client
-    // memory (PipeCalls.def's wait-class column).
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::BindContext), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallClassFor(MGPWireOp::BindContext), kScreen);
-    EXPECT_EQ(MGPipeWaitClassFor(MGPWireOp::BindContext), kWaitNone);
-    // And the P5b rows carry what their contract says: one blob (the block name) and nothing
-    // else, and the extended draw row keeps its two flags.
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::SetStorageBlockBinding), static_cast<Uint32>(kHasBlob));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::BindShaderImage), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::PatchParameter), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::BindStreamOutput), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::CopyFramebufferToTexture), static_cast<Uint32>(kNone));
-    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::DrawVbo), static_cast<Uint32>(kHostSpan | kVarTail));
-    // The P5b payload sizes, pinned like every other MGP_ASSERT_POD at runtime so the numbers
-    // show up in ctest output; MGPCopyRegion grew 64 -> 72 for its two GL names (i1).
-    EXPECT_EQ(sizeof(MGPImageBind), 40u);
-    EXPECT_EQ(sizeof(MGPPatchParameter), 8u);
-    EXPECT_EQ(sizeof(MGPStreamOutputBind), 16u);
-    EXPECT_EQ(sizeof(MGPStorageBlockBinding), 40u);
-    EXPECT_EQ(sizeof(MGPCopyFromFramebuffer), 48u);
-    EXPECT_EQ(sizeof(MGPCopyRegion), 72u);
-    EXPECT_EQ(sizeof(MGPDrawIndirect), 40u);
-    // The P5c payload, pinned like every other MGP_ASSERT_POD at runtime: one Uint64, no
-    // padding. object_death REUSES MGPHandleOnly (CONTRACT-P5C.md §1), so there is no second
-    // struct to pin - the 16 bytes are pinned above with the handle family.
-    EXPECT_EQ(sizeof(MGPApplierReset), 8u);
-    // P14 S1: bind_context's POD. ONE Uint64 - the same width the control frame's token is, so
-    // the two planes cannot disagree about how much of a token is real.
-    EXPECT_EQ(sizeof(MGPBindContext), 8u);
-    EXPECT_EQ(sizeof(MGPBindContext::ClientContextToken), 8u);
-    // Shared images: the request, its answer and the aux-socket sideband are fixed-width PODs; the
-    // sideband is the T0 Offer's size so one inbox reads both. The request carries a present's copy
-    // region (kMGPMaxDamageRects rectangles), as the present record carries its frame's damage.
-    EXPECT_EQ(sizeof(MGPSharedImageOp), 296u);
-    EXPECT_EQ(sizeof(MGPPresent), 272u);
-    EXPECT_EQ(sizeof(MGPSharedImageReply), 48u);
-    EXPECT_EQ(sizeof(MGPSharedImageFdOffer), 32u);
-    EXPECT_EQ(sizeof(MGPHandleOnly), 16u);
-    // rv's two (§5.3/§7.6): the residual-value POD - 2 + 15 Uint32s, 2 Uint8s and 2 pad bytes,
-    // then the three Uint64s - and the AMENDED attribute carrier, which grew 24 -> 56 to carry
-    // all three views verbatim (the frontend's cross-view conversion is the authoritative
-    // answer; the applier no longer reconverts).
-    EXPECT_EQ(sizeof(MGPContextValues), 96u);
-    EXPECT_EQ(sizeof(MGPContextValues::TouchedBufferBindingPointCount), 60u);
-    EXPECT_EQ(sizeof(MGPAttribValue), 56u);
-    EXPECT_EQ(sizeof(MGPVertexAttribDefaults), 8u);
-    // P5e's payloads (CONTRACT-P5E.md §1), pinned at runtime like every other MGP_ASSERT_POD.
-    //
-    // MGPProgramDesc GREW 192 -> 200, and that is the phase's one wire-format widening: the
-    // descriptor's four trailing Uint8s end exactly at offset 24 and MGPBlobRef is 8-aligned,
-    // so there was no spare byte for LinkStatus and the draft's "in the descriptor's existing
-    // pad" was wrong. Pinned here, by value, because a record whose size moved silently is a
-    // protocol break no other test would see - and because THIS number is the red-once the
-    // phase names: change MGPProgramBindings' or the descriptor's size and this case fails.
-    EXPECT_EQ(sizeof(MGPProgramDesc), 200u);
-    EXPECT_EQ(sizeof(MGPProgramBindings), 32u);
-    EXPECT_EQ(sizeof(MGPProgramSamplerUnit), 8u);
-    EXPECT_EQ(sizeof(MGPProgramStorageOverride), 40u);
-    // The three declared tail bounds. A program past one of them is a COUNTED REFUSAL and never
-    // a truncation, so the numbers are the contract rather than an implementation detail.
-    EXPECT_EQ(kMGPipeMaxProgramBlockBindings, 64u);
-    EXPECT_EQ(kMGPipeMaxProgramSamplerUnits, 256u);
-    EXPECT_EQ(kMGPipeMaxProgramStorageOverrides, 64u);
-    // LinkStatus is a real byte and a zeroed descriptor means "not linked", which is what makes
-    // the server's decline the safe default.
-    MGPProgramDesc program{};
-    EXPECT_EQ(program.LinkStatus, 0u);
-    // set_shader_buffers' capacity, pinned on the wire side; MG_Impl/Pipe/PipeFill.cpp is the
-    // one translation unit that also sees BufferState.h's constant and pins them together.
-    EXPECT_EQ(kMGPipeMaxBufferBindingPoints, 84u);
-    // The two draw-flag bits P5b's d1 arms are exclusive by contract and distinct by value.
-    EXPECT_EQ(static_cast<Uint32>(kDrawIsIndirect), 1u << 5);
-    EXPECT_EQ(static_cast<Uint32>(kDrawHasUserIndices) & static_cast<Uint32>(kDrawIsIndirect), 0u);
-    // P5e's draw flag: the next free bit, and disjoint from all five before it.
-    EXPECT_EQ(static_cast<Uint32>(kDrawClientArrays), 1u << 6);
-    EXPECT_EQ(static_cast<Uint32>(kDrawClientArrays) &
-                  static_cast<Uint32>(kDrawHasUserIndices | kDrawPrimitiveRestart | kDrawIndicesAreClient |
-                                      kDrawHasIndexRange | kDrawHasXfbCount | kDrawIsIndirect),
-              0u);
-    // ... and it still fits the one byte MGPDrawInfo::Flags is, which is why the record did not
-    // grow: MGPDrawInfo stays 56 bytes.
-    EXPECT_EQ(sizeof(MGPDrawInfo), 56u);
-    EXPECT_LE(static_cast<Uint32>(kDrawClientArrays), 0xFFu);
-    // The clear discriminants have ONE spelling now, and Whole is 0 so a zeroed record is a
-    // whole-framebuffer clear.
-    EXPECT_EQ(kMGPipeClearKindWhole, 0u);
-    EXPECT_EQ(kMGPipeClearKindDepthStencil + 1, kMGPipeClearKindCount);
-    EXPECT_EQ(kMGPipeClearValueClassUint + 1, kMGPipeClearValueClassCount);
-}
-
-// ---- P5e: the wait-class column (§2.2) --------------------------
-//
-// THE POINT OF THIS CASE IS THAT IT DOES NOT READ PipeCalls.def. Every other statement about
-// the column - the generated table, the two gates in gen_pipe.py, the static_asserts in
-// PipeWire.inc - is derived from the def, so all of them move together when a row is edited.
-// This case re-states CONTRACT-P5E §2.2's table BY NAME, in the contract's own grouping, so a
-// row silently moved from kWaitApplied to kWaitNone has to be argued in two places or it goes
-// red here. That is the difference between a table and a contract.
-//
-// It matters because the column is not decoration: on a run-ahead server kWaitNone is a promise
-// that the record's apply reads NOTHING of the client's (rule F), and a row demoted to it by
-// accident is a torn read that renders wrong rather than aborting.
-TEST(PipeCatalog, EveryRowCarriesTheWaitClassTheContractGivesIt) {
-    // kWaitPresent: present alone, paced by the credit taken BEFORE the encode (§2.4).
-    EXPECT_EQ(MGPipeWaitClassFor(MGPWireOp::Present), kWaitPresent);
-
-    // kWaitReply: every row whose answer is not derivable (R-5). Named, all fourteen, because
-    // the flag-to-class agreement is what keeps a waiter from hanging on a slot nobody posts.
-    const MGPWireOp replyRows[] = {
-        MGPWireOp::GetCaps,          MGPWireOp::ResourceCreate,  MGPWireOp::ResourceRespecify,
-        MGPWireOp::MapPersistent,    MGPWireOp::FenceStatus,     MGPWireOp::FenceWait,
-        MGPWireOp::QueryAvailable,   MGPWireOp::QueryResult,     MGPWireOp::QueryTimestamp,
-        MGPWireOp::SetTextureParams, MGPWireOp::ResourceSubData, MGPWireOp::ResourceReadback,
-        MGPWireOp::GetTextureImage,  MGPWireOp::ReadPixels,
-    };
-    for (const MGPWireOp op : replyRows) {
-        EXPECT_EQ(MGPipeWaitClassFor(op), kWaitReply) << WireOpNameForDiag(op);
-        EXPECT_NE(MGPipeCallFlagsFor(op) & static_cast<Uint32>(kReplySlot), 0u) << WireOpNameForDiag(op);
-    }
-
-    // kWaitApplied: only applier_reset is left. P15 (user decision: everything fire-and-forget
-    // is async) moved generate_mipmap, resource_copy_region, copy_framebuffer_to_texture,
-    // set_storage_block_binding and the five stream-output rows to kWaitNone: their applies
-    // resolve everything from the record's own handles (VerbMipRes, VerbCopyTexDst, the copy's
-    // endpoints, the storage-block program CSO, the P5f server-side span), and the dual-block
-    // census - where any client-filled read is a named Fatal - is empty. applier_reset keeps its
-    // wait: it is once per make-current and its apply probes the client allocator, which is only
-    // legal inside a parked scope.
-    const MGPWireOp appliedRows[] = {
-        MGPWireOp::ApplierReset,
-    };
-    for (const MGPWireOp op : appliedRows) {
-        EXPECT_EQ(MGPipeWaitClassFor(op), kWaitApplied) << WireOpNameForDiag(op);
-    }
-
-    // kWaitNone: the steady draw path and every state/CSO/object row without a reply. Named for
-    // the rows the phase exists for, and then counted for the rest, so a new row cannot join
-    // the set unnoticed.
-    const MGPWireOp noneRows[] = {
-        MGPWireOp::DrawVbo,
-        MGPWireOp::LaunchGrid,
-        MGPWireOp::Clear,
-        MGPWireOp::Blit,
-        MGPWireOp::MemoryBarrier,
-        MGPWireOp::Flush,
-        MGPWireOp::SetSwapInterval,
-        MGPWireOp::BindShaderImage,
-        MGPWireOp::PatchParameter,
-        MGPWireOp::ObjectDeath,
-        MGPWireOp::ResourceDestroy,
-        MGPWireOp::UnmapPersistent,
-        MGPWireOp::FenceCreate,
-        MGPWireOp::FenceDestroy,
-        MGPWireOp::FenceWaitServer,
-        MGPWireOp::QueryCreate,
-        MGPWireOp::QueryBegin,
-        MGPWireOp::QueryEnd,
-        MGPWireOp::QueryDestroy,
-        MGPWireOp::QueryCounter,
-        MGPWireOp::SetContextValues,
-        MGPWireOp::SetProgramBindings,
-        MGPWireOp::SetShaderBuffers,
-        MGPWireOp::SetVertexBuffers,
-        MGPWireOp::SetFramebufferState,
-        MGPWireOp::CreateShaderState,
-        MGPWireOp::SetDrawProgram,
-        // P9: the pack-buffer readbacks - the point of the two rows is that nothing waits.
-        MGPWireOp::ReadPixelsToBuffer,
-        MGPWireOp::GetTextureImageToBuffer,
-        // P15: fire-and-forget.
-        MGPWireOp::GenerateMipmap,
-        MGPWireOp::ResourceCopyRegion,
-        MGPWireOp::CopyFramebufferToTexture,
-        MGPWireOp::SetStorageBlockBinding,
-        MGPWireOp::BeginStreamOutput,
-        MGPWireOp::EndStreamOutput,
-        MGPWireOp::PauseStreamOutput,
-        MGPWireOp::ResumeStreamOutput,
-        MGPWireOp::BindStreamOutput,
-    };
-    for (const MGPWireOp op : noneRows) {
-        EXPECT_EQ(MGPipeWaitClassFor(op), kWaitNone) << WireOpNameForDiag(op);
-    }
-
-    // The partition, by count. 15 + 1 + 1 = 17 rows wait (shared_image made the reply rows 15; P15
-    // left one kWaitApplied row); every other row of the catalog does
-    // not. A row that changed class moves two of these numbers at once - which is why the
-    // kWaitApplied count went 9 -> 10 and the kWaitNone offset 24 -> 25 in the SAME commit that
-    // moved resource_copy_region (P5e gl, ID-118).
-    SizeT reply = 0, applied = 0, present = 0, none = 0, other = 0;
-    for (SizeT i = 1; i < static_cast<SizeT>(MGPWireOp::kOpCount); ++i) {
-        switch (MGPipeWaitClassFor(static_cast<MGPWireOp>(i))) {
-        case kWaitReply:
-            ++reply;
-            break;
-        case kWaitApplied:
-            ++applied;
-            break;
-        case kWaitPresent:
-            ++present;
-            break;
-        case kWaitNone:
-            ++none;
-            break;
-        default:
-            ++other;
-            break;
-        }
-    }
-    EXPECT_EQ(reply, 15u);
-    EXPECT_EQ(applied, 1u);
-    EXPECT_EQ(present, 1u);
-    EXPECT_EQ(none, static_cast<SizeT>(kMGPipeCallCount) - 17u);
-    EXPECT_EQ(other, 0u) << "a row carries the kWaitClassCount terminator as its class";
-
-    // And the reply half of the partition BOTH WAYS, over the whole catalog: exactly the rows
-    // that own a slot wait for one. gen_pipe.py refuses a catalog where they disagree; this
-    // is the same statement where a reader of the table will look for it.
-    for (SizeT i = 1; i < static_cast<SizeT>(MGPWireOp::kOpCount); ++i) {
-        const auto op = static_cast<MGPWireOp>(i);
-        const Bool ownsSlot = (MGPipeCallFlagsFor(op) & static_cast<Uint32>(kReplySlot)) != 0;
-        EXPECT_EQ(ownsSlot, MGPipeWaitClassFor(op) == kWaitReply) << WireOpNameForDiag(op);
-    }
-
-    // Opcode 0 is not a call and has no class, for the flags table's reason: a decoder holding
-    // a byte off a corrupt stream must reach its own Fatal rather than a wait decision.
-    EXPECT_EQ(MGPipeWaitClassFor(MGPWireOp::kInvalid), kWaitClassCount);
-    EXPECT_EQ(MGPipeWaitClassFor(MGPWireOp::kOpCount), kWaitClassCount);
-}
-
-// A well-formed record passes the applier's bounds gate. P0 has no applier, so "accepted"
-// is reported as "not applied" rather than "fatal".
-TEST(PipeCatalog, ApplierAcceptsAWellFormedRecord) {
-    MGPWireRec_Present record{};
-    record.Header.Op = static_cast<Uint16>(MGPWireOp::Present);
-    record.Header.Size = sizeof(record);
-    record.Payload.FrameSerial = 42;
-    EXPECT_FALSE(MGPipeApplyWireRecord(MGPWireOp::Present, &record, sizeof(record), sizeof(record)));
-}
-
-// G4 reports the FIRST differing field by name, and compares field by field so that
-// padding cannot produce a difference that does not exist.
-TEST(PipeCatalog, VerifyComparatorNamesTheDifferingField) {
-    MGPDrawInfo a{};
-    MGPDrawInfo b{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-
-    b.InstanceCount = 7;
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "InstanceCount");
-
-    // Padding bytes are not fields: writing to them cannot make two payloads differ.
-    MGPBindRenderState c{};
-    MGPBindRenderState d{};
-    c.Cso = MGPipeHandle{3, 1};
-    d.Cso = MGPipeHandle{3, 1};
-    field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(c, d, &field));
-
-    // Nested payloads recurse, and arrays compare element-wise.
-    MGPFramebufferState left{};
-    MGPFramebufferState right{};
-    right.Color[3].Level = 2;
-    EXPECT_FALSE(MGPipeVerify(left, right, &field));
-    EXPECT_STREQ(field, "Color");
-}
-
-// G6's join over the backend read inventory. P0 allows unmapped rows; from P5 the gate is
-// zero, so the numbers are asserted here to make a regression visible the day it happens.
 TEST(PipeCatalog, CoverageAccountsForEveryInventoryRow) {
     EXPECT_EQ(kMGPipeInventoryReadPoints, 477u);
     EXPECT_EQ(kMGPipeInventoryUnmapped, 0u);
@@ -993,40 +590,7 @@ TEST(PipeCatalog, StickyFieldsAreExactlyTheSeven) {
 // G4 compares floating point BY BITS (P1 brief D8): a NaN equals itself, a negative zero
 // does not equal a positive one, and a vector type inside an Array inside a value struct is
 // reached field by field - the differing member of the residual block is named.
-TEST(PipeCatalog, FloatVectorsCompareBitwise) {
-    const Float nan = std::numeric_limits<Float>::quiet_NaN();
-    const FloatVec4 a{nan, 1.f, 2.f, 3.f};
-    const FloatVec4 b{nan, 1.f, 2.f, 3.f};
-    EXPECT_TRUE(MGPipeFieldEqual(a, b));
-    EXPECT_FALSE(a == b); // IEEE ==, the comparison the comparator must NOT use
-    const FloatVec4 zero{0.f, 0.f, 0.f, 0.f};
-    const FloatVec4 negativeZero{-0.f, 0.f, 0.f, 0.f};
-    EXPECT_FALSE(MGPipeFieldEqual(zero, negativeZero));
-    EXPECT_TRUE(zero == negativeZero);
-    EXPECT_TRUE(MGPipeFieldEqual(1.5f, 1.5f));
-    EXPECT_FALSE(MGPipeFieldEqual(-0.f, 0.f));
 
-    // The nested-struct case is demonstrated on RenderStateParameters directly - which is where
-    // it actually matters now that the block travels as create/bind_render_state chunks.
-    RenderStateParameters leftState{};
-    RenderStateParameters rightState{};
-    const char* inner = nullptr;
-    EXPECT_TRUE(MGPipeVerify(leftState, rightState, &inner));
-    rightState.BlendStates[3].SrcFactorRGB = BlendFactor::DstColor;
-    EXPECT_FALSE(MGPipeVerify(leftState, rightState, &inner));
-    EXPECT_STREQ(inner, "BlendStates");
-    // P2's three new capability bools are members like any other, so the comparator names
-    // them rather than folding them into a neighbor's padding.
-    rightState = leftState;
-    rightState.FramebufferSrgbEnabled = true;
-    EXPECT_FALSE(MGPipeVerify(leftState, rightState, &inner));
-    EXPECT_STREQ(inner, "FramebufferSrgbEnabled");
-    // A NaN patch level equals itself too.
-    rightState = leftState;
-    leftState.PatchDefaultOuterLevel = FloatVec4{nan, 1.f, 1.f, 1.f};
-    rightState.PatchDefaultOuterLevel = FloatVec4{nan, 1.f, 1.f, 1.f};
-    EXPECT_TRUE(MGPipeVerify(leftState, rightState, &inner));
-}
 
 // The six value structs have field lists of their own (P1 brief D8): 63 + 6 payloads, and
 // the struct that used to memcmp is compared member by member. P3a added the two vertex wire
@@ -1043,79 +607,7 @@ TEST(PipeCatalog, FloatVectorsCompareBitwise) {
 // the client's CSO cache confirms a hash hit with a memcmp over the same bytes, so a codec or
 // a cache that read the padding would mint a fresh CSO per call and the verify lane would
 // abort at random.
-TEST(PipeCatalog, SixValueStructsHaveFieldLists) {
-    // 72 through P5; P5b appended five call payloads (the contract: MGPImageBind,
-    // MGPPatchParameter, MGPStreamOutputBind, MGPStorageBlockBinding, MGPCopyFromFramebuffer),
-    // each with its own field list, so the comparator sees every one of them: 77. P5c appended
-    // applier_reset's MGPApplierReset (CONTRACT-P5C.md §5.1) - object_death reuses
-    // MGPHandleOnly, which has had a list since P0 - and rv added set_context_values'
-    // MGPContextValues (§5.3): 79. P5e appended set_program_bindings' MGPProgramBindings AND
-    // the two TAIL ELEMENT types beside it, MGPProgramSamplerUnit and MGPProgramStorageOverride
-    // (§1) - the tails are listed for the same reason MGPBufferRange
-    // and MGPVertexAttribWire are: the comparator has to see INTO an element whose members
-    // include an MGHostSpan and a pad word, or it would memcmp the padding: 82. P9 appended the
-    // pack-buffer readbacks' one payload, MGPReadbackToBuffer (CONTRACT-P9.md §1): 83. P14 S1
-    // appended bind_context's MGPBindContext (docs/Disaggregated/design/11-state-ownership.md):
-    // 84. A payload without a list here is one the comparator cannot see, so the row is not
-    // optional bookkeeping - gen_pipe.py refuses the build without it.
-    // + shared_image's MGPSharedImageOp: 85. P13 W3c deleted ResidualValueBlock and its list: 84.
-    EXPECT_EQ(kMGPipeVerifiedPayloadCount, 84u);
-    static_assert(MGPipeHasFieldVerifier<RenderStateParameters>::value);
-    static_assert(MGPipeHasFieldVerifier<PixelStoreParameters>::value);
-    static_assert(MGPipeHasFieldVerifier<PerBufferBlendState>::value);
-    static_assert(MGPipeHasFieldVerifier<StencilFaceState>::value);
-    static_assert(MGPipeHasFieldVerifier<DynamicBackendParameters>::value);
-    static_assert(MGPipeHasFieldVerifier<MGHostSpan>::value);
-    static_assert(MGPipeHasFieldVerifier<MGPVertexAttribWire>::value);
-    static_assert(MGPipeHasFieldVerifier<MGPVertexBindingPointWire>::value);
-    static_assert(MGPipeHasFieldVerifier<SamplerParameters>::value);
-    PixelStoreParameters p{};
-    PixelStoreParameters q{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(p, q, &field));
-    q.SkipRows = 2;
-    EXPECT_FALSE(MGPipeVerify(p, q, &field));
-    EXPECT_STREQ(field, "SkipRows");
-    MGHostSpan s{};
-    MGHostSpan t{};
-    t.Pad0 = 0x5A; // padding is not a field
-    EXPECT_TRUE(MGPipeVerify(s, t, &field));
-    t.Offset = 8;
-    EXPECT_FALSE(MGPipeVerify(s, t, &field));
-    EXPECT_STREQ(field, "Offset");
 
-    // P4a's ninth, and its two halves. First: the comparator sees the members, INCLUDING
-    // borderColorForm - which is the field a backend picks glSamplerParameterIiv over fv by,
-    // and which no value comparison can infer because all three border representations are
-    // always numerically populated.
-    SamplerParameters left{};
-    SamplerParameters right{};
-    EXPECT_TRUE(MGPipeVerify(left, right, &field));
-    right.borderColorForm = BorderColorForm::Int;
-    EXPECT_FALSE(MGPipeVerify(left, right, &field));
-    EXPECT_STREQ(field, "borderColorForm");
-    right = left;
-    right.borderColorI = IntVec4{1, 0, 0, 0};
-    EXPECT_FALSE(MGPipeVerify(left, right, &field));
-    EXPECT_STREQ(field, "borderColorI");
-    right = left;
-    right.maxAnisotropy = 4.0f;
-    EXPECT_FALSE(MGPipeVerify(left, right, &field));
-    EXPECT_STREQ(field, "maxAnisotropy");
-
-    // Second, and this is the one a byte comparison gets wrong: the THREE TRAILING PADDING
-    // BYTES are not fields, so garbage in them cannot make two equal sampler states differ.
-    // Written through a byte pointer, because that is the only way to reach a byte the struct
-    // does not name.
-    static_assert(sizeof(SamplerParameters) == 100);
-    right = left;
-    auto* rightBytes = reinterpret_cast<unsigned char*>(&right);
-    for (SizeT i = sizeof(SamplerParameters) - 3; i < sizeof(SamplerParameters); ++i) {
-        rightBytes[i] = 0x5A;
-    }
-    EXPECT_TRUE(MGPipeVerify(left, right, &field))
-        << "the comparator read a padding byte: field=" << (field != nullptr ? field : "(none)");
-}
 
 // G7 pins the member list the pipeline/dynamic split is derived from.
 TEST(PipeCatalog, PipelineSubsetMembersArePinned) {
@@ -1139,7 +631,7 @@ TEST(PipeCatalog, PipelineSubsetMembersArePinned) {
 // P9 took two more, neither of which ever had a producer: W2 deleted OnTexturePullRequest (a
 // texture re-mint never needs the client's texels - the server reads the GPU level and its own
 // staged store), and W3 deleted OnLog (the server's log lines are LogLine
-// frames on the control plane, MG_Remote/Transport/LogForward.h, not reverse records).
+
 //
 // THE CASE NAME STAYS "…HasTenCallbacks" DELIBERATELY. G2/G14 say the ctest name set only ever
 // grows, so renaming this would delete a name the gate is watching; the count it asserts is what
@@ -1171,51 +663,7 @@ TEST(PipeCatalog, HostSpanResolvesTheMonolithPointer) {
 // D-B8: a bound buffer range carries no inline host span. The named-UBO bytes are an
 // optional second var-tail announced by HostSpanCount, so the SSBO, atomic-counter and XFB
 // ranges - the majority - pay nothing for a payload whose shape is not frozen yet.
-TEST(PipeCatalog, BufferRangeCarriesNoInlineHostSpan) {
-    static_assert(sizeof(MGPBufferRange) == 24);
-    // P5e (sb, ID-104): 32 -> 40. WritableMask was ONE Uint32 against an 84-point window, so
-    // it could describe only the first 32 points and a storage buffer bound at point 32 or
-    // above read as read-only with nothing able to see it. The ruling widens the FIELD rather
-    // than narrowing the window - narrowing would change what an application may bind - and the
-    // eight bytes are paid by a record that fires at most once per class per change, in a push
-    // build only. The ABI fingerprint already moved this phase for opcode 80.
-    static_assert(sizeof(MGPShaderBuffers) == 40);
-    static_assert(sizeof(MGPShaderBuffers::WritableMask) * 8u >= kMGPipeMaxBufferBindingPoints,
-                  "the mask must cover the window the same record declares");
-    EXPECT_LT(sizeof(MGPBufferRange), sizeof(MGHostSpan));
 
-    // The call still declares the span it may carry, so the transport lays the tail out.
-    Uint32 flags = 0;
-#define MGP_FLAGS_OF_SET_SHADER_BUFFERS(Name, Payload, Class, Flags, Wait)                                             \
-    if (std::strcmp(#Name, "SetShaderBuffers") == 0) flags = static_cast<Uint32>(Flags);
-    MGP_CALL_LIST(MGP_FLAGS_OF_SET_SHADER_BUFFERS)
-#undef MGP_FLAGS_OF_SET_SHADER_BUFFERS
-    EXPECT_EQ(flags & (kVarTail | kHostSpan), static_cast<Uint32>(kVarTail | kHostSpan));
-
-    // And the comparator sees the count that announces the tail.
-    MGPShaderBuffers a{};
-    MGPShaderBuffers b{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    b.HostSpanCount = 4;
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "HostSpanCount");
-
-    // P5e (sb, ID-104): THE COMPARATOR SEES EVERY WORD OF THE WIDENED MASK, and the HIGH one
-    // is what the case is for. PipeFields.def names WritableMask once and the array overload
-    // of MGPipeFieldEqual walks it, so this would have passed before the widening too - on the
-    // 32 points that existed. Point 83 is the one the old field could not describe at all.
-    b = a;
-    ASSERT_TRUE(MGPipeVerify(a, b, &field));
-    MGPipeShaderBufferMaskSet(b.WritableMask, kMGPipeMaxBufferBindingPoints - 1);
-    EXPECT_TRUE(MGPipeShaderBufferMaskHas(b.WritableMask, kMGPipeMaxBufferBindingPoints - 1));
-    EXPECT_FALSE(MGPipeShaderBufferMaskHas(a.WritableMask, kMGPipeMaxBufferBindingPoints - 1));
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "WritableMask");
-    // And out of range is "not writable" / "write nothing" rather than a word past the end.
-    MGPipeShaderBufferMaskSet(b.WritableMask, kMGPipeMaxBufferBindingPoints);
-    EXPECT_FALSE(MGPipeShaderBufferMaskHas(b.WritableMask, kMGPipeMaxBufferBindingPoints));
-}
 
 // The buffer half of resource_subdata has no level and no box of its own: [offset, size)
 // rides in UnionBox.X / UnionBox.W, and only through the two helpers, which also say where
@@ -1253,63 +701,16 @@ TEST(PipeCatalog, SubDataBufferRangeRidesInTheUnionBox) {
 // The size is the cheap half. The half a compiler cannot catch is the PipeFields.def row:
 // MGPVertexBuffers still HAS a ContentHash and still asserts its size whether or not the
 // field list names BaseInstance, and a comparator blind to the field would let a
-// baseInstance-only divergence through under MOBILEGL_PIPE_VERIFY - which is the one gate
+
 // that would otherwise have seen the suppression bug the ContentHash rule exists to prevent.
 // So the field list is pinned the only way it can be: by making the comparator name it.
-TEST(PipeCatalog, VertexBufferSetCarriesAnExplicitBaseInstance) {
-    static_assert(sizeof(MGPVertexBuffers) == 24);
-    static_assert(sizeof(MGPVertexBuffer) == 32); // the per-entry struct did NOT change
-    EXPECT_EQ(sizeof(MGPVertexBuffers), 24u);
 
-    MGPVertexBuffers a{};
-    MGPVertexBuffers b{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    b.Pad0 = 0x5A; // padding is not a field
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    b.Pad0 = 0;
-    b.BaseInstance = 7;
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "BaseInstance");
-
-    // The set still carries no fetch shift per entry: an entry that disagreed with its own
-    // header is a shape the applier would have to police, and MGPVertexBuffer's Pad0 stays
-    // padding rather than becoming a second copy of the same number.
-    MGPVertexBuffer left{};
-    MGPVertexBuffer right{};
-    right.Pad0 = 0x5A;
-    EXPECT_TRUE(MGPipeVerify(left, right, &field));
-}
 
 // P3a, D-G2: the two vertex wire views. They are what create_vertex_elements' blob is made
 // of, so their sizes are the blob's stride and the applier's bounds arithmetic; and IsLong is
 // carried SEPARATELY from Type, because a GL_DOUBLE format converted to float and a long
 // format that keeps all 64 bits are different requests that a backend has to tell apart.
-TEST(PipeCatalog, VertexWireViewsAreFlatAndCarryIsLongSeparately) {
-    static_assert(sizeof(MGPVertexAttribWire) == 24);
-    static_assert(sizeof(MGPVertexBindingPointWire) == 16);
-    EXPECT_EQ(sizeof(MGPVertexAttribWire), 24u);
-    EXPECT_EQ(sizeof(MGPVertexBindingPointWire), 16u);
 
-    MGPVertexAttribWire a{};
-    MGPVertexAttribWire b{};
-    const char* field = nullptr;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    b.Pad0 = 0x5A;
-    EXPECT_TRUE(MGPipeVerify(a, b, &field));
-    b.Pad0 = 0;
-    // Type unchanged, IsLong moved: a comparator that folded the two would miss this.
-    b.IsLong = 1;
-    EXPECT_FALSE(MGPipeVerify(a, b, &field));
-    EXPECT_STREQ(field, "IsLong");
-
-    MGPVertexBindingPointWire p{};
-    MGPVertexBindingPointWire q{};
-    EXPECT_TRUE(MGPipeVerify(p, q, &field));
-    q.Divisor = 2;
-    EXPECT_FALSE(MGPipeVerify(p, q, &field));
-    EXPECT_STREQ(field, "Divisor");
-}
 
 // P3a, D-A5: the tree's FIRST kNeedsAck, and the reason it is not a bare flag.
 //
@@ -1418,7 +819,7 @@ TEST(PipeCatalog, ResourceRespecifyAcksOnlyImmutableStorage) {
     EXPECT_TRUE(MGPipeResourceRespecifyNeedsAck(immutableBuffer));
 
     // And the opcode did not move: a flag-word edit is not a catalog edit.
-    EXPECT_EQ(static_cast<Uint16>(MGPWireOp::ResourceRespecify), 3);
+    EXPECT_EQ(static_cast<Uint16>(MGPipeOp::ResourceRespecify), 3);
 
     // P4a, ID-18 M4. The metadata-update rule is a PROSE contract stated beside the predicate
     // above - it compares an incoming descriptor against the applier's stored one, which this

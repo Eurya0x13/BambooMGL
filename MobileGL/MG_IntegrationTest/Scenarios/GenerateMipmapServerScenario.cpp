@@ -59,7 +59,6 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PipeStatsWindow.h"
 #include "../Harness/ScenarioFixture.h"
-#include "../Harness/SplitRuntimePeek.h"
 
 #ifdef GLAPI
 #undef GLAPI
@@ -75,9 +74,7 @@ namespace MGITest {
         constexpr int kEdge = 16;
         constexpr const char* kForceCpuMipmap = "MGITEST_ESPRYT_FORCE_CPU_MIPMAP";
         constexpr const char* kCpuMipmapMarker = "generate-mipmap-server-cpu";
-        constexpr const char* kRunMonolithDefects = "MGITEST_RUN_MONOLITH_MIP_DEFECTS";
         // P8-SE: E's server-read knob; the entries set it to kEdge x kEdge, the base level's extent.
-        constexpr const char* kRefuseReadback = "MGITEST_ESPRYT_REFUSE_TEXTURE_READBACK_EXTENT";
         constexpr const char* kStoreDeclinedMarker = "generate-mipmap-store-declined";
         constexpr const char* kStoreFilteredMarker = "filtering the staged store's copy";
 
@@ -134,12 +131,9 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             void SetUp() override {
                 ScenarioTest::SetUp();
                 if (!Ready()) return;
-                m_wire = SplitRuntimeSkipReason().empty();
                 // P13 W4b: monolith on the record arm runs the server's generation in this process.
-                m_recordArm = m_wire || PeekSplitRuntime().dataArmIsRecord;
                 m_espryt = Gl().BackendName() == "DirectGLES";
                 m_forcedCpu = std::getenv(kForceCpuMipmap) != nullptr;
-                m_refusedReadback = std::getenv(kRefuseReadback) != nullptr;
                 std::string error;
                 m_sampleProgram = CompileProgram(kVertexSource, kSampleSource, &error);
                 ASSERT_NE(m_sampleProgram, 0u) << error;
@@ -172,14 +166,7 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
                 FirstGLError();
             }
 
-            // Whether this case meets a recorded monolith defect on this arm (see the header). The
-            // knob runs it anyway, which is how each defect is shown red and how dev's fix is checked.
-            bool MonolithDefect(bool onEspryt, bool onMagma) const {
-                if (m_wire || std::getenv(kRunMonolithDefects) != nullptr) return false;
-                // P13 W4b: a monolith on the record arm runs the wire's generation, so it meets none.
-                if (PeekSplitRuntime().dataArmIsRecord) return false;
-                return m_espryt ? onEspryt : onMagma;
-            }
+
             static constexpr const char* kM1 =
                 "monolith defect M1 (recorded for dev, ID-P8-3): Espryt's CPU filter reads the frontend's "
                 "level shadow, which the draw into level 0 left stale";
@@ -305,9 +292,8 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             // monolith's record arm (P13 W4b) the same backend code runs in this process, so the
             // whole lane log is where its line lands.
             void ExpectCpuArmNamed() {
-                if (!m_forcedCpu || !m_recordArm || !m_espryt) return;
-                const std::string log =
-                    m_wire ? PipeStatsWindow::ReadServerLogSince(m_mark) : PipeStatsWindow::ReadLaneLogSince(m_mark);
+                if (!m_forcedCpu || !m_espryt) return;
+                const std::string log = PipeStatsWindow::ReadLaneLogSince(m_mark);
                 EXPECT_NE(log.find(kCpuMipmapMarker), std::string::npos)
                     << kForceCpuMipmap << " is set but the server log after glGenerateMipmap carries no '"
                     << kCpuMipmapMarker << "' line: the knob did not reach the server, or the three-channel "
@@ -318,7 +304,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
 
             // Levels 0..2 defined, MAX_LEVEL = 2: the descriptor holds three of the chain's five levels.
             void MutableMaxLevelTwo(const Format& format) {
-                if (MonolithDefect(true, !format.depth)) GTEST_SKIP() << (m_espryt ? kM2 : kM3);
                 NewTexture();
                 DefineLevel(format, 0, kEdge, Halves(format, kEdge, kBottom, kTop, kDepthBottom, kDepthTop));
                 DefineLevel(format, 1, kEdge / 2, Flat(format, kEdge / 2, kSentinel, kDepthLevelZero));
@@ -337,7 +322,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
 
             // glTexStorage2D with three of the chain's five levels.
             void PartialStorage(const Format& format) {
-                if (MonolithDefect(false, !format.depth)) GTEST_SKIP() << kM3;
                 NewTexture();
                 glTexStorage2D(GL_TEXTURE_2D, 3, format.internalFormat, kEdge, kEdge);
                 UploadLevel(format, 0, kEdge, Halves(format, kEdge, kBottom, kTop, kDepthBottom, kDepthTop));
@@ -352,7 +336,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             // BASE_LEVEL = 1, MAX_LEVEL = 2 over four defined levels: only level 2 is generated, from
             // level 1; levels 0 and 3 keep what they held and level 4 is never defined.
             void MutableBaseLevelOne(const Format& format) {
-                if (MonolithDefect(true, !format.depth)) GTEST_SKIP() << (m_espryt ? kM2 : kM3);
                 NewTexture();
                 DefineLevel(format, 0, kEdge, Flat(format, kEdge, kLevelZero, kDepthLevelZero));
                 DefineLevel(format, 1, kEdge / 2, Halves(format, kEdge / 2, kBottom, kTop, kDepthBottom, kDepthTop));
@@ -394,7 +377,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
             // Complementary's colortex2 shape: the base is a render target the GPU wrote after its one
             // upload, so the chain must come from the GPU's level 0 and never from the uploaded texels.
             void RenderTargetBase(const Format& format) {
-                if (MonolithDefect(true, false)) GTEST_SKIP() << kM1;
                 PaintSentinelBaseAsRenderTarget(format);
                 if (HasFatalFailure() || IsSkipped()) return;
                 Generate();
@@ -408,70 +390,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
 
             // ---- P8-SE: the CPU arm's store route under a refused readback ----------------------
 
-            // Only the `CpuMipRefused.` entries carry both server knobs; anywhere else the store route
-            // is unreachable on a host (its driver reads every level back) and the case says so.
-            void SkipUnlessTheStoreRouteIsArmed() {
-                if (m_wire && m_espryt && m_forcedCpu && m_refusedReadback) return;
-                GTEST_SKIP() << "the store route needs Espryt's split server with " << kForceCpuMipmap << " and "
-                             << kRefuseReadback << "=" << kEdge << "x" << kEdge << " (the CpuMipRefused. entries)";
-            }
-
-            // The render-target base again, with the driver refusing to read level 0 back: the store
-            // holds the uploaded sentinel, the driver the drawn halves, and P8-E's mark says so. The
-            // arm must decline by name - a stale chain of sentinel texels is the defect.
-            void RefusedReadbackOfADrawnBase(const Format& format) {
-                SkipUnlessTheStoreRouteIsArmed();
-                if (IsSkipped()) return;
-                PaintSentinelBaseAsRenderTarget(format);
-                if (HasFatalFailure() || IsSkipped()) return;
-                Generate();
-                const std::string log = PipeStatsWindow::ReadServerLogSince(m_mark);
-                EXPECT_NE(log.find(kStoreDeclinedMarker), std::string::npos)
-                    << "the base level was drawn and its readback refused, but the server log after glGenerateMipmap "
-                       "has no '"
-                    << kStoreDeclinedMarker << "' line";
-                EXPECT_EQ(log.find(kStoreFilteredMarker), std::string::npos)
-                    << "the CPU arm filtered the staged store's copy of a level the driver has since drawn over";
-                const int last = 4;
-                ExpectHalves(SampleLevel(0, last), format, kBottom, kTop, 0, 0,
-                             std::string(format.name) + " drawn base (untouched by the decline)");
-                for (int level = 1; level < last; ++level) {
-                    const Image image = SampleLevel(level, last);
-                    const Rgba8 got = image.At(0, 0);
-                    EXPECT_FALSE(std::abs(got.r - ToByte(kSentinel[0])) <= 2 &&
-                                 std::abs(got.g - ToByte(kSentinel[1])) <= 2 &&
-                                 std::abs(got.b - ToByte(kSentinel[2])) <= 2)
-                        << format.name << " level " << level << " is the uploaded sentinel " << got
-                        << ": the chain was filtered from the stale staged store";
-                }
-                ExpectCpuArmNamed();
-                FirstGLError();
-            }
-
-            // The control: a base that only ever crossed as an upload IS what the store holds, so a
-            // refused readback is answered from the store and the chain is right. This is what tells
-            // the check above from "the store route always declines" - the generation's own
-            // driver-write note must not count against the level it reads.
-            void RefusedReadbackOfAnUploadedBase(const Format& format) {
-                SkipUnlessTheStoreRouteIsArmed();
-                if (IsSkipped()) return;
-                NewTexture();
-                DefineLevel(format, 0, kEdge, Halves(format, kEdge, kBottom, kTop, 0, 0));
-                ASSERT_EQ(FirstGLError(), 0u) << "define level 0";
-                Generate();
-                const std::string log = PipeStatsWindow::ReadServerLogSince(m_mark);
-                EXPECT_NE(log.find(kStoreFilteredMarker), std::string::npos)
-                    << "the uploaded base's readback was refused, but the server log has no '" << kStoreFilteredMarker
-                    << "' line: the store route did not answer";
-                EXPECT_EQ(log.find(kStoreDeclinedMarker), std::string::npos)
-                    << "the store route declined a level that only ever crossed as an upload";
-                const int last = 4;
-                for (int level = 1; level < last; ++level)
-                    ExpectHalves(SampleLevel(level, last), format, kBottom, kTop, 0, 0,
-                                 std::string(format.name) + " uploaded base, store-filtered level " +
-                                     std::to_string(level));
-                EXPECT_EQ(FirstGLError(), 0u);
-            }
 
             // Level 0 uploaded as the sentinel, then drawn over as a render target (bottom / top halves).
             void PaintSentinelBaseAsRenderTarget(const Format& format) {
@@ -499,11 +417,8 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
                 ASSERT_EQ(FirstGLError(), 0u) << "draw into level 0";
             }
 
-            bool m_wire = false;
-            bool m_recordArm = false;
             bool m_espryt = false;
             bool m_forcedCpu = false;
-            bool m_refusedReadback = false;
             GLuint m_sampleProgram = 0;
             GLuint m_paintProgram = 0;
             GLuint m_vao = 0;
@@ -560,13 +475,6 @@ void main() { o_color = gl_FragCoord.y < u_split ? u_bottom : u_top; }
     }
 
     // P8-SE: the CPU arm's store route (header; the CpuMipRefused. entries).
-    TEST_F(GenerateMipmapServerScenario, Rgb16fDrawnBaseWithARefusedReadbackDeclinesByName) {
-        if (!Ready()) return;
-        RefusedReadbackOfADrawnBase(kRgb16F);
-    }
-    TEST_F(GenerateMipmapServerScenario, Rgb16fUploadedBaseWithARefusedReadbackIsFilteredFromTheStore) {
-        if (!Ready()) return;
-        RefusedReadbackOfAnUploadedBase(kRgb16F);
-    }
+
 
 } // namespace MGITest

@@ -18,7 +18,7 @@
 
 // MGITEST_PERSISTENT_MAP_TRACKER is defined by MG_IntegrationTest/CMakeLists.txt, and only when
 // BOTH halves are true: the build compiled MG_Remote (so the symbol can link) AND some source
-// under MG_Remote/Client names IsLivePersistentMap (so package b1 landed it). __has_include is
+
 // NOT enough on its own - the header exists in the source tree of every build, including the pull
 // build that never compiles MG_Remote, so keying on it would turn a healthy pull build into a
 // link error.
@@ -30,17 +30,9 @@
 namespace MGITest {
 
     bool PeekSeparateClientMapStats(unsigned long long* acquisitions, unsigned long long* pushedBytes) {
-#if defined(MGITEST_PERSISTENT_MAP_PEEK_LIVE) && MOBILEGL_BUILD_DISAGGREGATED
-        if (MobileGL::MG_Config::Transport != MobileGL::MG_Config::TransportMode::Spawn) return false;
-        namespace Stats = MobileGL::MG_Util::PipeStats;
-        *acquisitions = Stats::TotalCalls(Stats::CallClass::MapPersistentRoundtrips);
-        *pushedBytes = Stats::TotalBytes(Stats::ByteClass::PersistentMapPush);
-        return true;
-#else
         (void)acquisitions;
         (void)pushedBytes;
         return false;
-#endif
     }
 
     bool PersistentMapPeekAvailable() {

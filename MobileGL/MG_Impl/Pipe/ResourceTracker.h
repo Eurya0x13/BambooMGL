@@ -27,13 +27,6 @@
 
 #include <Config.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-// P5c ev (CONTRACT-P5C §4.3): the writeback consumer's SEG_EVENT arm resolves the blobref
-// through the client session's own SegmentTable, and the transport check below is the same
-// MG_Config::Transport probe PipeFill.cpp uses. Behind the build option for G1's reason -
-// nothing under MG_Remote may be reachable from a pull build.
-#include <MG_Remote/Client/ClientSession.h>
-#endif
 
 #include <cstdint>
 #include <cstdlib>
@@ -512,47 +505,8 @@ namespace MobileGL::MG_Pipe {
         }
         void* bytePtr = nullptr;
         if (bytes.Seg == kMGHostSpanSegNone) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-                MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"OnBufferWriteback.Seg\"} - a "
-                        "writeback blobref carried Seg = kMGHostSpanSegNone (a raw host "
-                        "address) with an active transport. Rule B binds the reverse "
-                        "direction exactly as it binds MGHostSpan: on the wire the blobref "
-                        "names SEG_EVENT and an in-segment offset, never a host address");
-                std::abort();
-            }
-#endif
             bytePtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(bytes.Offset));
         }
-#if MOBILEGL_BUILD_DISAGGREGATED
-        else if (bytes.Seg == MG_Remote::Wire::kSegEvent) {
-            // Size == 0 with a live resource is legal - a zero-length writeback
-            // (CONTRACT-P5C §1) - and SegmentTable::Resolve answers nullptr for a zero size,
-            // so only a non-empty run goes through the bounds-checked resolve.
-            if (bytes.Size != 0) {
-                auto* session = MG_Remote::Client::ClientSession::Active();
-                const void* resolved = nullptr;
-                if (session && session->DataLink()) {
-                    session->DataLink()->ResolveSpan(MG_Remote::Transport::LinkSegment::Event,
-                                                     {bytes.Offset, bytes.Size}, &resolved);
-                }
-                if (resolved == nullptr) {
-                    MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"OnBufferWriteback.Offset\"} - "
-                            "the writeback blobref's {%llu + %llu} does not resolve inside the "
-                            "session's SEG_EVENT segment",
-                            static_cast<unsigned long long>(bytes.Offset), static_cast<unsigned long long>(bytes.Size));
-                    std::abort();
-                }
-                bytePtr = const_cast<void*>(resolved);
-            }
-        } else {
-            MGLOG_F("MGPipe: Fatal{ProtocolCorruption, \"OnBufferWriteback.Seg\"} - a writeback "
-                    "blobref carried Seg %u, which is neither kMGHostSpanSegNone (monolith) nor "
-                    "kSegEvent (the wire shape)",
-                    bytes.Seg);
-            std::abort();
-        }
-#else
         else {
             // The pre-P5c guard's monolith spelling, kept for builds with no transport layer:
             // a segment tag cannot legitimately arrive here and the write must not be made
@@ -562,7 +516,6 @@ namespace MobileGL::MG_Pipe {
                          bytes.Seg);
             return;
         }
-#endif
         buffer->WritebackFromBackend(DataPtr{bytePtr, static_cast<SizeT>(bytes.Size)}, static_cast<SizeT>(offset),
                                      producedAtSeq);
     }
@@ -640,13 +593,6 @@ namespace MobileGL::MG_Pipe {
     // a missing callback/handle into a write through a client object.
     inline void MGPipeAnnounceBufferGpuWritten(const SharedPtr<MG_State::GLState::BufferObject>& bufferObject) {
         if (bufferObject == nullptr) return;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            MGLOG_F("MGPipe: Fatal{RoleViolation, \"gpu-written-legacy-object\"} - "
-                    "a transport producer must announce a record handle, never a client BufferObject");
-            std::abort();
-        }
-#endif
         if (gMGPipeCallbacks.OnGpuWritten == nullptr) {
             bufferObject->MarkGpuWritten();
             return;

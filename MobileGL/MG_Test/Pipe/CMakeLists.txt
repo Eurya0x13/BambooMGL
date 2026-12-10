@@ -18,7 +18,6 @@ target_include_directories(PipeCatalogTest PRIVATE
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/MobileGL/MG_Pipe
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -39,10 +38,6 @@ target_link_libraries(RecordFailSeamTest PRIVATE MobileGLTestMain ${LINK_LIBRARI
 gtest_discover_tests(RecordFailSeamTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
 # P7 B4 aggregate-wait regression control shares the production selector; no device is needed.
-add_executable(MagmaAggregateWaitTest MagmaAggregateWaitTest.cpp)
-target_include_directories(MagmaAggregateWaitTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
-target_link_libraries(MagmaAggregateWaitTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
-gtest_discover_tests(MagmaAggregateWaitTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
 # The P1 poison and verify shapes at the block level: a fake GLContext, the real filler and
 # accessors out of the static library. Links gtest (not gtest_main): the suite needs its own
@@ -59,7 +54,6 @@ target_include_directories(PipeInputsTest PRIVATE
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/MobileGL/MG_Pipe
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -90,7 +84,6 @@ foreach(pipeTest TrackerTest SlotAllocatorTest CsoCacheTest)
                 ${MGL_ROOT}/MobileGL
                 ${MGL_ROOT}/MobileGL/MG_Pipe
                 ${MGL_ROOT}/3rdparty/xxHash
-                ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
                 ${MGL_ROOT}/3rdparty/SPIRV-Reflect
         )
 
@@ -114,7 +107,6 @@ target_include_directories(RenderStateSpansTest PRIVATE
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/MobileGL/MG_Pipe
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -125,34 +117,6 @@ target_link_libraries(RenderStateSpansTest PRIVATE
 
 if (MSVC)
         target_compile_options(RenderStateSpansTest PRIVATE /Zc:preprocessor)
-endif()
-
-# Magma's own {slot, gen} mint and the claim rule its per-slot memo tables use
-# (MG_Backend/DirectVulkan/Renderer/MagmaPipeArms.h, which is header-only). It sits here rather
-# than under Backend/DirectVulkan because it needs no device, no GLFW and no Vulkan loader - and
-# because that directory is registered only when ENABLE_INTEGRATION_TESTS is on, while this
-# suite is the only place in the tree where a deleted `++Gen` is caught. See the file header.
-add_executable(
-        MagmaPipeIdentityTest
-        MagmaPipeIdentityTest.cpp
-)
-
-target_include_directories(MagmaPipeIdentityTest PRIVATE
-        ${MGL_ROOT}/include
-        ${MGL_ROOT}/MobileGL
-        ${MGL_ROOT}/MobileGL/MG_Pipe
-        ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
-        ${MGL_ROOT}/3rdparty/SPIRV-Reflect
-)
-
-target_link_libraries(MagmaPipeIdentityTest PRIVATE
-        MobileGLTestMain
-        ${LINK_LIBRARIES}
-)
-
-if (MSVC)
-        target_compile_options(MagmaPipeIdentityTest PRIVATE /Zc:preprocessor)
 endif()
 
 # P3a's two suites AND P4a's six, together because they take exactly the same shape. Their
@@ -185,7 +149,6 @@ foreach(pipeTest ResourceEmitTest VertexInputEmitTest
                 ${MGL_ROOT}/MobileGL
                 ${MGL_ROOT}/MobileGL/MG_Pipe
                 ${MGL_ROOT}/3rdparty/xxHash
-                ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
                 ${MGL_ROOT}/3rdparty/SPIRV-Reflect
         )
 
@@ -205,7 +168,7 @@ target_compile_definitions(RecorderGoldenTest PRIVATE
         MGL_RECORDER_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/goldens/recorder")
 
 # P5 package p1: table 2 (PipeInputs field ownership) at runtime. Registered in EVERY
-# configuration rather than behind `if (MOBILEGL_BUILD_DISAGGREGATED)` like the Wire suite,
+
 # because half of it is arithmetic over the generated table that a push or verify build can
 # check just as well - and a suite that only exists in one configuration is a suite three
 # configurations cannot notice breaking. Its split-only cases compile away there.
@@ -223,7 +186,6 @@ target_include_directories(FieldOwnershipTest PRIVATE
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/MobileGL/MG_Pipe
         ${MGL_ROOT}/3rdparty/xxHash
-        ${MGL_ROOT}/3rdparty/Vulkan-Headers/include
         ${MGL_ROOT}/3rdparty/SPIRV-Reflect
 )
 
@@ -259,7 +221,6 @@ foreach(pipeTest ResourceEmitTest VertexInputEmitTest
                  ShaderBufferEmitTest RecorderGoldenTest)
         gtest_discover_tests(${pipeTest} DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 endforeach()
-gtest_discover_tests(MagmaPipeIdentityTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 gtest_discover_tests(PipeInputsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 gtest_discover_tests(RenderStateSpansTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 foreach(pipeTest TrackerTest SlotAllocatorTest CsoCacheTest)
