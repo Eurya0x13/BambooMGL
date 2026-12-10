@@ -1739,6 +1739,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // See m_driverMayHoldGpuWrites. Callers holding the STATE texture use
             // NoteDriverSideTextureWrite, which also reaches the storage behind a view.
             void NoteDriverSideWrite() { m_driverMayHoldGpuWrites = true; }
+            Bool HasBackendStorage() const { return m_isInitialized; }
             void Bind(GLenum target, Uint unit = TempTextureUnit);
             Uint GetBackendTextureId() const;
             static void BatchSampledTextureUploads();
@@ -2256,6 +2257,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // INVALID_OPERATION. Keying on the object is what makes "this hash is applied" mean
             // "these points are on the driver now".
             Uint64 m_syncedAttachmentRecordHash = 0;
+            Array<std::optional<MG_Pipe::MGPSurface>, MAX_COLOR_ATTACHMENT_SLOTS + 2> m_physicalAttachments{};
             // The ARB_framebuffer_no_attachments defaults (width, height, layers, samples,
             // fixed sample locations) last pushed to the driver FBO with glFramebufferParameteri.
             // Like the attachments they belong to the driver OBJECT, so one memo, not per target.
@@ -2422,6 +2424,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // GL_FRAMEBUFFER binds both targets.
         void BindFramebufferId(GLenum fbTarget, Uint id);
         Uint CurrentFramebufferBinding(FramebufferTarget target);
+        Bool HasBoundDefaultDrawFramebuffer();
         // THE HANDLE ARM'S OWN FRAMEBUFFER MEMOS, AND THEY ARE PACKAGE E's STORAGE
         // (DirectGLES.cpp: g_fboSyncedSerials, g_fboRecordsTrusted). E's review MAJOR-4 handed
         // this to D because InvalidateFramebufferBindingCache is in THIS file and has three

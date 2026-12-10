@@ -577,10 +577,29 @@ namespace MobileGL::MG_Backend::DirectGLES {
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (LatchIfDeviceLost("present", /*debugKnob=*/false)) return;
 #endif
+        // Damage rectangles are supported only on window surfaces.
+        NativeSessionState& session = ActiveNativeSession();
+        const EGLSurface drawSurface = CurrentContextDrawSurface();
+        Bool windowSurface = false;
+        if (drawSurface != EGL_NO_SURFACE) {
+            const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
+            if (const auto* entry = FindSessionSurfaceLocked(session, drawSurface)) {
+                windowSurface = entry->Window != static_cast<NativeWindowType>(0);
+            }
+        }
+        const Bool contextCurrent = IsBackendContextCurrentOnThisThread();
+        if (g_GLESCapabilities.MaliGDiscardWindowDepthStencil && windowSurface && contextCurrent &&
+            FramebufferImpl::HasBoundDefaultDrawFramebuffer() && IsCurrentWindowBackBuffered()) {
+            // Swapping a window leaves ancillary contents undefined. Only discard from
+            // the already-bound default framebuffer, before any command flushes the pass.
+            constexpr GLenum attachments[] = {GL_DEPTH, GL_STENCIL};
+            g_GLESFuncs.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 2, attachments);
+        }
+
         // Insert one fence per frame BEFORE the swap (eglSwapBuffers' implicit flush
         // makes it reachable), then non-blocking-poll prior frames' fences AFTER to
         // advance the completed-frame watermark that gates buffer-pool recycling.
-        const Bool canFence = IsBackendContextCurrentOnThisThread() && g_GLESFuncs.glFenceSync;
+        const Bool canFence = contextCurrent && g_GLESFuncs.glFenceSync;
         Uint64 presentedSerial = 0;
         if (canFence) {
             TextureImpl::ReclaimPackedDrawFramebuffers();
@@ -618,16 +637,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // The damage is the client's, from the present record (CurrentPresentDamage): GL window
         // coordinates, which is what the native call takes. Whole surface = no rectangles.
         //
-        // ONLY A WINDOW SURFACE TAKES RECTANGLES: the platform's swap-with-damage hands them to the
-        // surface's native window, and a pbuffer has none (Android's dereferences it regardless).
-        NativeSessionState& session = ActiveNativeSession(); // before the lock: it takes it too
-        const EGLSurface drawSurface = CurrentContextDrawSurface();
-        Bool windowSurface = false;
-        if (drawSurface != EGL_NO_SURFACE) {
-            const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
-            if (const auto* entry = FindSessionSurfaceLocked(session, drawSurface))
-                windowSurface = entry->Window != static_cast<NativeWindowType>(0);
-        }
         EGLBoolean mglSwapped = EGL_FALSE;
         if (g_EGLFuncs.eglSwapBuffersWithDamageEXT != nullptr) {
             const MG_Util::Damage::Region& damage = MG_Backend::CurrentPresentDamage();

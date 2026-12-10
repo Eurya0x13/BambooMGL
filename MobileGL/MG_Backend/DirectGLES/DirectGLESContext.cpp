@@ -1036,6 +1036,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return t_native.boundDraw;
     }
 
+    Bool IsCurrentWindowBackBuffered() {
+        auto& cached = t_native.boundDrawBackBuffered;
+        if (!cached.has_value()) {
+            EGLint renderBuffer = EGL_NONE;
+            cached = g_EGLFuncs.eglQueryContext &&
+                     g_EGLFuncs.eglQueryContext(g_Display, t_native.boundContext, EGL_RENDER_BUFFER, &renderBuffer) &&
+                     renderBuffer == EGL_BACK_BUFFER;
+        }
+        return *cached;
+    }
+
     namespace {
         // Whether the driver of `display` has EGL_EXT_buffer_age (or EGL_KHR_partial_update, which
         // defines the same query). Asked once per display.
@@ -1581,6 +1592,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         InvalidateEglVerifiedStamp();
         t_native.boundContext = tuple.Context;
         t_native.boundDraw = draw;
+        t_native.boundDrawBackBuffered.reset();
         t_nativeContextThread.BoundSerial = tuple.Serial;
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();

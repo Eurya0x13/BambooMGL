@@ -1010,6 +1010,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 activeToken = 0;
         EGLContext boundContext = EGL_NO_CONTEXT;
         EGLSurface boundDraw = EGL_NO_SURFACE;
+        std::optional<Bool> boundDrawBackBuffered;
         // QueryCurrentSurfaceSize's memo (P15): the last answer, good while the session, the
         // registry epoch and the surface-size epoch all hold.
         Bool sizeMemoValid = false;
@@ -1055,6 +1056,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Bool QueryCurrentSurfaceSize(Int& outWidth, Int& outHeight);
 
     EGLSurface CurrentContextDrawSurface();
+    Bool IsCurrentWindowBackBuffered();
 
     extern thread_local EGLSurface t_ageAskedSurface;
 

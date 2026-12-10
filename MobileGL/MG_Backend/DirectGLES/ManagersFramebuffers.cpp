@@ -24,6 +24,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (Uint i = 0; i < MAX_COLOR_ATTACHMENT_SLOTS; ++i) {
                 m_backendColorSlots[i] = GL_COLOR_ATTACHMENT0 + i;
             }
+            m_physicalAttachments.fill(MG_Pipe::MGPSurface{});
             g_GLESFuncs.glGenFramebuffers(1, &m_backendFBOId);
             m_nativeContextSerial = CurrentNativeContextSerial();
             if (m_backendFBOId == 0) {
@@ -108,6 +109,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return g_driverFBOBindings[idx];
         }
 
+        Bool HasBoundDefaultDrawFramebuffer() {
+            const SizeT draw = SizeT(FramebufferTarget::Draw);
+            return g_driverFBOBindingKnown[draw] && g_driverFBOBindings[draw] == 0;
+        }
+
         void NoteFramebufferIdDeleted(Uint id) {
             if (id == 0) {
                 return;
@@ -168,6 +174,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // force. 0 is never a live hash, so a zeroed memo is a guaranteed miss.
             m_syncedRecordHashes = {0};
             m_syncedAttachmentRecordHash = 0;
+            m_physicalAttachments = {};
             m_syncedNoAttachmentDefaultsValid = false;
         }
 
@@ -331,48 +338,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return &record.Color[static_cast<SizeT>(index)];
         }
 
-        // SyncAttachmentObject's handle arm (review M-3). WHAT MOVES IS THE RESOLUTION: the twin
-        // is adopted from MGPSurface::Res through the slot table instead of being looked up by
-        // the frontend object's ADDRESS, and the attach SHAPE - layered, level, layer, the
-        // upload target and the texture target - is read off the surface instead of off the
-        // frontend attachment object.
-        //
-        // P5e (fb, CONTRACT-P5E.md §5.4): THE FRONTEND ATTACHMENT PARAMETER IS GONE. It was
-        // here for two things and P5e retires both. The storage syncs now have by-handle forms
-        // (SyncMipmapsToBackendByHandle / SyncToBackendByHandle), so the object is no longer
-        // needed to reach the texels; and the record is now the ONLY statement of what is
-        // attached, so the cross-checks had nothing left to corroborate against - a second
-        // answer that only a monolith build could produce is not a check, it is a second
-        // writer. With the object gone, review N-6's hole ("record empty, frontend still
-        // holding") is UNREPRESENTABLE rather than refused: the caller's detach and this
-        // function's attach now read the SAME test, `Kind == None || Res null`.
-        //
-        // The two P5c cross-checks that ran HandleOf on the apply thread go with it. The
-        // renderbuffer one (the one that was NOT transport-gated, unlike its texture sibling)
-        // is deleted by the rekey rather than gated, which is what CONTRACT-P5E §4.4 asks for:
-        // gating it would have left a client-allocator probe compiled into a path a run-ahead
-        // apply reaches, and there is no longer anything for it to say.
-        //
-        // P5e (fix1, ID-81 / §5.8): THE STORAGE SYNC IS ARM-SELECTED AND THE MONOLITH ARM KEEPS
-        // ITS FRONTEND OBJECT. This function has TWO callers and they are on opposite arms: the
-        // handle form (SyncToBackendByHandle) has no frontend object and must not acquire one,
-        // while the OBJECT form (SyncToBackend, the push-monolith arm - P4a drives its
-        // attachments from the record too, gated on FramebufferSubsystemEnabled() alone, D-C2)
-        // is holding the frontend attachment the whole time. fb dropped the parameter for both,
-        // which routed the monolith arm into tx2's by-handle storage seam; that seam passes a
-        // NULL SharedPtr and relies on the record arm being selected, and under
-        // Transport == Monolith it is not - `stateTextureObject->IsTextureView()` then
-        // dereferenced null (the device's Lightmap.<init> -> clearColorTexture -> glClear
-        // SIGSEGV). So the parameter comes back as MONOLITH GLUE, used for nothing but the
-        // storage sync: the attach SHAPE, the empty-point test and the twin adoption stay the
-        // record's on both arms, which is what keeps N-6's hole closed and the cross-checks
-        // deleted. It is a pointer and it is null on the handle arm, so "which arm am I on" is
-        // never inferred from it - MG_Config::Transport decides, as §5.8 requires, and a
-        // monolith arm that somehow arrives without one refuses by name instead of attaching a
-        // texture whose levels were never pushed.
+        // Storage sync and write tracking still run when the physical point already
+        // has the right attachment. A recreated native name requires reattachment.
         static Bool SyncAttachmentSurface(GLenum glFBOTarget, const MG_Pipe::MGPSurface& surface,
-                                          GLenum glBackendAttachment,
-                                          const MG_State::GLState::FramebufferAttachmentObject* monolithAttachment) {
+                                          GLenum glBackendAttachment, Bool attach) {
             if (surface.Kind == MG_Pipe::kMGPipeSurfaceKindNone || MG_Pipe::MGPipeHandleIsNull(surface.Res)) {
                 // An empty point: the caller detached it on exactly this test, so attaching
                 // nothing here is the whole of the agreement. (The legacy arm does the same.)
@@ -407,10 +376,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // push-monolith arm keeps the frontend sync it had at f6cfcbd3, token for token,
                 // because tx2's record arm inside SyncMipmapsToBackend is itself selected by
                 // `Transport != Monolith` and cannot answer here.
+                const Uint64 generation = g_attachmentBackendIdGeneration;
+                const GLuint oldName = backendTextureObject->GetBackendTextureId();
                 backendTextureObject->SyncMipmapsToBackendByHandle(surface.Res);
                 // From here on every draw, clear and blit into this framebuffer can write the
                 // texture behind the staged shadow's back (the frontend arm's note, by handle).
                 TextureImpl::NoteDriverSideTextureWriteByHandle(surface.Res);
+                if (!attach && generation == g_attachmentBackendIdGeneration &&
+                    oldName == backendTextureObject->GetBackendTextureId())
+                    return true;
                 const auto uploadTarget = static_cast<TextureUploadTarget>(surface.UploadTarget);
                 if (surface.NumViews != 0) {
                     // GL_OVR_multiview. The frontend only builds one where the driver has the
@@ -447,11 +421,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         }
                         glTextureTarget = TextureImpl::ConvertTextureTargetToBackendGLEnum(target);
                     }
-                    // Same cube-face rule as the legacy arm: glBindTexture rejects the face
-                    // enums, so bind through the owning cube target and attach with the face.
-                    const Bool isCubeFace = glTextureTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
-                                            glTextureTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
-                    backendTextureObject->Bind(isCubeFace ? GL_TEXTURE_CUBE_MAP : glTextureTarget);
+                    // A generated name without storage may still need its first bind.
+                    if (!backendTextureObject->HasBackendStorage()) {
+                        const Bool cubeFace = glTextureTarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+                                              glTextureTarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+                        backendTextureObject->Bind(cubeFace ? GL_TEXTURE_CUBE_MAP : glTextureTarget);
+                    }
                     g_GLESFuncs.glFramebufferTexture2D(glFBOTarget, glBackendAttachment, glTextureTarget,
                                                        backendTextureObject->GetBackendTextureId(),
                                                        static_cast<GLint>(surface.Level));
@@ -487,8 +462,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // GLContext (RecordError) and the by-handle form deliberately does not, because
                 // under a transport there is no application on this side to report it to. On the
                 // push-monolith arm there is, so the monolith arm keeps the object form.
+                const Uint64 generation = g_attachmentBackendIdGeneration;
+                const GLuint oldName = backendRenderbufferObject->GetBackendRenderbufferId();
                 backendRenderbufferObject->SyncToBackendByHandle(surface.Res);
-                backendRenderbufferObject->Bind();
+                if (!attach && generation == g_attachmentBackendIdGeneration &&
+                    oldName == backendRenderbufferObject->GetBackendRenderbufferId())
+                    return true;
                 g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, glBackendAttachment, GL_RENDERBUFFER,
                                                       backendRenderbufferObject->GetBackendRenderbufferId());
                 return true;
@@ -801,15 +780,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // framebuffer, which has no twin. So Color[0..7] + Depth + Stencil is the whole of it,
         // and a framebuffer that could not be described that way never produced a record at all.
         //
-        // THE PER-POINT VERSION MEMO IS GONE and is not replaced. On the object form it is a
-        // second, narrower gate under the record hash, hedging against "a frontend attachment
-        // moved without the record moving" - which is unrepresentable once the record is the
-        // only statement of what is attached (the hash covers every surface, and Fbo is inside
-        // it, so a recycled handle cannot be suppressed against its predecessor). Keeping it
-        // would have meant keeping the frontend array that carries it, which is the whole point
-        // of this arm. The two SERVER-owned gates stay, because no client-side value can answer
-        // what they answer: g_attachmentBackendIdGeneration ("did I re-mint a driver id") and
-        // the re-entry it drives.
+        // Per-point state is keyed by the physical ES attachment index. Draw-buffer
+        // remapping can move a logical color attachment without changing its surface.
         void BackendFramebufferObject::SyncToBackendByHandle(MG_Pipe::MGPipeHandle fbo, FramebufferTarget asTarget) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
@@ -917,31 +889,39 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 m_syncedBackendIdGeneration = g_attachmentBackendIdGeneration;
             }
             if (idGenerationMoved || attachmentPointsMoved || m_syncedAttachmentRecordHash != record.ContentHash) {
+                Bool allSynced = true;
                 const auto applyPoint = [&](FramebufferAttachmentType point, const MG_Pipe::MGPSurface& surface) {
-                    const Bool isColorPoint =
+                    const Bool color =
                         point >= FramebufferAttachmentType::Color0 && point <= FramebufferAttachmentType::Color31;
-                    const GLenum glBackendAttachment = isColorPoint
-                                                           ? GetBackendAttachmentType(point)
-                                                           : MG_Util::ConvertFramebufferAttachmentTypeToGLEnum(point);
-                    if (glBackendAttachment == GL_NONE || glBackendAttachment == GL_UNKNOWN_MGL) return;
+                    const GLenum attachment = color ? GetBackendAttachmentType(point)
+                                                    : MG_Util::ConvertFramebufferAttachmentTypeToGLEnum(point);
+                    if (attachment == GL_NONE || attachment == GL_UNKNOWN_MGL) return;
+                    const SizeT slot =
+                        color ? attachment - GL_COLOR_ATTACHMENT0
+                              : MAX_COLOR_ATTACHMENT_SLOTS + (point == FramebufferAttachmentType::Stencil ? 1 : 0);
+                    if (color && slot >= static_cast<SizeT>(g_GLESCapabilities.MaxColorAttachments)) return;
+                    auto& held = m_physicalAttachments[slot];
                     const Bool empty =
                         surface.Kind == MG_Pipe::kMGPipeSurfaceKindNone || MG_Pipe::MGPipeHandleIsNull(surface.Res);
-                    // The detach that keeps m_backendColorSlots a permutation of the PHYSICAL
-                    // layout: a color point whose record says empty must not keep the previous
-                    // owner's image, or glReadBuffer returns it. Bounded by the driver's cap,
-                    // because GL_COLOR_ATTACHMENTn above it is INVALID_ENUM.
-                    if (isColorPoint && empty) {
-                        const Int index = static_cast<Int>(point) - static_cast<Int>(FramebufferAttachmentType::Color0);
-                        if (index < g_GLESCapabilities.MaxColorAttachments) {
-                            g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, glBackendAttachment, GL_RENDERBUFFER, 0);
+                    if (empty) {
+                        if (!held || held->Kind != MG_Pipe::kMGPipeSurfaceKindNone) {
+                            g_GLESFuncs.glFramebufferRenderbuffer(glFBOTarget, attachment, GL_RENDERBUFFER, 0);
+                            held = MG_Pipe::MGPSurface{};
                         }
                         return;
                     }
-                    // No frontend attachment on this arm, by construction: the record IS the
-                    // point set here (§5.4). Null is what selects nothing - the transport test
-                    // inside is what selects the by-handle storage syncs.
-                    SyncAttachmentSurface(glFBOTarget, surface, glBackendAttachment,
-                                          /*monolithAttachment=*/nullptr);
+                    // The physical point can keep its attachment while its storage is synchronized.
+                    const Bool same =
+                        !idGenerationMoved && m_syncedBackendIdGeneration == g_attachmentBackendIdGeneration && held &&
+                        held->Res == surface.Res && held->Kind == surface.Kind && held->Level == surface.Level &&
+                        held->Layer == surface.Layer && held->Layered == surface.Layered &&
+                        held->NumViews == surface.NumViews && held->UploadTarget == surface.UploadTarget &&
+                        held->TextureTarget == surface.TextureTarget;
+                    if (SyncAttachmentSurface(glFBOTarget, surface, attachment, !same)) {
+                        held = surface;
+                    } else {
+                        allSynced = false;
+                    }
                 };
                 for (Uint i = 0; i < MG_Pipe::kMGPipeMaxColorAttachments; ++i) {
                     applyPoint(static_cast<FramebufferAttachmentType>(
@@ -950,7 +930,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
                 applyPoint(FramebufferAttachmentType::Depth, record.Depth);
                 applyPoint(FramebufferAttachmentType::Stencil, record.Stencil);
-                m_syncedAttachmentRecordHash = record.ContentHash;
+                m_syncedAttachmentRecordHash = allSynced ? record.ContentHash : 0;
                 NoteFramebufferTextureAttachments(fbo, record);
             }
 
