@@ -117,7 +117,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Compute programs need the same per-program resource sync as draws:
         // uniform-block bindings and sampler units only exist through the API
         // because layout(binding) is stripped from the transpiled ESSL.
-        BindCurrentProgramWithResources(currentProgram, textureKeys, dispatchCso, programRecord);
+        BindCurrentProgramWithResources(textureKeys, dispatchCso, programRecord);
     }
 
     Bool UpdateTextureBindingAtTarget(GLenum target) {

@@ -922,6 +922,122 @@ namespace MobileGL {
                 }
             }
 
+            Bool SpvcSession::FlattenGlobalUniformBlock(SizeT expectedBytes) {
+                if (!IsTranspileReady()) return false;
+                const spvc_reflected_resource* blocks = nullptr;
+                SizeT count = 0;
+                if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &blocks,
+                                                              &count) != SPVC_SUCCESS) {
+                    return false;
+                }
+                for (SizeT i = 0; i < count; ++i) {
+                    const auto& block = blocks[i];
+                    if (std::strcmp(block.name, GLOBAL_UBO_NAME) != 0) continue;
+                    const auto type = spvc_compiler_get_type_handle(compiler, block.base_type_id);
+                    SizeT bytes = 0;
+                    if (spvc_compiler_get_declared_struct_size(compiler, type, &bytes) != SPVC_SUCCESS ||
+                        bytes != expectedBytes) {
+                        return false;
+                    }
+                    // Only flatten layouts representable by a vec4 array. Leave mixed or
+                    // non-float members, including nested structs, on the typed UBO path.
+                    for (Uint32 member = 0; member < spvc_type_get_num_member_types(type); ++member) {
+                        const auto leaf =
+                            spvc_compiler_get_type_handle(compiler, spvc_type_get_member_type(type, member));
+                        if (spvc_type_get_basetype(leaf) != SPVC_BASETYPE_FP32) return false;
+                    }
+                    return spvc_compiler_flatten_buffer_block(compiler, block.id) == SPVC_SUCCESS;
+                }
+                return true;
+            }
+
+            namespace {
+                constexpr const char* kChunkOffsetBlockInstance = "mg_ChunkOffsetBlockInstance";
+            } // namespace
+
+            Bool SpvcSession::PrepareNativeChunkOffset(const String& memberName, Uint offset, Bool& blockPresent) {
+                if (!IsTranspileReady()) return false;
+                const spvc_reflected_resource* blocks = nullptr;
+                SizeT count = 0;
+                if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &blocks,
+                                                              &count) != SPVC_SUCCESS) {
+                    return false;
+                }
+                blockPresent = false;
+                Bool foundGlobalBlock = false;
+                for (SizeT i = 0; i < count; ++i) {
+                    const auto& block = blocks[i];
+                    if (std::strcmp(block.name, GLOBAL_UBO_NAME) != 0) continue;
+                    if (foundGlobalBlock) return false;
+                    foundGlobalBlock = true;
+                    const auto type = spvc_compiler_get_type_handle(compiler, block.base_type_id);
+                    for (Uint32 member = 0; member < spvc_type_get_num_member_types(type); ++member) {
+                        unsigned memberOffset = 0;
+                        if (spvc_compiler_type_struct_member_offset(compiler, type, member, &memberOffset) !=
+                            SPVC_SUCCESS) {
+                            return false;
+                        }
+                        if (memberName != spvc_compiler_get_member_name(compiler, block.base_type_id, member)) {
+                            if (memberOffset >= offset + 3 * sizeof(Float)) continue;
+                            SizeT memberBytes = 0;
+                            if (spvc_compiler_get_declared_struct_member_size(compiler, type, member, &memberBytes) !=
+                                    SPVC_SUCCESS ||
+                                memberOffset > offset || memberBytes > offset - memberOffset) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        const auto leaf =
+                            spvc_compiler_get_type_handle(compiler, spvc_type_get_member_type(type, member));
+                        if (blockPresent || spvc_type_get_basetype(leaf) != SPVC_BASETYPE_FP32 ||
+                            spvc_type_get_vector_size(leaf) != 3 || spvc_type_get_columns(leaf) != 1 ||
+                            spvc_type_get_num_array_dimensions(leaf) != 0 || memberOffset != offset) {
+                            return false;
+                        }
+                        blockPresent = true;
+                    }
+                    // Rename only the instance; the interface block and member names stay the same.
+                    if (blockPresent) spvc_compiler_set_name(compiler, block.id, kChunkOffsetBlockInstance);
+                }
+                return true;
+            }
+
+            Bool SpvcSession::FinishNativeChunkOffset(String& essl, const String& memberName, Bool blockPresent) {
+                if (essl.find(kNativeChunkOffsetUniform) != String::npos) return false;
+                const String instance = kChunkOffsetBlockInstance;
+                if (!blockPresent) return essl.find(instance) == String::npos;
+
+                // SPIRV-Cross emits a named instance after the block's closing brace. Decline
+                // unexpected spellings or bare uses so only accesses to the verified member change.
+                const String header = String("uniform ") + GLOBAL_UBO_NAME + "\n{";
+                const SizeT blockBegin = essl.find(header);
+                const String declaration = "} " + instance + ";";
+                if (blockBegin == String::npos) return false;
+                const SizeT blockEnd = essl.find('}', blockBegin + header.size());
+                if (blockEnd == String::npos || essl.compare(blockEnd, declaration.size(), declaration) != 0 ||
+                    essl.find(instance) != blockEnd + 2) {
+                    return false;
+                }
+                const SizeT body = blockEnd + declaration.size();
+                const String access = instance + "." + memberName;
+                Bool changed = false;
+                for (SizeT at = essl.find(instance, body); at != String::npos; at = essl.find(instance, at + 1)) {
+                    const SizeT dot = at + instance.size();
+                    if (IsIdentifierChar(essl[at - 1]) || essl[at - 1] == '.' || dot >= essl.size() ||
+                        essl[dot] != '.') {
+                        return false;
+                    }
+                    const SizeT after = at + access.size();
+                    if (essl.compare(at, access.size(), access) == 0 &&
+                        (after == essl.size() || !IsIdentifierChar(essl[after]))) {
+                        essl.replace(at, access.size(), kNativeChunkOffsetUniform);
+                        changed = true;
+                    }
+                }
+                if (changed) essl.insert(body, String("\nuniform highp vec3 ") + kNativeChunkOffsetUniform + ";\n");
+                return true;
+            }
+
             spvc_result SpvcSession::Compile(const char** result) {
                 if (!(usage & SessionUsageBit::Transpile)) return SPVC_ERROR_INVALID_ARGUMENT;
                 SPVC_CHK_INIT

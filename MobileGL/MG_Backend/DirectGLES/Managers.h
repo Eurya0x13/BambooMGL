@@ -2633,14 +2633,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             using TypeFacts = MG_State::GLState::TypeFacts;
             using XfbVarying = MG_State::GLState::XfbVarying;
 
-            // Both are non-null for the whole lifetime of a source; a source is a local of the
-            // build that made it and never outlives the record or the object it points into.
+            // The build only borrows artifacts owned by its record.
             const LinkArtifacts* Link = nullptr;
             const SpirvArtifacts* Spirv = nullptr;
 
-            // WHAT A LOG LINE NAMES. The frontend's GL program name on the monolith arm; the
-            // ShaderCso slot on the handle arm, because the server does not know GL names and
-            // must not learn them (the handle is the identity the whole phase speaks in).
+            // The program's diagnostic identity, either a frontend GL name or a CSO slot.
             Uint Identity = 0;
             // True when Identity is a handle slot rather than a GL name, so a message can say
             // which it printed instead of leaving a reader to guess.
@@ -2883,6 +2880,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const FloatVec2& GetPassthroughTessControlInnerLevel() const { return m_passthroughTessControlInnerLevel; }
 
             Bool HasGlobalUboBlock() const { return m_globalUboBackendBlockIndex >= 0; }
+            Bool HasNativeGlobalUniforms() const { return !m_nativeGlobalLocations.empty(); }
+            Bool HasNativeChunkOffset() const { return m_nativeChunkOffsetLocation >= 0; }
+            void UploadNativeGlobalUniforms(const void* bytes, SizeT size, Uint32 version);
+            Uint32 UploadNativeChunkOffset(const Uint8* bytes, Uint32 version);
             const Vector<Int>& GetUniformBlockBackendIndices() const { return m_uniformBlockBackendIndices; }
             Vector<SamplerUniformBinding>& GetSamplerUniformBindings() { return m_samplerUniformBindings; }
             Uint32 GetLastUploadedGlobalUboVersion() const { return m_lastUploadedGlobalUboVersion; }
@@ -2962,6 +2963,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                    const Vector<Vector<unsigned int>>& shaderSpirvs,
                                                    const String& vertexStageEssl, const String& tessEvalStageEssl);
 
+            struct NativeChunkOffset {
+                String name;
+                Uint offset = 0;
+            };
+            static NativeChunkOffset FindNativeChunkOffset(const ProgramBuildSource& src);
             // One stage's SPIR-V through the DirectGLES pass chain and SPIRV-Cross, producing
             // the raw emitted ESSL and the interface blocks this stage's XFB flattening
             // rewrote. This is the segment the L2 shader-translation memo keys on, so every
@@ -2975,7 +2981,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                       const std::map<String, String>& inputBlockRenames,
                                       const std::map<String, String>& outputBlockRenames, Bool stripInputBlockLocations,
                                       Bool stripOutputBlockLocations, Int atomicCounterEsslBindingTop,
-                                      Bool narrowIntegerSeedsArmed, Bool enableSpirvValidation, String& outSource,
+                                      Bool narrowIntegerSeedsArmed, Bool enableSpirvValidation, SizeT nativeGlobalBytes,
+                                      const NativeChunkOffset& chunkOffset, String& outSource,
                                       std::set<String>& outFlattenedXfbBlockNames,
                                       Vector<Int>& outAtomicCounterGlBindings, String& outError) const;
 
@@ -3020,6 +3027,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Int m_globalUboBackendBlockSize = 0;
             Vector<Int> m_uniformBlockBackendIndices; // frontend block index -> backend index (-1 = absent)
             Vector<SamplerUniformBinding> m_samplerUniformBindings;
+            static constexpr SizeT kMaxNativeGlobalBytes = 1024;
+            Bool m_nativeGlobalUniformsRefused = false;
+            Vector<GLint> m_nativeGlobalLocations;
+            Vector<GLfloat> m_nativeGlobalValues;
+            Bool m_nativeGlobalsUploaded = false;
+            Bool m_nativeChunkOffsetRefused = false;
+            GLint m_nativeChunkOffsetLocation = -1;
+            Uint m_nativeChunkOffsetByteOffset = 0;
+            Array<GLfloat, 3> m_nativeChunkOffsetValue{};
+            Vector<Uint8> m_splitGlobalUboSnapshot;
+            Uint32 m_lastSplitSourceVersion = ~0u;
+            Uint32 m_splitGlobalUboVersion = 0;
             Uint32 m_lastUploadedGlobalUboVersion = ~0u;
             BufferImpl::UboRingAllocation m_globalUboRingAllocation;
             Uint32 m_syncedLinkVersion = ~0u;

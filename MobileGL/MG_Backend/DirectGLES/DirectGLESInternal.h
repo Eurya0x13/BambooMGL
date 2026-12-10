@@ -397,8 +397,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void BindCurrentFBO(FramebufferTarget target);
 
-    void BindCurrentProgramWithResources(const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram,
-                                         const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
+    void BindCurrentProgramWithResources(const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
                                          const MG_Pipe::MGPipeShaderCsoRecord* programRecord);
     void BindCurrentTextures(const TextureImpl::DrawTextureSyncKeys& keys,
                              const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram);
@@ -502,10 +501,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram);
 
     void BindCurrentTextures();
-
-    void BindCurrentProgramWithResources(const SharedPtr<MG_State::GLState::ProgramObject>& currentProgram,
-                                         const TextureImpl::DrawTextureSyncKeys& keys, MG_Pipe::MGPipeHandle programCso,
-                                         const MG_Pipe::MGPipeShaderCsoRecord* programRecord);
 
     PrgramImpl::BackendProgramObjectImpl* GetCurrentBackendProgram();
 

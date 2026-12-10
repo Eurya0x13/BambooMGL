@@ -104,6 +104,11 @@ namespace MobileGL {
 
                 spvc_result CreateOptions(spvc_compiler_options* options);
                 spvc_result SetOptions(spvc_compiler_options options);
+                Bool FlattenGlobalUniformBlock(SizeT expectedBytes);
+                // Keep the original block layout while routing one vec3 into a default uniform.
+                Bool PrepareNativeChunkOffset(const String& memberName, Uint offset, Bool& blockPresent);
+                static Bool FinishNativeChunkOffset(String& essl, const String& memberName, Bool blockPresent);
+                static constexpr const char* kNativeChunkOffsetUniform = "mg_NativeChunkOffset";
                 Vector<InterfaceVariable> GetShaderInterface(spvc_resource_type resource_type) const;
                 spvc_result SetVertexAttribLocation(const UnorderedMap<String, Uint>& location);
                 // Rewrites the Binding decoration of shader storage blocks before emission, so

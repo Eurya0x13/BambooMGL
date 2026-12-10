@@ -889,7 +889,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const std::map<String, String>& inputBlockRenames, const std::map<String, String>& outputBlockRenames,
             const Bool stripInputBlockLocations, const Bool stripOutputBlockLocations,
             const Int atomicCounterEsslBindingTop, const Bool narrowIntegerSeedsArmed, const Bool enableSpirvValidation,
-            String& outSource, std::set<String>& outFlattenedXfbBlockNames, Vector<Int>& outAtomicCounterGlBindings,
+            SizeT nativeGlobalBytes, const NativeChunkOffset& chunkOffset, String& outSource,
+            std::set<String>& outFlattenedXfbBlockNames, Vector<Int>& outAtomicCounterGlBindings,
             String& outError) const {
             // ESSL cannot express gl_DrawID/gl_BaseInstance/gl_BaseVertex; demote them to
             // plain globals (mg_*) before handing the module to SPIRV-Cross.
@@ -1438,6 +1439,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // with GL_EXT_fragment_shading_rate gets such a program past the frontend.
             const Bool restoreShadingRateBuiltins = spvcSession.PrepareShadingRateBuiltinsForEssl();
 
+            if (nativeGlobalBytes != 0 && !spvcSession.FlattenGlobalUniformBlock(nativeGlobalBytes)) return false;
+            Bool chunkOffsetBlockPresent = false;
+            if (!chunkOffset.name.empty() &&
+                !spvcSession.PrepareNativeChunkOffset(chunkOffset.name, chunkOffset.offset, chunkOffsetBlockPresent)) {
+                return false;
+            }
             const char* result = nullptr;
             spvcSession.Compile(&result);
 
@@ -1454,7 +1461,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (restoreShadingRateBuiltins) {
                 MG_Util::ShaderTranspiler::SpvcSession::FinishShadingRateBuiltinsForEssl(outSource);
             }
-            return true;
+            return chunkOffset.name.empty() || MG_Util::ShaderTranspiler::SpvcSession::FinishNativeChunkOffset(
+                                                   outSource, chunkOffset.name, chunkOffsetBlockPresent);
         }
 
         // GL 4.6 core 11.2.2 lets a program have a tessellation EVALUATION shader and no CONTROL
@@ -1595,19 +1603,25 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glDeleteShader(backendShaderId);
         }
 
-        // ---- THE PROGRAM BUILD, AND THE ONE SOURCE IT READS (P5e pg) ----------------------
-        //
-        // ONE BODY, TWO HEADS, AND THE PULL BUILD'S HEAD IS THE ORIGINAL ONE. In the pull build
-        // `ProgramBuildSource` IS `MG_State::GLState::ProgramObject`, this function keeps its
-        // name, its signature and its null guard, and `src` is a reference to the object it was
-        // already dereferencing on every line - so the pull build compiles the same reads
-        // through the same accessors and G1's byte identity survives a rename and nothing else.
-        //
-        // In a PUSH build the body is a private worker that the two public overloads feed:
-        // SyncToBackend(program) - the monolith-glue half, ruling 1 - wraps the frontend's own
-        // archive, and SyncToBackendByHandle(cso) wraps the RECORD's. That is the whole of this
-        // family's rule F: after this, nothing in a program build dereferences a frontend
-        // object, and the forty accessor calls below read memory the server owns.
+        BackendProgramObjectImpl::NativeChunkOffset BackendProgramObjectImpl::FindNativeChunkOffset(
+            const ProgramBuildSource& src) {
+            constexpr SizeT kChunkOffsetBytes = 3 * sizeof(GLfloat);
+            for (const char* name : {"ChunkOffset", "iris_ChunkOffset"}) {
+                const Int location = src.GetUniformLocation(name);
+                if (location < 0 || src.GetUniformName(location) != name ||
+                    src.GetUniformType(location) != GL_FLOAT_VEC3 || src.GetUniformTypeFacts(location).isArray ||
+                    static_cast<SizeT>(location) >= src.Spirv->uniformOffsets.size()) {
+                    continue;
+                }
+                const Uint offset = src.Spirv->uniformOffsets[location];
+                if (offset <= src.GetUBOSize() && kChunkOffsetBytes <= src.GetUBOSize() - offset) {
+                    return {name, offset};
+                }
+            }
+            return {};
+        }
+
+        // Build exclusively from the archive's SPIR-V, reflection and bindings.
         void BackendProgramObjectImpl::SyncToBackendFromSource(const ProgramBuildSource& src) {
 #ifdef TRACY_ENABLE
             ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
@@ -1626,6 +1640,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              src.GetExternalIndex());
                 return;
             }
+            const Bool tryNativeGlobals = g_GLESCapabilities.MaliGNativeGlobalUniforms && src.GetUBOSize() > 0 &&
+                                          src.GetUBOSize() <= kMaxNativeGlobalBytes &&
+                                          src.GetTransformFeedbackVaryingCount() == 0;
+            const NativeChunkOffset chunkOffset =
+                tryNativeGlobals && !m_nativeChunkOffsetRefused && g_GLESFuncs.glUniform3fv ? FindNativeChunkOffset(src)
+                                                                                            : NativeChunkOffset{};
+            const Bool splitChunkOffset = !chunkOffset.name.empty();
+            const SizeT nativeGlobalBytes =
+                tryNativeGlobals && !splitChunkOffset && !m_nativeGlobalUniformsRefused && g_GLESFuncs.glUniform4fv
+                    ? src.GetUBOSize()
+                    : 0;
+            const Bool alternativeGlobals = splitChunkOffset || nativeGlobalBytes != 0;
+            const auto retryGlobals = [&]() {
+                (splitChunkOffset ? m_nativeChunkOffsetRefused : m_nativeGlobalUniformsRefused) = true;
+                SyncToBackendFromSource(src);
+            };
+
             // After the return above, which keeps the previous driver program and the widths it holds.
             BeginNarrowIntegerSeedBuild(m_narrowIntegerSeeds);
 
@@ -2056,7 +2087,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
                 auto& esslCache = MG_Util::ShaderTranspiler::GetEsslTranslationCache();
                 MG_Util::ShaderTranspiler::TranslationCacheKey esslCacheKey;
-                if (MG_Util::ShaderTranspiler::ShaderTranslationCacheEnabled()) {
+                // The flattened variant does not share entries with the normal block layout.
+                if (!alternativeGlobals && MG_Util::ShaderTranspiler::ShaderTranslationCacheEnabled()) {
                     esslCacheKey = MG_Util::ShaderTranspiler::BuildEsslTranslationKey(esslKeyInputs);
                 }
 
@@ -2079,8 +2111,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                               storageBlockBindingOverrides, inputBlockRenames, outputBlockRenames,
                                               stripInputBlockLocations, stripOutputBlockLocations,
                                               m_atomicCounterEsslBindingTop, esslKeyInputs.narrowIntegerSeedsArmed,
-                                              enableSpirvValidation, source, stageFlattenedXfbBlockNames,
-                                              stageAtomicCounterGlBindings, transpileError)) {
+                                              enableSpirvValidation, nativeGlobalBytes, chunkOffset, source,
+                                              stageFlattenedXfbBlockNames, stageAtomicCounterGlBindings,
+                                              transpileError)) {
+                        if (alternativeGlobals) {
+                            retryGlobals();
+                            return;
+                        }
                         // MGLOG_E, unlatched, like the compile- and link-failure diagnostics
                         // below: one line per failing stage is bounded by program count and
                         // naming the stage is the entire diagnostic value. A stage that never
@@ -2308,6 +2345,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 GLint compileStatus = GL_FALSE;
                 g_GLESFuncs.glGetShaderiv(backendShaderId, GL_COMPILE_STATUS, &compileStatus);
                 if (compileStatus == GL_FALSE) {
+                    if (alternativeGlobals) {
+                        g_GLESFuncs.glDeleteShader(backendShaderId);
+                        retryGlobals();
+                        return;
+                    }
                     GLint logLength = 0;
                     g_GLESFuncs.glGetShaderiv(backendShaderId, GL_INFO_LOG_LENGTH, &logLength);
                     if (logLength < 0) logLength = 0;
@@ -2491,6 +2533,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_LINK_STATUS, &linkStatus);
             m_backendProgramUsable = m_backendProgramUsable && linkStatus == GL_TRUE;
             if (linkStatus != GL_TRUE) {
+                if (alternativeGlobals) {
+                    retryGlobals();
+                    return;
+                }
                 GLint logLength = 0;
                 g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_INFO_LOG_LENGTH, &logLength);
                 if (logLength < 0) logLength = 0;
@@ -2606,17 +2652,49 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
             }
 
-            // Create global UBO
-            if (src.GetUBOSize() > 0) {
-                g_GLESFuncs.glGenBuffers(1, &m_backendGlobalUBOId);
-                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, m_backendGlobalUBOId);
-                g_GLESFuncs.glBufferData(GL_UNIFORM_BUFFER, src.GetUBOSize(), nullptr, GL_STREAM_DRAW);
-                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
-            } else {
-                m_backendGlobalUBOId = 0;
+            // Build the native locations from the linked array, which may be optimized away.
+            m_nativeGlobalLocations.clear();
+            m_nativeGlobalValues.clear();
+            m_nativeGlobalsUploaded = false;
+            m_nativeChunkOffsetLocation = -1;
+            m_lastSplitSourceVersion = ~0u;
+            m_splitGlobalUboVersion = 0;
+            m_splitGlobalUboSnapshot.clear();
+            if (splitChunkOffset) {
+                m_nativeChunkOffsetLocation = g_GLESFuncs.glGetUniformLocation(
+                    m_backendProgramId, MG_Util::ShaderTranspiler::SpvcSession::kNativeChunkOffsetUniform);
+                if (!HasNativeChunkOffset()) {
+                    retryGlobals();
+                    return;
+                }
+                m_nativeChunkOffsetByteOffset = chunkOffset.offset;
+            }
+            if (nativeGlobalBytes != 0) {
+                const SizeT count = (nativeGlobalBytes + 15) / 16;
+                m_nativeGlobalLocations.resize(count);
+                m_nativeGlobalValues.resize(count * 4);
+                for (SizeT i = 0; i < count; ++i) {
+                    const String name =
+                        String(MG_Util::ShaderTranspiler::GLOBAL_UBO_NAME) + "[" + std::to_string(i) + "]";
+                    m_nativeGlobalLocations[i] = g_GLESFuncs.glGetUniformLocation(m_backendProgramId, name.c_str());
+                }
+                if (std::none_of(m_nativeGlobalLocations.begin(), m_nativeGlobalLocations.end(),
+                                 [](GLint location) { return location >= 0; })) {
+                    retryGlobals();
+                    return;
+                }
             }
 
             CacheResourceLocations(src);
+            if (HasGlobalUboBlock()) {
+                if (HasNativeChunkOffset()) m_splitGlobalUboSnapshot.resize(src.GetUBOSize());
+                if (m_backendGlobalUBOId == 0) g_GLESFuncs.glGenBuffers(1, &m_backendGlobalUBOId);
+                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, m_backendGlobalUBOId);
+                const SizeT size = std::max<SizeT>(src.GetUBOSize(), m_globalUboBackendBlockSize);
+                g_GLESFuncs.glBufferData(GL_UNIFORM_BUFFER, size, nullptr, GL_STREAM_DRAW);
+                g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
+
             // NOT the mechanism that makes a rebinding work - the transpiled qualifier above is.
             // glShaderStorageBlockBinding is a GL 4.3 entry point that no real ES driver exposes,
             // so this replay is a no-op almost everywhere; it stays because it is still correct
@@ -2691,6 +2769,59 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         } // namespace
 
+        void BackendProgramObjectImpl::UploadNativeGlobalUniforms(const void* bytes, SizeT size, Uint32 version) {
+            if (m_nativeGlobalsUploaded && m_lastUploadedGlobalUboVersion == version) return;
+            Array<GLfloat, kMaxNativeGlobalBytes / sizeof(GLfloat)> values{};
+            std::memcpy(values.data(), bytes, size);
+            const auto dirty = [&](SizeT index) {
+                return m_nativeGlobalLocations[index] >= 0 &&
+                       (!m_nativeGlobalsUploaded ||
+                        std::memcmp(values.data() + index * 4, m_nativeGlobalValues.data() + index * 4,
+                                    4 * sizeof(GLfloat)) != 0);
+            };
+            for (SizeT i = 0; i < m_nativeGlobalLocations.size();) {
+                if (!dirty(i)) {
+                    ++i;
+                    continue;
+                }
+                const SizeT begin = i++;
+                while (i < m_nativeGlobalLocations.size() && dirty(i) &&
+                       m_nativeGlobalLocations[i] == m_nativeGlobalLocations[i - 1] + 1)
+                    ++i;
+                g_GLESFuncs.glUniform4fv(m_nativeGlobalLocations[begin], static_cast<GLsizei>(i - begin),
+                                         values.data() + begin * 4);
+            }
+            std::copy_n(values.data(), m_nativeGlobalValues.size(), m_nativeGlobalValues.data());
+            m_nativeGlobalsUploaded = true;
+            m_lastUploadedGlobalUboVersion = version;
+        }
+
+        Uint32 BackendProgramObjectImpl::UploadNativeChunkOffset(const Uint8* bytes, Uint32 version) {
+            if (m_lastSplitSourceVersion == version) return m_splitGlobalUboVersion;
+            const Bool firstUpload = m_lastSplitSourceVersion == ~Uint32{0};
+            m_lastSplitSourceVersion = version;
+            constexpr SizeT kChunkOffsetBytes = 3 * sizeof(GLfloat);
+            const SizeT offset = m_nativeChunkOffsetByteOffset;
+            const Uint8* chunk = bytes + offset;
+            if (firstUpload || std::memcmp(m_nativeChunkOffsetValue.data(), chunk, kChunkOffsetBytes) != 0) {
+                std::memcpy(m_nativeChunkOffsetValue.data(), chunk, kChunkOffsetBytes);
+                g_GLESFuncs.glUniform3fv(m_nativeChunkOffsetLocation, 1, m_nativeChunkOffsetValue.data());
+            }
+
+            // The block no longer reads these 12 bytes. Padding and all other members
+            // retain their original offsets and still contribute to the ring version.
+            const SizeT size = m_splitGlobalUboSnapshot.size();
+            if (size == 0) return m_splitGlobalUboVersion;
+            const Uint8* snapshot = m_splitGlobalUboSnapshot.data();
+            const SizeT end = offset + kChunkOffsetBytes;
+            if (firstUpload || std::memcmp(snapshot, bytes, offset) != 0 ||
+                std::memcmp(snapshot + end, bytes + end, size - end) != 0) {
+                std::memcpy(m_splitGlobalUboSnapshot.data(), bytes, size);
+                if (++m_splitGlobalUboVersion == ~Uint32{0}) m_splitGlobalUboVersion = 0;
+            }
+            return m_splitGlobalUboVersion;
+        }
+
         // Resolves every name-based resource lookup once per link so the per-draw path
         // (BindCurrentProgramWithResources) never issues glGetUniformBlockIndex /
         // glGetUniformLocation string queries; block-to-binding-point assignments are
@@ -2700,7 +2831,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_globalUboBackendBlockSize = 0;
             m_lastUploadedGlobalUboVersion = ~0u;
             m_globalUboRingAllocation = {};
-            if (src.GetUBOSize() > 0) {
+            if (src.GetUBOSize() > 0 && !HasNativeGlobalUniforms()) {
                 const Uint blockIndex =
                     g_GLESFuncs.glGetUniformBlockIndex(m_backendProgramId, MG_Util::ShaderTranspiler::GLOBAL_UBO_NAME);
                 if (blockIndex != GL_INVALID_INDEX) {
@@ -2715,7 +2846,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                               GL_UNIFORM_BLOCK_DATA_SIZE, &blockDataSize);
                         m_globalUboBackendBlockSize = static_cast<Int>(blockDataSize);
                     }
-                } else {
+                } else if (!HasNativeChunkOffset()) {
                     MGLOG_W_ONCE("Program %u has frontend global UBO storage, but backend has no %s block.",
                                  src.GetExternalIndex(), MG_Util::ShaderTranspiler::GLOBAL_UBO_NAME);
                 }
