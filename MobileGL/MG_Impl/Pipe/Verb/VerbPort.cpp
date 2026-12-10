@@ -34,6 +34,7 @@
 #include <MG_State/GLState/ProgramState/ProgramObject.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
 #include <MG_Impl/Pipe/ResourceTracker.h>
+#include <MG_Impl/Pipe/Tracker.h>
 #include <MG_Impl/GLImpl/Texture/MipmapGenerationPlan.h>
 #include <MG_Impl/Pipe/OwnedDrawInputs.h>
 #include <MG_Impl/Pipe/FramebufferEmit.h>
@@ -659,11 +660,74 @@ namespace MobileGL::MG_Record {
                            clientArray ? static_cast<Uint64>(count) * indexSize : 0, nullptr);
         }
 
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+        Bool TryDrawElementsDirect(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
+            constexpr Uint32 vertexAndUniformChanges =
+                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexElements) |
+                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewVertexBuffers) |
+                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewIndexBuffer) |
+                MG_Pipe::MGPipeDirtyBit(MG_Pipe::MGPipeDirty::NewGlobalConstants);
+            const auto* backend = MG_Backend::pActiveBackendObject.get();
+            if (!g_monolithVerbPort || !backend || backend->GetBackendType() != BackendType::DirectGLES || count <= 0 ||
+                MG_Util::PipeStats::Enabled() ||
+                (MG_Pipe::MGPipeTrackerInstance().LastDirty() & ~vertexAndUniformChanges)) {
+                return false;
+            }
+            auto* context = MG_State::pGLContext.get();
+            if (!context || context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
+                context->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex)) {
+                return false;
+            }
+            const auto& state = MG_Pipe::MGPipeApplier();
+            const auto* vao = context->GetBoundVertexArray().get();
+            if (!vao || state.IsTransformFeedbackActive || state.ShaderImageCount != 0 ||
+                MG_Pipe::MGPipeHandleIsNull(state.IndexBuffer.Res) ||
+                !MG_Pipe::MGPipeVertexInputEmitterInstance().KnownWithoutClientArrays(*vao)) {
+                return false;
+            }
+            const auto* elementBuffer = vao->GetIndexBufferBindingSlot().GetBoundObject().get();
+            if (!elementBuffer || MG_Pipe::MGPipeVertexInputEmitterInstance().KnownIndexHandle(
+                                      *vao, elementBuffer->GetLifetimeId()) != state.IndexBuffer.Res) {
+                return false;
+            }
+            const Uint8 indexSize = RemoteIndexSizeFor(type);
+            const auto offset = reinterpret_cast<std::uintptr_t>(indices);
+            if (indexSize == 0 || offset % indexSize != 0 || offset / indexSize > std::numeric_limits<Uint32>::max()) {
+                return false;
+            }
+            const auto maxTouched = context->GetMaxTouchedTextureUnit();
+            if ((state.SamplerViewCount || state.SamplerStateCount) && maxTouched >= 0 &&
+                (state.SamplerViewStart || state.SamplerStateStart ||
+                 state.SamplerViewCount <= static_cast<Uint32>(maxTouched) ||
+                 state.SamplerStateCount <= static_cast<Uint32>(maxTouched))) {
+                return false;
+            }
+            const auto& gl = backend->GetBackendFunctions().GL;
+            if (baseVertex != 0 ? !gl.DrawElementsBaseVertex : !gl.DrawElements) return false;
+
+            // Preserve the draw's resource barriers while passing its arguments directly.
+            MG_Record::PersistentMapTracker::Instance().PushDrawConsumers();
+            MG_Pipe::MGPipeDrainDeferredDestroys();
+            MarkGpuWritesForDraw();
+            if (baseVertex != 0)
+                gl.DrawElementsBaseVertex(mode, count, type, indices, baseVertex);
+            else
+                gl.DrawElements(mode, count, type, indices);
+            return true;
+        }
+#endif
+
         void EmitDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            if (TryDrawElementsDirect(mode, count, type, indices, 0)) return;
+#endif
             EmitIndexedDraw("DrawElements", mode, count, type, indices, 0, 1, 0, false, 0, 0);
         }
         void EmitDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                         GLint basevertex) {
+#if MOBILEGL_HAS_DIRECT_GLES && !MOBILEGL_HAS_DIRECT_VULKAN && !MOBILEGL_PIPE_VERIFY
+            if (TryDrawElementsDirect(mode, count, type, indices, basevertex)) return;
+#endif
             EmitIndexedDraw("DrawElementsBaseVertex", mode, count, type, indices, basevertex, 1, 0, false, 0, 0);
         }
         void EmitDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
