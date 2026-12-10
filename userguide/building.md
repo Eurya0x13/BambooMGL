@@ -71,9 +71,8 @@ nothing MobileGL-specific about it. Build the client with `MOBILEGL_BUILD_DISAGG
 
 ### Tests
 
-Tests need Clang. Configure without the `MOBILEGL_BUILD_TEST=OFF` /
-`MOBILEGL_BUILD_BENCHMARK=OFF` options (both default to `ON`; configure then downloads googletest and
-Google Benchmark), build everything, and run the unit label. Use **CMake 3.31.x** for this: CI pins
+Tests need Clang. Use a `BOTH` build with `MOBILEGL_BUILD_TEST` and `MOBILEGL_BUILD_BENCHMARK` enabled
+to download googletest and Google Benchmark, build everything, and run the unit label. Use **CMake 3.31.x** for this: CI pins
 3.31.10, because the test registrations carry escaped environment and label lists that newer CMake
 releases handle differently. Under CMake 4.x, tests can start with the wrong environment.
 
@@ -178,10 +177,11 @@ all read the `MOBILEGL_BUILD_DISAGGREGATED` and `MOBILEGL_BUILD_DISAGGREGATED_IN
 | `MOBILEGL_BUILD_DISAGGREGATED` | `OFF` | Build the split layer (`inproc`, `spawn`, TCP), the server executable `libMobileGLServer.so` (not on Windows) and, on Linux, the shared-image API and `mobilegl_gbm.so`. Needs the `3rdparty/flatbuffers` submodule; without it the option is turned off with a warning. |
 | `MOBILEGL_BUILD_DISAGGREGATED_INPROC` | `OFF` | Implies `MOBILEGL_BUILD_DISAGGREGATED`. CI and Gradle set both. |
 | `MOBILEGL_ENABLE_LTO` | `OFF` | ThinLTO (or the compiler's IPO) plus `-O3`, section garbage collection and identical-code folding. Gradle turns it on. |
+| `MOBILEGL_BACKEND` | `BOTH` | Compile both backends, only `GLES`, or only `VULKAN`. Select the runtime backend with `MOBILEGL_BACKEND_TYPE` in a `BOTH` build. |
 | `MOBILEGL_FORCE_RELEASE_OPT` | `ON` | Apply the `MOBILEGL_ENABLE_LTO` flags in Debug builds too. Has no effect without `MOBILEGL_ENABLE_LTO=ON`. |
 | `MOBILEGL_LOG_ACTIVE_LEVEL` | `MOBILEGL_LOG_LEVEL_INFO` | Lowest log level compiled in |
-| `MOBILEGL_BUILD_TEST` | `ON` (forced `OFF` on Android) | Unit tests (Clang only) |
-| `MOBILEGL_BUILD_BENCHMARK` | `ON` (forced `OFF` on Android) | Benchmarks (Clang only) |
+| `MOBILEGL_BUILD_TEST` | `ON` for `BOTH`, `OFF` for a single backend or Android | Unit tests (Clang only). Use a `BOTH` build for the full suite. |
+| `MOBILEGL_BUILD_BENCHMARK` | `ON` for `BOTH`, `OFF` for a single backend or Android | Benchmarks (Clang only) |
 | `MOBILEGL_BUILD_INTEGRATION_TEST` | `OFF` | GPU integration tests |
 | `MOBILEGL_BUILD_TRACE_REPLAY` | `OFF` | apitrace replay runner (needs the `3rdparty/apitrace` submodule) |
 | `MOBILEGL_ENABLE_TRACY` | `OFF` | Tracy profiler |

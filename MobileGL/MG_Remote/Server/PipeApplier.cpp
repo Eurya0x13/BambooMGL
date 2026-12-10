@@ -21,9 +21,10 @@
 // P5c ct: object_death's per-kind release names the Espryt twin tables (CONTRACT-P5C.md
 // §5.2). The same dependency ServerLoop.cpp already takes for CreateBackend; a server built
 // on Magma simply holds no twins in these tables and every release resolves to nothing.
-#include <MG_Backend/DirectGLES/Managers.h>
+#if MOBILEGL_HAS_DIRECT_GLES
 #include <MG_Backend/DirectGLES/DirectGLES.h>
-#include <MG_Backend/DirectVulkan/DirectVulkan.h>
+#include <MG_Backend/DirectGLES/Managers.h>
+#endif
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
@@ -625,7 +626,9 @@ namespace MobileGL::MG_Remote::Server {
         // bind does not move the native context - MakeNativeContextCurrentForBoundToken returns
         // without a driver call when the context it resolves to is already the one bound here.
         if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
+#if MOBILEGL_HAS_DIRECT_GLES
             (void)MG_Backend::DirectGLES::MakeNativeContextCurrentForBoundToken();
+#endif
             // The backend half for one that keeps a single native surface binding (Magma).
             if (MG_Backend::ServerHooks* server = ServerLoopInstance().BackendHooks()) {
                 server->OnClientContextBound(bind.ClientContextToken);
@@ -657,8 +660,10 @@ namespace MobileGL::MG_Remote::Server {
         // (the idempotent second path every notice arm documents), and a kind this backend
         // does not twin (Buffer, whose death crosses as resource_destroy) legally resolves
         // to nothing.
+#if MOBILEGL_HAS_DIRECT_GLES
         MG_Backend::DirectGLES::ReleaseTwinsForWireObjectDeath(death.Handle,
                                                                static_cast<MG_Pipe::MGPipeKind>(death.Kind));
+#endif
         if (MG_Util::PipeStats::Enabled()) MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::ObjectDeaths, 1);
         return true;
     }

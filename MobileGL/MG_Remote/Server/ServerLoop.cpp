@@ -69,12 +69,14 @@ namespace MobileGL::MG_Remote::Server {
                 m_turn.wait(lock, [&] { return m_serving == ticket; });
                 m_owner = self;
                 m_depth = 1;
+#if MOBILEGL_HAS_DIRECT_GLES
                 if (m_lastOwner != self) {
                     const Bool handoff = m_lastOwner != std::thread::id{};
                     m_lastOwner = self;
                     lock.unlock();
                     if (handoff) MG_Backend::DirectGLES::OnBackendTurnHandoff();
                 }
+#endif
             }
             void Unlock() {
                 const std::lock_guard<std::mutex> lock(m_mutex);
@@ -366,21 +368,8 @@ namespace MobileGL::MG_Remote::Server {
         if (m_backend != nullptr) {
             return MOBILEGL_ERR_INVALID_ARGUMENT;
         }
-        switch (type) {
-        case BackendType::DirectGLES:
-            m_backend = MakeUnique<MG_Backend::DirectGLES::BackendObject_DirectGLES>();
-            break;
-        case BackendType::DirectVulkan:
-            m_backend = MakeUnique<MG_Backend::DirectVulkan::BackendObject_DirectVulkan>();
-            break;
-        default:
-            // NOT a fallback to DirectGLES. An unknown backend under split has to be refused by
-            // name: the alternative is a lane that says "split, DirectVulkan" and renders with
-            // the other backend.
-            MGLOG_E("MG_Remote server: MG_Config::ActiveBackendType is Unknown; the server role "
-                    "has no backend to own a context with and the session is refused");
-            return MOBILEGL_ERR_UNSUPPORTED;
-        }
+        m_backend = MG_Backend::CreateLocalBackend(type);
+        if (!m_backend) return MOBILEGL_ERR_UNSUPPORTED;
         // Loads the driver entry points and registers the resource op table
         // (BackendObject_DirectGLES.cpp:844-851). NO GL CALL AND NO EGL CALL HAPPENS HERE - the
         // native context is created and made current later, on the apply thread, when the
@@ -1805,12 +1794,14 @@ namespace MobileGL::MG_Remote::Server {
                 return MOBILEGL_ERR_NOT_INITIALIZED;
             }
             frame.ok = session->CreateContext(frame.context, frame.shareGroupToken, frame.contextFlags);
+#if MOBILEGL_HAS_DIRECT_GLES
             if (frame.ok && backend != nullptr && backend->GetBackendType() == BackendType::DirectGLES) {
                 if (!MG_Backend::DirectGLES::CreateNativeContextFor(frame.context, frame.shareGroupToken)) {
                     (void)session->DestroyContext(frame.context);
                     frame.ok = false;
                 }
             }
+#endif
             return MOBILEGL_OK;
         }
         case SurfaceControlOp::DestroyContext: {
@@ -1820,12 +1811,14 @@ namespace MobileGL::MG_Remote::Server {
                 return MOBILEGL_ERR_NOT_INITIALIZED;
             }
             frame.ok = session->DestroyContext(frame.context);
+#if MOBILEGL_HAS_DIRECT_GLES
             // P14 S4: the native context goes with the entry, and ONLY that one - the session's
             // other contexts, and every other session's, are untouched. The display is terminated
             // only when the last native context in the process has gone.
             if (frame.ok && backend != nullptr && backend->GetBackendType() == BackendType::DirectGLES) {
                 MG_Backend::DirectGLES::DestroyNativeContextFor(frame.context);
             }
+#endif
             return MOBILEGL_OK;
         }
         case SurfaceControlOp::SetSwapInterval:

@@ -9,8 +9,9 @@
 #include "Init.h"
 #include "Config.h"
 #include <MG_Backend/BackendObjects.h>
-#include <MG_Backend/DirectVulkan/DirectVulkan.h>
+#if MOBILEGL_HAS_DIRECT_VULKAN
 #include <MG_Backend/DirectVulkan/Renderer/VulkanRenderer.h>
+#endif
 #include <MG_State/GLState/Core.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_Impl/GLImpl/Texture/ProxyTexture.h>
@@ -138,12 +139,20 @@ namespace MobileGL {
         MGLOG_I("Initializing MobileGL...");
         MG_ConfigLoader::Init();
         if (MG_Config::AutoSelectBackend) {
+#if MOBILEGL_HAS_DIRECT_VULKAN && MOBILEGL_HAS_DIRECT_GLES
             if (MG_Backend::DirectVulkan::VulkanRenderer::ProbeDefaultBackend()) {
                 MG_Config::ActiveBackendType = BackendType::DirectVulkan;
                 MGLOG_I("Config: automatically selected DirectVulkan");
             } else {
                 MGLOG_I("Config: automatically selected DirectGLES");
             }
+#elif MOBILEGL_HAS_DIRECT_VULKAN
+            MG_Config::ActiveBackendType = BackendType::DirectVulkan;
+            MGLOG_I("Config: automatically selected DirectVulkan");
+#else
+            MG_Config::ActiveBackendType = BackendType::DirectGLES;
+            MGLOG_I("Config: automatically selected DirectGLES");
+#endif
         }
         MGLOG_I("Config loaded");
         // Immediately after the config load and before anything can count: the MGPipe

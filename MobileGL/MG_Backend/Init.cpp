@@ -437,24 +437,27 @@ namespace MobileGL::MG_Backend {
         }
 #endif
 
-        switch (MG_Config::ActiveBackendType) {
-        case BackendType::DirectGLES:
-            pActiveBackendObject = MakeUnique<DirectGLES::BackendObject_DirectGLES>();
-            break;
-        case BackendType::DirectVulkan:
-            pActiveBackendObject = MakeUnique<DirectVulkan::BackendObject_DirectVulkan>();
-            break;
-        case BackendType::Unknown:
-        default:
-            MGLOG_W("Unknown backend type, defaulting to unknown backend");
-            pActiveBackendObject = nullptr;
-        }
-
-        Bool result = InitSpecificBackendLibs();
-        if (!result) {
+        pActiveBackendObject = CreateLocalBackend(MG_Config::ActiveBackendType);
+        if (!InitSpecificBackendLibs()) {
             MGLOG_W("Failed to initialize MobileGL backend libraries");
             return;
         }
         LogBackendInfo();
+    }
+
+    UniquePtr<BackendObject> CreateLocalBackend(BackendType type) {
+        switch (type) {
+#if MOBILEGL_HAS_DIRECT_GLES
+        case BackendType::DirectGLES:
+            return MakeUnique<DirectGLES::BackendObject_DirectGLES>();
+#endif
+#if MOBILEGL_HAS_DIRECT_VULKAN
+        case BackendType::DirectVulkan:
+            return MakeUnique<DirectVulkan::BackendObject_DirectVulkan>();
+#endif
+        default:
+            MGLOG_W("The selected backend is unavailable in this build");
+            return nullptr;
+        }
     }
 } // namespace MobileGL::MG_Backend

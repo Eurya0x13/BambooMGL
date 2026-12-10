@@ -9,10 +9,16 @@
 #pragma once
 #include <Includes.h>
 #include "BackendObject.h"
+#if MOBILEGL_HAS_DIRECT_GLES
 #include "DirectGLES/BackendObject_DirectGLES.h"
+#endif
+#if MOBILEGL_HAS_DIRECT_VULKAN
 #include "DirectVulkan/BackendObject_DirectVulkan.h"
+#endif
 
 namespace MobileGL::MG_Backend {
+    UniquePtr<BackendObject> CreateLocalBackend(BackendType type);
+
 #if MOBILEGL_BUILD_DISAGGREGATED
     // P5 v1. The counterpart of Init()'s single split hook, and a NO-OP in every run that is
     // not split. It exists ONLY in a split build: G1 admits no new symbol in the pull build,

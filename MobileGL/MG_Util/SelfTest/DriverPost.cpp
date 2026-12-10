@@ -16,7 +16,9 @@
 #include <MGGitHash.h>
 #include <MG_Backend/DirectGLES/BackendObject_DirectGLES.h>
 #include <MG_Backend/DirectGLES/MultiDraw.h>
+#if MOBILEGL_HAS_DIRECT_VULKAN
 #include <MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h>
+#endif
 // Only for the compile-time MAX_VERTEX_ATTRIBS constant asserted below. The POST still executes no
 // MG_State code: it runs standalone, before MG_State::Init().
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
@@ -354,6 +356,7 @@ namespace MobileGL::MG_Util::SelfTest {
             }
         }
 
+#if MOBILEGL_HAS_DIRECT_GLES
         void EvaluateGlesChecklist(ReportBuilder& builder, const MG_External::GLESCapabilities& caps,
                                    const MG_External::GLESFunctionsTable& glesFuncs) {
             const Int major = caps.GLESVersion.Major;
@@ -1141,8 +1144,10 @@ namespace MobileGL::MG_Util::SelfTest {
             Bool capsValid = false;
             MG_External::GLESCapabilities caps{};
         };
+#endif
     } // namespace
 
+#if MOBILEGL_HAS_DIRECT_GLES
     // The GLES device probe proper. Split out of RunGlesDriverPost so that the
     // "MobileGL reported ..." rows are appended on every path (including early
     // probe failures) before the report is finalized.
@@ -1326,13 +1331,15 @@ namespace MobileGL::MG_Util::SelfTest {
         return builder.report;
     }
 
+#else
+    BackendPostReport RunGlesDriverPost() {
+        return {};
+    }
+#endif
+
+#if MOBILEGL_HAS_DIRECT_VULKAN
     namespace {
-        // The Vulkan loader is bootstrapped through dlopen + vkGetInstanceProcAddr instead of
-        // static linking so the POST also works in build configurations that do not link a
-        // Vulkan loader (and degrades gracefully when the device ships none). The library
-        // handle is intentionally never closed: Android Vulkan ICDs may register threads and
-        // state that do not survive unloading, and the loader stays resident for the real
-        // backend anyway.
+        // Keep the dynamically loaded Vulkan ICD resident because its threads may outlive the probe.
         void* OpenVulkanLoaderLibrary() {
 #if defined(_WIN32)
             return reinterpret_cast<void*>(LoadLibraryA("vulkan-1.dll"));
@@ -1375,12 +1382,7 @@ namespace MobileGL::MG_Util::SelfTest {
             return format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version), VK_VERSION_PATCH(version));
         }
 
-        // Real timestamp-query probe, emitting the backend's single "Timer queries" row:
-        // a throwaway logical device records two vkCmdWriteTimestamp(BOTTOM_OF_PIPE)
-        // queries and reads them back. Both outcomes state the validBits and period
-        // values (the facts of the old standalone rows): PASS adds the observed span,
-        // FAIL names the step (and VkResult) that broke. Every created object is torn
-        // down from a scope guard before the caller's instance guard runs.
+        // Record two timestamps on a temporary device and report the observed span or failure.
         void ProbeVulkanTimerQuery(ReportBuilder& builder, PFN_vkGetInstanceProcAddr getInstanceProcAddr,
                                    VkInstance instance, VkPhysicalDevice physicalDevice,
                                    Uint32 graphicsQueueFamilyIndex, Uint32 timestampValidBits, Float timestampPeriod) {
@@ -1388,8 +1390,6 @@ namespace MobileGL::MG_Util::SelfTest {
             const String timestampFacts =
                 format("timestampValidBits = {} on the graphics queue family; timestampPeriod = {} ns per tick",
                        timestampValidBits, timestampPeriod);
-            // FailOptional, for the same reason as the GLES row: the backend does not need to
-            // time GPU work in order to run.
             const auto fail = [&](const String& detail) {
                 builder.FailOptional("Timer queries", timestampFacts + "; but " + detail + disabledNote);
             };
@@ -1465,9 +1465,7 @@ namespace MobileGL::MG_Util::SelfTest {
             VkQueryPool queryPool = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             Bool fenceWaitTimedOut = false;
-            // Same teardown-on-every-path style as the caller's instance guard; runs
-            // before that guard, so device objects die before the instance does. The
-            // idle wait keeps an in-flight submission from racing object destruction.
+            // Wait for in-flight work before releasing the temporary device's resources.
             const ScopeGuard destroyDeviceObjects([&]() {
                 if (fenceWaitTimedOut) {
                     // The probe fence never signaled within its timeout, so the
@@ -3092,4 +3090,9 @@ namespace MobileGL::MG_Util::SelfTest {
         MGLOG_I("Driver POST: Vulkan verdict = %s", builder.report.verdict.c_str());
         return builder.report;
     }
+#else
+    BackendPostReport RunVulkanDriverPost() {
+        return {};
+    }
+#endif
 } // namespace MobileGL::MG_Util::SelfTest

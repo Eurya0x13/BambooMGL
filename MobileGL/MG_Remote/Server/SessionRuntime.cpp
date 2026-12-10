@@ -40,6 +40,7 @@ namespace MobileGL::MG_Remote::Server {
         // `bind_context` last set on the ring. False (== the {0,0} key) on any thread that is not a
         // session's own, which is the client process, the inproc one-process shape and every unit
         // case - i.e. exactly the single-context world the backend still serves unchanged.
+#if MOBILEGL_HAS_DIRECT_GLES
         Bool ResolveThreadNativeContextKey(Uint64* outSessionKey, Uint64* outContextToken) {
             SessionRuntime* runtime = t_runtime;
             if (runtime == nullptr) return false;
@@ -47,6 +48,8 @@ namespace MobileGL::MG_Remote::Server {
             *outContextToken = runtime->Session().CurrentContextToken();
             return true;
         }
+
+#endif
 
         // P14 S5 (docs/Disaggregated/design/11-state-ownership.md). WHOSE APPLIER IS THIS THREAD
         // IN? The same two-word answer as the native key above, and deliberately the same
@@ -73,36 +76,34 @@ namespace MobileGL::MG_Remote::Server {
         // than re-deriving the rule is the point: a record and the twin it describes must always
         // land in the same bucket, and a second spelling of "0 means its own group" is exactly
         // how they would stop doing that.
-        Bool ResolveThreadTwinKey(MG_Backend::DirectGLES::TwinKey* outKey) {
-            SessionRuntime* runtime = t_runtime;
-            if (runtime == nullptr) return false;
-            outKey->SessionKey = reinterpret_cast<Uint64>(&runtime->Session());
-            outKey->ShareGroupKey =
-                MG_Pipe::MGPipeApplierShareGroupKeyFor(outKey->SessionKey, runtime->Session().CurrentContextToken());
+        Bool ResolveThreadStagedBucket(MG_Record::StagedBucket* outBucket) {
+            MG_Pipe::MGPipeApplierKey key;
+            if (!ResolveThreadApplierKey(&key)) return false;
+            outBucket->SessionKey = key.SessionKey;
+            outBucket->ShareGroupKey = MG_Pipe::MGPipeApplierShareGroupKeyFor(key.SessionKey, key.ContextToken);
             return true;
         }
 
-        // The server's staged stores (StagedShadow.h) file their entries under the same two
-        // words as the twin tables, for the same reason one level up: the bytes they hold belong
-        // to one session's group, and a session's teardown may drop only its own.
-        Bool ResolveThreadStagedBucket(MG_Record::StagedBucket* outBucket) {
-            MG_Backend::DirectGLES::TwinKey key;
-            if (!ResolveThreadTwinKey(&key)) return false;
-            outBucket->SessionKey = key.SessionKey;
-            outBucket->ShareGroupKey = key.ShareGroupKey;
+#if MOBILEGL_HAS_DIRECT_GLES
+        Bool ResolveThreadTwinKey(MG_Backend::DirectGLES::TwinKey* outKey) {
+            MG_Record::StagedBucket bucket;
+            if (!ResolveThreadStagedBucket(&bucket)) return false;
+            outKey->SessionKey = bucket.SessionKey;
+            outKey->ShareGroupKey = bucket.ShareGroupKey;
             return true;
         }
+#endif
     } // namespace
 
     void Detail::InstallSessionRuntimeHooks() {
         if (MG_Pipe::g_pipeInputsThreadResolver != &ResolveThreadInputs) {
             MG_Pipe::g_pipeInputsThreadResolver = &ResolveThreadInputs;
         }
+#if MOBILEGL_HAS_DIRECT_GLES
         MG_Backend::DirectGLES::SetNativeContextKeyResolver(&ResolveThreadNativeContextKey);
-        MG_Pipe::MGPipeSetApplierKeyResolver(&ResolveThreadApplierKey);
-        // P14 S6: the twin tables' key. Same probe, one level down, installed beside the two it
-        // is the twin of (the native tuple's and the applier's).
         MG_Backend::DirectGLES::SetTwinKeyResolver(&ResolveThreadTwinKey);
+#endif
+        MG_Pipe::MGPipeSetApplierKeyResolver(&ResolveThreadApplierKey);
         MG_Record::SetStagedBucketResolver(&ResolveThreadStagedBucket);
     }
 

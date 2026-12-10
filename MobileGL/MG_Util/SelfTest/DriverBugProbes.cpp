@@ -11,10 +11,12 @@
 
 #include <Config.h>
 #include <MG_Util/Debug/Log.h>
+#if MOBILEGL_HAS_DIRECT_VULKAN
 #include <MG_Backend/DirectVulkan/Renderer/WireDepthResolveProbe.h>
 #include <MG_Backend/DirectVulkan/Renderer/WireE5RawCopy.h>
 #include <MG_Backend/DirectVulkan/Renderer/WireCopySliceProbe.h>
 #include <MG_Backend/DirectVulkan/Renderer/WireDiscardStateProbe.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -2740,6 +2742,7 @@ namespace MobileGL::MG_Util::SelfTest {
         return findings;
     }
 
+#if MOBILEGL_HAS_DIRECT_VULKAN
     Optional<DriverBugFinding> DescribeDepthStencilResolvePassBug(
         const MG_Backend::DirectVulkan::WireDepthResolveProbeMeasurement& measurement, Bool shaderStencilExport) {
         using namespace MG_Backend::DirectVulkan;
@@ -2861,4 +2864,5 @@ namespace MobileGL::MG_Util::SelfTest {
         }
         return findings;
     }
+#endif
 } // namespace MobileGL::MG_Util::SelfTest

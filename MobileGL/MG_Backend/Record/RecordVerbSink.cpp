@@ -16,9 +16,12 @@
 
 #include <Config.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
-#include <MG_Backend/DirectGLES/Managers.h>
+#if MOBILEGL_HAS_DIRECT_GLES
 #include <MG_Backend/DirectGLES/DirectGLES.h>
+#endif
+#if MOBILEGL_HAS_DIRECT_VULKAN
 #include <MG_Backend/DirectVulkan/DirectVulkan.h>
+#endif
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Pipe/PipeSessionFail.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
@@ -291,13 +294,15 @@ namespace MobileGL::MG_Record {
     }
 
     Bool RecordVerbSink::ReadTextureImageTight(const MG_Pipe::MGPReadbackInfo& image, Vector<Uint8>& bytes) {
+#if MOBILEGL_HAS_DIRECT_GLES
         if (m_backend && m_backend->GetBackendType() == BackendType::DirectGLES)
             return MG_Backend::DirectGLES::ReadTextureImageWire(image, bytes);
+#endif
+#if MOBILEGL_HAS_DIRECT_VULKAN
         if (m_backend && m_backend->GetBackendType() == BackendType::DirectVulkan &&
             MG_Backend::DirectVulkan::pVulkanRenderer)
             return MG_Backend::DirectVulkan::pVulkanRenderer->ReadTextureImageWire(image, bytes);
-        (void)image;
-        (void)bytes;
+#endif
         return false;
     }
 

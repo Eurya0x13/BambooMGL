@@ -2,8 +2,25 @@ cmake_minimum_required(VERSION 3.22.1)
 
 project("MobileGL")
 
-option(MOBILEGL_BUILD_TEST        "Build MobileGL tests"                             ON )
-option(MOBILEGL_BUILD_BENCHMARK   "Build MobileGL benchmarks"                        ON )
+set(MOBILEGL_BACKEND "BOTH" CACHE STRING "Renderer backends to compile")
+set_property(CACHE MOBILEGL_BACKEND PROPERTY STRINGS BOTH GLES VULKAN)
+if (NOT MOBILEGL_BACKEND MATCHES "^(BOTH|GLES|VULKAN)$")
+    message(FATAL_ERROR "MOBILEGL_BACKEND must be BOTH, GLES, or VULKAN")
+endif()
+set(MOBILEGL_HAS_DIRECT_GLES 1)
+set(MOBILEGL_HAS_DIRECT_VULKAN 1)
+if (MOBILEGL_BACKEND STREQUAL "GLES")
+    set(MOBILEGL_HAS_DIRECT_VULKAN 0)
+elseif (MOBILEGL_BACKEND STREQUAL "VULKAN")
+    set(MOBILEGL_HAS_DIRECT_GLES 0)
+endif()
+
+set(MOBILEGL_DEVELOPER_SUITE_DEFAULT OFF)
+if (MOBILEGL_BACKEND STREQUAL "BOTH")
+    set(MOBILEGL_DEVELOPER_SUITE_DEFAULT ON)
+endif()
+option(MOBILEGL_BUILD_TEST "Build MobileGL tests" ${MOBILEGL_DEVELOPER_SUITE_DEFAULT})
+option(MOBILEGL_BUILD_BENCHMARK "Build MobileGL benchmarks" ${MOBILEGL_DEVELOPER_SUITE_DEFAULT})
 # Headless end-to-end GPU scenarios (MobileGL/MG_IntegrationTest). They need a
 # real GPU/ICD to do anything, so they are off by default for CI; every scenario
 # skips cleanly where there is none. Registered under the `integration-gpu`
@@ -326,9 +343,11 @@ set(SPIRV_REFLECT_INSTALL        OFF CACHE BOOL "Whether to install" FORCE)
 # add_subdirectory(3rdparty/DiligentCore)
 add_subdirectory(3rdparty/glslang)
 add_subdirectory(3rdparty/SPIRV-Cross)
-add_subdirectory(3rdparty/VulkanMemoryAllocator)
 add_subdirectory(3rdparty/Vulkan-Headers)
-add_subdirectory(3rdparty/Vulkan-Utility-Libraries)
+if (MOBILEGL_HAS_DIRECT_VULKAN)
+    add_subdirectory(3rdparty/VulkanMemoryAllocator)
+    add_subdirectory(3rdparty/Vulkan-Utility-Libraries)
+endif()
 add_subdirectory(3rdparty/SPIRV-Reflect)
 
 set(XXHASH_BUILD_XXHSUM OFF)
@@ -825,6 +844,14 @@ if (WIN32)
     )
 endif()
 
+if (NOT MOBILEGL_HAS_DIRECT_GLES)
+    list(FILTER SOURCE_FILES EXCLUDE REGEX "^MobileGL/MG_Backend/DirectGLES/")
+endif()
+if (NOT MOBILEGL_HAS_DIRECT_VULKAN)
+    list(FILTER SOURCE_FILES EXCLUDE REGEX "^MobileGL/MG_Backend/DirectVulkan/")
+    list(REMOVE_ITEM SOURCE_FILES MobileGL/MG_Util/BackendLoaders/Vulkan/Loader.cpp)
+endif()
+
 # The shader-compile pool runs standalone Asio on real threads. This host's glibc (>= 2.34)
 # merged pthread into libc, so it links without asking, but the NDK and musl are not
 # guaranteed to be as forgiving - ask for it explicitly rather than rely on the accident.
@@ -836,21 +863,28 @@ set(MOBILEGL_LINK_LIBRARIES
         SPIRV-Tools-opt
         SPIRV-Tools
         xxHash::xxhash
-        GPUOpen::VulkanMemoryAllocator
-        Vulkan::UtilityHeaders
+        Vulkan::Headers
         spirv-reflect-static
         Threads::Threads
 )
 
+if (MOBILEGL_HAS_DIRECT_VULKAN)
+    list(APPEND MOBILEGL_LINK_LIBRARIES GPUOpen::VulkanMemoryAllocator Vulkan::UtilityHeaders)
+endif()
+
 set(MOBILEGL_COMPILE_DEF
-        -DVMA_STATIC_VULKAN_FUNCTIONS=0
-        -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1
-        -DVMA_VULKAN_VERSION=1001000
+        -DMOBILEGL_HAS_DIRECT_GLES=${MOBILEGL_HAS_DIRECT_GLES}
+        -DMOBILEGL_HAS_DIRECT_VULKAN=${MOBILEGL_HAS_DIRECT_VULKAN}
         # Header-only Asio, no Boost, no deprecated interfaces. Set on the definition list
         # rather than per-target so the shared library and the _s static target agree.
         -DASIO_STANDALONE
         -DASIO_NO_DEPRECATED
 )
+
+if (MOBILEGL_HAS_DIRECT_VULKAN)
+    list(APPEND MOBILEGL_COMPILE_DEF
+        -DVMA_STATIC_VULKAN_FUNCTIONS=0 -DVMA_DYNAMIC_VULKAN_FUNCTIONS=1 -DVMA_VULKAN_VERSION=1001000)
+endif()
 
 if (MOBILEGL_BUILD_DISAGGREGATED)
     list(APPEND MOBILEGL_COMPILE_DEF -DMOBILEGL_BUILD_DISAGGREGATED=1)
@@ -1113,8 +1147,10 @@ if (ANDROID)
     target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC
         android
         log
-        vulkan
     )
+    if (MOBILEGL_HAS_DIRECT_VULKAN)
+        target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC vulkan)
+    endif()
 endif()
 
 if (APPLE AND NOT MOBILEGL_IOS)
@@ -1155,7 +1191,7 @@ if (APPLE AND MOBILEGL_IOS)
         "-framework Foundation"
         "-framework QuartzCore"
         objc)
-    if (MOBILEGL_VULKAN_LIBRARY)
+    if (MOBILEGL_HAS_DIRECT_VULKAN AND MOBILEGL_VULKAN_LIBRARY)
         target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC "${MOBILEGL_VULKAN_LIBRARY}")
     endif()
 
@@ -1165,17 +1201,22 @@ if (APPLE AND MOBILEGL_IOS)
             "-framework Foundation"
             "-framework QuartzCore"
             objc)
-        if (MOBILEGL_VULKAN_LIBRARY)
+        if (MOBILEGL_HAS_DIRECT_VULKAN AND MOBILEGL_VULKAN_LIBRARY)
             target_link_libraries(${CMAKE_PROJECT_NAME}_s PUBLIC "${MOBILEGL_VULKAN_LIBRARY}")
         endif()
     endif()
 endif()
 
-if (NOT ANDROID AND NOT MOBILEGL_IOS)
-    find_package(Vulkan)
+if (MOBILEGL_HAS_DIRECT_VULKAN AND NOT ANDROID AND NOT MOBILEGL_IOS)
+    find_package(Vulkan QUIET)
     if (Vulkan_FOUND)
         target_link_libraries(mgl_build_iface INTERFACE Vulkan::Vulkan Vulkan::Headers)
         target_include_directories(mgl_build_iface INTERFACE ${Vulkan_INCLUDE_DIR})
+    else()
+        find_library(MOBILEGL_VULKAN_LOADER NAMES vulkan vulkan-1 libvulkan.so.1 MoltenVK)
+        if (MOBILEGL_VULKAN_LOADER)
+            target_link_libraries(mgl_build_iface INTERFACE "${MOBILEGL_VULKAN_LOADER}")
+        endif()
     endif ()
 endif ()
 
