@@ -1107,6 +1107,7 @@ namespace MobileGL {
             Bool UsePackedTextureBatching = false;
             String GLESShadingLanguageVersionString;
             Bool SupportsPersistentMapping = false;
+            Bool AvoidPersistentLargeBufferAdoption = false;
             Bool SupportsNorm16Texture = false;
             // GL_EXT_render_snorm is present, so the signed-normalized formats are color-renderable
             // (and usable as multisample texture storage) rather than texture-only.

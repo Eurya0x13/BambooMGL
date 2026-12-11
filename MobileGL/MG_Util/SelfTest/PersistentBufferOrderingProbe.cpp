@@ -21,12 +21,8 @@ namespace MobileGL::MG_Util::SelfTest {
         constexpr GLbitfield kCoherent = 0x0080;
         constexpr GLbitfield kDynamicStorage = 0x0100;
         constexpr GLbitfield kMapFlags = GL_MAP_WRITE_BIT | kPersistent | kCoherent;
-        constexpr GLsizeiptr kArenaSize = 128 * 1024 * 1024;
-        constexpr GLintptr kOffset = 96 * 1024 * 1024 + 28;
         constexpr GLsizei kSide = 128;
         constexpr GLsizei kSlots = 8;
-        constexpr Int kBatches = 10;
-        constexpr Int kDraws = 32;
         constexpr GLsizei kQuads = 64 * 32;
         constexpr Int kAttempts = 3;
         constexpr std::array<const char*, 3> kUploadNames = {"SubData", "Copy/persistent staging",
@@ -43,7 +39,18 @@ namespace MobileGL::MG_Util::SelfTest {
             GLfloat x, y, r, g, b;
         };
         constexpr GLsizeiptr kPayloadSize = kQuads * 6 * sizeof(Vertex);
-        static_assert(kOffset + kPayloadSize <= kArenaSize);
+
+        struct ProbeLoad {
+            GLsizeiptr arenaBytes;
+            GLintptr offset;
+            GLsizei slots;
+            Int batches;
+            Int drawsPerUpload;
+        };
+        constexpr ProbeLoad kPostLoad{128 * 1024 * 1024, 96 * 1024 * 1024 + 28, kSlots, 10, 32};
+        constexpr ProbeLoad kAdoptionLoad{16 * 1024 * 1024, 12 * 1024 * 1024 + 28, 4, 1, 1};
+        static_assert(kPostLoad.offset + kPayloadSize <= kPostLoad.arenaBytes);
+        static_assert(kAdoptionLoad.offset + kPayloadSize <= kAdoptionLoad.arenaBytes && kAdoptionLoad.slots <= kSlots);
 
         void DrainErrors(const GLESFunctionsTable& gl) {
             for (Int i = 0; i < 32 && gl.glGetError() != GL_NO_ERROR; ++i) {}
@@ -150,12 +157,13 @@ namespace MobileGL::MG_Util::SelfTest {
 
         struct Resources {
             const GLESFunctionsTable& gl;
+            const GLsizei slots;
             GLuint program = 0, vao = 0;
             std::array<GLuint, kSlots> fbos{}, textures{};
-            explicit Resources(const GLESFunctionsTable& api) : gl(api) {}
+            explicit Resources(const GLESFunctionsTable& api, GLsizei slotCount = kSlots) : gl(api), slots(slotCount) {}
             ~Resources() {
-                gl.glDeleteFramebuffers(kSlots, fbos.data());
-                gl.glDeleteTextures(kSlots, textures.data());
+                gl.glDeleteFramebuffers(slots, fbos.data());
+                gl.glDeleteTextures(slots, textures.data());
                 gl.glDeleteVertexArrays(1, &vao);
                 if (program) gl.glDeleteProgram(program);
             }
@@ -206,9 +214,9 @@ namespace MobileGL::MG_Util::SelfTest {
                 gl.glUseProgram(program);
                 gl.glGenVertexArrays(1, &vao);
                 gl.glBindVertexArray(vao);
-                gl.glGenFramebuffers(kSlots, fbos.data());
-                gl.glGenTextures(kSlots, textures.data());
-                for (Int i = 0; i < kSlots; ++i) {
+                gl.glGenFramebuffers(slots, fbos.data());
+                gl.glGenTextures(slots, textures.data());
+                for (Int i = 0; i < slots; ++i) {
                     if (!vao || !fbos[i] || !textures[i]) return false;
                     gl.glBindTexture(GL_TEXTURE_2D, textures[i]);
                     gl.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kSide, kSide);
@@ -252,8 +260,9 @@ namespace MobileGL::MG_Util::SelfTest {
             }
         }
 
-        BufferOrderingSample Run(const GLESFunctionsTable& gl, const Resources& resources, const Vector<Uint8>& seed,
-                                 Int upload, Shape shape) {
+        BufferOrderingSample Run(const GLESFunctionsTable& gl, const Resources& resources, const void* initialData,
+                                 Int upload, Shape shape, Bool stopOnFirstBadBatch = false,
+                                 GLbitfield destinationMapFlags = kMapFlags, const ProbeLoad& load = kPostLoad) {
             BufferOrderingSample sample;
             sample.status = BufferOrderingProbeStatus::Failed;
             Buffers buffers(gl);
@@ -264,19 +273,20 @@ namespace MobileGL::MG_Util::SelfTest {
                 gl.glGenBuffers(1, &buffers.arena);
                 if (!buffers.arena) break;
                 gl.glBindBuffer(GL_ARRAY_BUFFER, buffers.arena);
-                gl.glBufferStorageEXT(GL_ARRAY_BUFFER, kArenaSize, seed.data(), kMapFlags | kDynamicStorage);
+                gl.glBufferStorageEXT(GL_ARRAY_BUFFER, load.arenaBytes, initialData,
+                                      destinationMapFlags | kDynamicStorage);
                 sample.error = gl.glGetError();
                 if (sample.error != GL_NO_ERROR) break;
                 if (shape != Shape::Unmapped) {
                     // Deliberately never dereference the destination pointer. All destination
                     // writes below are ordered GL commands, with no client mapping accesses.
-                    if (!gl.glMapBufferRange(GL_ARRAY_BUFFER, 0, kArenaSize, kMapFlags)) break;
+                    if (!gl.glMapBufferRange(GL_ARRAY_BUFFER, 0, load.arenaBytes, destinationMapFlags)) break;
                     if (shape == Shape::MapThenUnmap && !gl.glUnmapBuffer(GL_ARRAY_BUFFER)) break;
                 }
                 gl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                                         reinterpret_cast<const void*>(kOffset));
+                                         reinterpret_cast<const void*>(load.offset));
                 gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                                         reinterpret_cast<const void*>(kOffset + 2 * sizeof(GLfloat)));
+                                         reinterpret_cast<const void*>(load.offset + 2 * sizeof(GLfloat)));
                 gl.glEnableVertexAttribArray(0);
                 gl.glEnableVertexAttribArray(1);
                 void* sourceMap = nullptr;
@@ -285,23 +295,23 @@ namespace MobileGL::MG_Util::SelfTest {
                     if (!buffers.staging) break;
                     gl.glBindBuffer(GL_COPY_READ_BUFFER, buffers.staging);
                     if (upload == 1) {
-                        gl.glBufferStorageEXT(GL_COPY_READ_BUFFER, kSlots * kPayloadSize, nullptr, kMapFlags);
-                        sourceMap = gl.glMapBufferRange(GL_COPY_READ_BUFFER, 0, kSlots * kPayloadSize, kMapFlags);
+                        gl.glBufferStorageEXT(GL_COPY_READ_BUFFER, load.slots * kPayloadSize, nullptr, kMapFlags);
+                        sourceMap = gl.glMapBufferRange(GL_COPY_READ_BUFFER, 0, load.slots * kPayloadSize, kMapFlags);
                         if (!sourceMap) break;
                     } else {
-                        gl.glBufferData(GL_COPY_READ_BUFFER, kSlots * kPayloadSize, nullptr, GL_STREAM_DRAW);
+                        gl.glBufferData(GL_COPY_READ_BUFFER, load.slots * kPayloadSize, nullptr, GL_STREAM_DRAW);
                     }
                     gl.glBindBuffer(GL_COPY_WRITE_BUFFER, buffers.arena);
                 }
                 sample.error = gl.glGetError();
                 if (sample.error != GL_NO_ERROR) break;
-                for (Int batch = 0; batch < kBatches; ++batch) {
-                    for (Int slot = 0; slot < kSlots; ++slot) {
-                        FillVertices(payload, (batch * kSlots + slot) % 3);
+                for (Int batch = 0; batch < load.batches; ++batch) {
+                    for (Int slot = 0; slot < load.slots; ++slot) {
+                        FillVertices(payload, (batch * load.slots + slot) % 3);
                         if (shape == Shape::FinishBefore || shape == Shape::FinishBoth) gl.glFinish();
                         if (shape == Shape::BarrierBefore) gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
                         if (upload == 0) {
-                            gl.glBufferSubData(GL_ARRAY_BUFFER, kOffset, kPayloadSize, payload.data());
+                            gl.glBufferSubData(GL_ARRAY_BUFFER, load.offset, kPayloadSize, payload.data());
                         } else {
                             // No slot is reused until the entire batch has finished on the GPU.
                             if (upload == 1) {
@@ -312,12 +322,12 @@ namespace MobileGL::MG_Util::SelfTest {
                                                    payload.data());
                             }
                             gl.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, slot * kPayloadSize,
-                                                   kOffset, kPayloadSize);
+                                                   load.offset, kPayloadSize);
                         }
                         if (shape == Shape::FinishBoth) gl.glFinish();
                         gl.glBindFramebuffer(GL_FRAMEBUFFER, resources.fbos[slot]);
                         gl.glClear(GL_COLOR_BUFFER_BIT);
-                        for (Int draw = 0; draw < kDraws; ++draw)
+                        for (Int draw = 0; draw < load.drawsPerUpload; ++draw)
                             gl.glDrawArrays(GL_TRIANGLES, 0, kQuads * 6);
                     }
                     // No readback/Finish between subject update/draw pairs. Early readback
@@ -325,12 +335,12 @@ namespace MobileGL::MG_Util::SelfTest {
                     gl.glFinish();
                     sample.error = gl.glGetError();
                     if (sample.error != GL_NO_ERROR) break;
-                    for (Int slot = 0; slot < kSlots; ++slot) {
+                    for (Int slot = 0; slot < load.slots; ++slot) {
                         gl.glBindFramebuffer(GL_FRAMEBUFFER, resources.fbos[slot]);
                         gl.glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
                         sample.error = gl.glGetError();
                         if (sample.error != GL_NO_ERROR) break;
-                        const Int channel = (batch * kSlots + slot) % 3;
+                        const Int channel = (batch * load.slots + slot) % 3;
                         Uint bad = 0;
                         for (Int pixel = 0; pixel < kSide * kSide; ++pixel) {
                             for (Int c = 0; c < 3; ++c) {
@@ -342,13 +352,44 @@ namespace MobileGL::MG_Util::SelfTest {
                         if (bad != 0) ++sample.badFrames;
                         sample.badComponents += bad;
                     }
-                    if (sample.error != GL_NO_ERROR) break;
+                    if (sample.error != GL_NO_ERROR || (stopOnFirstBadBatch && sample.badFrames)) break;
                 }
-                if (sample.error == GL_NO_ERROR && sample.frames == kBatches * kSlots)
+                if (sample.error == GL_NO_ERROR &&
+                    (sample.frames == load.batches * load.slots || (stopOnFirstBadBatch && sample.badFrames)))
                     sample.status = BufferOrderingProbeStatus::Complete;
             } while (false);
             if (sample.error == GL_NO_ERROR) sample.error = gl.glGetError();
             return sample;
+        }
+
+        Bool DetectAdoptionOrderingFailure(const GLESFunctionsTable& gl) {
+            StateScope state(gl);
+            state.Prepare();
+            Resources resources(gl, kAdoptionLoad.slots);
+            if (gl.glGetError() != GL_NO_ERROR || !resources.Setup()) return false;
+
+            // Match the destination used by automatic adoption. Every draw's vertex range is
+            // initialized by its upload, so the arena needs no host initializer.
+            constexpr GLbitfield destination = kMapFlags | GL_MAP_READ_BIT;
+            for (const Int upload : {1, 0}) {
+                const auto run = [&](Shape shape) {
+                    auto sample = Run(gl, resources, nullptr, upload, shape, true, destination, kAdoptionLoad);
+                    if (gl.glGetError() != GL_NO_ERROR || sample.error != GL_NO_ERROR)
+                        sample.status = BufferOrderingProbeStatus::Failed;
+                    return sample;
+                };
+                if (!run(Shape::Unmapped).Passed()) return false;
+                for (Int attempt = 1; attempt <= kAttempts; ++attempt) {
+                    const auto mapped = run(Shape::Mapped);
+                    if (mapped.status != BufferOrderingProbeStatus::Complete) return false;
+                    if (!mapped.badFrames) continue;
+                    if (!run(Shape::FinishBoth).Passed()) return false;
+                    MGLOG_I("    Persistent buffer adoption probe: %s detected on attempt %d, batch %u (%u bad FBOs)",
+                            kUploadNames[upload], attempt, mapped.frames / kAdoptionLoad.slots, mapped.badFrames);
+                    return true;
+                }
+            }
+            return false;
         }
 
         String Describe(const BufferOrderingSample& sample) {
@@ -380,15 +421,15 @@ namespace MobileGL::MG_Util::SelfTest {
             MGLOG_I("[driver-bug] persistent buffer ordering: setup failed; inconclusive");
             return measurement;
         }
-        Vector<Uint8> seed(kArenaSize, 0);
+        Vector<Uint8> seed(kPostLoad.arenaBytes, 0);
         for (Int upload = 0; upload < Int(measurement.uploads.size()); ++upload) {
             auto& row = measurement.uploads[upload];
-            row.unmapped = Run(gl, resources, seed, upload, Shape::Unmapped);
+            row.unmapped = Run(gl, resources, seed.data(), upload, Shape::Unmapped);
             if (row.unmapped.Passed()) {
                 // A single allocation can miss on Mali. Stop once a mismatch is measured,
                 // otherwise retry with fresh storage rather than treating one pass as proof.
                 for (Int attempt = 0; attempt < kAttempts; ++attempt) {
-                    const auto sample = Run(gl, resources, seed, upload, Shape::Mapped);
+                    const auto sample = Run(gl, resources, seed.data(), upload, Shape::Mapped);
                     row.mapped.status = sample.status;
                     row.mapped.error = sample.error;
                     row.mapped.frames += sample.frames;
@@ -397,10 +438,10 @@ namespace MobileGL::MG_Util::SelfTest {
                     if (sample.status != BufferOrderingProbeStatus::Complete || sample.badFrames) break;
                 }
                 if (row.mapped.status == BufferOrderingProbeStatus::Complete && row.mapped.badFrames) {
-                    row.finishBoth = Run(gl, resources, seed, upload, Shape::FinishBoth);
-                    row.finishBefore = Run(gl, resources, seed, upload, Shape::FinishBefore);
-                    row.mapThenUnmap = Run(gl, resources, seed, upload, Shape::MapThenUnmap);
-                    row.barrierBefore = Run(gl, resources, seed, upload, Shape::BarrierBefore);
+                    row.finishBoth = Run(gl, resources, seed.data(), upload, Shape::FinishBoth);
+                    row.finishBefore = Run(gl, resources, seed.data(), upload, Shape::FinishBefore);
+                    row.mapThenUnmap = Run(gl, resources, seed.data(), upload, Shape::MapThenUnmap);
+                    row.barrierBefore = Run(gl, resources, seed.data(), upload, Shape::BarrierBefore);
                 }
             }
             MGLOG_I("[driver-bug] persistent buffer ordering: %s; %s", DescribeUpload(row, upload).c_str(),
@@ -417,6 +458,23 @@ namespace MobileGL::MG_Util::SelfTest {
         for (auto& row : measurement.uploads)
             row.unmapped.status = BufferOrderingProbeStatus::Failed;
         return measurement;
+    }
+
+    Bool ProbePersistentBufferUpdateOrderingForAdoption(const GLESFunctionsTable& gl) try {
+        if (!gl.glGetError) return false;
+        const Bool detected = CanProbe(gl) && DetectAdoptionOrderingFailure(gl);
+        const Bool restored = gl.glGetError() == GL_NO_ERROR;
+        if (!restored) DrainErrors(gl);
+        return detected && restored;
+    }
+    catch (const std::bad_alloc&) {
+        DrainErrors(gl);
+        return false;
+    }
+
+    Bool PersistentBufferUpdateOrderingBrokenForAdoption(const GLESFunctionsTable& gl) {
+        static const Bool detected = ProbePersistentBufferUpdateOrderingForAdoption(gl);
+        return detected;
     }
 
     Optional<DriverBugFinding> DescribePersistentBufferOrderingBug(

@@ -64,6 +64,7 @@ namespace {
         Bool failMap = false, failAllocation = false, failFramebuffer = false;
         Int failReadbackAt = 0, readbacks = 0;
         Uint arenaAllocations = 0;
+        Uint arenaInitializers = 0;
         Uint8 pointerSentinel = 0;
 
         GLuint Create() {
@@ -139,10 +140,13 @@ namespace {
         gl.glUseProgram = [](GLuint id) { driver.state[GL_CURRENT_PROGRAM] = id; };
         gl.glGenBuffers = [](GLsizei count, GLuint* ids) { driver.Generate(count, ids); };
         gl.glBindBuffer = [](GLenum target, GLuint id) { driver.state[target] = id; };
-        gl.glBufferStorageEXT = [](GLenum target, GLsizeiptr size, const void*, GLbitfield) {
+        gl.glBufferStorageEXT = [](GLenum target, GLsizeiptr size, const void* data, GLbitfield) {
             auto& buffer = driver.buffers[driver.Get(target)];
             buffer.arena = size >= 16 * 1024 * 1024;
-            if (buffer.arena) ++driver.arenaAllocations;
+            if (buffer.arena) {
+                ++driver.arenaAllocations;
+                if (data) ++driver.arenaInitializers;
+            }
             if (driver.failAllocation) driver.error = GL_OUT_OF_MEMORY;
             if (!buffer.arena) buffer.staging.resize(size);
         };
@@ -241,6 +245,56 @@ TEST_F(PersistentBufferOrderingProbeTest, RequiresExtensionAndCompleteDispatchBe
     gl.glCopyBufferSubData = nullptr;
     EXPECT_FALSE(ProbePersistentBufferUpdateOrdering(gl).supported);
     EXPECT_EQ(driver.arenaAllocations, 0u);
+}
+
+TEST_F(PersistentBufferOrderingProbeTest, AdoptionProbePassesOrderedUploadsAndRestoresStateWithoutAnInitializer) {
+    const auto saved = driver;
+    EXPECT_FALSE(ProbePersistentBufferUpdateOrderingForAdoption(Table()));
+    EXPECT_GT(driver.arenaAllocations, 0u);
+    EXPECT_EQ(driver.arenaInitializers, 0u);
+    EXPECT_EQ(driver.state, saved.state);
+    EXPECT_EQ(driver.viewport, saved.viewport);
+    EXPECT_EQ(driver.clear, saved.clear);
+    EXPECT_EQ(driver.mask, saved.mask);
+    EXPECT_EQ(driver.error, GL_NO_ERROR);
+    for (const auto& [cap, value] : driver.enabled) {
+        const auto found = saved.enabled.find(cap);
+        EXPECT_EQ(value, found == saved.enabled.end() ? GL_FALSE : found->second);
+    }
+}
+
+TEST_F(PersistentBufferOrderingProbeTest, AdoptionProbeStopsTheMappedRunAtItsFirstBadBatch) {
+    EXPECT_FALSE(ProbePersistentBufferUpdateOrderingForAdoption(Table()));
+    const auto orderedReadbacks = driver.readbacks;
+    driver = FakeDriver{};
+    driver.corruptCopy = true;
+    EXPECT_TRUE(ProbePersistentBufferUpdateOrderingForAdoption(Table()));
+    const auto copyReadbacks = driver.readbacks;
+    EXPECT_LT(copyReadbacks, orderedReadbacks);
+    EXPECT_EQ(driver.arenaAllocations, 3u); // Never-mapped, one mapped attempt, and Finish-both.
+    EXPECT_EQ(driver.arenaInitializers, 0u);
+    driver = FakeDriver{};
+    driver.corruptSubData = true;
+    EXPECT_TRUE(ProbePersistentBufferUpdateOrderingForAdoption(Table()));
+    EXPECT_GT(driver.readbacks, copyReadbacks);
+    EXPECT_LT(driver.readbacks, orderedReadbacks);
+    EXPECT_EQ(driver.arenaInitializers, 0u);
+}
+
+TEST_F(PersistentBufferOrderingProbeTest, AdoptionProbeRejectsCorruptControlsAndSetupFailures) {
+    constexpr std::array failures = {&FakeDriver::corruptUnmapped, &FakeDriver::corruptSerialized, &FakeDriver::failMap,
+                                     &FakeDriver::failAllocation, &FakeDriver::failFramebuffer};
+    for (auto failure : failures) {
+        driver = FakeDriver{};
+        driver.corruptCopy = true;
+        driver.*failure = true;
+        const auto state = driver.state;
+        EXPECT_FALSE(ProbePersistentBufferUpdateOrderingForAdoption(Table()));
+        EXPECT_EQ(driver.error, GL_NO_ERROR);
+        EXPECT_EQ(driver.state, state);
+        EXPECT_TRUE(driver.live.empty());
+        EXPECT_TRUE(driver.draws.empty());
+    }
 }
 
 TEST_F(PersistentBufferOrderingProbeTest, OrderedDriverPassesAllUploadsAndRestoresCallerState) {

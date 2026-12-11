@@ -232,7 +232,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             constexpr GLbitfield kDynamicStorageBit = 0x0100;
 
             Bool UseUnmappedImmutableStorage(SizeT size) {
-                return size >= BufferObject::LargeBufferAdoptBytes && g_GLESCapabilities.IsMaliGRenderer &&
+                return size >= BufferObject::LargeBufferAdoptBytes &&
+                       g_GLESCapabilities.AvoidPersistentLargeBufferAdoption &&
                        g_GLESCapabilities.SupportsPersistentMapping &&
                        !MG_Config::Features.DisableLargeBufferAdoption && g_GLESFuncs.glBufferStorageEXT &&
                        g_GLESFuncs.glGetBufferParameteriv;
@@ -268,6 +269,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (resource.immutableStorage) {
                         MGLOG_I_ONCE("DirectGLES: using unmapped immutable storage for large buffers");
                     } else {
+                        if (g_GLESFuncs.glGetError)
+                            for (Int i = 0; i < 32 && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
                         MGLOG_W_ONCE("DirectGLES: immutable buffer allocation failed; using mutable storage");
                     }
                 }
@@ -751,7 +754,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 .MapPersistent = BufferMapPersistent,
                 .Destroy = DestroyBuffer,
                 .MapStateChanged = BufferMapStateChanged,
-                .AllowLargePersistentAdoption = [] { return !g_GLESCapabilities.IsMaliGRenderer; },
+                .AllowLargePersistentAdoption = [] { return !g_GLESCapabilities.AvoidPersistentLargeBufferAdoption; },
             };
         } // namespace
 

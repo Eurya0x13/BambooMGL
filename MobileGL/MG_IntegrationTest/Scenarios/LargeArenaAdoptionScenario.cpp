@@ -282,16 +282,16 @@ void main() { word = 0xC0FFEEu; }
         for (int i = 0; i < 16 && GLES::g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
 
         struct RestorePolicy {
-            bool mali = GLES::g_GLESCapabilities.IsMaliGRenderer;
+            bool avoidPersistent = GLES::g_GLESCapabilities.AvoidPersistentLargeBufferAdoption;
             bool disableAdoption = MobileGL::MG_Config::Features.DisableLargeBufferAdoption;
             bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUploadRing;
             ~RestorePolicy() {
-                GLES::g_GLESCapabilities.IsMaliGRenderer = mali;
+                GLES::g_GLESCapabilities.AvoidPersistentLargeBufferAdoption = avoidPersistent;
                 MobileGL::MG_Config::Features.DisableLargeBufferAdoption = disableAdoption;
                 MobileGL::MG_Config::Features.EsprytDisableUploadRing = disableRing;
             }
         } restore;
-        caps.IsMaliGRenderer = true;
+        caps.AvoidPersistentLargeBufferAdoption = true;
         features.DisableLargeBufferAdoption = false;
         features.EsprytDisableUploadRing = false;
 

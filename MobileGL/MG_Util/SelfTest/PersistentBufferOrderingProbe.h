@@ -63,6 +63,10 @@ namespace MobileGL::MG_Util::SelfTest {
     // allocations, batches and draws are bounded. Every touched GL state is restored.
     PersistentBufferOrderingMeasurement ProbePersistentBufferUpdateOrdering(const MG_External::GLESFunctionsTable& gl);
 
+    // Startup policy uses only the two upload paths used by automatic adoption.
+    Bool ProbePersistentBufferUpdateOrderingForAdoption(const MG_External::GLESFunctionsTable& gl);
+    Bool PersistentBufferUpdateOrderingBrokenForAdoption(const MG_External::GLESFunctionsTable& gl);
+
     // Used by the POST collector. A report never labels an inconclusive sample as a bug.
     Optional<DriverBugFinding> DescribePersistentBufferOrderingBug(
         const PersistentBufferOrderingMeasurement& measurement);

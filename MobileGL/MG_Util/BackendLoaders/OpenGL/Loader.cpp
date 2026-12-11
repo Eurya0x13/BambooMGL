@@ -9,9 +9,11 @@
 
 #include "Loader.h"
 #include "MG_Util/SelfTest/DriverBugProbes.h"
+#include "MG_Util/SelfTest/PersistentBufferOrderingProbe.h"
 #include "MG_Util/Texture/PackedTextureUpload.h"
 #include "MG_Util/Types.h"
 #include <Config.h>
+#include <chrono>
 #include <cmath>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1132,6 +1134,30 @@ namespace MobileGL::MG_Util::BackendLoader {
                                                : "native (GL_EXT_clip_cull_distance)");
     }
 
+    static void DecidePersistentLargeBufferAdoption(MG_External::GLESCapabilities& caps,
+                                                    const MG_External::GLESFunctionsTable& glesFuncs) {
+        switch (MG_Config::Features.EsprytAvoidPersistentLargeBufferAdoption) {
+        case MG_Config::QuirkOverride::ForceOn:
+            caps.AvoidPersistentLargeBufferAdoption = true;
+            MGLOG_I("    AvoidPersistentLargeBufferAdoption = true (ForceOn)");
+            break;
+        case MG_Config::QuirkOverride::ForceOff:
+            caps.AvoidPersistentLargeBufferAdoption = false;
+            MGLOG_I("    AvoidPersistentLargeBufferAdoption = false (ForceOff)");
+            break;
+        case MG_Config::QuirkOverride::Auto: {
+            const auto start = std::chrono::steady_clock::now();
+            const Bool run = caps.SupportsPersistentMapping && !MG_Config::Features.DisableLargeBufferAdoption;
+            caps.AvoidPersistentLargeBufferAdoption =
+                run && SelfTest::PersistentBufferUpdateOrderingBrokenForAdoption(glesFuncs);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            MGLOG_I("    AvoidPersistentLargeBufferAdoption = %s (Auto, %s %.2f ms)",
+                    caps.AvoidPersistentLargeBufferAdoption ? "true" : "false", run ? "probe" : "skipped", ms);
+            break;
+        }
+        }
+    }
+
     Bool FillInGLESCapabilities(MG_External::GLESCapabilities& caps, const MG_External::GLESFunctionsTable& glesFuncs) {
         if (!glesFuncs.glGetString || !glesFuncs.glGetIntegerv) {
             MGLOG_E("Required GLES functions are not loaded, cannot query capabilities");
@@ -2169,7 +2195,7 @@ namespace MobileGL::MG_Util::BackendLoader {
         MGLOG_I("    Shared-memory loads go stale across barrier(): %s",
                 caps.SharedMemoryLoadsGoStale ? "true (the subgroup emulation reads its scratch through atomic loads)"
                                               : "false");
-
+        DecidePersistentLargeBufferAdoption(caps, glesFuncs);
         caps.IsAngleRenderer = caps.GLESRendererString.find("ANGLE") != String::npos;
         caps.IsMaliGRenderer = PackedTextureUpload::IsNativeMaliGRenderer(caps.GLESRendererString);
         caps.UsePackedTextureBatching = PackedTextureUpload::BatchingEnabled(
