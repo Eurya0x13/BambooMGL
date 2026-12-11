@@ -583,7 +583,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (context == EGL_NO_CONTEXT) {
             return EGL_NO_CONTEXT;
         }
-        MG_State::NoteGLContextCreated();
         if (!splitClient) {
             auto* backend = MG_Backend::pActiveBackendObject.get();
             const Uint64 group = state->GetContextShareGroupToken(context);
@@ -812,6 +811,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         MG_State::ReleaseSingleGLThread();
+        ThreadBinding().Bound = false;
         if (!MG_State::pEGLContext) {
             EGLStateContext::ResetThreadAPI();
             return EGL_TRUE;
@@ -826,7 +826,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
             (void)backendObject->MakeEGLCurrent(EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         state->ReleaseThread();
-        ThreadBinding().Bound = false;
         FinishReapedContexts(state);
         if (oldDisplay != EGL_NO_DISPLAY && !state->IsDisplayInitialized(oldDisplay)) TearDownIdleEGL(state);
         return EGL_TRUE;

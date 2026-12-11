@@ -20,9 +20,10 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
     // EGL's command mutex guards the process-wide batch owner.
     inline const void* commandOwner = nullptr;
 
-    inline bool TryDraw(State& batch, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex) {
-        return mode <= GL_TRIANGLE_FAN && count > 0 && batch.nativeBindingsReady && batch.tryNativeDraw &&
-               batch.tryNativeDraw(batch, mode, count, type, indices, baseVertex);
+    inline bool TryDraw(State& batch, GLenum mode, GLsizei count, GLenum type, const void* indices, GLint baseVertex,
+                        GLsizei instanceCount = 1) {
+        return mode <= GL_TRIANGLE_FAN && count > 0 && instanceCount > 0 && batch.nativeBindingsReady &&
+               batch.tryNativeDraw && batch.tryNativeDraw(batch, mode, count, type, indices, baseVertex, instanceCount);
     }
 
     inline void Invalidate(State& batch) {

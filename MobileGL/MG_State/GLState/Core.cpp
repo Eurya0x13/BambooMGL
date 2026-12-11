@@ -1649,6 +1649,42 @@ namespace MobileGL::MG_State {
     }
 #endif
 
+    namespace {
+        struct ActiveGLThreads {
+            std::mutex mutex;
+            UnorderedMap<const void*, GLThreadState*> bindings;
+
+            void Publish() const {
+                if (bindings.size() != 1) {
+                    g_singleGLThread.store(nullptr, std::memory_order_release);
+                    g_singleGLThreadState.store(nullptr, std::memory_order_relaxed);
+                    return;
+                }
+                const auto& [owner, state] = *bindings.begin();
+                g_singleGLThreadState.store(state, std::memory_order_relaxed);
+                g_singleGLThread.store(owner, std::memory_order_release);
+            }
+        };
+
+        ActiveGLThreads& EGLThreadRegistry() {
+            // TLS destructors can unregister after ordinary global destruction.
+            static auto* registry = new ActiveGLThreads;
+            return *registry;
+        }
+    } // namespace
+
+    void CacheSingleGLThread() {
+        auto& registry = EGLThreadRegistry();
+        const std::lock_guard lock(registry.mutex);
+        if (registry.bindings.emplace(GLThreadToken(), &g_glThreadState).second) registry.Publish();
+    }
+
+    void ReleaseSingleGLThread() {
+        auto& registry = EGLThreadRegistry();
+        const std::lock_guard lock(registry.mutex);
+        if (registry.bindings.erase(GLThreadToken())) registry.Publish();
+    }
+
     // The reference that keeps the calling thread's pGLContext alive (Core.h). Registered for
     // destruction on the thread's first assignment. At thread exit it drops the reference first,
     // with the slot still naming the context - what destroying the SharedPtr this used to be did

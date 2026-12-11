@@ -33,7 +33,7 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
         MobileGL::Uint64 commandEpoch = 1;
         bool nativeBindingsReady = false;
         bool canRememberBindings = false;
-        using NativeDraw = bool (*)(State&, GLenum, GLsizei, GLenum, const void*, GLint);
+        using NativeDraw = bool (*)(State&, GLenum, GLsizei, GLenum, const void*, GLint, GLsizei);
         std::recursive_mutex* commandMutex = nullptr;
         NativeDraw tryNativeDraw = nullptr;
         void* nativeDrawState = nullptr;
@@ -52,48 +52,37 @@ namespace MobileGL::MG_State {
 #endif
     extern constinit thread_local GLThreadState g_glThreadState;
 
-#if defined(__ANDROID__) && defined(__aarch64__)
     [[gnu::visibility("hidden")]] inline constinit std::atomic<const void*> g_singleGLThread{nullptr};
-    [[gnu::visibility("hidden")]] inline constinit GLThreadState* g_singleGLThreadState = nullptr;
+    [[gnu::visibility("hidden")]] inline constinit std::atomic<GLThreadState*> g_singleGLThreadState{nullptr};
 
-    // EGL's operation lock guards creation and initial publication. Once the
-    // address is published it is immutable and can only be read by its owner.
-    inline Bool g_singleGLThreadDisabled = false;
-    inline Bool g_createdGLContext = false;
+    void CacheSingleGLThread();
+    void ReleaseSingleGLThread();
 
+    inline const void* GLThreadToken() {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        return __builtin_thread_pointer();
+#else
+        return &g_glThreadState;
+#endif
+    }
+
+    inline GLThreadState* PublishedGLThreadState() {
+        if (g_singleGLThread.load(std::memory_order_acquire) != GLThreadToken()) return nullptr;
+        // Only this thread can unregister its binding. While it is executing, any
+        // publication is either for its own state or empty if another thread binds.
+        return g_singleGLThreadState.load(std::memory_order_relaxed);
+    }
+
+#if defined(__ANDROID__) && defined(__aarch64__)
     [[gnu::visibility("hidden"), gnu::noinline, gnu::cold]] GLThreadState& ResolveGLThreadState();
 
     inline GLThreadState* SingleGLThreadState() {
-        return g_singleGLThread.load(std::memory_order_acquire) == __builtin_thread_pointer() ? g_singleGLThreadState
-                                                                                              : nullptr;
-    }
-
-    inline void NoteGLContextCreated() {
-        if (g_createdGLContext) {
-            g_singleGLThreadDisabled = true;
-            g_singleGLThread.store(nullptr, std::memory_order_release);
-        }
-        g_createdGLContext = true;
-    }
-
-    inline void CacheSingleGLThread() {
-        if (g_singleGLThreadDisabled || g_singleGLThreadState) return;
-        g_singleGLThreadState = &g_glThreadState;
-        g_singleGLThread.store(__builtin_thread_pointer(), std::memory_order_release);
-    }
-
-    inline void ReleaseSingleGLThread() {
-        // Revoke access before the owner's TLS storage can be reclaimed.
-        const void* owner = __builtin_thread_pointer();
-        g_singleGLThread.compare_exchange_strong(owner, nullptr, std::memory_order_acq_rel);
+        return PublishedGLThreadState();
     }
 #else
     inline GLThreadState* SingleGLThreadState() {
         return nullptr;
     }
-    inline void NoteGLContextCreated() {}
-    inline void CacheSingleGLThread() {}
-    inline void ReleaseSingleGLThread() {}
 #endif
 
     inline GLThreadState& CurrentGLThreadState() {

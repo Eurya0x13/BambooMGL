@@ -355,6 +355,68 @@ void main() { outColor = color; }
         glDeleteProgram(program);
     }
 
+    TEST_F(IndexedDrawFamilyScenario, InstancedDrawBatchPreservesInstanceIdBaseVertexAndBufferChanges) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        if (!GLES::g_GLESCapabilities.SupportsVertexBinding || !GLES::g_GLESFuncs.glDrawElementsInstancedBaseVertex)
+            GTEST_SKIP() << "instanced base vertex or separate vertex bindings unavailable";
+
+        GLuint second = 0;
+        glGenBuffers(1, &second);
+        glBindBuffer(GL_ARRAY_BUFFER, second);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kVertices), kVertices, GL_STATIC_DRAW);
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+
+        const auto issue = [&](bool baseVertex, GLsizei instances) {
+            glBindVertexBuffer(0, baseVertex ? second : m_vbo, 0, sizeof(Vertex));
+            if (baseVertex) {
+                glDrawElementsInstancedBaseVertex(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT,
+                                                  reinterpret_cast<const void*>(kRightRunByteOffset), instances, -4);
+            } else {
+                glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, instances);
+            }
+        };
+        const auto baseline = ClearThenDrawThenRead([&] {
+            Batch::Invalidate();
+            issue(true, 2);
+        });
+        ExpectLeft(baseline, "green", "instance zero");
+        ExpectRight(baseline, "green", "instance one");
+        const auto batched = ClearThenDrawThenRead([&] {
+            issue(false, 2);
+            issue(true, 2);
+            ASSERT_TRUE(Batch::Current().tryNativeDraw);
+            struct Counter {
+                MobileGL::Uint64 hits = 0;
+                Counter() { Batch::Current().incrementalDrawCount = &hits; }
+                ~Counter() { Batch::Current().incrementalDrawCount = nullptr; }
+            } counter;
+            for (int i = 0; i < 128; ++i)
+                issue((i & 1) != 0, 2);
+            EXPECT_GT(counter.hits, 122u);
+        });
+        EXPECT_EQ(batched.ByteDiffCount(baseline), 0u);
+        const auto zero = ClearThenDrawThenRead([&] {
+            issue(false, 0);
+            issue(true, 0);
+        });
+        ExpectLeft(zero, "blue", "zero instances");
+        ExpectRight(zero, "blue", "zero instances with base vertex");
+
+        const auto modified = ClearThenDrawThenRead([&] {
+            issue(false, 0);
+            const std::array<std::uint16_t, 12> degenerate{};
+            glNamedBufferSubData(m_ebo, 0, sizeof(degenerate), degenerate.data());
+            issue(false, 2);
+        });
+        ExpectLeft(modified, "blue", "updated index bytes");
+        ExpectRight(modified, "blue", "updated index bytes in the second instance");
+        EXPECT_EQ(FirstGLError(), GL_NO_ERROR);
+        glDeleteBuffers(1, &second);
+    }
+
     TEST_F(IndexedDrawFamilyScenario, EvictedBufferNamesRebindBeforeIndexedDraws) {
         if (!Ready()) GTEST_SKIP();
         namespace Batch = BambooMGL_Backend::IndexedDrawBatch;

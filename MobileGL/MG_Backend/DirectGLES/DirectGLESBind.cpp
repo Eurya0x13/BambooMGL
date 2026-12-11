@@ -695,7 +695,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool TryNativeIndexedDraw(State& batch, GLenum mode, GLsizei count, GLenum type, const void* indices,
-                                  GLint baseVertex) {
+                                  GLint baseVertex, GLsizei instanceCount) {
             auto& prepared = *static_cast<PreparedIndexedDraw*>(batch.nativeDrawState);
             auto& context = *prepared.frontendContext;
             auto& program = *prepared.frontendProgram;
@@ -729,9 +729,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
 
             const Uint64 index = vao->BoundIndexLifetime();
-            if (!index || (!changes.indices && cached.IndexLifetime != index) ||
-                (baseVertex && !g_GLESFuncs.glDrawElementsBaseVertex))
+            const Bool instanced = instanceCount > 1;
+            if (!index || (!changes.indices && cached.IndexLifetime != index)) return false;
+            if (instanced) {
+                if (baseVertex ? !g_GLESFuncs.glDrawElementsInstancedBaseVertex : !g_GLESFuncs.glDrawElementsInstanced)
+                    return false;
+            } else if (baseVertex && !g_GLESFuncs.glDrawElementsBaseVertex) {
                 return false;
+            }
             SizeT indexSize;
             switch (type) {
             case GL_UNSIGNED_BYTE:
@@ -794,8 +799,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             if (baseVertex) {
                 backend.SetBaseVertex(baseVertex);
-                g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, baseVertex);
+                if (instanced)
+                    g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, type, indices, instanceCount,
+                                                                  baseVertex);
+                else
+                    g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, baseVertex);
                 backend.SetBaseVertex(0);
+            } else if (instanced) {
+                g_GLESFuncs.glDrawElementsInstanced(mode, count, type, indices, instanceCount);
             } else {
                 g_GLESFuncs.glDrawElements(mode, count, type, indices);
             }
