@@ -1134,6 +1134,39 @@ namespace MobileGL::MG_Util::BackendLoader {
                                                : "native (GL_EXT_clip_cull_distance)");
     }
 
+    static void DecideComputeArenaCopy(MG_External::GLESCapabilities& caps, const MG_External::GLESFunctionsTable& gl) {
+        using Mode = MG_Config::QuirkOverride;
+        const auto mode = MG_Config::Features.EsprytComputeArenaCopy;
+        caps.UseComputeCopyForUnmappedLargeBuffers = false;
+        const Bool affected = caps.AvoidPersistentLargeBufferAdoption || mode == Mode::ForceOn;
+        const Bool es31 = caps.GLESVersion.Major > 3 || (caps.GLESVersion.Major == 3 && caps.GLESVersion.Minor >= 1);
+        if (mode == Mode::ForceOff || !affected || !es31 || !caps.SupportsPersistentMapping ||
+            MG_Config::Features.DisableLargeBufferAdoption || caps.MaxComputeShaderStorageBlocks < 2 ||
+            caps.MaxShaderStorageBufferBindings < 2 || caps.MaxComputeWorkGroupSize[0] < 64 ||
+            caps.MaxComputeWorkGroupInvocations < 64 || caps.MaxComputeWorkGroupCount[0] <= 0 ||
+            caps.ShaderStorageBufferOffsetAlignment <= 0 || caps.ShaderStorageBufferOffsetAlignment % 4 ||
+            !gl.glDispatchCompute || !gl.glBindBufferRange || !gl.glBindBufferBase || !gl.glMemoryBarrier ||
+            !gl.glUniform4ui || !gl.glUniform1ui || !gl.glGetInteger64v) {
+            MGLOG_I("    UseComputeCopyForUnmappedLargeBuffers = false (%s, skipped)",
+                    mode == Mode::ForceOff  ? "ForceOff"
+                    : mode == Mode::ForceOn ? "ForceOn"
+                                            : "Auto");
+            return;
+        }
+        GLint64 maxBlock = 0;
+        gl.glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxBlock);
+        if (maxBlock <= std::max(16, caps.ShaderStorageBufferOffsetAlignment)) return;
+        caps.ComputeArenaCopyMaxBlockBytes =
+            static_cast<SizeT>(std::min<GLint64>(maxBlock, std::numeric_limits<GLsizeiptr>::max()));
+        const auto start = std::chrono::steady_clock::now();
+        caps.UseComputeCopyForUnmappedLargeBuffers =
+            mode == Mode::ForceOn || SelfTest::ComputeCopyOrderingWorksForUnmappedArena(gl);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        MGLOG_I("    UseComputeCopyForUnmappedLargeBuffers = %s (%s, %s %.2f ms)",
+                caps.UseComputeCopyForUnmappedLargeBuffers ? "true" : "false",
+                mode == Mode::ForceOn ? "ForceOn" : "Auto", mode == Mode::ForceOn ? "probe skipped" : "probe", ms);
+    }
+
     static void DecidePersistentLargeBufferAdoption(MG_External::GLESCapabilities& caps,
                                                     const MG_External::GLESFunctionsTable& glesFuncs) {
         switch (MG_Config::Features.EsprytAvoidPersistentLargeBufferAdoption) {
@@ -1156,6 +1189,7 @@ namespace MobileGL::MG_Util::BackendLoader {
             break;
         }
         }
+        DecideComputeArenaCopy(caps, glesFuncs);
     }
 
     Bool FillInGLESCapabilities(MG_External::GLESCapabilities& caps, const MG_External::GLESFunctionsTable& glesFuncs) {

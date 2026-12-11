@@ -36,7 +36,7 @@ namespace {
         std::map<GLuint, GLuint> vaoBuffers;
         std::map<GLuint, Int> colors;
         Vector<Draw> draws;
-        std::set<GLuint> live;
+        std::set<GLuint> live, computeShaders, computePrograms;
         std::map<GLenum, GLint> state = {{GL_CURRENT_PROGRAM, 1},
                                          {GL_VERTEX_ARRAY_BINDING, 2},
                                          {GL_ARRAY_BUFFER, 3},
@@ -46,6 +46,7 @@ namespace {
                                          {GL_READ_FRAMEBUFFER_BINDING, 7},
                                          {GL_TEXTURE_BINDING_2D, 8},
                                          {GL_PIXEL_PACK_BUFFER, 9},
+                                         {GL_SHADER_STORAGE_BUFFER_BINDING, 12},
                                          {GL_PACK_ALIGNMENT, 8},
                                          {GL_PACK_ROW_LENGTH, 31},
                                          {GL_PACK_SKIP_PIXELS, 4},
@@ -62,6 +63,16 @@ namespace {
         Bool extension = true, corruptSubData = false, corruptCopy = false;
         Bool corruptUnmapped = false, corruptSerialized = false;
         Bool failMap = false, failAllocation = false, failFramebuffer = false;
+        Bool failCompile = false, failLink = false, corruptCompute = false;
+        struct StorageBinding {
+            GLuint id;
+            GLint64 offset, size;
+            Bool operator==(const StorageBinding&) const = default;
+        };
+        std::array<StorageBinding, 2> storage{{{10, 0, 0}, {11, 128, 256}}};
+        GLuint sourceWord = 0;
+        Uint dispatches = 0;
+        Uint barrierCount = 0;
         Int failReadbackAt = 0, readbacks = 0;
         Uint arenaAllocations = 0;
         Uint arenaInitializers = 0;
@@ -78,6 +89,8 @@ namespace {
         void Delete(GLsizei count, const GLuint* ids) {
             for (Int i = 0; i < count; ++i) {
                 live.erase(ids[i]);
+                computeShaders.erase(ids[i]);
+                computePrograms.erase(ids[i]);
                 buffers.erase(ids[i]);
             }
         }
@@ -109,6 +122,10 @@ namespace {
                 *out = 2;
             else if (name == GL_NUM_EXTENSIONS)
                 *out = driver.extension ? 1 : 0;
+            else if (name == GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT)
+                *out = 64;
+            else if (name == GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS)
+                *out = 2;
             else if (name == GL_VIEWPORT)
                 std::copy(driver.viewport.begin(), driver.viewport.end(), out);
             else if (name == GL_ARRAY_BUFFER_BINDING)
@@ -125,21 +142,63 @@ namespace {
         gl.glIsEnabled = [](GLenum name) -> GLboolean { return driver.enabled[name]; };
         gl.glEnable = [](GLenum name) { driver.enabled[name] = GL_TRUE; };
         gl.glDisable = [](GLenum name) { driver.enabled[name] = GL_FALSE; };
-        gl.glCreateShader = [](GLenum) { return driver.Create(); };
+        gl.glCreateShader = [](GLenum stage) {
+            const GLuint shader = driver.Create();
+            if (stage == GL_COMPUTE_SHADER) driver.computeShaders.insert(shader);
+            return shader;
+        };
         gl.glShaderSource = [](GLuint, GLsizei, const GLchar* const*, const GLint*) {};
         gl.glCompileShader = [](GLuint) {};
-        gl.glGetShaderiv = [](GLuint, GLenum, GLint* out) { *out = GL_TRUE; };
+        gl.glGetShaderiv = [](GLuint shader, GLenum, GLint* out) {
+            *out = !(driver.failCompile && driver.computeShaders.contains(shader));
+        };
         gl.glGetShaderInfoLog = [](GLuint, GLsizei, GLsizei*, GLchar* out) { *out = 0; };
         gl.glDeleteShader = [](GLuint id) { driver.Delete(1, &id); };
         gl.glCreateProgram = []() { return driver.Create(); };
-        gl.glAttachShader = [](GLuint, GLuint) {};
+        gl.glAttachShader = [](GLuint program, GLuint shader) {
+            if (driver.computeShaders.contains(shader)) driver.computePrograms.insert(program);
+        };
         gl.glLinkProgram = [](GLuint) {};
-        gl.glGetProgramiv = [](GLuint, GLenum, GLint* out) { *out = GL_TRUE; };
+        gl.glGetProgramiv = [](GLuint program, GLenum, GLint* out) {
+            *out = !(driver.failLink && driver.computePrograms.contains(program));
+        };
         gl.glGetProgramInfoLog = gl.glGetShaderInfoLog;
         gl.glDeleteProgram = gl.glDeleteShader;
         gl.glUseProgram = [](GLuint id) { driver.state[GL_CURRENT_PROGRAM] = id; };
         gl.glGenBuffers = [](GLsizei count, GLuint* ids) { driver.Generate(count, ids); };
-        gl.glBindBuffer = [](GLenum target, GLuint id) { driver.state[target] = id; };
+        gl.glBindBuffer = [](GLenum target, GLuint id) {
+            driver.state[target == GL_SHADER_STORAGE_BUFFER ? GL_SHADER_STORAGE_BUFFER_BINDING : target] = id;
+        };
+        gl.glGetIntegeri_v = [](GLenum, GLuint index, GLint* out) { *out = driver.storage[index].id; };
+        gl.glGetInteger64i_v = [](GLenum target, GLuint index, GLint64* out) {
+            const auto& binding = driver.storage[index];
+            *out = target == GL_SHADER_STORAGE_BUFFER_START ? binding.offset : binding.size;
+        };
+        gl.glBindBufferRange = [](GLenum target, GLuint slot, GLuint id, GLintptr offset, GLsizeiptr size) {
+            EXPECT_EQ(target, GL_SHADER_STORAGE_BUFFER);
+            driver.storage[slot] = {id, offset, size};
+            driver.state[GL_SHADER_STORAGE_BUFFER_BINDING] = id;
+        };
+        gl.glBindBufferBase = [](GLenum target, GLuint slot, GLuint id) {
+            EXPECT_EQ(target, GL_SHADER_STORAGE_BUFFER);
+            driver.storage[slot] = {id, 0, 0};
+            driver.state[GL_SHADER_STORAGE_BUFFER_BINDING] = id;
+        };
+        gl.glUniform4ui = [](GLint, GLuint sourceWord, GLuint, GLuint, GLuint) { driver.sourceWord = sourceWord; };
+        gl.glUniform1ui = [](GLint, GLuint) {};
+        gl.glDispatchCompute = [](GLuint, GLuint, GLuint) {
+            const auto& source = driver.storage[0];
+            const auto& dest = driver.storage[1];
+            EXPECT_EQ(source.offset % 64, 0);
+            EXPECT_EQ(dest.offset % 64, 0);
+            EXPECT_LT(dest.size, 1024 * 1024);
+            auto& output = driver.buffers.at(dest.id);
+            EXPECT_FALSE(output.mapped);
+            const auto& bytes = driver.buffers.at(source.id).staging;
+            const Int channel = FakeDriver::Channel(bytes.data() + source.offset + driver.sourceWord * 4);
+            output.channel = driver.corruptCompute ? (channel + 1) % 3 : channel;
+            ++driver.dispatches;
+        };
         gl.glBufferStorageEXT = [](GLenum target, GLsizeiptr size, const void* data, GLbitfield) {
             auto& buffer = driver.buffers[driver.Get(target)];
             buffer.arena = size >= 16 * 1024 * 1024;
@@ -208,7 +267,7 @@ namespace {
             driver.draws.push_back({GLuint(driver.Get(GL_DRAW_FRAMEBUFFER_BINDING)), id, buffer.channel, late});
         };
         gl.glFinish = []() { driver.Finish(); };
-        gl.glMemoryBarrier = [](GLbitfield) {};
+        gl.glMemoryBarrier = [](GLbitfield) { ++driver.barrierCount; };
         gl.glPixelStorei = [](GLenum name, GLint value) { driver.state[name] = value; };
         gl.glReadPixels = [](GLint, GLint, GLsizei width, GLsizei height, GLenum, GLenum, void* data) {
             driver.Finish(); // Models the implicit wait that must NOT occur between subject draws.
@@ -408,4 +467,31 @@ TEST_F(PersistentBufferOrderingProbeTest, IncompleteFramebufferIsInconclusiveAnd
     EXPECT_FALSE(DescribePersistentBufferOrderingBug(measurement));
     EXPECT_EQ(driver.arenaAllocations, 0u);
     EXPECT_EQ(driver.state, saved);
+}
+
+TEST_F(PersistentBufferOrderingProbeTest, ComputeCopyPassesAndRestoresIndexedStorageAndProgram) {
+    const auto saved = driver;
+    EXPECT_TRUE(ProbeComputeCopyOrderingForUnmappedArena(Table()));
+    EXPECT_EQ(driver.dispatches, 24u);
+    EXPECT_EQ(driver.readbacks, 24);
+    EXPECT_EQ(driver.arenaAllocations, 3u);
+    EXPECT_EQ(driver.arenaInitializers, 0u);
+    EXPECT_EQ(driver.barrierCount, 48u);
+    EXPECT_EQ(driver.storage, saved.storage);
+    EXPECT_EQ(driver.state, saved.state);
+    EXPECT_EQ(driver.error, GL_NO_ERROR);
+}
+
+TEST_F(PersistentBufferOrderingProbeTest, ComputeCopyRejectsBadPixelsAndFailures) {
+    const auto saved = driver;
+    for (auto option :
+         {&FakeDriver::corruptCompute, &FakeDriver::failCompile, &FakeDriver::failLink, &FakeDriver::failAllocation}) {
+        driver = saved;
+        driver.*option = true;
+        EXPECT_FALSE(ProbeComputeCopyOrderingForUnmappedArena(Table()));
+        EXPECT_EQ(driver.storage, saved.storage);
+        EXPECT_EQ(driver.state, saved.state);
+        EXPECT_EQ(driver.error, GL_NO_ERROR);
+        EXPECT_TRUE(driver.live.empty());
+    }
 }

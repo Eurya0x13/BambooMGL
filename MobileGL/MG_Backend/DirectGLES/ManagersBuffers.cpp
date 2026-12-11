@@ -7,7 +7,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "DirectGLESInternal.h"
 #include "ManagersInternal.h"
+#include <MG_Util/BackendLoaders/OpenGL/ArenaCopyShader.h>
+#include <MG_State/GLState/Core.h>
 #include <unordered_set>
 
 namespace MobileGL::MG_Backend::DirectGLES {
@@ -17,6 +20,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         namespace {
             // GL_ARRAY_BUFFER redundant-bind cache (id 0 = unknown/none).
             Uint g_boundArrayBufferId = 0;
+            Uint g_genericSSBOBinding = 0;
             Bool g_boundArrayBufferKnown = false;
 
             // Driver-level GL_PIXEL_PACK/UNPACK_BUFFER binding shadows (see
@@ -339,6 +343,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 UploadRangeFrom(resource, bufferObject.MappedData(), start, end);
             }
             Bool RingAvailable(PersistentRing& ring);
+            Bool UploadArenaRanges(GLESBufferResource& resource, const Uint8* bytes, SizeT limit,
+                                   const VecRange1D& ranges);
 
             // True when a pending-range flush can go through the staging ring right
             // now: kill switch off, the ES copy entry point resolved, and the ring's
@@ -389,6 +395,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const Bool mapUsable = !resource.immutableStorage && !MG_Config::Features.EsprytDisableInvalidateFlush &&
                                    g_GLESFuncs.glMapBufferRange && g_GLESFuncs.glUnmapBuffer;
             const Bool ringUsable = UploadRingUsableNow();
+            if (g_GLESCapabilities.UseComputeCopyForUnmappedLargeBuffers && resource.immutableStorage &&
+                !resource.persistentMapped && resource.storageSize >= BufferObject::LargeBufferAdoptBytes &&
+                ringUsable && UploadArenaRanges(resource, hostBase, limit, ranges))
+                return;
             for (const auto& range : ranges) {
                 const SizeT end = std::min(range.end, limit);
                 const SizeT start = std::min(range.start, end);
@@ -992,6 +1002,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_boundArrayBufferKnown = true;
             }
             g_GLESFuncs.glBindBuffer(target, id);
+            if (target == GL_SHADER_STORAGE_BUFFER) g_genericSSBOBinding = id;
         }
 
         void InvalidateArrayBufferBindingCache() {
@@ -1088,6 +1099,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // matching shadow entry would false-skip its rebind. Default
             // IndexedBufferBinding{} == base(0) == the post-delete GL state.
             void ScrubBufferBindingShadowsForId(Uint id) {
+                if (g_genericSSBOBinding == id) g_genericSSBOBinding = 0;
                 if (id == 0) return;
                 for (auto& binding : g_indexedUBOBindings) {
                     if (binding.id == id) binding = {};
@@ -1130,10 +1142,163 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 binding.known = false;
         }
 
+        namespace {
+            GLuint ResolveArenaCopyProgram() {
+                auto& tuple = ActiveNativeContext();
+                if (tuple.Serial != CurrentNativeContextSerial() || !tuple.Serial) return 0;
+                if (tuple.ArenaCopyProgramGeneration == g_bufferContextGeneration) return tuple.ArenaCopyProgram;
+                tuple.ArenaCopyProgramGeneration = g_bufferContextGeneration;
+
+                const GLuint shader = g_GLESFuncs.glCreateShader(GL_COMPUTE_SHADER);
+                if (!shader) return 0;
+                const char* source = BambooMGL_Util::ArenaCopy::kArenaCopyShader;
+                g_GLESFuncs.glShaderSource(shader, 1, &source, nullptr);
+                g_GLESFuncs.glCompileShader(shader);
+                GLint compiled = 0;
+                g_GLESFuncs.glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+                const GLuint program = compiled ? g_GLESFuncs.glCreateProgram() : 0;
+                if (program) {
+                    g_GLESFuncs.glAttachShader(program, shader);
+                    g_GLESFuncs.glLinkProgram(program);
+                }
+                g_GLESFuncs.glDeleteShader(shader);
+                GLint linked = 0;
+                if (program) g_GLESFuncs.glGetProgramiv(program, GL_LINK_STATUS, &linked);
+                if (!linked) {
+                    if (program) g_GLESFuncs.glDeleteProgram(program);
+                    MGLOG_W("DirectGLES: could not link the arena copy program");
+                    return 0;
+                }
+                tuple.ArenaCopyProgram = program;
+                return program;
+            }
+
+            struct ArenaCopyBatch {
+                const GLuint program;
+                const Uint oldProgram = PrgramImpl::g_lastUsedBackendProgramId;
+                const Uint oldGeneric = g_genericSSBOBinding;
+                const std::array<IndexedBufferBinding, 2> oldBindings{g_indexedSSBOBindings[0],
+                                                                      g_indexedSSBOBindings[1]};
+                Bool active = false;
+
+                ~ArenaCopyBatch() { End(); }
+
+                void Begin() {
+                    if (active) return;
+                    // An SSBO write must wait for reads submitted before the batch, including
+                    // vertex pulls from the same store in an earlier draw.
+                    g_GLESFuncs.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    g_GLESFuncs.glUseProgram(program);
+                    PrgramImpl::g_lastUsedBackendProgramId = program;
+                    active = true;
+                }
+
+                void End() {
+                    if (!active) return;
+                    g_GLESFuncs.glMemoryBarrier(BambooMGL_Util::ArenaCopy::kArenaCopyBarrier);
+                    for (GLuint slot = 0; slot < oldBindings.size(); ++slot) {
+                        const auto& binding = oldBindings[slot];
+                        if (binding.known && !binding.isBase)
+                            BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, slot, binding.id, binding.offset,
+                                                  binding.size);
+                        else
+                            BindBufferBaseCached(GL_SHADER_STORAGE_BUFFER, slot, binding.known ? binding.id : 0);
+                        g_indexedSSBOBindings[slot].known = binding.known;
+                    }
+                    if (g_genericSSBOBinding != oldGeneric) BindBufferId(GL_SHADER_STORAGE_BUFFER, oldGeneric);
+                    g_GLESFuncs.glUseProgram(oldProgram);
+                    PrgramImpl::g_lastUsedBackendProgramId = oldProgram;
+                    active = false;
+                }
+            };
+
+            struct ArenaSlice {
+                SizeT start, end;
+                SizeT Prefix() const { return start % 4; }
+                SizeT Words() const { return (Prefix() + end - start + 3) / 4; }
+            };
+
+            Bool StageArenaSlice(ArenaCopyBatch& copy, PersistentRing& ring, GLESBufferResource& resource,
+                                 const Uint8* bytes, ArenaSlice slice, SizeT alignment) {
+                const SizeT prefix = slice.Prefix();
+                const SizeT words = slice.Words();
+                const SizeT paddedSize = words * 4;
+                SizeT src = 0;
+                if (!RingAllocate(ring, paddedSize, src)) return false;
+                auto* staging = ring.store.mappedPtr + src;
+                const SizeT size = slice.end - slice.start;
+                if (prefix) std::memset(staging, 0, prefix);
+                std::memcpy(staging + prefix, bytes + slice.start, size);
+                const SizeT suffix = paddedSize - prefix - size;
+                if (suffix) std::memset(staging + prefix + size, 0, suffix);
+
+                const SizeT dst = slice.start - prefix;
+                const SizeT srcLead = src % alignment, dstLead = dst % alignment;
+                copy.Begin();
+                BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, 0, ring.store.id, src - srcLead, srcLead + paddedSize);
+                BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, 1, resource.id, dst - dstLead, dstLead + paddedSize);
+                g_GLESFuncs.glUniform4ui(0, srcLead / 4, dstLead / 4, words, ~0u << (prefix * 8));
+                g_GLESFuncs.glUniform1ui(1, ~0u >> (suffix * 8));
+                g_GLESFuncs.glDispatchCompute((words + 63) / 64, 1, 1);
+                resource.ringCopyRetireSerial = DirectGLES::CurrentFrameSerial() + 1;
+                return true;
+            }
+
+            Bool UploadArenaRanges(GLESBufferResource& resource, const Uint8* bytes, SizeT limit,
+                                   const VecRange1D& ranges) {
+                if (MG_State::pGLContext && MG_State::pGLContext->IsTransformFeedbackActive()) return false;
+                const auto& caps = g_GLESCapabilities;
+                const SizeT alignment = static_cast<SizeT>(std::max(16, caps.ShaderStorageBufferOffsetAlignment));
+                if (caps.ComputeArenaCopyMaxBlockBytes <= alignment || caps.MaxComputeWorkGroupCount[0] <= 0)
+                    return false;
+                const Uint64 maxWords = static_cast<Uint64>(caps.MaxComputeWorkGroupCount[0]) * 64;
+                const SizeT maxBytes = std::min<Uint64>({kUploadRingMaxBytes, maxWords * Uint64{4},
+                                                         caps.ComputeArenaCopyMaxBlockBytes - alignment}) &
+                                       ~SizeT{3};
+                if (maxBytes < 4) return false;
+                const GLuint program = ResolveArenaCopyProgram();
+                if (!program) return false;
+
+                ArenaCopyBatch copy{program};
+                auto& ring = UploadRing();
+                const SizeT wordLimit = std::min(limit, resource.storageSize & ~SizeT{3});
+                for (const auto& range : ranges) {
+                    const SizeT end = std::min(range.end, limit);
+                    SizeT start = std::min(range.start, end);
+                    const SizeT computeEnd = std::min(end, wordLimit);
+                    while (start < computeEnd) {
+                        const SizeT next = start + std::min(computeEnd - start, maxBytes - start % 4);
+                        if (!StageArenaSlice(copy, ring, resource, bytes, {start, next}, alignment)) {
+                            copy.End();
+                            UploadRangeFrom(resource, bytes, start, next);
+                        }
+                        start = next;
+                    }
+                    if (start != end) {
+                        // A physical tail shorter than a word cannot be an SSBO uint.
+                        copy.End();
+                        SizeT offset = 0;
+                        if (RingAllocate(ring, end - start, offset)) {
+                            std::memcpy(ring.store.mappedPtr + offset, bytes + start, end - start);
+                            BindBufferId(GL_COPY_READ_BUFFER, ring.store.id);
+                            BindBufferId(GL_COPY_WRITE_BUFFER, resource.id);
+                            g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, start,
+                                                            end - start);
+                            resource.ringCopyRetireSerial = DirectGLES::CurrentFrameSerial() + 1;
+                        } else {
+                            UploadRangeFrom(resource, bytes, start, end);
+                        }
+                    }
+                }
+                return true;
+            }
+        } // namespace
+
         void BindBufferBaseCached(GLenum glTarget, Uint index, Uint id) {
             auto* s = IndexedBindingShadow(glTarget, index);
             if (s && s->known && s->isBase && s->id == id) return;
             g_GLESFuncs.glBindBufferBase(glTarget, index, id);
+            if (glTarget == GL_SHADER_STORAGE_BUFFER) g_genericSSBOBinding = id;
             if (s) *s = {id, 0, 0, true, true};
         }
 
@@ -1141,10 +1306,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             auto* s = IndexedBindingShadow(glTarget, index);
             if (s && s->known && !s->isBase && s->id == id && s->offset == offset && s->size == size) return;
             g_GLESFuncs.glBindBufferRange(glTarget, index, id, offset, size);
+            if (glTarget == GL_SHADER_STORAGE_BUFFER) g_genericSSBOBinding = id;
             if (s) *s = {id, offset, size, false, true};
         }
 
         void InvalidateIndexedBufferBindingCache() {
+            g_genericSSBOBinding = 0;
             for (auto& b : g_indexedUBOBindings)
                 b = {};
             for (auto& b : g_indexedSSBOBindings)

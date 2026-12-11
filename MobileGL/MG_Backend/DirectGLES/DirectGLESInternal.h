@@ -694,6 +694,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void DrainFenceDeletes();
         void RetireRenderbuffer(GLuint name);
         void DrainRenderbufferDeletes();
+        void RetireArenaCopyProgram(GLuint program);
+        void DrainArenaCopyPrograms();
         void RetirePackedTextures(Vector<GLuint>&& textures);
         void DrainPackedTextureDeletes();
         TextureImpl::PackedUploadBufferPool& GetPackedUploadBufferPool();
@@ -703,6 +705,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         std::atomic<Bool> m_hasFenceDeletes{false};
         Vector<GLsync> m_fenceDeletes;
         Vector<GLuint> m_renderbufferDeletes;
+        Vector<GLuint> m_arenaCopyDeletes;
         std::atomic<Bool> m_hasPackedTextureDeletes{false};
         Vector<GLuint> m_packedTextureDeletes;
         std::once_flag m_packedUploadBufferPoolOnce;
@@ -713,6 +716,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 SessionKey = 0;
         Uint64 ContextToken = 0;
         Uint64 ShareGroupToken = 0;
+        GLuint ArenaCopyProgram = 0;
+        Uint ArenaCopyProgramGeneration = 0;
         EGLContext Context = EGL_NO_CONTEXT;
         // Context's lifetime serial (CurrentNativeContextSerial); a new one per eglCreateContext.
         Uint64 Serial = 0;

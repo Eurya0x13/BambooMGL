@@ -878,6 +878,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
         NativeContextTuple* tuple = FindNativeContext(sessionKey, contextToken);
         if (tuple == nullptr) return;
+        if (tuple->ArenaCopyProgram && tuple->Objects) tuple->Objects->RetireArenaCopyProgram(tuple->ArenaCopyProgram);
         if (tuple->Context == EGL_NO_CONTEXT) {
             std::erase(NativeContexts(), tuple);
             delete tuple;
@@ -912,6 +913,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (current != NativeContexts().end()) tuple->Objects->DrainPackedTextureDeletes();
             }
         }
+        if (tuple->Objects) {
+            const Uint64 bound = CurrentNativeContextSerial();
+            if (bound && std::any_of(NativeContexts().begin(), NativeContexts().end(),
+                                     [&](const auto* c) { return c->Serial == bound && c->Objects == tuple->Objects; }))
+                tuple->Objects->DrainArenaCopyPrograms();
+        }
         ForgetNativeContextObjects(tuple->Serial);
         std::erase(NativeContexts(), tuple);
         delete tuple;
@@ -930,6 +937,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
             NoteDisplayTerminated();
             g_Display = EGL_NO_DISPLAY;
         }
+    }
+
+    void NativeObjectNamespace::RetireArenaCopyProgram(GLuint program) {
+        std::lock_guard lock(m_mutex);
+        m_arenaCopyDeletes.push_back(program);
+    }
+
+    void NativeObjectNamespace::DrainArenaCopyPrograms() {
+        std::lock_guard lock(m_mutex);
+        for (GLuint program : m_arenaCopyDeletes)
+            g_GLESFuncs.glDeleteProgram(program);
+        m_arenaCopyDeletes.clear();
     }
 
     void NativeObjectNamespace::RetireRenderbuffer(GLuint name) {
@@ -1517,6 +1536,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
             tuple.Objects->DrainRenderbufferDeletes();
+            if (g_GLESCapabilities.UseComputeCopyForUnmappedLargeBuffers) tuple.Objects->DrainArenaCopyPrograms();
             tuple.Objects->DrainPackedTextureDeletes();
         }
         g_backendContextOwnerThread.store(std::this_thread::get_id(), std::memory_order_release);
@@ -1547,6 +1567,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (tuple.Context == DirectGLESHotTls().native.boundContext && tuple.Objects) {
             tuple.Objects->DrainFenceDeletes();
             tuple.Objects->DrainRenderbufferDeletes();
+            if (g_GLESCapabilities.UseComputeCopyForUnmappedLargeBuffers) tuple.Objects->DrainArenaCopyPrograms();
             tuple.Objects->DrainPackedTextureDeletes();
         }
         InvalidateNativeBindingShadows();
@@ -1667,6 +1688,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 FramebufferImpl::OnNativeContextDestroyed(tuple->Serial);
                 ForgetNativeContextObjects(tuple->Serial);
                 tuple->Serial = 0;
+                if (tuple->ArenaCopyProgram && tuple->Objects) {
+                    tuple->Objects->RetireArenaCopyProgram(tuple->ArenaCopyProgram);
+                    tuple->ArenaCopyProgram = 0;
+                }
+                tuple->ArenaCopyProgramGeneration = 0;
                 tuple->Objects.reset();
                 if (g_EGLFuncs.eglDestroyContext) g_EGLFuncs.eglDestroyContext(g_Display, tuple->Context);
                 tuple->Context = EGL_NO_CONTEXT;

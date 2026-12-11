@@ -329,6 +329,7 @@ namespace MobileGL::MG_ConfigLoader {
         features.DisableLargeBufferAdoption = QueryEnvFlag("MOBILEGL_DISABLE_LARGE_BUFFER_ADOPTION");
         features.EsprytAvoidPersistentLargeBufferAdoption =
             QueryEnvQuirkOverride("MOBILEGL_ESPRYT_AVOID_PERSISTENT_LARGE_BUFFER_ADOPTION");
+        features.EsprytComputeArenaCopy = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_COMPUTE_ARENA_COPY");
         features.EsprytForceDepthStencilReadbackEmulation = QueryEnvFlag("MOBILEGL_ESPRYT_FORCE_DS_READBACK_EMULATION");
         features.RelaxedSemantics = QueryEnvFlag("MOBILEGL_RELAXED_SEMANTICS");
         features.EsprytMultiDrawMode = QueryEnvGLESMultiDrawMode("MOBILEGL_ESPRYT_MULTIDRAW_MODE");

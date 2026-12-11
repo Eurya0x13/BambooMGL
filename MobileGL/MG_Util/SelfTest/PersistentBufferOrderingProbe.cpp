@@ -8,8 +8,10 @@
 
 #include "PersistentBufferOrderingProbe.h"
 #include <MG_Util/Debug/Log.h>
+#include <MG_Util/BackendLoaders/OpenGL/ArenaCopyShader.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -475,6 +477,195 @@ namespace MobileGL::MG_Util::SelfTest {
     Bool PersistentBufferUpdateOrderingBrokenForAdoption(const GLESFunctionsTable& gl) {
         static const Bool detected = ProbePersistentBufferUpdateOrderingForAdoption(gl);
         return detected;
+    }
+
+    namespace {
+        using Clock = std::chrono::steady_clock;
+        using BambooMGL_Util::ArenaCopy::kArenaCopyBarrier;
+        using BambooMGL_Util::ArenaCopy::kArenaCopyShader;
+
+        struct ArenaCopyProgram {
+            const GLESFunctionsTable& gl;
+            GLuint id = 0;
+            ~ArenaCopyProgram() {
+                if (id) gl.glDeleteProgram(id);
+            }
+            Bool Setup(Resources& resources) {
+                const GLuint shader = resources.Compile(GL_COMPUTE_SHADER, kArenaCopyShader);
+                if (!shader) return false;
+                id = gl.glCreateProgram();
+                if (id) {
+                    gl.glAttachShader(id, shader);
+                    gl.glLinkProgram(id);
+                }
+                gl.glDeleteShader(shader);
+                GLint linked = 0;
+                if (id) gl.glGetProgramiv(id, GL_LINK_STATUS, &linked);
+                return linked && gl.glGetError() == GL_NO_ERROR;
+            }
+        };
+
+        struct ArenaStorageScope {
+            struct Binding {
+                GLint id = 0;
+                GLint64 start = 0, size = 0;
+            };
+            const GLESFunctionsTable& gl;
+            GLint generic = 0;
+            std::array<Binding, 2> bindings{};
+
+            explicit ArenaStorageScope(const GLESFunctionsTable& api) : gl(api) {
+                gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+                for (GLuint slot = 0; slot < bindings.size(); ++slot) {
+                    auto& binding = bindings[slot];
+                    gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, slot, &binding.id);
+                    gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, slot, &binding.start);
+                    gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, slot, &binding.size);
+                }
+            }
+            ~ArenaStorageScope() {
+                for (GLuint slot = 0; slot < bindings.size(); ++slot) {
+                    const auto& binding = bindings[slot];
+                    if (binding.id && binding.size)
+                        gl.glBindBufferRange(GL_SHADER_STORAGE_BUFFER, slot, binding.id, binding.start, binding.size);
+                    else
+                        gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, binding.id);
+                }
+                gl.glBindBuffer(GL_SHADER_STORAGE_BUFFER, generic);
+            }
+        };
+
+        void SubmitArenaCopies(const GLESFunctionsTable& gl, const Resources& resources, const Buffers& buffers,
+                               void* source, GLint alignment, GLuint program, ArenaCopyProbeMode mode,
+                               ArenaCopyProbeMeasurement& measurement) {
+            Vector<Vertex> payload(kQuads * 6);
+            constexpr GLintptr dest = kPostLoad.offset;
+            const GLintptr destBase = dest - dest % alignment;
+            const auto start = Clock::now();
+            for (GLuint slot = 0; slot < kSlots; ++slot) {
+                FillVertices(payload, slot % 3);
+                const GLintptr offset = slot * kPayloadSize;
+                std::memcpy(static_cast<Uint8*>(source) + offset, payload.data(), kPayloadSize);
+                const auto submit = Clock::now();
+                if (program) {
+                    const GLintptr sourceBase = offset - offset % alignment;
+                    gl.glUseProgram(program);
+                    gl.glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, buffers.staging, sourceBase,
+                                         offset - sourceBase + kPayloadSize);
+                    gl.glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, buffers.arena, destBase,
+                                         dest - destBase + kPayloadSize);
+                    gl.glUniform4ui(0, (offset - sourceBase) / 4, (dest - destBase) / 4, kPayloadSize / 4, ~0u);
+                    gl.glUniform1ui(1, ~0u);
+                    if (mode == ArenaCopyProbeMode::ComputeWithPreBarrier)
+                        gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    gl.glDispatchCompute((kPayloadSize / 4 + 63) / 64, 1, 1);
+                    gl.glMemoryBarrier(kArenaCopyBarrier);
+                    gl.glUseProgram(resources.program);
+                } else {
+                    gl.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, dest, kPayloadSize);
+                }
+                measurement.submitMs += std::chrono::duration<double, std::milli>(Clock::now() - submit).count();
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, resources.fbos[slot]);
+                gl.glClear(GL_COLOR_BUFFER_BIT);
+                for (Int draw = 0; draw < kPostLoad.drawsPerUpload; ++draw)
+                    gl.glDrawArrays(GL_TRIANGLES, 0, kQuads * 6);
+            }
+            gl.glFinish();
+            measurement.batchMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
+
+        void CheckArenaCopies(const GLESFunctionsTable& gl, const Resources& resources, BufferOrderingSample& sample) {
+            Vector<Uint8> pixels(kSide * kSide * 4);
+            sample.error = gl.glGetError();
+            for (GLuint slot = 0; slot < kSlots && sample.error == GL_NO_ERROR; ++slot) {
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, resources.fbos[slot]);
+                gl.glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                sample.error = gl.glGetError();
+                if (sample.error != GL_NO_ERROR) break;
+                Uint bad = 0;
+                for (SizeT i = 0; i < pixels.size(); ++i) {
+                    const Uint8 expected = i % 4 == slot % 3 || i % 4 == 3 ? 255 : 0;
+                    if (pixels[i] != expected) ++bad;
+                }
+                ++sample.frames;
+                sample.badFrames += bad != 0;
+                sample.badComponents += bad;
+            }
+            if (sample.frames == kSlots) sample.status = BufferOrderingProbeStatus::Complete;
+        }
+
+        ArenaCopyProbeMeasurement RunArenaCopyOrdering(const GLESFunctionsTable& gl, ArenaCopyProbeMode mode) {
+            ArenaCopyProbeMeasurement measurement{{BufferOrderingProbeStatus::Failed}};
+            const Bool compute = mode != ArenaCopyProbeMode::BufferCopy;
+            StateScope state(gl);
+            state.Prepare();
+            Optional<ArenaStorageScope> storage;
+            GLint alignment = 16;
+            if (compute) {
+                storage.emplace(gl);
+                GLint blocks = 0;
+                gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+                gl.glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &blocks);
+                if (alignment <= 0 || alignment % 4 || blocks < 2) return measurement;
+                alignment = std::max(alignment, 16);
+            }
+            Resources resources(gl);
+            ArenaCopyProgram program{gl};
+            if (gl.glGetError() != GL_NO_ERROR || !resources.Setup() || (compute && !program.Setup(resources)))
+                return measurement;
+            Buffers buffers(gl);
+            gl.glGenBuffers(1, &buffers.arena);
+            gl.glGenBuffers(1, &buffers.staging);
+            if (!buffers.arena || !buffers.staging) return measurement;
+            gl.glBindBuffer(GL_ARRAY_BUFFER, buffers.arena);
+            gl.glBufferStorageEXT(GL_ARRAY_BUFFER, kPostLoad.arenaBytes, nullptr, kDynamicStorage | GL_MAP_READ_BIT);
+            gl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                                     reinterpret_cast<void*>(kPostLoad.offset));
+            gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                                     reinterpret_cast<void*>(kPostLoad.offset + 2 * sizeof(GLfloat)));
+            gl.glEnableVertexAttribArray(0);
+            gl.glEnableVertexAttribArray(1);
+            gl.glBindBuffer(GL_COPY_READ_BUFFER, buffers.staging);
+            gl.glBufferStorageEXT(GL_COPY_READ_BUFFER, kSlots * kPayloadSize, nullptr, kMapFlags);
+            void* source = gl.glMapBufferRange(GL_COPY_READ_BUFFER, 0, kSlots * kPayloadSize, kMapFlags);
+            gl.glBindBuffer(GL_COPY_WRITE_BUFFER, buffers.arena);
+            measurement.pixels.error = gl.glGetError();
+            if (!source || measurement.pixels.error != GL_NO_ERROR) return measurement;
+            SubmitArenaCopies(gl, resources, buffers, source, alignment, program.id, mode, measurement);
+            CheckArenaCopies(gl, resources, measurement.pixels);
+            return measurement;
+        }
+    } // namespace
+
+    ArenaCopyProbeMeasurement MeasureArenaCopyOrdering(const MG_External::GLESFunctionsTable& gl,
+                                                       ArenaCopyProbeMode mode) try {
+        if (!CanProbe(gl)) return {};
+        if (mode != ArenaCopyProbeMode::BufferCopy &&
+            !(gl.glGetIntegeri_v && gl.glGetInteger64i_v && gl.glBindBufferRange && gl.glBindBufferBase &&
+              gl.glUniform4ui && gl.glUniform1ui && gl.glDispatchCompute))
+            return {};
+        auto measurement = RunArenaCopyOrdering(gl, mode);
+        if (const GLenum error = gl.glGetError(); error != GL_NO_ERROR) {
+            measurement.pixels.status = BufferOrderingProbeStatus::Failed;
+            if (measurement.pixels.error == GL_NO_ERROR) measurement.pixels.error = error;
+            DrainErrors(gl);
+        }
+        return measurement;
+    }
+    catch (const std::bad_alloc&) {
+        DrainErrors(gl);
+        return {{BufferOrderingProbeStatus::Failed}};
+    }
+
+    Bool ProbeComputeCopyOrderingForUnmappedArena(const MG_External::GLESFunctionsTable& gl) {
+        for (Int attempt = 0; attempt < kAttempts; ++attempt)
+            if (!MeasureArenaCopyOrdering(gl, ArenaCopyProbeMode::ComputeWithPreBarrier).pixels.Passed()) return false;
+        return true;
+    }
+
+    Bool ComputeCopyOrderingWorksForUnmappedArena(const MG_External::GLESFunctionsTable& gl) {
+        static const Bool passed = ProbeComputeCopyOrderingForUnmappedArena(gl);
+        return passed;
     }
 
     Optional<DriverBugFinding> DescribePersistentBufferOrderingBug(

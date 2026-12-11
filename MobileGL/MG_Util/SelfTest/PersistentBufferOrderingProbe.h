@@ -67,6 +67,23 @@ namespace MobileGL::MG_Util::SelfTest {
     Bool ProbePersistentBufferUpdateOrderingForAdoption(const MG_External::GLESFunctionsTable& gl);
     Bool PersistentBufferUpdateOrderingBrokenForAdoption(const MG_External::GLESFunctionsTable& gl);
 
+    enum class ArenaCopyProbeMode {
+        BufferCopy,
+        Compute,
+        ComputeWithPreBarrier
+    };
+
+    struct ArenaCopyProbeMeasurement {
+        BufferOrderingSample pixels;
+        Double batchMs = 0;
+        Double submitMs = 0;
+    };
+
+    ArenaCopyProbeMeasurement MeasureArenaCopyOrdering(const MG_External::GLESFunctionsTable& gl,
+                                                       ArenaCopyProbeMode mode);
+    Bool ProbeComputeCopyOrderingForUnmappedArena(const MG_External::GLESFunctionsTable& gl);
+    Bool ComputeCopyOrderingWorksForUnmappedArena(const MG_External::GLESFunctionsTable& gl);
+
     // Used by the POST collector. A report never labels an inconclusive sample as a bug.
     Optional<DriverBugFinding> DescribePersistentBufferOrderingBug(
         const PersistentBufferOrderingMeasurement& measurement);

@@ -211,6 +211,7 @@ namespace MobileGL::MG_Config {
         Bool DisableLargeBufferAdoption = false;
         // Keep the arena immutable and unmapped where mapped destinations lose ordering.
         QuirkOverride EsprytAvoidPersistentLargeBufferAdoption = QuirkOverride::Auto;
+        QuirkOverride EsprytComputeArenaCopy = QuirkOverride::Auto;
         // MOBILEGL_ESPRYT_FORCE_DS_READBACK_EMULATION: make DirectGLES skip the native ES
         // depth/stencil reads and always go through the shader-sampling emulation. Core GL
         // ES has no depth or stencil readback, but some drivers accept it anyway (llvmpipe does,

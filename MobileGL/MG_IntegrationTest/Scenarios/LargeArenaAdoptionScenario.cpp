@@ -52,6 +52,7 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PersistentMapPeek.h"
 #include "../Harness/ScenarioFixture.h"
+#include <MG_Backend/DirectGLES/DirectGLESInternal.h>
 #include <MG_Backend/DirectGLES/ManagersInternal.h>
 #include <MG_State/GLState/Core.h>
 
@@ -392,6 +393,126 @@ void main() { word = 0xC0FFEEu; }
         glDeleteBuffers(1, &explicitMap);
         EXPECT_EQ(FirstGLError(), 0u);
         EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+    }
+
+    TEST_F(LargeArenaAdoptionScenario, ComputeCopyKeepsUnalignedBytesAndRestoresNativeBindings) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        namespace Buffers = GLES::BufferImpl;
+        auto& caps = GLES::g_GLESCapabilities;
+        auto& features = MobileGL::MG_Config::Features;
+        auto& gl = GLES::g_GLESFuncs;
+        if (!caps.SupportsPersistentMapping || !gl.glBufferStorageEXT || !gl.glDispatchCompute)
+            GTEST_SKIP() << "persistent staging or compute unavailable";
+
+        struct Restore {
+            bool& value;
+            bool saved;
+            ~Restore() { value = saved; }
+        };
+        Restore restorePolicy{caps.AvoidPersistentLargeBufferAdoption, caps.AvoidPersistentLargeBufferAdoption};
+        Restore restoreCopy{caps.UseComputeCopyForUnmappedLargeBuffers, caps.UseComputeCopyForUnmappedLargeBuffers};
+        Restore restoreRing{features.EsprytDisableUploadRing, features.EsprytDisableUploadRing};
+        Restore restoreAdoption{features.DisableLargeBufferAdoption, features.DisableLargeBufferAdoption};
+        struct RestoreMaxBlock {
+            MobileGL::SizeT old;
+            ~RestoreMaxBlock() { GLES::g_GLESCapabilities.ComputeArenaCopyMaxBlockBytes = old; }
+        } restoreBlock{caps.ComputeArenaCopyMaxBlockBytes};
+        GLint64 maxBlock = 0;
+        gl.glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxBlock);
+        ASSERT_GT(maxBlock, 1024);
+        caps.ComputeArenaCopyMaxBlockBytes = maxBlock;
+        caps.AvoidPersistentLargeBufferAdoption = true;
+        caps.UseComputeCopyForUnmappedLargeBuffers = true;
+        features.EsprytDisableUploadRing = false;
+        features.DisableLargeBufferAdoption = false;
+
+        constexpr GLsizeiptr updateBytes = Buffers::kUploadRingMaxBytes + 4096;
+        constexpr GLsizeiptr arenaSize = kVertexOffset + updateBytes + 4;
+        glBindBuffer(GL_ARRAY_BUFFER, m_arena);
+        glBufferData(GL_ARRAY_BUFFER, arenaSize, nullptr, GL_DYNAMIC_DRAW);
+        glBindVertexArray(m_vao);
+        const auto buffer = MobileGL::MG_State::pGLContext->GetBufferObject(m_arena);
+        ASSERT_TRUE(buffer);
+        const auto* resource = Buffers::FindBufferResource(buffer.get());
+        ASSERT_TRUE(resource && resource->immutableStorage && !resource->persistentMapped);
+
+        UploadQuad(1.f, 0.f, 0.f);
+        DrawQuad();
+        ASSERT_EQ(FirstGLError(), 0u);
+        for (int i = 0; i < 16 && gl.glGetError() != GL_NO_ERROR; ++i) {}
+        GLint appProgram = 0;
+        gl.glGetIntegerv(GL_CURRENT_PROGRAM, &appProgram);
+        ASSERT_NE(appProgram, 0);
+        const auto nativeProgram = GLES::ActiveNativeContext().ArenaCopyProgram;
+        ASSERT_NE(nativeProgram, 0u) << "compute arena copy was never initialized";
+
+        const GLintptr alignment = caps.ShaderStorageBufferOffsetAlignment;
+        struct StorageBindings {
+            std::array<GLuint, 3> ids{};
+            ~StorageBindings() {
+                for (auto& id : ids)
+                    Buffers::DeleteRawBufferId(id);
+            }
+        } other;
+        gl.glGenBuffers(other.ids.size(), other.ids.data());
+        for (const GLuint id : other.ids) {
+            Buffers::BindBufferId(GL_SHADER_STORAGE_BUFFER, id);
+            gl.glBufferData(GL_SHADER_STORAGE_BUFFER, alignment + 256, nullptr, GL_DYNAMIC_DRAW);
+        }
+        const auto [base, range, generic] = other.ids;
+        Buffers::BindBufferBaseCached(GL_SHADER_STORAGE_BUFFER, 0, base);
+        Buffers::BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, 1, range, alignment, 256);
+        Buffers::BindBufferId(GL_SHADER_STORAGE_BUFFER, generic);
+
+        std::vector<unsigned char> bulk(updateBytes, 0x5a);
+        const auto green = QuadVertices(0.f, 1.f, 0.f);
+        std::memcpy(bulk.data(), green.data(), green.size() * sizeof(Vertex));
+        glNamedBufferSubData(m_arena, kVertexOffset, bulk.size(), bulk.data());
+        // Split a subsequent update across both word boundaries and leave the surrounding bytes live.
+        const auto red = QuadVertices(1.f, 0.f, 0.f);
+        const auto* redBytes = reinterpret_cast<const unsigned char*>(red.data());
+        constexpr MobileGL::SizeT vertexBytes = sizeof(Vertex) * 6;
+        constexpr MobileGL::SizeT patchSize = vertexBytes - 3;
+        std::copy_n(redBytes + 2, patchSize, bulk.data() + 2);
+        glViewport(0, 0, Gl().Width(), Gl().Height());
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, Gl().Width() / 2, Gl().Height());
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glNamedBufferSubData(m_arena, kVertexOffset + 2, patchSize, redBytes + 2);
+        glScissor(Gl().Width() / 2, 0, Gl().Width() - Gl().Width() / 2, Gl().Height());
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_SCISSOR_TEST);
+
+        GLint current = 0, binding0 = 0, binding1 = 0, genericBinding = 0;
+        GLint64 start = 0, size = 0;
+        gl.glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+        gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &genericBinding);
+        gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 0, &binding0);
+        gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 1, &binding1);
+        gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 1, &start);
+        gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 1, &size);
+        EXPECT_EQ(current, appProgram);
+        EXPECT_EQ(genericBinding, generic);
+        EXPECT_EQ(binding0, base);
+        EXPECT_EQ(binding1, range);
+        EXPECT_EQ(start, alignment);
+        EXPECT_EQ(size, 256);
+        ASSERT_EQ(gl.glGetError(), GL_NO_ERROR);
+
+        const auto image = ReadPixels(Gl().Width(), Gl().Height());
+        for (int y = 0; y < Gl().Height(); ++y) {
+            for (int x = 0; x < Gl().Width(); ++x) {
+                const Rgba8 color = x < Gl().Width() / 2 ? Rgba8{0, 255, 0, 255} : Rgba8{255, 0, 0, 255};
+                ASSERT_EQ(image.At(x, y), color) << x << ',' << y;
+            }
+        }
+
+        buffer->MarkGpuWritten();
+        std::vector<unsigned char> readback(bulk.size());
+        glGetNamedBufferSubData(m_arena, kVertexOffset, readback.size(), readback.data());
+        EXPECT_EQ(std::memcmp(readback.data(), bulk.data(), readback.size()), 0);
+        EXPECT_EQ(FirstGLError(), 0u);
     }
 
     // The Minecraft shape: the arena is drawn, the frame retires, and a

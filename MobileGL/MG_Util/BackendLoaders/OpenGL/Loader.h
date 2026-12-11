@@ -1108,6 +1108,8 @@ namespace MobileGL {
             String GLESShadingLanguageVersionString;
             Bool SupportsPersistentMapping = false;
             Bool AvoidPersistentLargeBufferAdoption = false;
+            Bool UseComputeCopyForUnmappedLargeBuffers = false;
+            SizeT ComputeArenaCopyMaxBlockBytes = 0;
             Bool SupportsNorm16Texture = false;
             // GL_EXT_render_snorm is present, so the signed-normalized formats are color-renderable
             // (and usable as multisample texture storage) rather than texture-only.
