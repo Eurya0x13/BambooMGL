@@ -42,6 +42,7 @@
 //     readback and a GPU write. If the handle path and the legacy BufferBackendOps
 //     path disagree about any of it, one of the two arms goes red here.
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,8 @@
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PersistentMapPeek.h"
 #include "../Harness/ScenarioFixture.h"
+#include <MG_Backend/DirectGLES/ManagersInternal.h>
+#include <MG_State/GLState/Core.h>
 
 #ifdef GLAPI
 #undef GLAPI
@@ -263,6 +266,133 @@ void main() { word = 0xC0FFEEu; }
         };
 
     } // namespace
+
+    TEST_F(LargeArenaAdoptionScenario, UnmappedImmutableArenaKeepsQueuedDrawsAndReplacesStorageOnRedefine) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        namespace Buffers = GLES::BufferImpl;
+        auto& caps = GLES::g_GLESCapabilities;
+        auto& features = MobileGL::MG_Config::Features;
+        if (!caps.SupportsPersistentMapping || !GLES::g_GLESFuncs.glBufferStorageEXT)
+            GTEST_SKIP() << "GL_EXT_buffer_storage unavailable";
+        // Settle the fixture's initial render state before checking native buffer calls.
+        UploadQuad(0.f, 0.f, 0.f);
+        DrawQuad();
+        ASSERT_EQ(FirstGLError(), 0u);
+        for (int i = 0; i < 16 && GLES::g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
+
+        struct RestorePolicy {
+            bool mali = GLES::g_GLESCapabilities.IsMaliGRenderer;
+            bool disableAdoption = MobileGL::MG_Config::Features.DisableLargeBufferAdoption;
+            bool disableRing = MobileGL::MG_Config::Features.EsprytDisableUploadRing;
+            ~RestorePolicy() {
+                GLES::g_GLESCapabilities.IsMaliGRenderer = mali;
+                MobileGL::MG_Config::Features.DisableLargeBufferAdoption = disableAdoption;
+                MobileGL::MG_Config::Features.EsprytDisableUploadRing = disableRing;
+            }
+        } restore;
+        caps.IsMaliGRenderer = true;
+        features.DisableLargeBufferAdoption = false;
+        features.EsprytDisableUploadRing = false;
+
+        glDeleteBuffers(1, &m_arena);
+        glGenBuffers(1, &m_arena);
+        glBindBuffer(GL_ARRAY_BUFFER, m_arena);
+        glBufferData(GL_ARRAY_BUFFER, kArenaBytes, nullptr, GL_DYNAMIC_DRAW);
+        ConfigureVertexArray(m_vao);
+        const auto& buffer = MobileGL::MG_State::pGLContext->GetBufferObject(m_arena);
+        const auto* resource = Buffers::FindBufferResource(buffer.get());
+        ASSERT_NE(resource, nullptr);
+        ASSERT_NE(resource->id, 0u);
+        ASSERT_TRUE(resource->immutableStorage);
+        EXPECT_FALSE(buffer->IsBackendPersistentMapped());
+        EXPECT_FALSE(resource->persistentMapped);
+        Buffers::BindBufferId(GL_ARRAY_BUFFER, resource->id);
+        GLint flags = 0;
+        GLES::g_GLESFuncs.glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_STORAGE_FLAGS, &flags);
+        EXPECT_EQ(flags, GL_DYNAMIC_STORAGE_BIT | GL_MAP_READ_BIT);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR) << "defining immutable storage";
+
+        const auto drawGeneration = Buffers::g_bufferBackendIdGeneration;
+        const auto originalId = resource->id;
+        std::vector<Vertex> update(256 * 1024 / sizeof(Vertex) + 1);
+        const auto upload = [&](float red, float green, float blue) {
+            const auto vertices = QuadVertices(red, green, blue);
+            std::copy(vertices.begin(), vertices.end(), update.begin());
+            glNamedBufferSubData(m_arena, kVertexOffset, update.size() * sizeof(Vertex), update.data());
+        };
+
+        const GLint width = Gl().Width(), height = Gl().Height();
+        glViewport(0, 0, width, height);
+        glUseProgram(m_program);
+        glEnable(GL_SCISSOR_TEST);
+        upload(1.f, 0.f, 0.f);
+        glScissor(0, 0, width / 3, height);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        EXPECT_EQ(resource->id, originalId);
+        EXPECT_GT(resource->ringCopyRetireSerial, 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR) << "first ring copy and draw";
+        upload(0.f, 1.f, 0.f);
+        glScissor(width / 3, 0, width / 3, height);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        EXPECT_EQ(resource->id, originalId);
+        EXPECT_EQ(Buffers::g_bufferBackendIdGeneration, drawGeneration);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR) << "second ring copy and draw";
+
+        features.EsprytDisableUploadRing = true;
+        upload(0.f, 0.f, 1.f);
+        glScissor(2 * (width / 3), 0, width - 2 * (width / 3), height);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_SCISSOR_TEST);
+        EXPECT_EQ(resource->id, originalId);
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+        const auto image = ReadPixels(width, height);
+        const Rgba8 red{255, 0, 0, 255}, green{0, 255, 0, 255}, blue{0, 0, 255, 255};
+        const std::array colors{red, green, blue};
+        size_t badPixels = 0;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                badPixels += image.At(x, y) != colors[std::min(x / (width / 3), 2)];
+        EXPECT_EQ(badPixels, 0u);
+
+        buffer->MarkGpuWritten();
+        Vertex readback{};
+        glGetNamedBufferSubData(m_arena, kVertexOffset, sizeof(readback), &readback);
+        EXPECT_EQ(std::memcmp(&readback, update.data(), sizeof(readback)), 0);
+        EXPECT_EQ(resource->id, originalId);
+
+        glBufferData(GL_ARRAY_BUFFER, kArenaBytes + 4096, nullptr, GL_DYNAMIC_DRAW);
+        EXPECT_GT(Buffers::g_bufferBackendIdGeneration, drawGeneration);
+        EXPECT_TRUE(resource->immutableStorage);
+        EXPECT_EQ(resource->storageSize, kArenaBytes + 4096u);
+        upload(0.f, 1.f, 0.f);
+        DrawQuad();
+        EXPECT_EQ(ReadPixels(width, height).At(width / 2, height / 2), green);
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+
+        features.DisableLargeBufferAdoption = true;
+        glBufferData(GL_ARRAY_BUFFER, kArenaBytes, nullptr, GL_DYNAMIC_DRAW);
+        EXPECT_FALSE(resource->immutableStorage);
+        EXPECT_FALSE(buffer->IsBackendPersistentMapped());
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+
+        GLuint explicitMap = 0;
+        glGenBuffers(1, &explicitMap);
+        glBindBuffer(GL_ARRAY_BUFFER, explicitMap);
+        constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glBufferStorage(GL_ARRAY_BUFFER, kArenaBytes, nullptr, access);
+        void* pointer = glMapBufferRange(GL_ARRAY_BUFFER, 0, 4096, access);
+        EXPECT_NE(pointer, nullptr);
+        bool adopted = false;
+        EXPECT_TRUE(PeekBufferIsAdoptedPersistentMap(explicitMap, &adopted));
+        EXPECT_TRUE(adopted);
+        if (pointer) EXPECT_EQ(glUnmapBuffer(GL_ARRAY_BUFFER), GL_TRUE);
+        glDeleteBuffers(1, &explicitMap);
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+    }
 
     // The Minecraft shape: the arena is drawn, the frame retires, and a
     // glBufferSubData rewrites the SAME vertex bytes while the previous frame's

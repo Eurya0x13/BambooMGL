@@ -49,6 +49,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             void BumpBufferMutationEpochForRoles(Uint8 roles);
             void NoteBufferMutation(GLESBufferResource& resource);
+            void DeleteBufferId(GLESBufferResource& resource);
             TwinKey BufferOwner();
 
             // Defined next to the indexed-binding shadow below; forward-declared so
@@ -228,27 +229,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 ring.frameMarks.clear();
             }
 
-            // P3a: ONE body per helper, parameterised on where its host bytes and its
-            // extent come from, so the legacy arm and the handle arm of a push build share
-            // the three-tier flush, the respecify and the range upload rather than owning a
-            // copy each - a second copy of the tier ladder is exactly how a tier changes in
-            // silence. The #else below is the PULL build, whose text must stay byte-identical
-            // to the pre-P3a one (G1: the pull build gains no symbol and resizes none); it is
-            // frozen by that gate and retires with the pull path at P13.
-            // (Re)specify backend storage from the shadow copy: glBufferData.
-            // The orphaning point - the ES driver performs the actual rename.
-            // TODO(buffer-pool Phase 2): orphan-on-respecify is NOT yet implemented.
-            // When the current id is BUSY (lastUseFrameSerial > CompletedFrameSerial())
-            // && !persistentMapped && !noOrphan, express the orphan as an id-swap
-            // (retire the busy id into the pool, bind a fresh/pooled id) instead of the
-            // in-place glBufferData below, to avoid the driver's own rename/stall. Not
-            // pursued yet: glBufferData/glBufferSubData currently sit below profiler
-            // noise, so respecify is not a hot path in the profiled scenes.
-            // The body both arms run. `size`, `usage`, `initialData` and `syncedSerial` are the
-            // four things the legacy arm reads off the frontend object and the handle arm reads
-            // off the applier's stored descriptor and the shadow base the call carried; nothing
-            // else in here differs, so there is ONE glBufferData and one extent rule rather
-            // than two that can drift apart.
+            constexpr GLbitfield kDynamicStorageBit = 0x0100;
+
+            Bool UseUnmappedImmutableStorage(SizeT size) {
+                return size >= BufferObject::LargeBufferAdoptBytes && g_GLESCapabilities.IsMaliGRenderer &&
+                       g_GLESCapabilities.SupportsPersistentMapping &&
+                       !MG_Config::Features.DisableLargeBufferAdoption && g_GLESFuncs.glBufferStorageEXT &&
+                       g_GLESFuncs.glGetBufferParameteriv;
+            }
+
             void RespecifyStorageWith(GLESBufferResource& resource, SizeT size, GLenum usage, const void* initialData,
                                       Uint64 syncedSerial) {
 #ifdef TRACY_ENABLE
@@ -259,8 +248,31 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // describes the driver.
                 const Bool extentChanged = !resource.storageInitialized || resource.storageSize != size;
                 if (resource.storageInitialized) NoteBufferMutation(resource);
+                if (resource.immutableStorage) {
+                    DeleteBufferId(resource);
+                    resource.immutableStorage = false;
+                    resource.storageInitialized = false;
+                }
+                if (!resource.id) {
+                    g_GLESFuncs.glGenBuffers(1, &resource.id);
+                    if (!resource.id) return;
+                }
                 BindBufferId(TempBufferTarget, resource.id);
-                g_GLESFuncs.glBufferData(TempBufferTarget, (GLsizeiptr)size, initialData, usage);
+                if (UseUnmappedImmutableStorage(size)) {
+                    // Keep the CPU shadow. A mapped destination can corrupt queued vertex fetches.
+                    g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size), initialData,
+                                                   kDynamicStorageBit | GL_MAP_READ_BIT);
+                    GLint immutable = GL_FALSE;
+                    g_GLESFuncs.glGetBufferParameteriv(TempBufferTarget, GL_BUFFER_IMMUTABLE_STORAGE, &immutable);
+                    resource.immutableStorage = immutable == GL_TRUE;
+                    if (resource.immutableStorage) {
+                        MGLOG_I_ONCE("DirectGLES: using unmapped immutable storage for large buffers");
+                    } else {
+                        MGLOG_W_ONCE("DirectGLES: immutable buffer allocation failed; using mutable storage");
+                    }
+                }
+                if (!resource.immutableStorage)
+                    g_GLESFuncs.glBufferData(TempBufferTarget, static_cast<GLsizeiptr>(size), initialData, usage);
                 {
                     const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                     resource.storageSize = size;
@@ -371,8 +383,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // frontend size and the backend store disagree (a pending respecify
             // resolves that later; bytes past either end have nowhere to land).
             const SizeT limit = std::min(frontendSize, resource.storageSize);
-            const Bool mapUsable = !MG_Config::Features.EsprytDisableInvalidateFlush && g_GLESFuncs.glMapBufferRange &&
-                                   g_GLESFuncs.glUnmapBuffer;
+            const Bool mapUsable = !resource.immutableStorage && !MG_Config::Features.EsprytDisableInvalidateFlush &&
+                                   g_GLESFuncs.glMapBufferRange && g_GLESFuncs.glUnmapBuffer;
             const Bool ringUsable = UploadRingUsableNow();
             for (const auto& range : ranges) {
                 const SizeT end = std::min(range.end, limit);
@@ -518,7 +530,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // expose the EXT tokens.
             constexpr GLbitfield kMapPersistentBit = 0x0040;
             constexpr GLbitfield kMapCoherentBit = 0x0080;
-            constexpr GLbitfield kDynamicStorageBit = 0x0100;
 
             // The list is used only to revoke mappings and discard dead native names at EGL teardown.
             auto& LiveBuffers() {
@@ -605,6 +616,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             void BufferRespecify(BufferObject& buffer) {
                 auto* resource = FindBufferResource(&buffer);
+                const Bool contextCurrent = CanTouchGLNow();
+                if (!resource && contextCurrent && UseUnmappedImmutableStorage(buffer.GetSize()))
+                    resource = &GetBufferResource(buffer);
                 if (!resource) return;
                 RevokeMap(*resource);
                 resource->pendingRanges.clear();
@@ -612,15 +626,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 resource->pendingRespecify = true;
                 resource->hasPendingWork.store(true, std::memory_order_release);
                 NoteBufferMutation(*resource);
-                if (!CanTouchGLNow() || resource->owner != BufferOwner() || !resource->id ||
+                if (!contextCurrent || resource->owner != BufferOwner() ||
                     resource->contextGeneration != g_bufferContextGeneration)
                     return;
-                if (resource->immutableStorage) {
+                if (buffer.GetSize() && (resource->id || UseUnmappedImmutableStorage(buffer.GetSize()))) {
+                    RespecifyStorageNow(*resource, buffer);
+                } else if (resource->immutableStorage) {
                     DeleteBufferId(*resource);
                     resource->immutableStorage = false;
                     resource->storageInitialized = false;
                 }
-                if (resource->id && buffer.GetSize()) RespecifyStorageNow(*resource, buffer);
             }
 
             void BufferSubData(BufferObject& buffer, SizeT offset, SizeT size) {
@@ -736,6 +751,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 .MapPersistent = BufferMapPersistent,
                 .Destroy = DestroyBuffer,
                 .MapStateChanged = BufferMapStateChanged,
+                .AllowLargePersistentAdoption = [] { return !g_GLESCapabilities.IsMaliGRenderer; },
             };
         } // namespace
 
@@ -832,6 +848,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             for (auto* resource : LiveBuffers()) {
                 if (resource->owner != owner || !resource->persistentMapped) continue;
                 RevokeMap(*resource);
+                resource->pendingRespecify = true;
+                resource->hasPendingWork.store(true, std::memory_order_release);
                 NoteBufferMutation(*resource);
             }
             BumpBufferMutationEpoch();
@@ -912,19 +930,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 ResetStorage(resource);
                 resource.contextGeneration = g_bufferContextGeneration;
             }
-            if (resource.persistentMapped && buffer->IsBackendPersistentMapped()) {
-                DrainResidentWritesNow(resource);
-                return &resource;
-            }
-            if (resource.immutableStorage) {
-                DeleteBufferId(resource);
-                ResetStorage(resource);
+            if (resource.persistentMapped) {
+                if (buffer->IsBackendPersistentMapped()) {
+                    DrainResidentWritesNow(resource);
+                    return &resource;
+                }
+                RevokeMap(resource);
+                resource.pendingRespecify = true;
+                resource.hasPendingWork.store(true, std::memory_order_release);
             }
 
             const SizeT size = buffer->GetSize();
             const auto* bytes = buffer->MappedData();
             if (!resource.id) {
-                resource.id = size && bytes && buffer->HasDefinedContent() ? AcquireFromPool(size) : 0;
+                if (size && size <= kMaxPoolableBufferBytes && bytes && buffer->HasDefinedContent())
+                    resource.id = AcquireFromPool(size);
                 if (resource.id) {
                     BindBufferId(TempBufferTarget, resource.id);
                     g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), bytes);
@@ -934,12 +954,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource.pendingRanges.clear();
                     resource.hasPendingWork.store(false, std::memory_order_release);
                     resource.syncedChangeSerial = buffer->GetChangeSerial();
-                } else {
+                } else if (!size) {
                     g_GLESFuncs.glGenBuffers(1, &resource.id);
                     if (!resource.id) return nullptr;
                 }
             }
-            if (!size) return &resource;
+            if (!size && !resource.immutableStorage) return &resource;
 
             if (!StorageMatches(resource, *buffer)) {
                 RespecifyStorageNow(resource, *buffer);
@@ -950,7 +970,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             } else if (resource.syncedChangeSerial != buffer->GetChangeSerial()) {
                 RespecifyStorageNow(resource, *buffer);
             }
-            return &resource;
+            return resource.id ? &resource : nullptr;
         }
 
         const Uint8* ReadBufferBytes(BufferObject* buffer) {

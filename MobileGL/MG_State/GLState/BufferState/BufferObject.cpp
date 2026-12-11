@@ -238,26 +238,16 @@ namespace MobileGL::MG_State::GLState {
         TryAdoptLargeStorage();
     }
 
-    // Back a LARGE store with the backend's persistently+coherently mapped GPU
-    // storage the moment it is (re)defined, without waiting for the app to map it.
-    // Minecraft 26.3 streams chunk meshes into 128MB vertex arenas with plain
-    // glNamedBufferSubData - the one write API that carries no synchronization
-    // hint - and on Mali every route that hands the driver a write into a busy
-    // MUTABLE store either parks the calling thread (glBufferSubData, and
-    // glMapBufferRange even with GL_MAP_UNSYNCHRONIZED_BIT) or ghost-copies the
-    // whole destination on a driver worker (staged glCopyBufferSubData, and a
-    // range-invalidating map: ~167ms per touched arena, the recurring in-world
-    // hiccup). An adopted coherent map is the one shape with NO per-write driver
-    // call at all: every SubData lands as a plain memcpy into GPU-visible memory,
-    // and the shadow copy is dropped (a 128MB arena stops costing 128MB of RAM).
-    // Only attempted for stores the size of mesh arenas: small buffers keep the
-    // shadow model whose draw-time flush already prices them correctly.
+    // A backend can adopt an arena-sized store to avoid retaining two copies of
+    // its contents. Drivers that fail to order updates on mapped destinations
+    // keep the shadow; application-requested mappings use their own policy.
     void BufferObject::TryAdoptLargeStorage() {
-        constexpr SizeT kLargeBufferAdoptBytes = 16u * 1024u * 1024u;
         if (MG_Config::Features.DisableLargeBufferAdoption) return;
-        if (m_size < kLargeBufferAdoptBytes) return;
+        if (m_size < LargeBufferAdoptBytes) return;
         if (m_resource.IsGpuResident()) return;
         if (m_isMapped) return;
+        if (g_bufferOps && g_bufferOps->AllowLargePersistentAdoption && !g_bufferOps->AllowLargePersistentAdoption())
+            return;
         TryAdoptResidentStorage();
     }
 

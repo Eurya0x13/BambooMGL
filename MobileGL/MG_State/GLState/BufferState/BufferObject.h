@@ -69,6 +69,7 @@ namespace MobileGL {
             void* (*MapPersistent)(BufferObject&, SharedPtr<std::atomic<Bool>>& lifetime) = nullptr;
             void (*Destroy)(SharedPtr<BackendBufferResource>) = nullptr;
             void (*MapStateChanged)(BufferObject&) = nullptr;
+            Bool (*AllowLargePersistentAdoption)() = nullptr;
         };
 
         const BufferBackendOps* GetBufferBackendOps();
@@ -78,6 +79,7 @@ namespace MobileGL {
         public:
             using TargetEnum = BufferTarget;
             static constexpr bool TracksBindingLifetime = true;
+            static constexpr SizeT LargeBufferAdoptBytes = 16u * 1024u * 1024u;
 
             BufferObject(Uint externalIndex);
             ~BufferObject();
