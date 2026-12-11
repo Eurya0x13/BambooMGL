@@ -119,10 +119,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
                 const std::lock_guard<std::mutex> lock(g_poolMutex);
                 auto& bucket = g_bufferPool[r.storageSize];
-                if (bucket.size() >= kMaxEntriesPerBucket || g_pooledBytes + r.storageSize > kMaxPoolBytes) {
-                    ScrubBufferBindingShadowsForId(r.id);
-                    g_GLESFuncs.glDeleteBuffers(1, &r.id); // over budget: don't pool
-                    r.id = 0;
+                // Present can evict older entries. Admit at most one store past the byte budget.
+                if (bucket.size() >= kMaxEntriesPerBucket || g_pooledBytes >= kMaxPoolBytes) {
+                    DeleteRawBufferId(r.id);
                     return;
                 }
                 // +1: Present increments the serial at frame END, so during the frame
@@ -557,11 +556,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             void DeleteBufferId(GLESBufferResource& resource) {
                 if (!resource.id) return;
-                NoteBufferIdDeleted(resource.id);
-                ++g_bufferBackendIdGeneration;
                 NoteBufferMutation(resource);
-                g_GLESFuncs.glDeleteBuffers(1, &resource.id);
-                resource.id = 0;
+                DeleteRawBufferId(resource.id);
             }
 
             void DestroyBuffer(SharedPtr<BackendBufferResource> base) {
@@ -898,6 +894,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // Drain those ranges in place so the indexed binding keeps its buffer ID.
             if (buffer.HasLiveHostWrites() && !buffer.HasLostMapping() && !resource.immutableStorage) {
                 if (const auto* bytes = buffer.MappedData(); bytes && !resource.pendingRanges.empty()) {
+                    RenameSmallStoreForDrain(resource, buffer, bytes, buffer.GetSize());
                     FlushPendingRangesFrom(resource, bytes, buffer.GetSize());
                     resource.syncedChangeSerial = buffer.GetChangeSerial();
                 }
@@ -1004,14 +1001,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_boundPixelUnpackBufferKnown = false;
         }
 
-        void NoteBufferIdDeleted(Uint id) {
-            if (id == 0) {
-                return;
+        namespace {
+            void NoteBufferIdDeleted(Uint id) {
+                if (g_boundArrayBufferKnown && g_boundArrayBufferId == id) {
+                    InvalidateArrayBufferBindingCache();
+                }
+                ScrubBufferBindingShadowsForId(id);
             }
-            if (g_boundArrayBufferKnown && g_boundArrayBufferId == id) {
-                InvalidateArrayBufferBindingCache();
-            }
-            ScrubBufferBindingShadowsForId(id);
+        } // namespace
+
+        void DeleteRawBufferId(Uint& id) {
+            if (!id) return;
+            NoteBufferIdDeleted(id);
+            ++g_bufferBackendIdGeneration;
+            g_GLESFuncs.glDeleteBuffers(1, &id);
+            id = 0;
         }
 
         namespace {
@@ -1148,10 +1152,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (!found) break;
                 auto& bucket = g_bufferPool[oldestKey];
                 PooledBuffer& e = bucket[oldestIdx];
-                if (e.contextGeneration == g_bufferContextGeneration && e.id != 0) {
-                    ScrubBufferBindingShadowsForId(e.id);
-                    g_GLESFuncs.glDeleteBuffers(1, &e.id);
-                }
+                if (e.contextGeneration == g_bufferContextGeneration) DeleteRawBufferId(e.id);
                 g_pooledBytes -= e.size;
                 bucket[oldestIdx] = bucket.back();
                 bucket.pop_back();
@@ -1192,11 +1193,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 void* ptr = g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(newSize),
                                                          GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit);
                 if (!ptr) {
-                    // The dying id is what the array-buffer cache has recorded as
-                    // bound; a later buffer recycling the name would false-skip.
-                    InvalidateArrayBufferBindingCache();
-                    g_GLESFuncs.glDeleteBuffers(1, &id);
-                    id = 0;
+                    DeleteRawBufferId(id);
                 } else {
                     ring.store.mappedPtr = static_cast<Uint8*>(ptr);
                 }
@@ -1369,11 +1366,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 const std::lock_guard<std::mutex> lock(g_orphanRingBuffersMutex);
                 auto& orphans = OrphanRingBuffers();
                 if (orphans.empty()) return;
-                for (const OrphanRingBuffer& orphan : orphans) {
+                for (auto& orphan : orphans) {
                     // A buffer of a share group that is gone was reclaimed with it.
                     if (orphan.contextGeneration != g_bufferContextGeneration) continue;
-                    ScrubBufferBindingShadowsForId(orphan.id);
-                    g_GLESFuncs.glDeleteBuffers(1, &orphan.id);
+                    DeleteRawBufferId(orphan.id);
                 }
                 orphans.clear();
             }
@@ -1389,10 +1385,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     RetiredRingStore& entry = ring.retired[i];
                     const Bool staleContext = entry.contextGeneration != g_bufferContextGeneration;
                     if (!staleContext && entry.retireSerial > completed) continue;
-                    if (!staleContext && entry.id != 0) {
-                        ScrubBufferBindingShadowsForId(entry.id);
-                        g_GLESFuncs.glDeleteBuffers(1, &entry.id);
-                    }
+                    if (!staleContext) DeleteRawBufferId(entry.id);
                     ring.retired[i] = ring.retired.back();
                     ring.retired.pop_back();
                 }

@@ -113,7 +113,7 @@ namespace MobileGL {
                 // The frontend VAO owns each twin for the lifetime of its native context.
                 // BackendVaoId is cleared before a full native binding update.
                 struct NativeIndexedDraw {
-                    void* Twin = nullptr;
+                    Uint64 BufferIdGeneration = 0;
                     Uint64 ProgramLifetime = 0;
                     Uint64 IndexLifetime = 0;
                     Uint64 BatchBufferEpoch = 0;
@@ -123,6 +123,7 @@ namespace MobileGL {
                     Uint32 ProgramLinkVersion = 0;
                     Uint BackendVaoId = 0;
                     Bool UsesStaticBatchEpoch = false;
+                    void* Twin = nullptr;
                 };
                 NativeIndexedDraw& GetNativeIndexedDraw() const { return m_nativeIndexedDraw; }
                 Uint64 BoundIndexLifetime() const { return m_indexBufferBindingSlot.GetBoundLifetime(); }

@@ -34,15 +34,19 @@
 // No glFlush anywhere, for TriangleScenario's reason (its header, point 2): glReadPixels is the
 // ordering point on both backends and the SEG_REPLY round trip under split.
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/PersistentMapPeek.h"
 #include <MG_Backend/DirectGLES/ManagersInternal.h>
 #include <MG_Backend/IndexedDrawBatch.h>
+#include <MG_State/GLState/Core.h>
 #include "../Harness/ScenarioFixture.h"
 
 #ifdef GLAPI
@@ -348,6 +352,251 @@ void main() { outColor = color; }
             if (!emulated) glGenBuffers(1, &buffers[2]);
         }
         glDeleteBuffers(2, buffers);
+        glDeleteProgram(program);
+    }
+
+    TEST_F(IndexedDrawFamilyScenario, EvictedBufferNamesRebindBeforeIndexedDraws) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        namespace Buffers = GLES::BufferImpl;
+        ASSERT_TRUE(GLES::g_GLESCapabilities.SupportsVertexBinding);
+        const auto reference = ClearThenDrawThenRead([] {
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(kRightRunByteOffset));
+        });
+
+        struct DriverHooks {
+            decltype(GLES::g_GLESFuncs.glGenBuffers) gen = GLES::g_GLESFuncs.glGenBuffers;
+            decltype(GLES::g_GLESFuncs.glDeleteBuffers) remove = GLES::g_GLESFuncs.glDeleteBuffers;
+            decltype(GLES::g_GLESFuncs.glBindBuffer) bind = GLES::g_GLESFuncs.glBindBuffer;
+            decltype(GLES::g_GLESFuncs.glBindVertexBuffer) bindVertex = GLES::g_GLESFuncs.glBindVertexBuffer;
+            std::vector<GLuint> deleted;
+            std::array<GLuint, 2> recycled{};
+            std::array<GLuint, 2> backing{};
+
+            GLuint DriverName(GLuint name) const {
+                for (std::size_t i = 0; i < recycled.size(); ++i)
+                    if (backing[i] && name == recycled[i]) return backing[i];
+                return name;
+            }
+            ~DriverHooks() {
+                GLES::g_GLESFuncs.glGenBuffers = gen;
+                GLES::g_GLESFuncs.glDeleteBuffers = remove;
+                GLES::g_GLESFuncs.glBindBuffer = bind;
+                GLES::g_GLESFuncs.glBindVertexBuffer = bindVertex;
+                remove(backing.size(), backing.data());
+            }
+        } hooks;
+        static DriverHooks* active = nullptr;
+        active = &hooks;
+        GLES::g_GLESFuncs.glGenBuffers = +[](GLsizei count, GLuint* names) {
+            active->gen(count, names);
+            for (GLsizei i = 0; i < count; ++i) {
+                for (std::size_t slot = 0; slot < active->recycled.size(); ++slot) {
+                    if (!active->recycled[slot] || active->backing[slot]) continue;
+                    active->backing[slot] = names[i];
+                    names[i] = active->recycled[slot];
+                    break;
+                }
+            }
+        };
+        GLES::g_GLESFuncs.glDeleteBuffers = +[](GLsizei count, const GLuint* names) {
+            for (GLsizei i = 0; i < count; ++i) {
+                const auto real = active->DriverName(names[i]);
+                active->remove(1, &real);
+                active->deleted.push_back(names[i]);
+                for (std::size_t slot = 0; slot < active->recycled.size(); ++slot) {
+                    if (names[i] != active->recycled[slot]) continue;
+                    active->backing[slot] = 0;
+                    active->recycled[slot] = 0;
+                }
+            }
+        };
+        GLES::g_GLESFuncs.glBindBuffer =
+            +[](GLenum target, GLuint name) { active->bind(target, active->DriverName(name)); };
+        GLES::g_GLESFuncs.glBindVertexBuffer = +[](GLuint binding, GLuint name, GLintptr offset, GLsizei stride) {
+            active->bindVertex(binding, active->DriverName(name), offset, stride);
+        };
+        GLuint scratch = 0;
+        hooks.gen(1, &scratch);
+
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+        auto store = [](GLuint name, GLsizeiptr size, const void* data, GLsizeiptr bytes) {
+            glBindBuffer(GL_ARRAY_BUFFER, name);
+            glBufferData(GL_ARRAY_BUFFER, size, nullptr, GL_STATIC_DRAW);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, data);
+        };
+        auto draw = [](GLuint vertex, GLuint index, GLintptr offset) {
+            glBindVertexBuffer(0, vertex, 0, sizeof(Vertex));
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(offset));
+        };
+        std::array<GLuint, 80> small{};
+        glGenBuffers(small.size(), small.data());
+        for (std::size_t i = 0; i < small.size(); i += 2) {
+            store(small[i], 256, kVertices, sizeof(kVertices));
+            store(small[i + 1], 256, kIndices, sizeof(kIndices));
+            draw(small[i], small[i + 1], 0);
+        }
+        GLint lastVertex = 0;
+        GLES::g_GLESFuncs.glGetIntegeri_v(GL_VERTEX_BINDING_BUFFER, 0, &lastVertex);
+        ASSERT_GT(lastVertex, 0);
+        Buffers::BindBufferId(GL_ARRAY_BUFFER, lastVertex);
+        const auto beforeOverflow = Buffers::g_bufferBackendIdGeneration;
+        const auto deletedBefore = hooks.deleted.size();
+        glDeleteBuffers(small.size(), small.data());
+        RecordProperty("overflow_deletions", static_cast<int>(hooks.deleted.size() - deletedBefore));
+        EXPECT_GE(hooks.deleted.size() - deletedBefore, 48u);
+        EXPECT_EQ(Buffers::g_bufferBackendIdGeneration - beforeOverflow, hooks.deleted.size() - deletedBefore);
+        ASSERT_NE(std::find(hooks.deleted.begin(), hooks.deleted.end(), static_cast<GLuint>(lastVertex)),
+                  hooks.deleted.end());
+        Gl().EndFrame();
+
+        std::array<GLuint, 10> large{};
+        glGenBuffers(large.size(), large.data());
+        for (GLuint name : large) {
+            store(name, 7 * 1024 * 1024, kVertices, sizeof(kVertices));
+            draw(name, m_ebo, 0);
+        }
+        glDeleteBuffers(large.size(), large.data());
+        const auto beforePresent = Buffers::g_bufferBackendIdGeneration;
+        const auto beforeTrim = hooks.deleted.size();
+        Gl().EndFrame();
+        RecordProperty("present_deletions", static_cast<int>(hooks.deleted.size() - beforeTrim));
+        ASSERT_GE(hooks.deleted.size() - beforeTrim, 2u);
+        EXPECT_EQ(Buffers::g_bufferBackendIdGeneration - beforePresent, hooks.deleted.size() - beforeTrim);
+
+        // Force reuse at the dispatch boundary even on drivers that allocate monotonically.
+        // The replacement storage and its draws still execute on the real driver.
+        GLuint replacements[2]{};
+        glGenBuffers(2, replacements);
+        const auto [vbo, ebo] = replacements;
+        store(vbo, 9 * 1024 * 1024, kVertices, sizeof(kVertices));
+        store(ebo, 9 * 1024 * 1024, kIndices, sizeof(kIndices));
+        ClearTo(0, 0, 1, 1);
+        hooks.recycled = {hooks.deleted[beforeTrim], hooks.deleted[beforeTrim + 1]};
+        draw(vbo, ebo, kRightRunByteOffset);
+        EXPECT_NE(hooks.backing[0], 0u);
+        EXPECT_NE(hooks.backing[1], 0u);
+        ASSERT_EQ(FirstGLError(), GL_NO_ERROR);
+        ASSERT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+        ASSERT_EQ(ReadPixels(Gl().Width(), Gl().Height()).ByteDiffCount(reference), 0u);
+
+        draw(vbo, ebo, kRightRunByteOffset);
+        auto& batch = Batch::Current();
+        ASSERT_TRUE(Batch::TryDraw(batch, GL_TRIANGLES, 6, GL_UNSIGNED_SHORT,
+                                   reinterpret_cast<const void*>(kRightRunByteOffset), 0));
+        Buffers::DeleteRawBufferId(scratch);
+        EXPECT_FALSE(Batch::TryDraw(batch, GL_TRIANGLES, 6, GL_UNSIGNED_SHORT,
+                                    reinterpret_cast<const void*>(kRightRunByteOffset), 0));
+        draw(vbo, ebo, kRightRunByteOffset);
+        MobileGL::Uint64 hits = 0;
+        batch.incrementalDrawCount = &hits;
+        draw(m_vbo, m_ebo, kRightRunByteOffset);
+        draw(vbo, ebo, kRightRunByteOffset);
+        batch.incrementalDrawCount = nullptr;
+        RecordProperty("incremental_draws_after_reuse", static_cast<int>(hits));
+        EXPECT_EQ(hits, 2u);
+        EXPECT_EQ(ReadPixels(Gl().Width(), Gl().Height()).ByteDiffCount(reference), 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        glDeleteBuffers(2, replacements);
+    }
+
+    TEST_F(IndexedDrawFamilyScenario, WritesToAGrownPersistentUniformBufferReachIndexedDraws) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        namespace Buffers = GLES::BufferImpl;
+        std::string error;
+        const GLuint program = CompileProgram(kVertexSource, R"(#version 330 core
+layout(std140) uniform Transforms { vec4 color; };
+out vec4 outColor;
+void main() { outColor = color; }
+)",
+                                              &error);
+        ASSERT_NE(program, 0u) << error;
+        constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        constexpr GLsizeiptr smallSize = 4 * 1024, largeSize = 16 * 1024;
+        constexpr GLintptr lastPage = largeSize - smallSize;
+        const float green[] = {0, 1, 0, 1}, red[] = {1, 0, 0, 1};
+        glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexAttribBinding(0, 0);
+        BindDefaultFramebuffer();
+        glViewport(0, 0, Gl().Width(), Gl().Height());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(program);
+        ClearTo(0, 0, 1, 1);
+
+        GLuint buffers[2]{};
+        glGenBuffers(2, buffers);
+        auto map = [&](GLuint name, GLsizeiptr size) {
+            const std::vector<std::uint8_t> initial(size);
+            glBindBuffer(GL_UNIFORM_BUFFER, name);
+            glBufferStorage(GL_UNIFORM_BUFFER, size, initial.data(), access);
+            const auto storage = std::exchange(GLES::g_GLESFuncs.glBufferStorageEXT, nullptr);
+            auto* data = static_cast<std::uint8_t*>(glMapBufferRange(GL_UNIFORM_BUFFER, 0, size, access));
+            GLES::g_GLESFuncs.glBufferStorageEXT = storage;
+            return data;
+        };
+        auto draw = [] { glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr); };
+        auto* small = map(buffers[0], smallSize);
+        ASSERT_NE(small, nullptr);
+        std::memcpy(small, green, sizeof(green));
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[0], 0, sizeof(green));
+        draw();
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "green", "initial 4 KiB UBO");
+        EXPECT_EQ(glUnmapBuffer(GL_UNIFORM_BUFFER), GL_TRUE);
+        glDeleteBuffers(1, buffers);
+
+        auto* large = map(buffers[1], largeSize);
+        ASSERT_NE(large, nullptr);
+        std::memcpy(large + lastPage, green, sizeof(green));
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[1], lastPage, sizeof(green));
+        draw();
+        ASSERT_TRUE(Batch::Current().nativeBindingsReady);
+        GLES::g_GLESFuncs.glFinish();
+        auto& frontend = MobileGL::MG_State::pGLContext->GetBufferObject(buffers[1]);
+        auto* resource = Buffers::FindBufferResource(frontend.get());
+        ASSERT_NE(resource, nullptr);
+        ASSERT_FALSE(resource->persistentMapped);
+        // Exercise a write published before the replacement has a uniform draw role.
+        resource->drawRoleMask.store(0, std::memory_order_relaxed);
+        const auto buffersBeforeWrite = Buffers::CurrentBufferMutationEpoch();
+        const auto uniformsBeforeWrite = Buffers::CurrentUniformBufferMutationEpoch();
+
+        struct RenameHook {
+            decltype(GLES::g_GLESFuncs.glMapBufferRange) map = GLES::g_GLESFuncs.glMapBufferRange;
+            unsigned completeStoreMaps = 0;
+            ~RenameHook() { GLES::g_GLESFuncs.glMapBufferRange = map; }
+        } hook;
+        static RenameHook* active = nullptr;
+        active = &hook;
+        GLES::g_GLESFuncs.glMapBufferRange = +[](GLenum target, GLintptr offset, GLsizeiptr size, GLbitfield flags) {
+            if (target == GL_ARRAY_BUFFER && offset == 0 && size == largeSize && (flags & GL_MAP_INVALIDATE_BUFFER_BIT))
+                ++active->completeStoreMaps;
+            return active->map(target, offset, size, flags);
+        };
+        std::memset(large + smallSize, 0x5a, largeSize - smallSize);
+        std::memcpy(large + lastPage, red, sizeof(red));
+        ASSERT_TRUE(Batch::TryDraw(Batch::Current(), GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 0));
+        EXPECT_NE(Buffers::CurrentBufferMutationEpoch(), buffersBeforeWrite);
+        EXPECT_EQ(Buffers::CurrentUniformBufferMutationEpoch(), uniformsBeforeWrite);
+        EXPECT_EQ(hook.completeStoreMaps, 1u);
+        RecordProperty("whole_store_renames", static_cast<int>(hook.completeStoreMaps));
+
+        const auto image = ReadPixels(Gl().Width(), Gl().Height());
+        ExpectLeft(image, "red", "updated 16 KiB UBO");
+        ExpectRight(image, "blue", "untouched background");
+        ClearTo(0, 0, 1, 1);
+        draw();
+        EXPECT_EQ(ReadPixels(Gl().Width(), Gl().Height()).ByteDiffCount(image), 0u);
+        EXPECT_EQ(GLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        EXPECT_EQ(glUnmapBuffer(GL_UNIFORM_BUFFER), GL_TRUE);
+        glDeleteBuffers(1, &buffers[1]);
         glDeleteProgram(program);
     }
 

@@ -130,12 +130,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     entry.vao = 0;
                 }
                 if (entry.owner == owner) {
-                    for (auto& id : entry.buffers) {
-                        if (!id) continue;
-                        BufferImpl::NoteBufferIdDeleted(id);
-                        g_GLESFuncs.glDeleteBuffers(1, &id);
-                        id = 0;
-                    }
+                    for (auto& id : entry.buffers)
+                        BufferImpl::DeleteRawBufferId(id);
                 }
             }
         } // namespace
@@ -389,6 +385,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         Bool BackendVertexArrayObject::SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings,
                                                            const Buffer* changedIndex, Bool& cacheAcrossPreparations) {
+            if (m_bufferIdGeneration != BufferImpl::g_bufferBackendIdGeneration) return false;
             if (!m_separate || !CanBindForNativeIndexedDraw() || vao.UsesClientAttributes()) return false;
             auto* index = BufferImpl::FindBufferResource(changedIndex);
             if (changedIndex && (!BufferImpl::IsBufferDrawClean(changedIndex, index) || index->persistentMapped))

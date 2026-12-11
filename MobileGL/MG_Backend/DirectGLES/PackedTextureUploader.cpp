@@ -49,7 +49,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             std::deque<Pending> waiting;
             Bool persistentAllocationFailed = false;
 
-            static void Delete(Buffer buffer) { g_GLESFuncs.glDeleteBuffers(1, &buffer.id); }
+            static void Delete(Buffer buffer) { BufferImpl::DeleteRawBufferId(buffer.id); }
 
             void Orphan(Buffer buffer) {
                 BufferImpl::BindPixelUnpackBufferId(buffer.id);

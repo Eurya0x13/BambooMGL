@@ -150,14 +150,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return owner;
             }
 
-            void DeleteDriverObjects(const RetiredProgram& objects) {
+            void DeleteDriverObjects(RetiredProgram objects) {
                 if (objects.program) {
                     g_GLESFuncs.glDeleteProgram(objects.program);
                 }
-                if (objects.ubo) {
-                    BufferImpl::NoteBufferIdDeleted(objects.ubo);
-                    g_GLESFuncs.glDeleteBuffers(1, &objects.ubo);
-                }
+                BufferImpl::DeleteRawBufferId(objects.ubo);
             }
 
             std::atomic<Bool> g_hasRetiredPrograms = false;
@@ -2498,11 +2495,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // program state and only need to be established here.
         void BackendProgramObjectImpl::CacheResourceLocations(const ProgramObject& src) {
             // Replace the fallback buffer retained by this program.
-            if (m_backendGlobalUBOId) {
-                BufferImpl::NoteBufferIdDeleted(m_backendGlobalUBOId);
-                g_GLESFuncs.glDeleteBuffers(1, &m_backendGlobalUBOId);
-                m_backendGlobalUBOId = 0;
-            }
+            BufferImpl::DeleteRawBufferId(m_backendGlobalUBOId);
             if (src.GetUBOSize() > 0) {
                 g_GLESFuncs.glGenBuffers(1, &m_backendGlobalUBOId);
                 g_GLESFuncs.glBindBuffer(GL_UNIFORM_BUFFER, m_backendGlobalUBOId);

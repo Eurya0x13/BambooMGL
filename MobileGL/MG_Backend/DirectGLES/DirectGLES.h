@@ -378,7 +378,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint64 transientVaoLifetime = 0;
         Uint64 vertexBufferEpoch = 0;
         Uint64 indexBufferEpoch = 0;
-        Uint64 uniformBufferEpoch = 0;
         Uint64 bufferIdGeneration = 0;
         Uint contextGeneration = 0;
         MG_State::GLState::GLContext* frontendContext = nullptr;

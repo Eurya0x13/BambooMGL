@@ -636,7 +636,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             auto& cached = vao->GetNativeIndexedDraw();
             cached = {
-                .Twin = twin,
+                .BufferIdGeneration = twin->BufferIdGeneration(),
                 .ProgramLifetime = program->GetLifetimeId(),
                 .IndexLifetime = index->GetLifetimeId(),
                 .BatchBufferEpoch = cacheAcrossPreparations ? prepared.batchBufferEpoch : 0,
@@ -646,6 +646,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 .ProgramLinkVersion = program->GetLinkVersion(),
                 .BackendVaoId = twin->GetBackendVertexArrayId(),
                 .UsesStaticBatchEpoch = cacheAcrossPreparations,
+                .Twin = twin,
             };
         }
 
@@ -707,20 +708,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool uniformDataChanged = false;
             if (prepared.persistentMaps) {
                 prepared.persistentMaps->PushDrawConsumers();
-                if (prepared.bufferIdGeneration != BufferImpl::g_bufferBackendIdGeneration) return false;
                 const Uint64 buffers = BufferImpl::CurrentBufferMutationEpoch();
                 if (prepared.buffers != buffers) {
                     prepared.batchBufferEpoch = BufferImpl::CurrentIndexedBatchBufferMutationEpoch();
-                    uniformDataChanged = prepared.uniformBufferEpoch != BufferImpl::CurrentUniformBufferMutationEpoch();
+                    // A newly bound buffer may publish its first write before it has a draw role.
+                    uniformDataChanged = true;
                     prepared.buffers = buffers;
                 }
             }
+            if (prepared.bufferIdGeneration != BufferImpl::g_bufferBackendIdGeneration) return false;
 
             const auto& changes = batch.bindingChanges;
             if (changes.vertexArray && changes.vertexArray != vao->GetLifetimeId()) return false;
             auto& cached = vao->GetNativeIndexedDraw();
             if (!cached.BackendVaoId || cached.ContextGeneration != prepared.contextGeneration ||
-                cached.NativeContext != prepared.context ||
+                cached.BufferIdGeneration != prepared.bufferIdGeneration || cached.NativeContext != prepared.context ||
                 cached.ProgramLifetime != prepared.frontendProgramLifetime ||
                 cached.ProgramLinkVersion != prepared.frontendLinkVersion ||
                 (!changes.vertices && cached.ConfigVersion != vao->GetConfigVersion()))
@@ -762,7 +764,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (changes.Any() && prepared.hasGpuWriteTargets) return false;
             if (uniformDataChanged || changes.uniforms) {
                 if (!SyncIndexedUniformRanges(prepared)) return false;
-                prepared.uniformBufferEpoch = BufferImpl::CurrentUniformBufferMutationEpoch();
             }
             const Bool vertexBindingsChanged = changes.vertices || changes.indices;
             if (changes.Any()) {
@@ -846,7 +847,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                    .batchBufferEpoch = BufferImpl::CurrentIndexedBatchBufferMutationEpoch(),
                                    .vertexBufferEpoch = BufferImpl::CurrentVertexBufferMutationEpoch(),
                                    .indexBufferEpoch = BufferImpl::CurrentIndexBufferMutationEpoch(),
-                                   .uniformBufferEpoch = BufferImpl::CurrentUniformBufferMutationEpoch(),
                                    .bufferIdGeneration = BufferImpl::g_bufferBackendIdGeneration,
                                    .contextGeneration = g_backendContextGeneration,
                                    .frontendProgram = frontendProgram,

@@ -242,7 +242,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         void BindPixelUnpackBufferId(Uint id);
 
-        void NoteBufferIdDeleted(Uint id);
 
         Bool CreateRingStorage(PersistentRing& ring, SizeT minBytes);
         Bool RingAllocateSlow(PersistentRing& ring, SizeT size, SizeT& outOffset);

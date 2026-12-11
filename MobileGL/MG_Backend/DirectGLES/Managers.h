@@ -562,7 +562,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // A GL buffer id is being deleted by code outside BufferImpl (e.g. the VAO
         // client-attribute staging buffers): scrub every buffer-binding shadow that
         // could false-skip when the name is recycled.
-        void NoteBufferIdDeleted(Uint id);
+        void DeleteRawBufferId(Uint& id);
         // Bumped whenever a live GLESBufferResource's driver id is retired and re-minted
         // while its frontend buffer stays alive (persistent-map adoption, immutable-store
         // retire). The VAO twins' baked glVertexAttribPointer / element-array bindings
@@ -711,6 +711,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool SyncIndexedBindings(const Frontend& vao, Uint32 changedBindings, const Buffer* changedIndex,
                                      Bool& cacheAcrossPreparations);
             Uint GetBackendVertexArrayId() const { return m_backendVAOId; }
+            Uint64 BufferIdGeneration() const { return m_bufferIdGeneration; }
             Bool CanBindForNativeIndexedDraw() const {
                 return m_backendVAOId && m_plain && m_indexId && !m_retypeMask && !m_baseInstance;
             }
