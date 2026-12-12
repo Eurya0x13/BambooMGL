@@ -355,7 +355,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 barriers && g_GLESFuncs.glMemoryBarrier)
                 g_GLESFuncs.glMemoryBarrier(barriers);
         }
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         auto* program = PrgramImpl::SyncCurrentProgram(frontendProgram, true, &integerPlan);
         if (DropRefusedNarrowIntegerSeeds(integerPlan, frontendProgram, program) && vaoTwin)
             vaoTwin->Sync(*vao, integerPlan, baseInstance, VertexArrayImpl::BoundIndexBuffer());

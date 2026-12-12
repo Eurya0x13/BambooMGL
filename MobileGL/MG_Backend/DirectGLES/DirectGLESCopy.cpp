@@ -1168,7 +1168,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void ClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         RenderStateImpl::SyncRenderState();
 
         BindCurrentFBO(FramebufferTarget::Draw);
@@ -1186,7 +1186,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // value without any of them being intercepted.
 
         // Whether draw buffer `drawbuffer` of the framebuffer currently bound as DRAW is such an
-        // attachment. Answered from the mask SyncCurrentFBO just recomputed, so it costs nothing.
+        // attachment. Answered from the mask SyncDrawFramebuffer just recomputed, so it costs nothing.
         Bool IsWidenedBoundDrawBuffer(GLenum buffer, GLint drawbuffer) {
             return buffer == GL_COLOR && drawbuffer >= 0 && drawbuffer < 32 &&
                    (FramebufferImpl::g_alphaWidenedDrawBufferMask & (1u << drawbuffer)) != 0;
@@ -1195,7 +1195,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void ClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) {
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
         BindCurrentFBO(FramebufferTarget::Draw);
@@ -1207,10 +1207,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void ClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value) {
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
-        // SyncCurrentFBO early-outs for the default framebuffer, so without this
+        // SyncDrawFramebuffer early-outs for the default framebuffer, so without this
         // bind a user-FBO -> default-FBO switch would leave the clear landing on
         // the stale driver DRAW binding (the fi/fv/uiv siblings all bind too).
         BindCurrentFBO(FramebufferTarget::Draw);
@@ -1222,7 +1222,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void ClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value) {
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         RenderStateImpl::SyncRenderState(/*forColorClear=*/buffer == GL_COLOR);
 
         BindCurrentFBO(FramebufferTarget::Draw);

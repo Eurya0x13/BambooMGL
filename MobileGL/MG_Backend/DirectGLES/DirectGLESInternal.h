@@ -198,6 +198,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
+        void SyncDrawFramebuffer();
         void SyncCurrentFBO();
     } // namespace FramebufferImpl
 

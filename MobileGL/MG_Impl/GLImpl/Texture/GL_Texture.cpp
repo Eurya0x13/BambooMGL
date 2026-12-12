@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Texture/GL_Texture.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -5339,8 +5340,9 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     GLint GetCombinedTextureImageUnitCount() {
-        GLint maxTextureUnits = 0;
-        GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &maxTextureUnits);
+        if (!MG_Backend::pActiveBackendObject) return 0;
+        const GLint maxTextureUnits =
+            MG_Backend::pActiveBackendObject->GetDynamicParameters().MaxCombinedTextureImageUnits;
         return std::min<GLint>(std::max(maxTextureUnits, 0), MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS);
     }
 

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Buffer/GL_Buffer.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -10,7 +11,7 @@
 #include <MG_Backend/IndexedDrawBatch.h>
 #include "Validators.h"
 #include "../Texture/GL_Texture.h"
-#include "../Getter/GL_Getter.h"
+#include <MG_Backend/BackendObjects.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
 #include <MG_Util/Metrics/TextureMetrics.h>
 #include <Config.h>
@@ -1539,18 +1540,15 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              std::format("offset ({}) must not be negative.", offset)));
             return false;
         }
-        // GL_UNIFORM_BUFFER and GL_SHADER_STORAGE_BUFFER each constrain the offset to their own
-        // implementation-defined alignment, which glGetIntegerv already answers.
-        GLenum alignmentQuery = GL_NONE;
-        if (target == GL_SHADER_STORAGE_BUFFER) {
-            alignmentQuery = GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT;
-        } else if (target == GL_UNIFORM_BUFFER) {
-            alignmentQuery = GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT;
-        }
-        if (alignmentQuery != GL_NONE) {
-            GLint alignment = 0;
-            GetIntegerv(alignmentQuery, &alignment);
+        if (offset != 0 && (target == GL_UNIFORM_BUFFER || target == GL_SHADER_STORAGE_BUFFER) &&
+            MG_Backend::pActiveBackendObject) {
+            const auto& limits = MG_Backend::pActiveBackendObject->GetDynamicParameters();
+            const GLint alignment =
+                static_cast<GLint>(target == GL_UNIFORM_BUFFER ? limits.UniformBufferOffsetAlignment
+                                                               : limits.ShaderStorageBufferOffsetAlignment);
             if (alignment > 0 && (offset % static_cast<GLintptr>(alignment)) != 0) {
+                const GLenum alignmentQuery = target == GL_UNIFORM_BUFFER ? GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
+                                                                          : GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT;
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidValue,
                     MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", funcName,
@@ -1588,12 +1586,7 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void BindBufferRange_State(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
         namespace batch = BambooMGL_Backend::IndexedDrawBatch;
-        if (target != GL_UNIFORM_BUFFER)
-            batch::Invalidate();
-        else {
-            auto& state = batch::Current();
-            if (state.nativeBindingsReady) state.bindingChanges.uniforms = true;
-        }
+        if (target != GL_UNIFORM_BUFFER) batch::Invalidate();
         MGLOG_D("%s: target = %s, index = %u, buffer = %u, offset = %d, size = %d", __func__,
                 MG_Util::ConvertGLEnumToString(target).c_str(), index, buffer, offset, size);
         BufferTarget bufferTarget = MG_Util::ConvertGLEnumToBufferTarget(target);
@@ -1614,11 +1607,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         MG_State::pGLContext->TouchBufferBindingPoint(bufferTarget, index);
-        // P5e (sb): the other half of BindBufferBase_State's bump - same generation, same
-        // placement, same reason. A glBindBufferRange moves the point's EXTENT as well as what
-        // is bound to it, and the record carries the resolved Offset/Size, so a range change
-        // with no object change still has to reach the emitter.
-
+        // Both the buffer identity and the explicit range contribute to the binding version.
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, index);
         const Uint16 previousVersion = point.GetVersion();
         if (buffer == 0) {

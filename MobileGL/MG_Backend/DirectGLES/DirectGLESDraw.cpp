@@ -385,10 +385,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncCurrentFBO();
+        FramebufferImpl::SyncDrawFramebuffer();
         // A color clear is exactly the operation that is allowed to write a widened
         // attachment's alpha - it is what puts the 1.0 there that every later draw is masked
-        // away from. SyncCurrentFBO ran first, so g_alphaWidenedDrawBufferMask already describes
+        // away from. SyncDrawFramebuffer ran first, so g_alphaWidenedDrawBufferMask already describes
         // the framebuffer this clear will land on.
         RenderStateImpl::SyncRenderState(/*forColorClear=*/(mask & GL_COLOR_BUFFER_BIT) != 0);
 

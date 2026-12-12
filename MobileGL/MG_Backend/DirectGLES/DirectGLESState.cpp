@@ -23,9 +23,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     namespace FramebufferImpl {
-        void SyncCurrentFBO() {
+        void SyncDrawFramebuffer() {
             const auto* draw = BoundFramebuffer(FramebufferTarget::Draw);
-            const auto* read = BoundFramebuffer(FramebufferTarget::Read);
             if (draw && !draw->IsDefaultFramebuffer()) {
                 EnsureFramebufferTwin(*draw).SyncToBackend(FramebufferTarget::Draw);
             } else {
@@ -34,6 +33,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_alphaWidenedDrawBufferMask = 0;
                 g_integerColorDrawBufferMask = 0;
             }
+        }
+
+        void SyncCurrentFBO() {
+            SyncDrawFramebuffer();
+            const auto* read = BoundFramebuffer(FramebufferTarget::Read);
             if (read && !read->IsDefaultFramebuffer()) {
                 EnsureFramebufferTwin(*read).SyncToBackend(FramebufferTarget::Read);
             }

@@ -183,6 +183,48 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
 
     } // namespace
 
+    TEST_F(IndexedDrawFamilyScenario, DrawAndClearDeferAnIndependentReadFramebufferUntilReadPixels) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        BindDefaultFramebuffer();
+        glUseProgram(m_program);
+        glBindVertexArray(m_vao);
+        GLuint texture = 0, readFbo = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        const std::array<GLubyte, 4> red{255, 0, 0, 255};
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red.data());
+        glGenFramebuffers(1, &readFbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, texture, 0);
+        glReadBuffer(GL_COLOR_ATTACHMENT1);
+        ASSERT_EQ(FirstGLError(), GL_NO_ERROR);
+
+        struct Hook {
+            decltype(GLES::g_GLESFuncs.glBindFramebuffer) bind = GLES::g_GLESFuncs.glBindFramebuffer;
+            unsigned readBinds = 0;
+            ~Hook() { GLES::g_GLESFuncs.glBindFramebuffer = bind; }
+        } hook;
+        static Hook* active = nullptr;
+        active = &hook;
+        GLES::g_GLESFuncs.glBindFramebuffer = +[](GLenum target, GLuint id) {
+            if (target != GL_DRAW_FRAMEBUFFER && id) ++active->readBinds;
+            active->bind(target, id);
+        };
+        ClearTo(0, 0, 1, 1);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        EXPECT_EQ(hook.readBinds, 0u);
+        std::array<GLubyte, 4> pixel{};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+        EXPECT_EQ(hook.readBinds, 1u);
+        EXPECT_EQ(pixel, red);
+        BindDefaultFramebuffer();
+        ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "green", "independent draw framebuffer");
+        EXPECT_EQ(FirstGLError(), GL_NO_ERROR);
+        glDeleteFramebuffers(1, &readFbo);
+        glDeleteTextures(1, &texture);
+    }
+
     TEST_F(IndexedDrawFamilyScenario, ASharedLayoutSwitchesVertexAndElementBuffers) {
         if (!Ready()) GTEST_SKIP();
         namespace GLES = MobileGL::MG_Backend::DirectGLES;
@@ -717,6 +759,18 @@ void main() { outColor = color; }
         draw(true);
         draw(false);
         ASSERT_EQ(FirstGLError(), GL_NO_ERROR);
+        draw(false);
+
+        ASSERT_TRUE(Batch::Current().nativeBindingsReady);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], 0, sizeof(green));
+        EXPECT_FALSE(Batch::Current().bindingChanges.uniforms);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, 0);
+        EXPECT_EQ(glGetError(), GL_INVALID_VALUE);
+        EXPECT_FALSE(Batch::Current().bindingChanges.uniforms);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, sizeof(green));
+        EXPECT_TRUE(Batch::Current().bindingChanges.uniforms);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, sizeof(green));
+        EXPECT_TRUE(Batch::Current().bindingChanges.uniforms);
         draw(false);
 
         struct Count {
