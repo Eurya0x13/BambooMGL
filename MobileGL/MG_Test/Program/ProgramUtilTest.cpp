@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/Program/ProgramUtilTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -2237,7 +2238,8 @@ TEST_F(ProgramUtilTest, CompileEnvFingerprintTracksEveryInput) {
     EXPECT_NE(ComputeCompileEnvFingerprint(moreInvocations), baseline);
 
     CompileEnv otherBackend = base;
-    otherBackend.backend = MobileGL::BackendType::Unknown;
+    otherBackend.backend = MobileGL::BackendType::DirectGLES;
+    ASSERT_NE(otherBackend.backend, base.backend);
     EXPECT_NE(ComputeCompileEnvFingerprint(otherBackend), baseline);
 
     CompileEnv otherLimits = base;
