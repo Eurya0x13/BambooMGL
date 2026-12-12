@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/MonolithAttachmentClearScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -11,6 +12,7 @@
 
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
+#include <MG_Backend/DirectGLES/ManagersInternal.h>
 
 #ifdef GLAPI
 #undef GLAPI
@@ -128,5 +130,99 @@ namespace MGITest {
             ClearAndExpectThePixel("renderbuffer attachment");
         }
 
+        TEST_F(MonolithAttachmentClearScenario, DepthOnlyClearCanStayOnTheSamePhysicalImage) {
+            if (!Ready() || IsSkipped()) return;
+            namespace GLES = MobileGL::MG_Backend::DirectGLES;
+            struct Hooks {
+                bool mali = GLES::g_GLESCapabilities.IsMaliGRenderer;
+                decltype(GLES::g_GLESFuncs.glBindFramebuffer) bind = GLES::g_GLESFuncs.glBindFramebuffer;
+                decltype(GLES::g_GLESFuncs.glFramebufferTexture2D) attach = GLES::g_GLESFuncs.glFramebufferTexture2D;
+                unsigned draws = 0, attachments = 0;
+                ~Hooks() {
+                    GLES::g_GLESCapabilities.IsMaliGRenderer = mali;
+                    GLES::g_GLESFuncs.glBindFramebuffer = bind;
+                    GLES::g_GLESFuncs.glFramebufferTexture2D = attach;
+                }
+            } hooks;
+            static Hooks* active = nullptr;
+            active = &hooks;
+            GLES::g_GLESCapabilities.IsMaliGRenderer = true;
+            GLES::g_GLESFuncs.glBindFramebuffer = +[](GLenum target, GLuint name) {
+                if (target != GL_READ_FRAMEBUFFER) ++active->draws;
+                active->bind(target, name);
+            };
+            GLES::g_GLESFuncs.glFramebufferTexture2D =
+                +[](GLenum target, GLenum point, GLenum type, GLuint name, GLint level) {
+                    ++active->attachments;
+                    active->attach(target, point, type, name, level);
+                };
+
+            GLuint depth = 0, scratch = 0;
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kSize, kSize);
+            glGenTextures(1, &depth);
+            glBindTexture(GL_TEXTURE_2D, depth);
+            glTexStorage2D(GL_TEXTURE_2D, 2, GL_DEPTH_COMPONENT24, kSize, kSize);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+            glClearColor(1, 0, 0, 1);
+            glClearDepth(0.25);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            ASSERT_EQ(FirstGLError(), 0u);
+
+            glGenFramebuffers(1, &scratch);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+            glDrawBuffer(GL_NONE);
+            hooks.draws = hooks.attachments = 0;
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, kSize / 2, kSize);
+            glClearDepth(0.75);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+            glDepthMask(GL_FALSE);
+            glClearDepth(1);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glDepthMask(GL_TRUE);
+            EXPECT_EQ(hooks.draws, 0u);
+            EXPECT_EQ(hooks.attachments, 0u);
+            GLint name = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &name);
+            EXPECT_EQ(static_cast<GLuint>(name), scratch);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &name);
+            EXPECT_EQ(static_cast<GLuint>(name), fbo);
+
+            const auto readDepth = [](int x) {
+                GLfloat value = -1;
+                glReadPixels(x, 1, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &value);
+                return value;
+            };
+            EXPECT_NEAR(readDepth(1), 0.75f, 0.0001f);
+            EXPECT_NEAR(readDepth(6), 0.25f, 0.0001f);
+            GLubyte color[4]{};
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            EXPECT_EQ(color[0], 255);
+            EXPECT_EQ(color[1], 0);
+            EXPECT_EQ(color[2], 0);
+            EXPECT_EQ(color[3], 255);
+
+            // Same texture, different image. A direct clear must now materialize the scratch target.
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 1);
+            hooks.draws = hooks.attachments = 0;
+            glClearDepth(0.5);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            EXPECT_GT(hooks.draws, 0u);
+            EXPECT_GT(hooks.attachments, 0u);
+            EXPECT_NEAR(readDepth(1), 0.75f, 0.0001f);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, scratch);
+            EXPECT_NEAR(readDepth(1), 0.5f, 0.0001f);
+            EXPECT_EQ(FirstGLError(), 0u);
+            glDeleteFramebuffers(1, &scratch);
+            glDeleteTextures(1, &depth);
+        }
     } // namespace
 } // namespace MGITest

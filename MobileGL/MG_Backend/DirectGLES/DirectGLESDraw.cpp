@@ -385,14 +385,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
         TextureImpl::SyncNeccessaryTextures();
-        FramebufferImpl::SyncDrawFramebuffer();
+        const Bool reuseDepth = mask == GL_DEPTH_BUFFER_BIT && g_GLESCapabilities.IsMaliGRenderer &&
+                                FramebufferImpl::BackendFramebufferObject::ReuseBoundDepthForClear();
+        if (!reuseDepth) FramebufferImpl::SyncDrawFramebuffer();
         // A color clear is exactly the operation that is allowed to write a widened
         // attachment's alpha - it is what puts the 1.0 there that every later draw is masked
         // away from. SyncDrawFramebuffer ran first, so g_alphaWidenedDrawBufferMask already describes
         // the framebuffer this clear will land on.
         RenderStateImpl::SyncRenderState(/*forColorClear=*/(mask & GL_COLOR_BUFFER_BIT) != 0);
 
-        BindCurrentFBO(FramebufferTarget::Draw);
+        if (!reuseDepth) BindCurrentFBO(FramebufferTarget::Draw);
 
         // Debug-only diagnostics: is each offscreen clear complete and unscissored?
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG

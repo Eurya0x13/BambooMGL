@@ -1264,6 +1264,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             BackendFramebufferObject& operator=(const BackendFramebufferObject&) = delete;
             Bool OwnsCurrentContext() const;
             void SyncToBackend(FramebufferTarget target);
+            static Bool ReuseBoundDepthForClear();
             void ApplyDrawFormatMasks() const;
             Bool ReadyForIndexedDraw() const;
             Bool DetachTexture(GLuint name);

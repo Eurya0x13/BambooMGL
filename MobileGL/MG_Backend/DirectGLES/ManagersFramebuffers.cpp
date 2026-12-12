@@ -269,6 +269,61 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return targets.size() == 1 ? targets.front() : TextureUploadTarget::Unknown;
         }
 
+        // A depth-only scratch FBO can name the image already in the current render pass.
+        // Leave its native attachments untouched until a command actually needs that FBO.
+        Bool BackendFramebufferObject::ReuseBoundDepthForClear() {
+            constexpr SizeT draw = SizeT(FramebufferTarget::Draw);
+            if (!g_driverFBOBindingKnown[draw] || !g_driverFBOBindings[draw]) return false;
+            const auto* requested = BoundFramebuffer(FramebufferTarget::Draw);
+            if (!requested || requested->IsDefaultFramebuffer()) return false;
+            const auto& depth = requested->GetAttachment(FramebufferAttachmentType::Depth);
+            auto* texture = depth.GetTexture().get();
+            if (!texture || texture->GetTarget() != TextureTarget::Texture2D || texture->IsTextureView() ||
+                depth.IsLayered() || depth.IsMultiview() || !requested->CheckCompleteness())
+                return false;
+            for (const auto& attachment : requested->GetAllAttachmentObjects()) {
+                if (&attachment != &depth && !attachment.IsEmpty()) return false;
+            }
+
+            const auto it = Framebuffers().find(CurrentNativeContextSerial());
+            if (it == Framebuffers().end()) return false;
+            for (const auto* bound : it->second.Live) {
+                if (bound->m_backendFBOId != g_driverFBOBindings[draw]) continue;
+                const auto& current = bound->m_framebuffer;
+                if (&current == requested || !bound->OwnsCurrentContext() ||
+                    bound->m_attachmentVersion != current.GetObjectVersion() ||
+                    bound->m_drawVersion != current.GetObjectVersion() ||
+                    bound->m_syncedBackendIdGeneration != g_attachmentBackendIdGeneration)
+                    return false;
+                const auto* twin = TextureImpl::FindTextureTwin(texture);
+                if (!twin || !twin->GetBackendTextureId()) return false;
+                const NativeAttachment expected{texture->GetLifetimeId(),
+                                                twin->GetBackendTextureId(),
+                                                depth.GetTextureLevel(),
+                                                depth.GetTextureLayer(),
+                                                0,
+                                                AttachmentUploadTarget(depth),
+                                                false,
+                                                true};
+                if (bound->m_physicalAttachments[ColorSlots] != expected || !current.CheckCompleteness()) return false;
+                // A resized companion image can shrink the native clear rectangle.
+                for (const auto& attachment : current.GetAllAttachmentObjects()) {
+                    if (attachment.IsEmpty()) continue;
+                    const auto* other = attachment.GetTexture().get();
+                    if (!other || other->GetTarget() != TextureTarget::Texture2D || other->IsTextureView() ||
+                        attachment.IsLayered() || attachment.IsMultiview())
+                        return false;
+                    const auto* storage = TextureImpl::FindTextureTwin(other);
+                    if (!storage || !storage->IsStorageSyncClean(*other)) return false;
+                }
+
+                bound->ApplyDrawFormatMasks();
+                TextureImpl::NoteDriverSideTextureWrite(*texture);
+                return true;
+            }
+            return false;
+        }
+
         static Bool AddsAlpha(const FramebufferAttachmentObject& attachment) {
             const auto format = attachment.GetInternalFormat();
             if (attachment.IsTexture()) {
