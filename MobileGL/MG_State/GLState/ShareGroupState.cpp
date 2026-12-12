@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/ShareGroupState.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -72,7 +73,7 @@ namespace MobileGL::MG_State::GLState {
         if (index < DenseBufferLimit && index >= m_denseBuffers.size()) m_denseBuffers.resize(std::bit_ceil(index + 1));
         auto& bufferObj = index < DenseBufferLimit ? m_denseBuffers[index] : m_bufferObjects[index];
         if (!bufferObj) {
-            bufferObj = MakeShared<BufferObject>(index);
+            bufferObj = MakeShared<BufferObject>(index, m_bufferShadowPool);
         }
         return bufferObj;
     }

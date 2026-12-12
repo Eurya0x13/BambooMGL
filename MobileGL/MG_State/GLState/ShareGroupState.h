@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/ShareGroupState.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <MG_Util/Miscellany/IndexGenerator.h>
 #include "BufferState/BufferObject.h"
+#include "BufferState/BufferShadowPool.h"
 #include "ProgramState/ProgramState.h"
 #include "RenderbufferState/RenderbufferObject.h"
 #include "SamplerState/SamplerState.h"
@@ -120,6 +122,7 @@ namespace MobileGL::MG_State::GLState {
         static constexpr Uint DenseBufferLimit = 1u << 16;
         Vector<SharedPtr<BufferObject>> m_denseBuffers;
         UnorderedMap<Uint, SharedPtr<BufferObject>> m_bufferObjects;
+        SharedPtr<BufferShadowPool> m_bufferShadowPool = MakeShared<BufferShadowPool>();
         IndexGenerator<Uint> m_bufferNames{1024, 1};
         UnorderedMap<GLuint, SharedPtr<ITextureObject>> m_textureObjects;
         IndexGenerator<Uint> m_textureNames{1024, 1};

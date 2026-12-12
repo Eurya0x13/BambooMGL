@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/LargeArenaAdoptionScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -267,6 +268,84 @@ void main() { word = 0xC0FFEEu; }
         };
 
     } // namespace
+
+    TEST_F(LargeArenaAdoptionScenario, RecycledDynamicStorageKeepsPartialUploadsIsolated) {
+        if (!Ready()) GTEST_SKIP();
+        constexpr GLsizeiptr size = 256 * 1024;
+        constexpr GLintptr offset = 128;
+        const auto red = QuadVertices(1.f, 0.f, 0.f);
+        const auto green = QuadVertices(0.f, 1.f, 0.f);
+        const auto length = static_cast<GLsizeiptr>(green.size() * sizeof(Vertex));
+        const std::array<unsigned char, 4> redPixel{255, 0, 0, 255};
+        const std::array<unsigned char, 4> greenPixel{0, 255, 0, 255};
+        const unsigned char marker = 177;
+        for (int i = 0; i < 24; ++i) {
+            glDeleteBuffers(1, &m_arena);
+            glCreateBuffers(1, &m_arena);
+            glNamedBufferStorage(m_arena, size, nullptr, GL_DYNAMIC_STORAGE_BIT);
+            unsigned char byte = marker;
+            glGetNamedBufferSubData(m_arena, size - 1, 1, &byte);
+            ASSERT_EQ(byte, 0) << i;
+            const auto& vertices = i % 2 ? red : green;
+            glNamedBufferSubData(m_arena, offset, length, vertices.data());
+            glNamedBufferSubData(m_arena, size - 1, 1, &marker);
+            glBindBuffer(GL_ARRAY_BUFFER, m_arena);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offset));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                                  reinterpret_cast<void*>(offset + 2 * sizeof(float)));
+            DrawQuad();
+            ASSERT_EQ(CenterPixel(), i % 2 ? redPixel : greenPixel) << i;
+            ASSERT_EQ(FirstGLError(), 0u);
+            ASSERT_EQ(MobileGL::MG_Backend::DirectGLES::g_GLESFuncs.glGetError(), GL_NO_ERROR);
+        }
+    }
+
+    TEST_F(LargeArenaAdoptionScenario, DeferredShadowRendersAfterEitherPersistentMapOutcome) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        auto& gl = GLES::g_GLESFuncs;
+        if (!GLES::g_GLESCapabilities.SupportsPersistentMapping || !gl.glBufferStorageEXT) GTEST_SKIP();
+
+        constexpr GLsizeiptr size = 65536;
+        constexpr GLintptr offset = 128;
+        constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        const auto green = QuadVertices(0.f, 1.f, 0.f);
+        const auto length = static_cast<GLsizeiptr>(green.size() * sizeof(Vertex));
+        const std::array<unsigned char, 4> expected{0, 255, 0, 255};
+        for (bool decline : {false, true}) {
+            glDeleteBuffers(1, &m_arena);
+            glGenBuffers(1, &m_arena);
+            glBindBuffer(GL_ARRAY_BUFFER, m_arena);
+            glBufferStorage(GL_ARRAY_BUFFER, size, nullptr, access);
+            const auto& buffer = MobileGL::MG_State::pGLContext->GetBufferObject(m_arena);
+            ASSERT_TRUE(buffer && buffer->HasDeferredZeroShadow());
+            ASSERT_EQ(buffer->ShadowAllocationBytes(), 0u);
+
+            // Refuse the native map after the immutable store was created.
+            const auto map = gl.glMapBufferRange;
+            if (decline)
+                gl.glMapBufferRange = +[](GLenum, GLintptr, GLsizeiptr, GLbitfield) -> void* { return nullptr; };
+            void* ptr = glMapBufferRange(GL_ARRAY_BUFFER, offset, length, access);
+            gl.glMapBufferRange = map;
+            ASSERT_NE(ptr, nullptr);
+            EXPECT_EQ(buffer->IsBackendPersistentMapped(), !decline);
+            EXPECT_EQ(buffer->ShadowAllocationBytes() == 0, !decline);
+            EXPECT_EQ(buffer->MappedData()[0], 0);
+            EXPECT_EQ(buffer->MappedData()[size - 1], 0);
+            std::memcpy(ptr, green.data(), length);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offset));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                                  reinterpret_cast<void*>(offset + 2 * sizeof(float)));
+            DrawQuad();
+            EXPECT_EQ(CenterPixel(), expected);
+            EXPECT_EQ(glUnmapBuffer(GL_ARRAY_BUFFER), GL_TRUE);
+            std::array<Vertex, 6> readback{};
+            glGetNamedBufferSubData(m_arena, offset, length, readback.data());
+            EXPECT_EQ(std::memcmp(green.data(), readback.data(), length), 0);
+            EXPECT_EQ(FirstGLError(), 0u);
+            EXPECT_EQ(gl.glGetError(), GL_NO_ERROR);
+        }
+    }
 
     TEST_F(LargeArenaAdoptionScenario, UnmappedImmutableArenaKeepsQueuedDrawsAndReplacesStorageOnRedefine) {
         if (!Ready()) GTEST_SKIP();

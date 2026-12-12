@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/BufferState/PipeResource.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -131,6 +132,15 @@ namespace MobileGL::MG_State::GLState {
 
         Bool IsGpuResident() const { return m_gpuMapped != nullptr && !IsResidentMapRevoked(); }
         Bool IsResidentMapRevoked() const { return m_mapLifetime && !m_mapLifetime->load(std::memory_order_acquire); }
+
+        // A null immutable store can go straight to a coherent mapping. If a CPU
+        // consumer gets there first, Bytes() grows the empty vector with zeroes.
+        void DeferZeroShadow(SizeT size) {
+            m_shadow->clear();
+            m_shadowSize = size;
+            m_shadowExtent = 0;
+        }
+        Bool HasDeferredZeroShadow() const { return !m_gpuMapped && m_shadowSize && m_shadow->empty(); }
 
         // Shadow (re)allocation for non-persistent storage (glBufferData /
         // glBufferStorage before any persistent map). Mirrors the previous

@@ -731,13 +731,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 BindBufferId(TempBufferTarget, resource.id);
                 constexpr GLbitfield mapFlags =
                     GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit;
-                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size),
-                                               buffer.HasDefinedContent() ? buffer.MappedData() : nullptr,
+                const Bool zeroSeed = buffer.HasDeferredZeroShadow();
+                const auto* seed = !zeroSeed && buffer.HasDefinedContent() ? buffer.MappedData() : nullptr;
+                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size), seed,
                                                mapFlags | kDynamicStorageBit);
                 resource.immutableStorage = true;
                 void* pointer =
                     g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), mapFlags);
                 if (!pointer) return nullptr;
+                // Preserve the zero seed outside a partial mapping as well.
+                if (zeroSeed) Memset(pointer, 0, size);
                 resource.persistentPtr = pointer;
                 resource.persistentMapped = true;
                 resource.storageSize = size;

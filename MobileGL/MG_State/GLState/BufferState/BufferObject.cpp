@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/BufferState/BufferObject.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -7,6 +8,7 @@
 // End of Source File Header
 
 #include "BufferObject.h"
+#include "BufferShadowPool.h"
 #include <MG_State/GLState/Core.h>
 
 #include <Config.h>
@@ -74,11 +76,10 @@ namespace MobileGL::MG_State::GLState {
         return g_nextBufferLifetimeId.fetch_add(1, std::memory_order_relaxed);
     }
 
-    BufferObject::BufferObject(Uint externalIndex)
+    BufferObject::BufferObject(Uint externalIndex, WeakPtr<BufferShadowPool> shadowPool)
         : m_externalIndex(externalIndex), m_size(0), m_usage(BufferUsage::StaticDraw), m_isMapped(false),
-          m_mappingAccess(BufferMappingAccessBit::Null), m_mappedRange({0, 0}), m_ownsStagingData{} {
-
-    }
+          m_mappingAccess(BufferMappingAccessBit::Null), m_mappedRange({0, 0}), m_ownsStagingData{},
+          m_shadowPool(std::move(shadowPool)) {}
 
     BufferObject::~BufferObject() {
         // Unconditional, not behind PushIsArmed(): the transport mode cannot change, but the
@@ -91,6 +92,11 @@ namespace MobileGL::MG_State::GLState {
             g_livePersistentReadMaps.erase(m_lifetimeId);
         }
         if (m_destroyBackend) m_destroyBackend(std::move(m_backend));
+        // A deleted name can still have live bindings. Only the last owner
+        // can recycle the shadow, after the tracker and backend let go.
+        if (m_isImmutableStorage && BufferShadowPool::Eligible(m_size, m_storageFlags)) {
+            if (auto pool = m_shadowPool.lock()) pool->Return(m_resource.Shadow());
+        }
     }
 
     void BufferObject::NotifyRespecify() {
@@ -143,15 +149,13 @@ namespace MobileGL::MG_State::GLState {
         m_hasDefinedContent = false;
     }
 
-    Bool BufferObject::TryAdoptResidentStorage(Bool trackedMap) {
+    Bool BufferObject::TryAdoptResidentStorage() {
         if (m_size == 0 || !g_bufferOps || !g_bufferOps->MapPersistent) return false;
         SharedPtr<std::atomic<Bool>> lifetime;
         void* base = g_bufferOps->MapPersistent(*this, lifetime);
         if (!base || !lifetime) return false;
         std::erase_if(g_residentMappings, [](const auto& mapping) { return mapping.expired(); });
         g_residentMappings.push_back(lifetime);
-        // Unprotect the shadow before adoption frees its pages.
-        if (trackedMap) MG_State::GLState::PersistentMapTracker::Instance().Forget(*this);
         m_resource.AdoptPersistentMap(base, std::move(lifetime));
         return true;
     }
@@ -176,7 +180,7 @@ namespace MobileGL::MG_State::GLState {
     // the CPU shadow needs none of that: the backend's ordinary respecification path
     // then does the busy-tracking and the conditional orphan it has always done, and the
     // next binding that wants GPU residency takes a fresh mapping of the new store.
-    void BufferObject::RedefineStorage(SizeT size) {
+    void BufferObject::RedefineStorage(SizeT size, Bool deferZeroShadow) {
         if (m_resource.IsGpuResident() || m_resource.IsResidentMapRevoked()) {
             m_resource.ReleasePersistentMap();
             // Whatever a shader or a capture wrote is in the store being replaced, so
@@ -186,7 +190,10 @@ namespace MobileGL::MG_State::GLState {
             m_gpuWritePending = false;
         }
         m_size = size;
-        m_resource.ResizeShadow(size);
+        if (deferZeroShadow)
+            m_resource.DeferZeroShadow(size);
+        else
+            m_resource.ResizeShadow(size);
         // The store this buffer's membership was about no longer exists, and ResizeShadow is
         // reserve+resize - a grow past the reserve reallocates - so a pushed block's source
         // base has moved too. Both are the same event to the tracker: re-read the predicate.
@@ -225,10 +232,16 @@ namespace MobileGL::MG_State::GLState {
         // Same as Respecify: the bytes a live mapping staged have nowhere to land, the
         // store they belong to is being replaced.
         ReleaseMemory(false);
-        RedefineStorage(size);
+        constexpr GLbitfield persistentWrite = GL_MAP_PERSISTENT_BIT | GL_MAP_WRITE_BIT;
+        const Bool deferZeroShadow = !data && size && (storageFlags & persistentWrite) == persistentWrite;
+        if (BufferShadowPool::Eligible(size, storageFlags)) {
+            if (auto pool = m_shadowPool.lock()) pool->Take(m_resource.Shadow(), size);
+        }
+        const Bool needsClear = !m_resource.Shadow().empty();
+        RedefineStorage(size, deferZeroShadow);
         if (data) {
             Memcpy(m_resource.Bytes(), data, size);
-        } else if (size > 0) {
+        } else if (size > 0 && !deferZeroShadow && needsClear) {
             Memset(m_resource.Bytes(), 0, size);
         }
         m_hasDefinedContent = true;
@@ -663,29 +676,20 @@ namespace MobileGL::MG_State::GLState {
         m_isMapped = true;
         m_mappingAccess = access;
         m_mappedRange = range;
-        // BEFORE the adoption attempt below, deliberately. Under R-6 the acquisition always
-        // declines, so the predicate this publishes is already final; if a later phase ever
-        // mints one, the adoption path notes the change itself (it does now - the call is
-        // beside AdoptPersistentMap) and the entry is withdrawn there rather than never
-        // having been made, which is the order that keeps the set conservative under both
-        // answers.
-        NotePersistentMapStateChanged();
-
         if (access & BufferMappingAccessBit::Persistent) {
             m_ownsStagingData = false;
-            // Zero-copy: for a coherent (non-FLUSH_EXPLICIT) persistent write map, ask the
-            // active backend for host-visible, coherent GPU storage and adopt it as the
-            // single source of truth. The backend seeds it from the current shadow before
-            // returning; AdoptPersistentMap then releases the shadow. Falls back to the
-            // shadow when the backend declines (returns null). Only attempted once - the
-            // storage is immutable and outlives unmap/remap.
+            // Choose the final backing before registering the pointer. Tracking a
+            // temporary shadow would allocate and protect pages that adoption frees.
             if (!m_resource.IsGpuResident() && (access & BufferMappingAccessBit::Write) &&
-                !(access & BufferMappingAccessBit::FlushExplicit) && TryAdoptResidentStorage(true)) {
-                NotePersistentMapStateChanged();
+                !(access & BufferMappingAccessBit::FlushExplicit)) {
+                TryAdoptResidentStorage();
             }
-            return m_resource.Bytes() + range.start;
+            auto* base = m_resource.Bytes();
+            NotePersistentMapStateChanged();
+            return base + range.start;
         }
 
+        NotePersistentMapStateChanged();
         if (access & BufferMappingAccessBit::Write) {
             // ARB_map_buffer_alignment constrains (returned pointer - offset), not the pointer:
             // a map at offset 63 must hand back a pointer 63 bytes past the alignment grid, which

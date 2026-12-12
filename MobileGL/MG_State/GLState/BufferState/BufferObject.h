@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/BufferState/BufferObject.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -59,6 +60,7 @@ namespace MobileGL {
 
     namespace MG_State::GLState {
         class BufferObject;
+        class BufferShadowPool;
 
         struct BufferBackendOps {
             void (*Respecify)(BufferObject&) = nullptr;
@@ -81,7 +83,7 @@ namespace MobileGL {
             static constexpr bool TracksBindingLifetime = true;
             static constexpr SizeT LargeBufferAdoptBytes = 16u * 1024u * 1024u;
 
-            BufferObject(Uint externalIndex);
+            BufferObject(Uint externalIndex, WeakPtr<BufferShadowPool> shadowPool = {});
             ~BufferObject();
 
             BufferObject(const BufferObject&) = delete;
@@ -246,15 +248,16 @@ namespace MobileGL {
             // the store undefined, so backends may (re)allocate GPU storage without
             // uploading the stale CPU shadow.
             Bool HasDefinedContent() const;
+            Bool HasDeferredZeroShadow() const { return m_resource.HasDeferredZeroShadow(); }
 
         private:
             // Switch a revoked borrowed mapping to newly allocated, undefined shadow storage.
             void CheckResidentStorage() const;
-            Bool TryAdoptResidentStorage(Bool trackedMap = false);
+            Bool TryAdoptResidentStorage();
 
             // Sizes the store for a (re)definition, renewing an adopted GPU-resident
             // mapping across it. See the definition for why the renewal is not optional.
-            void RedefineStorage(SizeT size);
+            void RedefineStorage(SizeT size, Bool deferZeroShadow = false);
             // Backend-initiated coherent adoption for mesh-arena-sized stores; see the
             // definition for the driver behavior that makes every other write route to
             // a busy large mutable store a frame-scale stall.
@@ -317,6 +320,7 @@ namespace MobileGL {
             MapAlignedData m_stagingData;
             SizeT m_stagingBias = 0;
             Bool m_ownsStagingData;
+            WeakPtr<BufferShadowPool> m_shadowPool;
         };
 
         // GL 4.6 core 6.2 / 7.13: GPU writes to a buffer become visible through a persistent
