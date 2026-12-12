@@ -98,6 +98,49 @@ TEST_F(FrontendEGLThreadLifetime, UnboundThreadsStartWithFreshApiAndErrorState) 
     next.join();
 }
 
+TEST_F(FrontendEGLThreadLifetime, FailedCreationReleasesBackendRegistration) {
+    using namespace MG_Impl::EGLImpl;
+    Backend->pbufferInit = EglDouble::PbufferInit::Fail;
+    const EGLint dimensions[] = {EGL_WIDTH, 8, EGL_HEIGHT, 8, EGL_NONE};
+    EXPECT_EQ(CreatePbufferSurface(Display, Config, dimensions), EGL_NO_SURFACE);
+    EXPECT_EQ(GetError(), EGL_BAD_ALLOC);
+    EXPECT_FALSE(Backend->IsRegistered(Backend->ActivatingSurface()));
+    EXPECT_EQ(Backend->ActiveSurface(), Surface);
+    EXPECT_TRUE(Backend->IsRegistered(Surface));
+}
+
+TEST_F(FrontendEGLThreadLifetime, FailedWindowActivationRestoresThePreviousWindow) {
+    ASSERT_TRUE(Backend->CreateEGLWindowSurfaceOnDisplay(Display, kS1, kWin1));
+    Backend->failWindow = true;
+    EXPECT_FALSE(Backend->CreateEGLWindowSurfaceOnDisplay(Display, kS2, kWin2));
+    EXPECT_FALSE(Backend->IsRegistered(kS2));
+    EXPECT_EQ(Backend->ActiveSurface(), kS1);
+    EXPECT_TRUE(WindowIs(Backend->WindowHandleNow(), kWin1));
+}
+
+TEST_F(FrontendEGLThreadLifetime, InvalidClientQuerySetsThreadErrorBeforeInitialization) {
+    using namespace MG_Impl::EGLImpl;
+    auto state = Move(MG_State::pEGLContext);
+    EXPECT_EQ(QueryString(EGL_NO_DISPLAY, EGL_NONE), nullptr);
+    EXPECT_EQ(GetError(), EGL_BAD_PARAMETER);
+    EXPECT_EQ(GetError(), EGL_SUCCESS);
+    EXPECT_FALSE(MG_State::pEGLContext);
+    MG_State::pEGLContext = Move(state);
+}
+
+TEST_F(FrontendEGLThreadLifetime, FailedResizePreservesLastCommittedDimensions) {
+    using namespace MG_Impl::EGLImpl;
+    ASSERT_TRUE(ResizePlatformWindowSurface(Display, Surface, 17, 23));
+    Backend->ReleaseEGLSurface(Surface);
+    EXPECT_FALSE(ResizePlatformWindowSurface(Display, Surface, 51, 71));
+    EXPECT_EQ(GetError(), EGL_BAD_NATIVE_WINDOW);
+    EGLint width = 0, height = 0;
+    ASSERT_TRUE(QuerySurface(Display, Surface, EGL_WIDTH, &width));
+    ASSERT_TRUE(QuerySurface(Display, Surface, EGL_HEIGHT, &height));
+    EXPECT_EQ(width, 17);
+    EXPECT_EQ(height, 23);
+}
+
 TEST_F(FrontendEGLThreadLifetime, ThreadExitReleasesCurrentContextForAnotherThread) {
     using namespace MG_Impl::EGLImpl;
     const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
@@ -105,6 +148,28 @@ TEST_F(FrontendEGLThreadLifetime, ThreadExitReleasesCurrentContextForAnotherThre
     std::thread worker([&] { EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, context)); });
     worker.join();
 
+    EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+}
+
+TEST_F(FrontendEGLThreadLifetime, PreBindQueriesDoNotRegisterTheExitGuardEarly) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_NE(context, EGL_NO_CONTEXT);
+    bool released = false;
+    std::thread worker([&] {
+        EXPECT_FALSE(HasLocalCurrentContext());
+        EXPECT_TRUE(ReleaseThread());
+        // Destructors registered before the first bind must observe a released EGL binding.
+        struct Observer {
+            bool& released;
+            ~Observer() { released = MG_Impl::EGLImpl::GetCurrentContext() == EGL_NO_CONTEXT; }
+        };
+        thread_local Observer observer{released};
+        EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+        EXPECT_TRUE(HasLocalCurrentContext());
+    });
+    worker.join();
+    EXPECT_TRUE(released);
     EXPECT_TRUE(MakeCurrent(Display, Surface, Surface, context));
 }
 

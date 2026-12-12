@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/BackendObject.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -40,9 +41,16 @@ namespace MobileGL::MG_Backend {
     Bool BackendObject::CreateEGLWindowSurfaceOnDisplay(EGLDisplay display, EGLSurface surface,
                                                         const WindowHandle& handle) {
         const auto lock = m_egl.Lock();
+        const WindowHandle previousWindow = m_egl.CurrentWindowHandle();
         const auto previous = m_egl.SetRegistrationDisplay(display);
         const Bool created = CreateEGLWindowSurface(surface, handle);
         m_egl.SetRegistrationDisplay(previous);
+        // Activation can fail after registration. The frontend discards the
+        // new handle on failure, so no later destroy call will reach us.
+        if (!created) {
+            m_egl.ReleaseSurface(surface);
+            m_egl.SetWindowHandle(previousWindow);
+        }
         return created;
     }
 
@@ -52,6 +60,7 @@ namespace MobileGL::MG_Backend {
         const auto previous = m_egl.SetRegistrationDisplay(display);
         const Bool created = CreateEGLPbufferSurface(surface, width, height);
         m_egl.SetRegistrationDisplay(previous);
+        if (!created) m_egl.ReleaseSurface(surface);
         return created;
     }
 

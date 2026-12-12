@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/BackendObject_DirectGLES.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -84,15 +85,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     private:
         void UpdateDynamicBackendParameters();
         Bool InitPbufferSurface(EGLint width, EGLint height) override;
-        void OnEGLSurfaceReleased(EGLSurface surface) override;
         void OnEGLSurfaceForgotten(EGLSurface surface) override;
-        // An existing native surface for the client surface being activated, re-bound; false when
-        // there is none yet (the caller creates it).
-        Bool RebindNativeSurfaceFor(EGLSurface surface);
-        // EGL: creating a surface does not change what is current. The creation bound the new
-        // surface natively; put the previous one back for the context that held it.
-        void RestoreSurfaceAfterCreation(EGLSurface previousNativeDraw);
-
         struct ContextIdentity {
             Uint64 Token;
             Uint64 ShareGroup;

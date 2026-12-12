@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/BackendObject_DirectGLES.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -29,67 +30,9 @@
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace {
-        Bool UsesLocalEGLContexts() {
-            return true;
-        }
-
         Bool IsReleaseCurrentRequest(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
             (void)dpy;
             return draw == EGL_NO_SURFACE && read == EGL_NO_SURFACE && ctx == EGL_NO_CONTEXT;
-        }
-
-        // ID-54 / ID-67 (v1, under ID-52/ID-59's grant for this file). Which VIRTUAL (dpy, draw,
-        // read, ctx) the process's one native ES context is currently bound FOR, on the apply
-        // thread. DirectGLES has one native context and one native surface (g_Context, g_Surface)
-        // whatever virtual handles the client uses, so "is a native eglMakeCurrent needed" is never
-        // "is the native triple different" - it is "did the VIRTUAL context change":
-        // DirectGLES::MakeCurrent is also where the seven caches that describe the frontend context
-        // are invalidated, and a different virtual context needs them invalidated even though the
-        // driver binds the same triple. ID-67: a make-current with a DIFFERENT tuple is a real
-        // native bind (and a caps republish, ServerLoop's half); an IDENTICAL one is neither.
-        //
-        // Three states. NotBound: the next bind is native. FreshFromSurfaceCreation: the surface's
-        // own creation (InitPbufferSurface / InitWindowSurface) bound natively and invalidated, and
-        // no virtual tuple has claimed that bind yet - the first tuple adopts it, which is the
-        // "2 -> 1 native binds per process" of round 3. BoundForTuple: bound and invalidated for
-        // the recorded tuple; only that exact tuple may skip. Process-wide like the native state it
-        // mirrors; under split exactly one DirectGLES object exists (the server's), and only the
-        // apply thread reaches these.
-        enum class NativeBindState : Uint8 {
-            NotBound,
-            FreshFromSurfaceCreation,
-            BoundForTuple
-        };
-        NativeBindState g_nativeBindState = NativeBindState::NotBound;
-        EGLDisplay g_nativeBoundDpy = EGL_NO_DISPLAY;
-        EGLSurface g_nativeBoundDraw = EGL_NO_SURFACE;
-        EGLSurface g_nativeBoundRead = EGL_NO_SURFACE;
-        EGLContext g_nativeBoundCtx = EGL_NO_CONTEXT;
-
-        void NoteNativeContextGone() {
-            g_nativeBindState = NativeBindState::NotBound;
-        }
-        void NoteNativeContextFreshFromSurfaceCreation() {
-            g_nativeBindState = NativeBindState::FreshFromSurfaceCreation;
-        }
-        void NoteNativeBoundFor(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
-            g_nativeBindState = NativeBindState::BoundForTuple;
-            g_nativeBoundDpy = dpy;
-            g_nativeBoundDraw = draw;
-            g_nativeBoundRead = read;
-            g_nativeBoundCtx = ctx;
-        }
-        Bool NativeBindCanBeSkippedFor(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
-            switch (g_nativeBindState) {
-            case NativeBindState::NotBound:
-                return false;
-            case NativeBindState::FreshFromSurfaceCreation:
-                return true;
-            case NativeBindState::BoundForTuple:
-                return g_nativeBoundDpy == dpy && g_nativeBoundDraw == draw && g_nativeBoundRead == read &&
-                       g_nativeBoundCtx == ctx;
-            }
-            return false;
         }
 
         void ClearGLErrors(const MG_External::GLESFunctionsTable& gl) {
@@ -962,32 +905,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DestroyEGLContext();
     }
 
-    Bool BackendObject_DirectGLES::RebindNativeSurfaceFor(EGLSurface surface) {
-        const auto it = m_nativeSurfaces.find(surface);
-        if (it == m_nativeSurfaces.end()) return false;
-        if (DirectGLES::BindSessionSurface(it->second)) return true;
-        // The session no longer owns it (destroyed with a window loss): forget and recreate.
-        m_nativeSurfaces.erase(it);
-        return false;
-    }
-
-    void BackendObject_DirectGLES::RestoreSurfaceAfterCreation(EGLSurface previousNativeDraw) {
-        // The ACTIVE CONTEXT's own surface, exactly: the creation's bind attached the new surface to
-        // whichever context the session had bound (often another window's thread), and putting back
-        // "the surface activated last" instead re-attached THAT context to a third window's surface -
-        // a desktop drawing into and reading back from the panel's pbuffer.
-        if (previousNativeDraw == EGL_NO_SURFACE) return;
-        if (!DirectGLES::BindSessionSurface(previousNativeDraw)) return;
-        for (const auto& [client, native] : m_nativeSurfaces) {
-            if (native != previousNativeDraw) continue;
-            (void)EGLRegistry().AdoptActiveSurface(client);
-            break;
-        }
-    }
-
     Bool BackendObject_DirectGLES::InitWindowSurface() {
         const EGLSurface activating = EGLRegistry().ActivatingSurface();
-        if (UsesLocalEGLContexts() && activating != EGL_NO_SURFACE) {
+        if (activating != EGL_NO_SURFACE) {
             if (m_nativeSurfaces.find(activating) != m_nativeSurfaces.end()) return true;
             EGLSurface native = EGL_NO_SURFACE;
             auto window = reinterpret_cast<NativeWindowType>(EGLRegistry().CurrentWindowHandle().Handle);
@@ -995,28 +915,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_nativeSurfaces[activating] = native;
             return true;
         }
-        if (RebindNativeSurfaceFor(activating)) return true;
-        // A suspended surface whose placeholder went: another placeholder - never the window, which
-        // is gone.
-        if (std::find(m_suspendedWindowSurfaces.begin(), m_suspendedWindowSurfaces.end(), activating) !=
-            m_suspendedWindowSurfaces.end()) {
-            const EGLSurface placeholder = DirectGLES::CreateSessionPbuffer(1, 1);
-            if (placeholder == EGL_NO_SURFACE || !DirectGLES::BindSessionSurface(placeholder)) {
-                MGLOG_E("DirectGLES: no placeholder for the suspended window surface %p",
-                        reinterpret_cast<void*>(activating));
-                return false;
-            }
-            m_nativeSurfaces[activating] = placeholder;
-            return true;
-        }
-        // Only use EGL for now
         auto nativeWindow = reinterpret_cast<NativeWindowType>(EGLRegistry().CurrentWindowHandle().Handle);
         if (!DirectGLES::InitWindowSurface(nativeWindow)) {
             MGLOG_E("Failed to initialize window surface for DirectGLES backend");
             return false;
-        }
-        if (activating != EGL_NO_SURFACE) {
-            m_nativeSurfaces[activating] = DirectGLES::CurrentSessionDrawSurface();
         }
         return true;
     }
@@ -1089,17 +991,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        // ---- P14 S4: A SECOND SURFACE NO LONGER TEARS THE CONTEXT DOWN. ----
-        //
-        // This used to be `DestroyEGLContext(); ResetEGLRuntimeState();` whenever a surface was
-        // created while another was active, i.e. every pbuffer -> window -> pbuffer switch destroyed
-        // the native context - and with it every buffer, texture and program the application had
-        // built. The native context now belongs to the (session, context token) tuple the backend
-        // resolves, and creating a surface for it only adds a surface: the tuple keeps its context
-        // and its objects. ResetRuntimeState still runs because the registry's per-surface
-        // bookkeeping (which surface is active, which threads made it current) does describe the
-        // surface that is being replaced.
-        if (UsesLocalEGLContexts()) return BackendObject::CreateEGLWindowSurface(surface, handle);
         return BackendObject::CreateEGLWindowSurface(surface, handle);
     }
 
@@ -1116,24 +1007,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
 
-        // P14 S4: as for the window surface above - the native context is the (session, context
-        // token) tuple's and survives a surface switch. This used to be DestroyEGLContext().
-        if (UsesLocalEGLContexts()) return BackendObject::CreateEGLPbufferSurface(surface, width, height);
-        const EGLSurface previous = egl.HasActiveSurface() ? egl.ActiveSurface() : EGL_NO_SURFACE;
-        const EGLSurface previousNativeDraw = DirectGLES::CurrentContextDrawSurface();
-
-        // ID-54 / ID-67: as for the window surface - InitPbufferSurface bound natively. The pull
-        // arm below is the original statement, byte for byte (G1).
-        const Bool created = BackendObject::CreateEGLPbufferSurface(surface, width, height);
-        if (created && previous != EGL_NO_SURFACE && previous != surface) {
-            RestoreSurfaceAfterCreation(previousNativeDraw);
-            NoteNativeContextGone();
-        } else if (created) {
-            NoteNativeContextFreshFromSurfaceCreation();
-        } else {
-            NoteNativeContextGone();
-        }
-        return created;
+        return BackendObject::CreateEGLPbufferSurface(surface, width, height);
     }
 
     Bool BackendObject_DirectGLES::ResizeEGLWindowSurface(EGLSurface surface, Uint32 width, Uint32 height) {
@@ -1144,7 +1018,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return BackendObject::ResizeEGLWindowSurface(surface, width, height);
         }
         // Replacing a current pbuffer requires a bind on its owning thread.
-        if (UsesLocalEGLContexts() && EGLRegistry().IsCurrentOnOtherThread(surface)) return false;
+        if (EGLRegistry().IsCurrentOnOtherThread(surface)) return false;
         const EGLint w = static_cast<EGLint>(std::max<Uint32>(width, 1));
         const EGLint h = static_cast<EGLint>(std::max<Uint32>(height, 1));
         const EGLSurface replacement = DirectGLES::CreateSessionPbuffer(w, h);
@@ -1162,19 +1036,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Bool BackendObject_DirectGLES::InitPbufferSurface(EGLint width, EGLint height) {
         const EGLSurface activating = EGLRegistry().ActivatingSurface();
-        if (UsesLocalEGLContexts() && activating != EGL_NO_SURFACE) {
+        if (activating != EGL_NO_SURFACE) {
             if (m_nativeSurfaces.find(activating) != m_nativeSurfaces.end()) return true;
             EGLSurface native = EGL_NO_SURFACE;
             if (!DirectGLES::InitPbufferSurface(width, height, &native)) return false;
             m_nativeSurfaces[activating] = native;
             return true;
         }
-        if (RebindNativeSurfaceFor(activating)) return true;
-        if (!DirectGLES::InitPbufferSurface(width, height)) return false;
-        if (activating != EGL_NO_SURFACE) {
-            m_nativeSurfaces[activating] = DirectGLES::CurrentSessionDrawSurface();
-        }
-        return true;
+        return DirectGLES::InitPbufferSurface(width, height);
     }
 
     void BackendObject_DirectGLES::RegisterEGLContext(EGLContext context, Uint64 token, Uint64 shareGroup) {
@@ -1216,7 +1085,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (!DirectGLES::ReleaseCurrent()) {
                 return false;
             }
-            NoteNativeContextGone();
             return BackendObject::MakeEGLCurrent(dpy, draw, read, ctx);
         }
 
@@ -1266,7 +1134,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         if (!BackendObject::MakeEGLCurrent(dpy, draw, read, ctx)) {
             (void)DirectGLES::ReleaseCurrent();
-            NoteNativeContextGone();
             return false;
         }
         return true;
@@ -1307,7 +1174,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void BackendObject_DirectGLES::ReleaseEGLResources() {
         const auto lock = EGLRegistry().Lock();
         DestroyEGLContext();
-        NoteNativeContextGone();
         m_suspendedWindowSurfaces.clear();
         BackendObject::ReleaseEGLResources();
     }
@@ -1333,7 +1199,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             m_suspendedWindowSurfaces.push_back(client);
         }
         // The native binding moved onto the placeholder: the next make-current binds for real.
-        NoteNativeContextGone();
         MGLOG_I("DirectGLES: %zu window surface(s) on server window %p now draw into placeholder pbuffers; the "
                 "contexts and their objects stay",
                 onWindow.size(), window);
@@ -1356,7 +1221,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (surface == EGL_NO_SURFACE) return false;
             native->second = surface;
         }
-        NoteNativeContextGone();
         MGLOG_I("DirectGLES: %zu suspended window surface(s) rebuilt on server window %p (%ux%u)", suspended.size(),
                 window, width, height);
         return true;
@@ -1380,15 +1244,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 published;
         }
         return published;
-    }
-
-    void BackendObject_DirectGLES::OnEGLSurfaceReleased(EGLSurface surface) {
-        // P14: releasing a surface releases THAT SURFACE (OnEGLSurfaceForgotten), never the
-        // contexts. This used to be DestroyEGLContext() - every native context of the session, with
-        // every object the client had built - which a multi-window client hit on its first closed
-        // popup.
-        (void)surface;
-        NoteNativeContextGone();
     }
 
     void BackendObject_DirectGLES::OnEGLSurfaceForgotten(EGLSurface surface) {

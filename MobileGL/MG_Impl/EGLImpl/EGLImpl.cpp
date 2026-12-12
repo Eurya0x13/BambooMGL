@@ -107,13 +107,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         // Teardown-ish entry points keep using GetState() and fail benignly
         // when MobileGL is not initialized.
         //
-        // Bringing MobileGL up dials its server, and with none reachable that waits out the
-        // bring-up's whole budget. So it is not attempted then: the entry point fails at once, as
-        // it would on any implementation without a display to offer.
         EGLStateContext* GetStateEnsureInitialized() {
-            if (!MG_State::pEGLContext && !MobileGL::ImplementationAvailable()) {
-                return nullptr;
-            }
             MobileGL::EnsureInitialized();
             return GetState();
         }
@@ -132,16 +126,18 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return *mutex;
         }
 
-        struct EGLThreadBinding {
-            Bool Bound = false;
-            ~EGLThreadBinding() {
-                if (Bound) (void)ReleaseThread();
-            }
-        };
+        constinit thread_local Bool t_eglBound = false;
 
-        EGLThreadBinding& ThreadBinding() {
-            thread_local EGLThreadBinding binding;
-            return binding;
+        void MarkThreadBound() {
+            // Register only after MakeCurrent initializes the GL context owner.
+            // A query or release on an unbound thread must not reverse their destruction order.
+            struct BindingGuard {
+                ~BindingGuard() {
+                    if (t_eglBound) (void)ReleaseThread();
+                }
+            };
+            thread_local BindingGuard guard;
+            t_eglBound = true;
         }
 
         class ScopedEGLObjectShareGroup {
@@ -173,7 +169,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     Bool HasLocalCurrentContext() {
         if (MG_State::SingleGLThreadState()) return true;
-        return ThreadBinding().Bound;
+        return t_eglBound;
     }
 
     std::recursive_mutex* LockGLCommands(Bool bindStream, Bool keepIndexedDrawBatch) {
@@ -424,6 +420,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     EGLSurface CreateWindowSurface(EGLDisplay dpy, EGLConfig config, NativeWindowType window,
                                    const EGLint* attrib_list) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_NO_SURFACE;
@@ -431,7 +428,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #if MOBILEGL_WAYLAND_WINDOWS
         if (RefuseGbmWindow(state, dpy)) return EGL_NO_SURFACE;
         {
-            const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
             EGLSurface waylandSurface = EGL_NO_SURFACE;
             if (CreateWaylandWindowSurface(state, dpy, config, ToVoidHandle(window), /*platformWindow=*/false,
                                            &waylandSurface)) {
@@ -566,34 +562,33 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLContext CreateContext(EGLDisplay dpy, EGLConfig config, EGLContext shareCtx, const EGLint* attrib_list) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_NO_CONTEXT;
         }
-        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         // The API the context is for, as the dispatcher reports it (SetDispatcherCurrentApiHook):
         // an ES context made without an eglBindAPI - or with one of the default - is an ES context.
         if (const auto currentApi = g_dispatcherCurrentApi.load()) {
             const EGLenum api = currentApi();
             if (api == EGL_OPENGL_API || api == EGL_OPENGL_ES_API) state->SetBoundAPI(api);
         }
-        constexpr Bool splitClient = false;
         EGLContext context =
             state->CreateContext(dpy, config, shareCtx, attrib_list, true, ResetNotificationAvailable());
         if (context == EGL_NO_CONTEXT) {
             return EGL_NO_CONTEXT;
         }
-        if (!splitClient) {
-            auto* backend = MG_Backend::pActiveBackendObject.get();
-            const Uint64 group = state->GetContextShareGroupToken(context);
-            if (backend) backend->RegisterEGLContext(context, state->GetContextClientToken(context), group);
-            const ScopedEGLObjectShareGroup scope(backend, group);
-            (void)state->BuildContextGLState(context);
-        }
+        auto* backend = MG_Backend::pActiveBackendObject.get();
+        const Uint64 group = state->GetContextShareGroupToken(context);
+        if (backend) backend->RegisterEGLContext(context, state->GetContextClientToken(context), group);
+        const ScopedEGLObjectShareGroup scope(backend, group);
+        (void)state->BuildContextGLState(context);
         return context;
     }
 
     EGLBoolean Initialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+        // Serialize backend initialization and frontend publication with Terminate.
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetStateEnsureInitialized();
         if (!state) {
             return EGL_FALSE;
@@ -616,11 +611,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLDisplay GetDisplay(NativeDisplayType display) {
-        // Before the bring-up, which would wait for a configured server that is not there: no
-        // display is better than one that cannot draw, and the caller may have another EGL.
-        if (!MobileGL::ImplementationAvailable()) {
-            return EGL_NO_DISPLAY;
-        }
         auto* state = GetStateEnsureInitialized();
         if (!state) {
             return EGL_NO_DISPLAY;
@@ -670,7 +660,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
                 }
             }
             (void)state->MakeCurrent(dpy, draw, read, ctx);
-            ThreadBinding().Bound = false;
+            t_eglBound = false;
             MG_State::ReleaseSingleGLThread();
             MGLOG_D("eglMakeCurrent release succeeded thread=%s", threadId.c_str());
             FinishReapedContexts(state);
@@ -703,8 +693,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return EGL_FALSE;
         }
         (void)state->MakeCurrent(dpy, draw, read, ctx);
-        // Construct the guard after GL-state TLS so it releases the EGL binding first at exit.
-        ThreadBinding().Bound = true;
+        MarkThreadBound();
         MG_State::CacheSingleGLThread();
         MGLOG_D("eglMakeCurrent attach succeeded thread=%s dpy=%p draw=%p read=%p ctx=%p", threadId.c_str(), dpy, draw,
                 read, ctx);
@@ -713,25 +702,16 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLBoolean DestroyContext(EGLDisplay dpy, EGLContext ctx) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
         }
-        // Under the operation lock, like every GL call: what ends here writes records.
-        const std::lock_guard<std::recursive_mutex> destroyLock(EGLOperationMutex());
         BambooMGL_Backend::IndexedDrawBatch::Invalidate();
-        // P14 S1. Read BEFORE the client's own book drops the context: after DestroyContext
-        // the handle no longer resolves and the token is unrecoverable. The frame is sent
-        // AFTER the client's state machine has accepted the destroy, so one EGL refused never
-        // reaches the server - the two ends stay in step without the server having to guess why
-        // a token vanished.
+        // Retain the identity and state until backend cleanup, even if the
+        // frontend immediately retires the context handle.
         const Uint64 contextToken = state->GetContextClientToken(ctx);
         const Uint64 shareGroupToken = state->GetContextShareGroupToken(ctx);
-        // A LOST CONTEXT IS DESTROYED IN SILENCE. Its objects die here, and a death that reached
-        // the wire would land on whichever session is current now - a fresh one after a recovery,
-        // which never created them.
-        // The context's GL state, held across the book's drop so that its objects end in
-        // FinishContextDestroy, under the context's own binding, rather than inside EGLState.
         SharedPtr<MG_State::GLState::GLContext> glState = state->GetContextGLState(ctx);
         Bool deferred = false;
         if (!state->DestroyContext(dpy, ctx, &deferred)) {
@@ -811,7 +791,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         BambooMGL_Backend::IndexedDrawBatch::Invalidate();
         MG_State::ReleaseSingleGLThread();
-        ThreadBinding().Bound = false;
+        t_eglBound = false;
         if (!MG_State::pEGLContext) {
             EGLStateContext::ResetThreadAPI();
             return EGL_TRUE;
@@ -962,7 +942,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             case EGL_EXTENSIONS:
                 return kClientExtensionString;
             default:
-                if (auto* state = MG_State::pEGLContext.get()) state->SetError(EGL_BAD_PARAMETER);
+                EGLStateContext::SetError(EGL_BAD_PARAMETER);
                 return nullptr;
             }
         }
@@ -1016,6 +996,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLSurface CreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLint* attrib_list) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_NO_SURFACE;
@@ -1029,6 +1010,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
         auto* backendObject = GetBackendObject(state);
         if (!backendObject) {
+            state->DestroySurface(dpy, surface);
             return EGL_NO_SURFACE;
         }
         if (!backendObject->CreateEGLPbufferSurfaceOnDisplay(dpy, surface, width, height)) {
@@ -1461,6 +1443,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
 
     EGLSurface CreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig config, void* native_window,
                                            const EGLAttrib* attrib_list) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_NO_SURFACE;
@@ -1468,7 +1451,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #if MOBILEGL_WAYLAND_WINDOWS
         if (RefuseGbmWindow(state, dpy)) return EGL_NO_SURFACE;
         {
-            const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
             EGLSurface waylandSurface = EGL_NO_SURFACE;
             if (CreateWaylandWindowSurface(state, dpy, config, native_window, /*platformWindow=*/true,
                                            &waylandSurface)) {
@@ -1517,11 +1499,13 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLBoolean ResizePlatformWindowSurface(EGLDisplay dpy, EGLSurface surface, EGLint width, EGLint height) {
+        const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
         auto* state = GetState();
         if (!state) {
             return EGL_FALSE;
         }
-        if (!state->ResizeSurface(dpy, surface, width, height)) {
+        if (!state->ValidateSurfaceOnDisplay(dpy, surface)) {
+            state->SetError(state->ValidateSurface(surface) ? EGL_BAD_MATCH : EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
         auto* backendObject = GetBackendObject(state);
@@ -1535,7 +1519,9 @@ namespace MobileGL::MG_Impl::EGLImpl {
             state->SetError(EGL_BAD_NATIVE_WINDOW);
             return EGL_FALSE;
         }
-        return EGL_TRUE;
+        // A replacement drawable may be rejected while another thread owns it.
+        // Report the new extent only after the backend accepts it.
+        return state->ResizeSurface(dpy, surface, width, height) ? EGL_TRUE : EGL_FALSE;
     }
 
     EGLSurface CreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config, void* native_pixmap,
