@@ -211,8 +211,25 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
             if (target != GL_DRAW_FRAMEBUFFER && id) ++active->readBinds;
             active->bind(target, id);
         };
+        GLuint alternate = 0;
+        glGenBuffers(1, &alternate);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, alternate);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kIndices), kIndices, GL_STATIC_DRAW);
         ClearTo(0, 0, 1, 1);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ebo);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        EXPECT_TRUE(Batch::Current().nativeBindingsReady);
+        MobileGL::Uint64 hits = 0;
+        Batch::Current().incrementalDrawCount = &hits;
+        for (int i = 0; i < 256; ++i) {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (i & 1) ? m_ebo : alternate);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        }
+        Batch::Current().incrementalDrawCount = nullptr;
+        RecordProperty("deferred_read_hits", std::to_string(hits));
+        EXPECT_EQ(hits, 256u);
         EXPECT_EQ(hook.readBinds, 0u);
         std::array<GLubyte, 4> pixel{};
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
@@ -221,6 +238,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
         BindDefaultFramebuffer();
         ExpectLeft(ReadPixels(Gl().Width(), Gl().Height()), "green", "independent draw framebuffer");
         EXPECT_EQ(FirstGLError(), GL_NO_ERROR);
+        glDeleteBuffers(1, &alternate);
         glDeleteFramebuffers(1, &readFbo);
         glDeleteTextures(1, &texture);
     }
@@ -704,6 +722,76 @@ void main() { outColor = color; }
         glDeleteProgram(program);
     }
 
+    TEST_F(IndexedDrawFamilyScenario, AliasedUniformBlocksFollowOnlyChangedBindingPoints) {
+        if (!Ready()) GTEST_SKIP();
+        namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
+        Batch::BindingChanges mask;
+        mask.NoteUniformBinding(63);
+        EXPECT_TRUE(mask.UniformBindingChanged(63));
+        EXPECT_FALSE(mask.UniformBindingChanged(0));
+        EXPECT_FALSE(mask.UniformBindingChanged(64));
+        mask.NoteUniformBinding(64);
+        EXPECT_TRUE(mask.UniformBindingChanged(0));
+        EXPECT_TRUE(mask.UniformBindingChanged(65));
+
+        std::string error;
+        const GLuint program = CompileProgram(kVertexSource, R"(#version 330 core
+layout(std140) uniform First { vec4 a; };
+layout(std140) uniform Second { vec4 b; };
+layout(std140) uniform Third { vec4 c; };
+out vec4 outColor;
+void main() { outColor = vec4(a.r, b.g, c.b, 1.0); }
+)",
+                                              &error);
+        ASSERT_NE(program, 0u) << error;
+        BindDefaultFramebuffer();
+        glUseProgram(program);
+        glUniformBlockBinding(program, glGetUniformBlockIndex(program, "First"), 0);
+        glUniformBlockBinding(program, glGetUniformBlockIndex(program, "Second"), 3);
+        glUniformBlockBinding(program, glGetUniformBlockIndex(program, "Third"), 3);
+        GLint alignment = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignment);
+        const GLsizeiptr stride = std::max(alignment, 16);
+        const float zero[] = {0, 0, 0, 0}, one[] = {1, 1, 1, 1};
+        GLuint ubo = 0;
+        glGenBuffers(1, &ubo);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, 2 * stride, nullptr, GL_STATIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(zero), zero);
+        glBufferSubData(GL_UNIFORM_BUFFER, stride, sizeof(one), one);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 0, sizeof(zero));
+        glBindBufferRange(GL_UNIFORM_BUFFER, 3, ubo, 0, sizeof(zero));
+        glViewport(0, 0, Gl().Width(), Gl().Height());
+        ClearTo(0, 0, 0, 1);
+        auto draw = [] { glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr); };
+        draw();
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+        ASSERT_TRUE(Batch::Current().nativeBindingsReady);
+        for (bool both : {false, true}) {
+            draw();
+            glBindBufferRange(GL_UNIFORM_BUFFER, 3, ubo, both ? 0 : stride, sizeof(one));
+            if (both) glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, stride, sizeof(one));
+            const auto& changes = Batch::Current().bindingChanges;
+            EXPECT_EQ(changes.UniformBindingChanged(0), both);
+            EXPECT_TRUE(changes.UniformBindingChanged(3));
+            EXPECT_FALSE(changes.UniformBindingChanged(1));
+            MobileGL::Uint64 hits = 0;
+            Batch::Current().incrementalDrawCount = &hits;
+            draw();
+            Batch::Current().incrementalDrawCount = nullptr;
+            EXPECT_EQ(hits, 1u);
+            EXPECT_FALSE(changes.Any());
+            std::array<GLubyte, 4> pixel{};
+            glReadPixels(Gl().Width() / 4, Gl().Height() / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+            const std::array<GLubyte, 4> red{255, 0, 0, 255}, cyan{0, 255, 255, 255};
+            EXPECT_EQ(pixel, both ? red : cyan);
+        }
+        glUseProgram(0);
+        glDeleteBuffers(1, &ubo);
+        glDeleteProgram(program);
+        EXPECT_EQ(FirstGLError(), GL_NO_ERROR);
+    }
+
     TEST_F(IndexedDrawFamilyScenario, OneVaoUpdatesResidentVertexIndexAndUniformRanges) {
         if (!Ready()) GTEST_SKIP();
         namespace Batch = BambooMGL_Backend::IndexedDrawBatch;
@@ -763,14 +851,14 @@ void main() { outColor = color; }
 
         ASSERT_TRUE(Batch::Current().nativeBindingsReady);
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], 0, sizeof(green));
-        EXPECT_FALSE(Batch::Current().bindingChanges.uniforms);
+        EXPECT_FALSE(Batch::Current().bindingChanges.uniformBindings);
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, 0);
         EXPECT_EQ(glGetError(), GL_INVALID_VALUE);
-        EXPECT_FALSE(Batch::Current().bindingChanges.uniforms);
+        EXPECT_FALSE(Batch::Current().bindingChanges.uniformBindings);
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, sizeof(green));
-        EXPECT_TRUE(Batch::Current().bindingChanges.uniforms);
+        EXPECT_TRUE(Batch::Current().bindingChanges.uniformBindings);
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffers[2], spacing, sizeof(green));
-        EXPECT_TRUE(Batch::Current().bindingChanges.uniforms);
+        EXPECT_TRUE(Batch::Current().bindingChanges.uniformBindings);
         draw(false);
 
         struct Count {

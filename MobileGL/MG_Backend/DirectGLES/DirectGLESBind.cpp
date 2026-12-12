@@ -650,12 +650,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             };
         }
 
-        Bool SyncIndexedUniformRanges(const PreparedIndexedDraw& prepared) {
+        Bool SyncIndexedUniformRanges(const PreparedIndexedDraw& prepared, const BindingChanges& changes,
+                                      Bool contentChanged) {
             const auto& blocks = prepared.backendProgram->GetUniformBlockBackendIndices();
             auto& context = *prepared.frontendContext;
             for (Uint i = 0; i < blocks.size(); ++i) {
                 if (blocks[i] < 0) continue;
                 const Uint binding = prepared.frontendProgram->GetUniformBlockBinding(i);
+                // Multiple blocks may share a frontend point. A mapped write can affect any of them.
+                if (!contentChanged && !changes.UniformBindingChanged(binding)) continue;
                 if (binding >= context.GetTouchedBufferBindingPointCount(BufferTarget::Uniform)) continue;
                 const auto& point = context.GetBufferBindingPoint(BufferTarget::Uniform, binding);
                 auto* buffer = point.GetBoundObject().get();
@@ -767,8 +770,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
             }
             if (changes.Any() && prepared.hasGpuWriteTargets) return false;
-            if (uniformDataChanged || changes.uniforms) {
-                if (!SyncIndexedUniformRanges(prepared)) return false;
+            if (uniformDataChanged || changes.uniformBindings) {
+                if (!SyncIndexedUniformRanges(prepared, changes, uniformDataChanged)) return false;
             }
             const Bool vertexBindingsChanged = changes.vertices || changes.indices;
             if (changes.Any()) {
@@ -819,8 +822,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return twin && twin->IsDrawSyncClean(*texture);
         }
 
-        Bool DrawFramebufferReady(FramebufferTarget target) {
-            const auto* framebuffer = FramebufferImpl::BoundFramebuffer(target);
+        Bool DrawFramebufferReady() {
+            // A separate read target can remain unrealized until a read, copy or blit.
+            const auto* framebuffer = FramebufferImpl::BoundFramebuffer(FramebufferTarget::Draw);
             if (!framebuffer) return false;
             if (framebuffer->IsDefaultFramebuffer()) return true;
             const auto* twin = framebuffer->BackendFramebuffer().get();
@@ -841,8 +845,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             (1u << static_cast<Uint32>(ShaderStage::Vertex)) | (1u << static_cast<Uint32>(ShaderStage::Fragment));
         if (!program || !frontendProgram || !program->IsBackendProgramUsable() || program->RoutesViewportIndex() ||
             (frontendProgram->GetLinkedStageMask() & ~stages) || MG_State::pGLContext->IsTransformFeedbackActive() ||
-            !keys.imageUnits.empty() || !VertexArrayImpl::BoundIndexBuffer() ||
-            !DrawFramebufferReady(FramebufferTarget::Draw) || !DrawFramebufferReady(FramebufferTarget::Read))
+            !keys.imageUnits.empty() || !VertexArrayImpl::BoundIndexBuffer() || !DrawFramebufferReady())
             return;
         if (program->NarrowIntegerSeeds().pushed8 || program->NarrowIntegerSeeds().pushed16) return;
         for (const auto& binding : keys.sampledTextures) {

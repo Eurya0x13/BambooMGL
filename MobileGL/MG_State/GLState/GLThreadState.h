@@ -21,9 +21,20 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
         MobileGL::Uint64 vertexArray = 0;
         MobileGL::Uint32 vertices = 0;
         bool indices = false;
-        bool uniforms = false;
+        MobileGL::Uint64 uniformBindings = 0;
 
-        bool Any() const { return vertices || indices || uniforms; }
+        static constexpr MobileGL::Uint64 AllUniformBindings = ~MobileGL::Uint64{0};
+
+        void NoteUniformBinding(MobileGL::Uint index) {
+            uniformBindings |= index < 64 ? MobileGL::Uint64{1} << index : AllUniformBindings;
+        }
+
+        bool UniformBindingChanged(MobileGL::Uint index) const {
+            return uniformBindings == AllUniformBindings ||
+                   (index < 64 && (uniformBindings & (MobileGL::Uint64{1} << index)));
+        }
+
+        bool Any() const { return vertices || indices || uniformBindings; }
     };
 
     struct State {

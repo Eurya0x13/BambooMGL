@@ -51,8 +51,8 @@ namespace BambooMGL_Backend::IndexedDrawBatch {
         changes.indices |= indices;
     }
 
-    inline void NoteUniformBinding() {
+    inline void NoteUniformBinding(MobileGL::Uint index) {
         auto& batch = Current();
-        if (batch.nativeBindingsReady) batch.bindingChanges.uniforms = true;
+        if (batch.nativeBindingsReady) batch.bindingChanges.NoteUniformBinding(index);
     }
 } // namespace BambooMGL_Backend::IndexedDrawBatch

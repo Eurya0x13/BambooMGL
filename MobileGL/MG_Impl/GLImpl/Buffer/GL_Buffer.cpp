@@ -1613,7 +1613,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (buffer == 0) {
             point.Bind(nullptr);
             point.SetRange(Range1D(0, 0));
-            if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding();
+            if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding(index);
             GetBufferBindingSlot(bufferTarget).Bind(nullptr);
             return;
         }
@@ -1629,7 +1629,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         } else {
             point.ClearRange();
         }
-        if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding();
+        if (target == GL_UNIFORM_BUFFER && point.GetVersion() != previousVersion) batch::NoteUniformBinding(index);
         // Also the generic binding point, exactly as BindBufferBase (GL 4.6 core 6.1.1).
         GetBufferBindingSlot(bufferTarget).Bind(bufferObject);
     }
