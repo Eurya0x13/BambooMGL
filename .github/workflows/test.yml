@@ -178,7 +178,7 @@ jobs:
     name: Android ARM64 Release
     runs-on: ubuntu-24.04
     env:
-      NDK_VERSION: 30.0.16138531
+      NDK_VERSION: 30.0.16248370
     steps:
       - uses: actions/checkout@v6
       - name: Check out build dependencies
@@ -188,12 +188,15 @@ jobs:
       - uses: lukka/get-cmake@v4.3.3
         with:
           cmakeVersion: 3.31.10
-      - name: Install the launcher NDK
+      - name: Install the stable Android NDK
         run: |
-          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" ]]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 "ndk;$NDK_VERSION"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [[ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           fi
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
       - name: Build the GLES library
         run: |
           cmake -S . -B build-android -G Ninja \
