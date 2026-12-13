@@ -35,6 +35,7 @@
 #include <unordered_set>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#include <MG_Backend/AndroidWindowSwap.h>
 #endif
 #if defined(__unix__) || defined(__linux__) || defined(__ANDROID__)
 #include <time.h>
@@ -536,12 +537,19 @@ namespace MobileGL::MG_Impl::EGLImpl {
             }
         }
 #endif
-        const Bool swapped = damage.IsFull() ? backendObject->SwapEGLBuffers(dpy, draw)
-                                             : backendObject->SwapEGLBuffersWithDamage(dpy, draw, damage);
+        const auto submit = [&] {
+            return damage.IsFull() ? backendObject->SwapEGLBuffers(dpy, draw)
+                                   : backendObject->SwapEGLBuffersWithDamage(dpy, draw, damage);
+        };
+#if defined(__ANDROID__)
+        const Bool swapped = BambooMGL_Backend::AndroidWindowSwap::Submit(submit, *state);
+#else
+        const Bool swapped = submit();
+        if (!swapped) state->SetError(EGL_BAD_SURFACE);
+#endif
         if (!swapped) {
             MGLOG_E_ONCE("eglSwapBuffers failed on thread=%s dpy=%p draw=%p", CurrentThreadIdString().c_str(), dpy,
                          draw);
-            state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
 #if MOBILEGL_WAYLAND_WINDOWS

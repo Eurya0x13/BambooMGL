@@ -9,8 +9,20 @@
 
 #include "DirectGLESInternal.h"
 #include "BackendObject_DirectGLES.h"
+#if defined(__ANDROID__)
+#include <MG_Backend/AndroidWindowSwap.h>
+#endif
 
 namespace MobileGL::MG_Backend::DirectGLES {
+#if defined(__ANDROID__)
+    using WindowSwapHook = bool (*)(EGLDisplay, EGLSurface, NativeWindowType, bool, EGLBoolean*);
+    static std::atomic<WindowSwapHook> g_windowSwapHook{nullptr};
+
+    extern "C" __attribute__((visibility("default"))) void MobileGL_SetAndroidWindowSwapHook(WindowSwapHook hook) {
+        g_windowSwapHook.store(hook, std::memory_order_release);
+    }
+#endif
+
     namespace {
         // A native fence belongs to the native share group that created it.
         struct GLESSyncObject {
@@ -593,13 +605,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Damage rectangles are supported only on window surfaces.
         NativeSessionState& session = ActiveNativeSession();
         const EGLSurface drawSurface = CurrentContextDrawSurface();
-        Bool windowSurface = false;
+        NativeWindowType window{};
         if (drawSurface != EGL_NO_SURFACE) {
             const std::lock_guard<std::mutex> lock(g_nativeRegistryMutex);
             if (const auto* entry = FindSessionSurfaceLocked(session, drawSurface)) {
-                windowSurface = entry->Window != static_cast<NativeWindowType>(0);
+                window = entry->Window;
             }
         }
+        const Bool windowSurface = window != static_cast<NativeWindowType>(0);
         const Bool contextCurrent = IsBackendContextCurrentOnThisThread();
         // A present orders all GPU work up to this point for frame pacing and ring reuse.
         const Bool canFence = contextCurrent && g_GLESFuncs.glFenceSync;
@@ -626,12 +639,27 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // coordinates, which is what the native call takes. Whole surface = no rectangles.
         //
         EGLBoolean mglSwapped = EGL_FALSE;
-        if (g_EGLFuncs.eglSwapBuffersWithDamageEXT != nullptr) {
+        const auto swapNativeWindow = [&](auto swap) {
+#if defined(__ANDROID__)
+            if (windowSurface) return BambooMGL_Backend::AndroidWindowSwap::Attempt(swap, g_EGLFuncs.eglGetError);
+#endif
+            return swap();
+        };
+        Bool handled = false;
+#if defined(__ANDROID__)
+        // A host may perform the native swap while the registry and fence bookkeeping stay here.
+        if (const auto hook = g_windowSwapHook.load(std::memory_order_acquire); hook && windowSurface) {
+            handled = hook(g_Display, drawSurface, window, MG_Backend::CurrentPresentDamage().IsFull(), &mglSwapped);
+        }
+#endif
+        if (!handled && g_EGLFuncs.eglSwapBuffersWithDamageEXT != nullptr) {
             const MG_Util::Damage::Region& damage = MG_Backend::CurrentPresentDamage();
             EGLint rects[MG_Util::Damage::kMaxRects * 4] = {};
             const EGLint count = static_cast<EGLint>(MG_Util::Damage::NativeSwapRects(windowSurface, damage, rects));
-            mglSwapped =
-                g_EGLFuncs.eglSwapBuffersWithDamageEXT(g_Display, drawSurface, count > 0 ? rects : nullptr, count);
+            mglSwapped = swapNativeWindow([&] {
+                return g_EGLFuncs.eglSwapBuffersWithDamageEXT(g_Display, drawSurface, count > 0 ? rects : nullptr,
+                                                              count);
+            });
             // A DRIVER THAT NAMES THE ENTRY POINT AND THEN REFUSES THE SWAP. Some vendor EGLs
             // export eglSwapBuffersWithDamageEXT and answer EGL_FALSE on a window surface without
             // setting an error (measured on a 4.14 vendor kernel with an Adreno driver; the plain
@@ -641,10 +669,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (mglSwapped == EGL_FALSE && g_EGLFuncs.eglSwapBuffers != nullptr) {
                 MGLOG_W_ONCE("DirectGLES: this driver's eglSwapBuffersWithDamageEXT refused a window "
                              "surface; presenting through eglSwapBuffers for the rest of the process");
-                mglSwapped = g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface);
+                mglSwapped = swapNativeWindow([&] { return g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface); });
             }
-        } else if (g_EGLFuncs.eglSwapBuffers != nullptr) {
-            mglSwapped = g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface);
+        } else if (!handled && g_EGLFuncs.eglSwapBuffers != nullptr) {
+            mglSwapped = swapNativeWindow([&] { return g_EGLFuncs.eglSwapBuffers(g_Display, drawSurface); });
         }
         if (mglSwapped == EGL_TRUE) {
             TextureImpl::EndDrawTextureBatch();

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/EGLState/EGLStateTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -7,6 +8,7 @@
 // End of Source File Header
 
 #include <gtest/gtest.h>
+#include <MG_Backend/AndroidWindowSwap.h>
 #include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_State/GLState/Core.h>
@@ -47,6 +49,45 @@ namespace {
         return fixture;
     }
 } // namespace
+
+TEST(AndroidWindowSwap, SuccessfulPlainFallbackSupersedesDamageError) {
+    using BambooMGL_Backend::AndroidWindowSwap;
+    StateContext state;
+    int errors = 0;
+    const auto error = [&] {
+        ++errors;
+        return EGL_BAD_DISPLAY;
+    };
+    const auto submit = [&] {
+        AndroidWindowSwap::Attempt([] { return EGL_FALSE; }, error);
+        AndroidWindowSwap::Attempt([] { return EGL_TRUE; }, error);
+        return true;
+    };
+    EXPECT_TRUE(AndroidWindowSwap::Submit(submit, state));
+    EXPECT_EQ(errors, 1);
+    EXPECT_EQ(state.ConsumeError(), EGL_SUCCESS);
+}
+
+TEST(AndroidWindowSwap, PreserveNativeFailureAcrossNestedPresentation) {
+    using BambooMGL_Backend::AndroidWindowSwap;
+    StateContext state;
+    for (const EGLint error : {EGL_BAD_NATIVE_WINDOW, EGL_CONTEXT_LOST, EGL_SUCCESS}) {
+        state.SetError(EGL_BAD_PARAMETER);
+        const auto submit = [&] {
+            AndroidWindowSwap::Attempt([] { return EGL_FALSE; }, [=] { return error; });
+            const auto nested = [] {
+                AndroidWindowSwap::Attempt([] { return EGL_TRUE; }, [] { return EGL_SUCCESS; });
+                return true;
+            };
+            EXPECT_TRUE(AndroidWindowSwap::Submit(nested, state));
+            return true;
+        };
+        EXPECT_FALSE(AndroidWindowSwap::Submit(submit, state));
+        EXPECT_EQ(state.ConsumeError(), error);
+    }
+    EXPECT_FALSE(AndroidWindowSwap::Submit([] { return false; }, state));
+    EXPECT_EQ(state.ConsumeError(), EGL_BAD_SURFACE);
+}
 
 TEST(EGLStateMakeCurrent, ContextCannotBeCurrentOnTwoThreadsAtOnce) {
     auto fixture = CreateFixture();

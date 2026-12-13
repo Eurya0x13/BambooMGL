@@ -1262,6 +1262,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             DirectGLESHotTls().native.boundDraw = EGL_NO_SURFACE;
     }
 
+#if defined(__ANDROID__)
+    // Report the native attempt without changing the virtual EGL or backend ABI.
+    using SwapIntervalObserver = void (*)(EGLDisplay, EGLSurface, EGLint, EGLBoolean);
+    static std::atomic<SwapIntervalObserver> g_swapIntervalObserver{nullptr};
+
+    extern "C" __attribute__((visibility("default"))) void MobileGL_SetAndroidSwapIntervalObserver(
+        SwapIntervalObserver observer) {
+        g_swapIntervalObserver.store(observer, std::memory_order_release);
+    }
+#endif
+
     namespace {
         // Last swap interval the app requested through eglSwapInterval; -1 = never
         // requested (keep the EGL default of 1). Re-applied when the window surface
@@ -1273,6 +1284,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const EGLSurface surface = CurrentContextDrawSurface();
             if (!g_EGLFuncs.eglSwapInterval || g_Display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE) return;
             const EGLBoolean ok = g_EGLFuncs.eglSwapInterval(g_Display, g_requestedSwapInterval);
+#if defined(__ANDROID__)
+            if (const auto observer = g_swapIntervalObserver.load(std::memory_order_acquire)) {
+                observer(g_Display, surface == DirectGLESHotTls().native.boundDraw ? surface : EGL_NO_SURFACE,
+                         g_requestedSwapInterval, ok);
+            }
+#endif
             MGLOG_D("DirectGLES: applied native swap interval %d (%s)", g_requestedSwapInterval, ok ? "ok" : "failed");
         }
     } // namespace
