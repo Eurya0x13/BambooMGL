@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # MobileGL - scripts/ci/release.py
 # Copyright (c) 2025-2026 MobileGL-Dev
+# Copyright (c) 2026 Eurya0x13
 # Licensed under the GNU Lesser General Public License v3.0:
 #   https://www.gnu.org/licenses/gpl-3.0.txt
 #   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -11,11 +12,13 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -24,6 +27,7 @@ from urllib.request import Request, urlopen
 
 
 WORKFLOWS = {"test.yml": "Test"}
+PACKAGES = ("BambooMGL-linux-x86_64", "BambooMGL-android-arm64-v8a")
 WAIT_SECONDS = 330 * 60
 POLL_SECONDS = 30
 VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:-(?:alpha|rc)\.[1-9][0-9]*)?")
@@ -161,7 +165,7 @@ def eligible_run(run, repo, commit, tag):
     if run["head_sha"] != commit or (run.get("head_repository") or {}).get("full_name") != repo:
         return False
     if run["event"] == "push":
-        return run["head_branch"] == "dev"
+        return run["head_branch"] == "main"
     return run["event"] == "workflow_dispatch" and run["display_title"] in {
         f"Release validation (refs/tags/{tag})",
         "Release validation (refs/heads/main)",
@@ -171,7 +175,18 @@ def eligible_run(run, repo, commit, tag):
 def latest_run(github, workflow, commit, tag, deadline):
     runs = github.pages(f"/actions/workflows/{workflow}/runs",
                         [("head_sha", commit)], key="workflow_runs", deadline=deadline)
-    return next((run for run in runs if eligible_run(run, github.repo, commit, tag)), None)
+    for run in runs:
+        if not eligible_run(run, github.repo, commit, tag):
+            continue
+        if run["conclusion"] == "success":
+            artifacts = github.pages(f"/actions/runs/{run['id']}/artifacts",
+                                     key="artifacts", deadline=deadline)
+            available = {a["name"] for a in artifacts if not a["expired"]}
+            if not available.issuperset(PACKAGES):
+                # CI artifacts can expire between a push and its version tag.
+                return None
+        return run
+    return None
 
 
 def summarize(github, runs):
@@ -278,6 +293,26 @@ def contributors(github, revision):
     return "\n".join(rows)
 
 
+def verified_packages(directory, commit):
+    paths = []
+    for name in PACKAGES:
+        path = directory / f"{name}.tar.gz"
+        with tarfile.open(path, "r:gz") as archive:
+            def read_file(filename):
+                member = archive.getmember(f"./{filename}")
+                if not member.isfile():
+                    raise ReleaseError(f"Expected a regular file for {filename} in {path.name}.")
+                return archive.extractfile(member).read()
+
+            if read_file("REVISION").decode().strip() != commit:
+                raise ReleaseError(f"Wrong commit in {path.name}.")
+            digest = hashlib.sha256(read_file("libMobileGL.so")).hexdigest()
+            if read_file("SHA256SUMS").decode().strip() != f"{digest}  libMobileGL.so":
+                raise ReleaseError(f"Invalid library checksum in {path.name}.")
+        paths.append(str(path))
+    return paths
+
+
 def publish(github, tag, tag_sha, commit, notes, sender):
     if release_already_exists(github, tag):
         return
@@ -298,6 +333,7 @@ def publish(github, tag, tag_sha, commit, notes, sender):
                "--verify-tag", "--title", tag, "--notes-file", "-"]
     if "-" in tag:
         command.append("--prerelease")
+    command.extend(verified_packages(Path("release-assets"), commit))
     subprocess.run(command, input="\n\n".join(parts), text=True, check=True)
 
 
@@ -329,7 +365,9 @@ def main():
     tag, tag_sha, commit, notes, sender = event_candidate(github)
     if command == "validate":
         if not release_already_exists(github, tag):
-            validate_workflows(github, commit, tag)
+            runs = validate_workflows(github, commit, tag)
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                print(f"test_run={runs['test.yml']['id']}", file=output)
     else:
         publish(github, tag, tag_sha, commit, notes, sender)
 

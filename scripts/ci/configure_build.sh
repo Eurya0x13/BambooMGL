@@ -1,13 +1,13 @@
 #!/bin/bash
 # MobileGL - scripts/ci/configure_build.sh
 # Copyright (c) 2025-2026 MobileGL-Dev
+# Copyright (c) 2026 Eurya0x13
 # Licensed under the GNU Lesser General Public License v3.0:
 #   https://www.gnu.org/licenses/gpl-3.0.txt
 #   https://www.gnu.org/licenses/lgpl-3.0.txt
 # SPDX-License-Identifier: LGPL-3.0-only
 # End of Source File Header
 
-# The configure lines of the two Linux library builds, in one place, so build-linux and
 # Configure the Linux build and its test targets.
 set -euo pipefail
 
@@ -24,6 +24,7 @@ common=(
   -DCMAKE_CXX_COMPILER="${MOBILEGL_CI_CXX}"
   -DCMAKE_C_COMPILER_LAUNCHER=ccache
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+  -DMOBILEGL_BACKEND=GLES
   -DENABLE_PCH=OFF
 )
 

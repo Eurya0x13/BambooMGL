@@ -45,3 +45,16 @@ renderer build. [Launcher build script](https://github.com/Eurya0x13/BambooLaunc
 Use `bash scripts/ci/checkout_submodules.sh retrace` for the replay dependencies.
 Configure with `MOBILEGL_BUILD_TRACE_REPLAY=ON` and build `mobilegl_trace_replay`.
 Git LFS stores the replay fixtures. [Trace replay guide](../tools/trace_replay/README.md)
+
+## CI packages
+
+The Test workflow builds Release libraries for Linux x86-64 and Android
+arm64-v8a (API 29, static C++ runtime). Download the corresponding
+`BambooMGL-*` artifact from the run, unpack its `.tar.gz` file, and run
+`sha256sum -c SHA256SUMS` in the extracted directory. Check `REVISION`
+against the expected commit. The Linux archive includes the GL and EGL
+loader aliases. BambooLauncher consumes the Android `libMobileGL.so`.
+
+An annotated version tag on main publishes both archives from a successful
+Test run for the tagged commit. Missing or expired packages trigger a new
+validation run before publication.

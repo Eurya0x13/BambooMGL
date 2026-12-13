@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 15
     env:
       # A new branch is checked for the commits it adds to the development branch.
-      TEXT_HYGIENE_BASE_BRANCH: dev
+      TEXT_HYGIENE_BASE_BRANCH: main
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6

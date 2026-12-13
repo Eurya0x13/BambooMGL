@@ -3,28 +3,21 @@ run-name: ${{ (github.event_name == 'workflow_dispatch' && (github.ref_type == '
 
 on:
   push:
-    branches:
-      - dev
-      - Feat/Backend-Direct-GLES
-      # branch runs the full lane on every push so a phase's landing is not gated on
-      # someone remembering to dispatch the workflow by hand.
-      - codex/fix-github-ci
-      - cleanup
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 env:
   # Software-rendered CI submissions may exceed the interactive GPU hang budget.
   MOBILEGL_GPU_HANG_BUDGET_MS: "0"
 
-# ONE LIVE RUN PER BRANCH. The disaggregation branch pushes (often docs-only) commits minutes apart
-# and each push fans out to about 30 replay jobs here and the emulator shards in apk.yml; with no group, runs
-# sat queued for 10+ hours behind their own successors. A manual dispatch gets a group of its own,
-# so a push never cancels a manually started run; dev queues rather
-# than cancels. No paths-ignore here, unlike apk.yml: this workflow hosts the doc citation lint.
-# The "hosted" key leaves behind runs queued for the retired self-hosted runner, which cannot drain.
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-hosted-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/dev' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -36,11 +29,6 @@ jobs:
     permissions:
       actions: write
       contents: read
-    outputs:
-      link-ratchet: ${{ steps.ratchet.outcome }}
-      image: ${{ steps.toolchain.outputs.image }}
-      compiler: ${{ steps.toolchain.outputs.compiler }}
-      build-type: ${{ steps.configure.outputs.build-type }}
     env:
       BUILD_DIR: build-linux
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -90,26 +78,18 @@ jobs:
         if: env.MOBILEGL_CI_NATIVE_GPU != '1'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ccache clang-20 clang++-20 lld-20 libc++-20-dev libc++abi-20-dev libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri ninja-build
+          sudo apt-get install -y ccache clang-20 lld-20 libegl-dev libgles-dev libx11-dev ninja-build
 
       - name: Show installed toolchain
-        id: toolchain
         run: |
           ccache --version
           "${MOBILEGL_CI_CC}" --version
           "${MOBILEGL_CI_CXX}" --version
           "${MOBILEGL_CI_LLD}" --version
           dpkg -l 'libc++*' 'libegl*' 'libgles*' 'mesa*' || true
-          echo "image=${ImageOS:-} ${ImageVersion:-}" >> "${GITHUB_OUTPUT}"
-          echo "compiler=$("${MOBILEGL_CI_CXX}" --version | head -n 1)" >> "${GITHUB_OUTPUT}"
 
       - name: Configure CMake
-        id: configure
-        env:
-          CI_BUILD_TYPE: ${{ secrets.ACTIONS_STEP_DEBUG == 'true' && 'Debug' || 'Release' }}
-        run: |
-          echo "build-type=${CI_BUILD_TYPE}" >> "${GITHUB_OUTPUT}"
-          bash scripts/ci/configure_build.sh primary "${BUILD_DIR}"
+        run: bash scripts/ci/configure_build.sh primary "${BUILD_DIR}"
 
       - name: Build
         run: cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
@@ -127,14 +107,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ runner.os }}-ubuntu26-cpu-test-${{ github.job }}-ccache-v1
+        if: github.event_name != 'pull_request'
         run: gh cache delete "${CACHE_KEY}" --ref "${GITHUB_REF}" || true
 
       - name: Save ccache
+        if: github.event_name != 'pull_request'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: .ccache
           key: ${{ runner.os }}-ubuntu26-cpu-test-${{ github.job }}-ccache-v1
+
+      - name: Package Linux library
+        run: bash scripts/ci/package_library.sh linux-x86_64 "${BUILD_DIR}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BambooMGL-linux-x86_64
+          path: ci-artifacts/BambooMGL-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Prepare packaged test metadata
         run: python3 scripts/ci/prepare_test_runtime.py "${BUILD_DIR}"
@@ -144,7 +136,6 @@ jobs:
       - name: Package Linux runtime
         run: |
           mkdir -p ci-artifacts
-          mapfile -t SHARED_LIBS < <(find "${BUILD_DIR}" -type f \( -name '*.so' -o -name '*.so.*' \) -print | sort)
           tar \
             --exclude='*/CMakeFiles' \
             --exclude='*.o' \
@@ -157,7 +148,7 @@ jobs:
             "${BUILD_DIR}/MobileGL/MG_Test" \
             "${BUILD_DIR}/MobileGL/MG_Benchmark" \
             "${BUILD_DIR}/MobileGL/MG_IntegrationTest" \
-            "${SHARED_LIBS[@]}"
+            "${BUILD_DIR}/libMobileGL.so" "${BUILD_DIR}/libGL.so" "${BUILD_DIR}/libEGL.so"
 
       # compression-level 0: the tarball is zstd already, and deflating it again in the upload
       # only costs time. The artifact stays a zip holding this one file, as the consumers expect.
@@ -165,11 +156,12 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: mobilegl-linux-runtime
+          retention-days: 1
           path: ci-artifacts/mobilegl-linux-runtime.tar.zst
           if-no-files-found: error
           compression-level: 0
 
-      # take this instead of the whole test runtime.
+      # Replay jobs need only the library and relocation marker.
       - name: Package retrace library
         run: |
           files=("${BUILD_DIR}/.ci-source-root" "${BUILD_DIR}/libMobileGL.so")
@@ -182,8 +174,42 @@ jobs:
           path: ci-artifacts/mobilegl-linux-lib.tgz
           if-no-files-found: error
 
-  # branches the primary artifact carries the transport, so this is the only build of that shape
-  # there; retrace-shipped replays it.
+  build-android:
+    name: Android ARM64 Release
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 30.0.16138531
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check out build dependencies
+        run: |
+          bash scripts/ci/checkout_submodules.sh library
+          (cd 3rdparty/glslang && python3 update_glslang_sources.py)
+      - uses: lukka/get-cmake@v4.3.3
+        with:
+          cmakeVersion: 3.31.10
+      - name: Install the launcher NDK
+        run: |
+          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Build the GLES library
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+            -DMOBILEGL_BACKEND=GLES -DCMAKE_BUILD_TYPE=Release -DMOBILEGL_ENABLE_LTO=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--thinlto-jobs=4 -DENABLE_PCH=OFF
+          cmake --build build-android --target MobileGL --parallel "$(nproc)"
+      - name: Package Android library
+        run: bash scripts/ci/package_library.sh android-arm64-v8a build-android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BambooMGL-android-arm64-v8a
+          path: ci-artifacts/BambooMGL-android-arm64-v8a.tar.gz
+          if-no-files-found: error
+          compression-level: 0
 
   test:
     runs-on: ubuntu-26.04
@@ -224,16 +250,13 @@ jobs:
         run: tar --zstd -xf mobilegl-linux-runtime.tar.zst
 
       - name: Prepare downloaded test metadata
-        run: |
-          for root in build-linux build-retrace; do
-            if [ -d "$root" ]; then python3 scripts/ci/prepare_test_runtime.py "$root"; fi
-          done
+        run: python3 scripts/ci/prepare_test_runtime.py build-linux
 
       - name: Test
         working-directory: build-linux
         run: |
           ulimit -c unlimited
-          if [ "${{ secrets.ACTIONS_STEP_DEBUG }}" = "true" ]; then
+          if [ "${RUNNER_DEBUG:-0}" = "1" ]; then
             ctest -V -L unit --no-tests=error -j "$(nproc)" --output-junit "${RUNNER_TEMP}/unit.xml"
           else
             ctest --output-on-failure -L unit --no-tests=error -j "$(nproc)" --output-junit "${RUNNER_TEMP}/unit.xml"
@@ -245,7 +268,6 @@ jobs:
           df -h / /tmp
           echo "cores: $(ls /tmp/core.* 2> /dev/null | wc -l), $(du -ch /tmp/core.* 2> /dev/null | tail -n 1)"
 
-      # P13 W1: every JUnit this job wrote, for the skip census (scripts/ci/skip_census.py).
       - name: Upload JUnit for the skip census
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -309,10 +331,7 @@ jobs:
         run: tar --zstd -xf mobilegl-linux-runtime.tar.zst
 
       - name: Prepare downloaded test metadata
-        run: |
-          for root in build-linux build-retrace; do
-            if [ -d "$root" ]; then python3 scripts/ci/prepare_test_runtime.py "$root"; fi
-          done
+        run: python3 scripts/ci/prepare_test_runtime.py build-linux
 
       - name: Integration scenarios
         working-directory: build-linux
@@ -337,7 +356,6 @@ jobs:
             ${{ runner.temp }}/trimmed.json
           if-no-files-found: warn
 
-      # P13 W1: every JUnit this job wrote, for the skip census (scripts/ci/skip_census.py).
       - name: Upload JUnit for the skip census
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -367,7 +385,7 @@ jobs:
 
       - name: Check out header submodules
         # Includes.h reaches; glslang and spirv_cross are vendored under include/.
-        run: git submodule update --init include/ska 3rdparty/xxHash 3rdparty/Vulkan-Headers
+        run: git submodule update --init --depth=1 include/ska 3rdparty/xxHash
 
       - name: Install clang and X11 headers
         timeout-minutes: 15
@@ -419,10 +437,7 @@ jobs:
         run: tar --zstd -xf mobilegl-linux-runtime.tar.zst
 
       - name: Prepare downloaded test metadata
-        run: |
-          for root in build-linux build-retrace; do
-            if [ -d "$root" ]; then python3 scripts/ci/prepare_test_runtime.py "$root"; fi
-          done
+        run: python3 scripts/ci/prepare_test_runtime.py build-linux
 
       - name: Benchmark
         working-directory: build-linux
@@ -493,7 +508,7 @@ jobs:
         if: env.MOBILEGL_CI_NATIVE_GPU != '1'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ccache clang-20 clang++-20 lld-20 libc++-20-dev libc++abi-20-dev libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri ninja-build
+          sudo apt-get install -y ccache clang-20 lld-20 libegl-dev libgles-dev libx11-dev ninja-build
 
       - name: Show installed toolchain
         run: |
@@ -503,26 +518,14 @@ jobs:
           "${MOBILEGL_CI_LLD}" --version
           dpkg -l 'libc++*' 'libegl*' 'libgles*' 'mesa*' || true
 
-      - name: Prepare downloaded test metadata
-        run: |
-          for root in build-linux build-retrace; do
-            if [ -d "$root" ]; then python3 scripts/ci/prepare_test_runtime.py "$root"; fi
-          done
-
       - name: Configure CMake
         run: |
-          if [ "${{ secrets.ACTIONS_STEP_DEBUG }}" = "true" ]; then
-            BUILD_TYPE=Debug
-          else
-            BUILD_TYPE=Release
-          fi
-
           cmake -S . -B "${BUILD_DIR}" -G Ninja \
             -DCMAKE_C_COMPILER="${MOBILEGL_CI_CC}" \
             -DCMAKE_CXX_COMPILER="${MOBILEGL_CI_CXX}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+            -DCMAKE_BUILD_TYPE=Release \
             -DMOBILEGL_LOG_ACTIVE_LEVEL=MOBILEGL_LOG_LEVEL_INFO \
             -DMOBILEGL_BUILD_TEST=OFF \
             -DMOBILEGL_BUILD_BENCHMARK=OFF \
@@ -542,9 +545,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ runner.os }}-ubuntu26-cpu-test-${{ github.job }}-ccache-v1
+        if: github.event_name != 'pull_request'
         run: gh cache delete "${CACHE_KEY}" --ref "${GITHUB_REF}" || true
 
       - name: Save ccache
+        if: github.event_name != 'pull_request'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -583,17 +588,6 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
 
-      # `dl` / exit gate S7. CHEAP AND EARLY, on a job that only reads the tree: it needs no
-      # build, so a death that names no family is reported in seconds rather than after the
-      # and a family word that appeared without being recorded - the vocabulary drifts on
-      # purpose or not at all (CONTRACT-P6 5.2's D2 ruling).
-      - name: Configure runner environment
-        uses: ./.github/actions/setup-test-runner
-
-      # The decline half of rule I (P7 B3): every WireDeclines.def row has a site, every site a
-      # warning-or-error line. Same shape as the census - tree-only, no build. The self-test
-      # runs first: its fixtures (a site only in a comment or a string, a log in another
-      # branch, an MGLOG_D) must red, so a green audit is one that could have been red.
       - name: Load trace cases
         id: trace-cases
         run: |
@@ -639,8 +633,6 @@ jobs:
         if: steps.lookup.outputs.cache-hit != 'true'
         run: bash .github/scripts/trace-fixture-bundle.sh ensure
 
-      # The APK workflow of the same push saves the same entry, and only one save can win.
-      # The steps below find the entry whichever workflow wrote it.
       - name: Save the fixture bundle
         if: steps.lookup.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -649,8 +641,6 @@ jobs:
           path: ${{ steps.bundle.outputs.path }}
           key: ${{ steps.bundle.outputs.key }}
 
-      # The APK workflow of the same push may be the one whose save won. Its entry is as good,
-      # once it is listed.
       - name: Wait for the fixture bundle entry
         if: steps.lookup.outputs.cache-hit != 'true'
         env:
@@ -727,7 +717,7 @@ jobs:
         if: env.MOBILEGL_CI_NATIVE_GPU != '1'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
+          sudo apt-get install -y libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri
           test -e /usr/lib/x86_64-linux-gnu/libEGL.so
           test -e /usr/lib/x86_64-linux-gnu/libGLESv2.so
 
@@ -751,14 +741,9 @@ jobs:
           test -f build-retrace/tools/trace_replay/mobilegl_trace_replay
 
       - name: Prepare downloaded test metadata
-        run: |
-          for root in build-linux build-retrace; do
-            if [ -d "$root" ]; then python3 scripts/ci/prepare_test_runtime.py "$root"; fi
-          done
+        run: python3 scripts/ci/prepare_test_runtime.py build-linux build-retrace
 
-      # The per-case settings are retrace_shard.py's "retrace" profile: the Magma fallback and
-      # the library's own logs. A failing case does not stop the shard; the step fails at the
-      # end if a case failed or a case has no verdict.
+      # Run the whole shard and fail if a case fails or has no verdict.
       - name: Retrace and validate
         run: |
           python3 scripts/ci/retrace_shard.py run --profile retrace \
@@ -814,18 +799,12 @@ jobs:
     permissions:
       actions: write
       contents: read
-    env:
-
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
 
       - name: Configure runner environment
         uses: ./.github/actions/setup-test-runner
-
-      - name: Set artifact metadata
-        run: |
-          echo "date_today=$(date +'%Y-%m-%d')" >> "$GITHUB_ENV"
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -861,7 +840,7 @@ jobs:
       # stay for their one day of retention, so that re-running the failed shards renders every
       # case again. A failed delete only leaves them to that retention.
       - name: Delete the rendered shard results
-        if: ${{ needs.retrace.result == 'success' }}
+        if: ${{ github.event_name != 'pull_request' && needs.retrace.result == 'success' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -895,8 +874,10 @@ jobs:
         uses: lukka/get-cmake@v4.3.3
         with:
           cmakeVersion: 3.31.10
-      - name: Test CTest runtime metadata preparation
-        run: python3 scripts/ci/test_prepare_test_runtime.py
+      - name: Test CTest relocation and release packages
+        run: |
+          python3 scripts/ci/test_prepare_test_runtime.py
+          python3 scripts/ci/test_release.py
 
       # The same question for the symbol tool the P1 gate is written in terms of.
       - name: Symbol report self-test
@@ -921,12 +902,15 @@ jobs:
       - name: Trace and runner tool smoke tests
         run: |
           python3 tools/trace_replay/test_compare_actuals.py
+          python3 scripts/ci/retrace_shard.py --self-test
+          python3 tools/trace_replay/test_frame_stats.py
           bash scripts/ci/test_set_swap_space.sh
 
-      # without checking anything out.
-      - name: Build and lane helper self-tests
+      - name: Verify submodule lists
         run: |
-          bash scripts/ci/checkout_submodules.sh --list library
+          while read -r path _; do
+            git ls-files --error-unmatch -- "$path"
+          done < <(bash scripts/ci/checkout_submodules.sh --list library)
           bash scripts/ci/checkout_submodules.sh --list retrace
 
       # lint that fails a rewrite in progress teaches people to ignore it. It becomes
