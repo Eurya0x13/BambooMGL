@@ -116,10 +116,9 @@ Not checked by CI: the platform, switch and lifetime-id rules, planning ids outs
 
 ## Releases
 
-Fast-forward main to the selected dev commit. Create an annotated version tag at
-that commit, with the release notes as the tag message. Push main before pushing
-the tag. Use v26.11 for a stable release, or a suffix such as -alpha.1 or -rc.1
-for a prerelease.
+Push the selected commit to main and create an annotated version tag at that
+commit, with the release notes as the tag message. Use a tag such as v0.1.0
+for a stable release. Append -alpha.1 or -rc.1 for a prerelease.
 
 The Release workflow requires Test to succeed at the tagged commit. It reuses matching runs
 and dispatches a missing run. Review the linked run in its summary. After a fix, use a new tag

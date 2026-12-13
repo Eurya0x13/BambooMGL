@@ -55,6 +55,12 @@ arm64-v8a (API 29, static C++ runtime). Download the corresponding
 against the expected commit. The Linux archive includes the GL and EGL
 loader aliases. BambooLauncher consumes the Android `libMobileGL.so`.
 
-An annotated version tag on main publishes both archives from a successful
-Test run for the tagged commit. Missing or expired packages trigger a new
-validation run before publication.
+The Android library includes the native window swap hook, swap result forwarding,
+and swap interval observer used by the launcher. The optional frame timeline
+instrumentation stays in the launcher's diagnostic build.
+
+An annotated version tag on main publishes both archives and their `.sha256`
+files from a successful Test run for the tagged commit. Missing or expired
+packages trigger a new validation run before publication. Verify the downloaded
+archive with `sha256sum -c BambooMGL-android-arm64-v8a.tar.gz.sha256` before
+extracting it. Each archive includes license notices and a `SOURCE.txt` link.

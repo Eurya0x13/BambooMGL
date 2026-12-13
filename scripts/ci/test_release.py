@@ -19,6 +19,12 @@ import release
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_version_tags(self):
+        for tag in ("v0.1.0", "v1.2.3-rc.1", "v26.11", "v26.11-alpha.1"):
+            self.assertIsNotNone(release.VERSION.fullmatch(tag), tag)
+        for tag in ("0.1.0", "v0.1.", "v0.1.0.0", "v0.1.0-rc.0"):
+            self.assertIsNone(release.VERSION.fullmatch(tag), tag)
+
     def setUp(self):
         self.commit = "a" * 40
         self.github = Mock(repo="owner/repo")
@@ -64,7 +70,14 @@ class ReleaseTest(unittest.TestCase):
 
             for name in release.PACKAGES:
                 write(name)
-            self.assertEqual(len(release.verified_packages(root, self.commit)), 2)
+            assets = release.verified_packages(root, self.commit)
+            self.assertEqual(len(assets), 4)
+            for name in release.PACKAGES:
+                archive = root / f"{name}.tar.gz"
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                checksum = root / f"{archive.name}.sha256"
+                self.assertIn(str(checksum), assets)
+                self.assertEqual(checksum.read_text(), f"{digest}  {archive.name}\n")
             with self.assertRaisesRegex(release.ReleaseError, "Wrong commit"):
                 release.verified_packages(root, "b" * 40)
             files["libMobileGL.so"] = b"corrupt"

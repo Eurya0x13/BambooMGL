@@ -30,7 +30,7 @@ WORKFLOWS = {"test.yml": "Test"}
 PACKAGES = ("BambooMGL-linux-x86_64", "BambooMGL-android-arm64-v8a")
 WAIT_SECONDS = 330 * 60
 POLL_SECONDS = 30
-VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:-(?:alpha|rc)\.[1-9][0-9]*)?")
+VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-(?:alpha|rc)\.[1-9][0-9]*)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]*(?:\[bot\])?")
 
@@ -309,7 +309,10 @@ def verified_packages(directory, commit):
             digest = hashlib.sha256(read_file("libMobileGL.so")).hexdigest()
             if read_file("SHA256SUMS").decode().strip() != f"{digest}  libMobileGL.so":
                 raise ReleaseError(f"Invalid library checksum in {path.name}.")
-        paths.append(str(path))
+        checksum = path.with_name(path.name + ".sha256")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        checksum.write_text(f"{digest}  {path.name}\n", encoding="ascii")
+        paths.extend([str(path), str(checksum)])
     return paths
 
 
@@ -330,7 +333,7 @@ def publish(github, tag, tag_sha, commit, notes, sender):
     if not remote_tag or remote_tag["sha"] != tag_sha:
         raise ReleaseError("The remote tag changed while preparing the release.")
     command = ["gh", "release", "create", tag, "--repo", github.repo,
-               "--verify-tag", "--title", tag, "--notes-file", "-"]
+               "--verify-tag", "--title", f"BambooMGL {tag[1:]}", "--notes-file", "-"]
     if "-" in tag:
         command.append("--prerelease")
     command.extend(verified_packages(Path("release-assets"), commit))

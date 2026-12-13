@@ -37,12 +37,26 @@ if grep -E 'NEEDED.*\[(libvulkan\.so|libc\+\+_shared\.so)' "$stage/dynamic"; the
   exit 1
 fi
 nm -D --defined-only "$lib" | awk '{print $NF}' > "$stage/exports"
-for symbol in eglGetProcAddress eglMakeCurrent glDrawElements; do
+symbols=(eglGetProcAddress eglMakeCurrent glDrawElements)
+if [[ $platform == android-arm64-v8a ]]; then
+  symbols+=(MobileGL_SetAndroidWindowSwapHook MobileGL_SetAndroidSwapIntervalObserver)
+  alignments=$(readelf -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
+  test -n "$alignments"
+  for alignment in $alignments; do
+    if (( alignment < 16384 )); then
+      echo "Android LOAD segment alignment below 16 KiB: $alignment" >&2
+      exit 1
+    fi
+  done
+fi
+for symbol in "${symbols[@]}"; do
   grep -Fx "$symbol" "$stage/exports"
 done
 rm "$stage/dynamic" "$stage/exports"
-cp COPYING COPYING.LESSER "$stage/"
+cp LICENSE COPYING COPYING.LESSER README.md "$stage/"
 git rev-parse HEAD > "$stage/REVISION"
+printf '%s/%s/commit/%s\n' "${GITHUB_SERVER_URL:-https://github.com}" \
+  "${GITHUB_REPOSITORY:-Eurya0x13/BambooMGL}" "$(cat "$stage/REVISION")" > "$stage/SOURCE.txt"
 if [[ $platform == linux-x86_64 ]]; then
   ln -s libMobileGL.so "$stage/libGL.so"
   ln -s libMobileGL.so "$stage/libEGL.so"
