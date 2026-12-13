@@ -248,7 +248,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (program && program->NeedsScatteredTransformFeedbackCapture()) {
                 // The scatter offsets describe this span's executable, even across a pause or
                 // a mutation of a shared program by another context.
-                auto& layout = xfb.scatterLayout.emplace();
+                auto& layout = xfb.scatterLayout.emplace(XfbObjectState::ScatterLayout{});
                 layout.PackedStride = program->GetTransformFeedbackPackedStride();
                 layout.Varyings = program->GetTransformFeedbackVaryings();
                 layout.Strides.resize(xfb.captureBufferCount);
