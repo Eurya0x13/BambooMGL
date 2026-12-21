@@ -1,3 +1,4 @@
+<!-- Copyright (c) 2026 eurya0x13 -->
 # Building BambooMGL
 
 ## Dependencies
@@ -55,11 +56,26 @@ arm64-v8a (API 29, static C++ runtime). Download the corresponding
 against the expected commit. The Linux archive includes the GL and EGL
 loader aliases. BambooLauncher consumes the Android `libMobileGL.so`.
 
-The Android library includes the native window swap hook, swap result forwarding,
-and swap interval observer used by the launcher. The optional frame timeline
-instrumentation stays in the launcher's diagnostic build.
+Both Android packages provide the native window swap hook, swap result
+forwarding, the swap interval observer and the matching `AndroidWindowSwap.h`.
+Install one `libMobileGL.so` at a time. Both use the same Release optimizations.
 
-An annotated version tag on main publishes both archives and their `.sha256`
+| Package | `MOBILEGL_ANDROID_FRAME_TRACE` | Use |
+| --- | --- | --- |
+| `BambooMGL-android-arm64-v8a.tar.gz` | `OFF` (default) | Normal gameplay |
+| `BambooMGL-android-arm64-v8a-diagnostics.tar.gz` | `ON` | Launcher frame timeline |
+
+For a diagnostic build, configure the Android build directory with
+`-DMOBILEGL_ANDROID_FRAME_TRACE=ON` and rebuild `MobileGL`. The launcher registers
+`MobileGL_SetAndroidWindowSwapObserver` to observe backend presentation (phases 4 and 5)
+and individual native swap attempts (0 before, 1 on success, 2 on failure).
+Returning false at the start suppresses the matching end notification.
+A host-handled swap emits no extra native attempt. The launcher calls
+`MobileGL_SetAndroidFrameTraceSample` on the rendering thread to enable or disable
+work tracing for that thread. Draw, buffer and texture sections require an active
+system trace. The standard package compiles these callbacks and sections out.
+
+An annotated version tag on main publishes all three archives and their `.sha256`
 files from a successful Test run for the tagged commit. Missing or expired
 packages trigger a new validation run before publication. Verify the downloaded
 archive with `sha256sum -c BambooMGL-android-arm64-v8a.tar.gz.sha256` before

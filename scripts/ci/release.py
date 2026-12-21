@@ -27,7 +27,11 @@ from urllib.request import Request, urlopen
 
 
 WORKFLOWS = {"test.yml": "Test"}
-PACKAGES = ("BambooMGL-linux-x86_64", "BambooMGL-android-arm64-v8a")
+PACKAGES = (
+    "BambooMGL-linux-x86_64",
+    "BambooMGL-android-arm64-v8a",
+    "BambooMGL-android-arm64-v8a-diagnostics",
+)
 WAIT_SECONDS = 330 * 60
 POLL_SECONDS = 30
 VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-(?:alpha|rc)\.[1-9][0-9]*)?")
@@ -295,6 +299,7 @@ def contributors(github, revision):
 
 def verified_packages(directory, commit):
     paths = []
+    android_digests = set()
     for name in PACKAGES:
         path = directory / f"{name}.tar.gz"
         with tarfile.open(path, "r:gz") as archive:
@@ -309,6 +314,12 @@ def verified_packages(directory, commit):
             digest = hashlib.sha256(read_file("libMobileGL.so")).hexdigest()
             if read_file("SHA256SUMS").decode().strip() != f"{digest}  libMobileGL.so":
                 raise ReleaseError(f"Invalid library checksum in {path.name}.")
+            if name.startswith("BambooMGL-android-"):
+                if digest in android_digests:
+                    raise ReleaseError("Android diagnostics and standard libraries must differ.")
+                android_digests.add(digest)
+                if not read_file("AndroidWindowSwap.h"):
+                    raise ReleaseError(f"Missing swap header in {path.name}.")
         checksum = path.with_name(path.name + ".sha256")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         checksum.write_text(f"{digest}  {path.name}\n", encoding="ascii")

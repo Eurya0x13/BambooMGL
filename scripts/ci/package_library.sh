@@ -10,7 +10,7 @@
 # Keep the original build intact for CTest and symbolization.
 set -euo pipefail
 export LC_ALL=C
-platform="${1:?expected linux-x86_64 or android-arm64-v8a}"
+platform="${1:?expected a library package platform}"
 build="${2:?expected a CMake build directory}"
 out="${3:-ci-artifacts}"
 case "$platform" in
@@ -18,7 +18,7 @@ case "$platform" in
     strip=strip
     machine="Advanced Micro Devices X86-64"
     ;;
-  android-arm64-v8a)
+  android-arm64-v8a|android-arm64-v8a-diagnostics)
     strip="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
     machine=AArch64
     ;;
@@ -38,8 +38,28 @@ if grep -E 'NEEDED.*\[(libvulkan\.so|libc\+\+_shared\.so)' "$stage/dynamic"; the
 fi
 nm -D --defined-only "$lib" | awk '{print $NF}' > "$stage/exports"
 symbols=(eglGetProcAddress eglMakeCurrent glDrawElements)
-if [[ $platform == android-arm64-v8a ]]; then
+if [[ $platform == android-arm64-v8a* ]]; then
   symbols+=(MobileGL_SetAndroidWindowSwapHook MobileGL_SetAndroidSwapIntervalObserver)
+  cp MobileGL/MG_Backend/AndroidWindowSwap.h "$stage/"
+  diagnostics=(MobileGL_SetAndroidWindowSwapObserver MobileGL_SetAndroidFrameTraceSample)
+  markers=(DRAW_PATH BUFFER_UPLOAD TEXTURE_CONVERT TEXTURE_SYNC DRIVER_DRAW DRIVER_BUFFER DRIVER_TEXTURE)
+  if [[ $platform == android-arm64-v8a-diagnostics ]]; then
+    symbols+=("${diagnostics[@]}")
+    for marker in "${markers[@]}"; do
+      grep -aFq "BAMBOO_MGL_$marker" "$lib" || { echo "Missing trace marker: $marker" >&2; exit 1; }
+    done
+  else
+    for symbol in "${diagnostics[@]}"; do
+      if grep -Fxq "$symbol" "$stage/exports"; then
+        echo "Unexpected diagnostic export: $symbol" >&2
+        exit 1
+      fi
+    done
+    if grep -aFq "BAMBOO_MGL_" "$lib"; then
+      echo "Unexpected frame trace marker in the standard library" >&2
+      exit 1
+    fi
+  fi
   alignments=$(readelf -lW "$lib" | awk '$1 == "LOAD" {print $NF}')
   test -n "$alignments"
   for alignment in $alignments; do

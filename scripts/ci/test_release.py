@@ -55,13 +55,17 @@ class ReleaseTest(unittest.TestCase):
         artifacts.pop(0)
         self.assertIsNone(latest())
 
-    def test_verify_both_libraries_before_publishing(self):
+    def test_verify_all_libraries_before_publishing(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            files = {"libMobileGL.so": b"test", "REVISION": self.commit.encode(),
-                     "SHA256SUMS": hashlib.sha256(b"test").hexdigest().encode() + b"  libMobileGL.so\n"}
-
-            def write(name):
+            def write(name, library=None, corrupt=False):
+                data = library or name.encode()
+                digest = hashlib.sha256(data).hexdigest()
+                files = {"libMobileGL.so": b"corrupt" if corrupt else data,
+                         "REVISION": self.commit.encode(),
+                         "SHA256SUMS": f"{digest}  libMobileGL.so\n".encode()}
+                if name.startswith("BambooMGL-android-"):
+                    files["AndroidWindowSwap.h"] = b"header"
                 with tarfile.open(root / f"{name}.tar.gz", "w:gz") as package:
                     for filename, content in files.items():
                         info = tarfile.TarInfo("./" + filename)
@@ -71,7 +75,7 @@ class ReleaseTest(unittest.TestCase):
             for name in release.PACKAGES:
                 write(name)
             assets = release.verified_packages(root, self.commit)
-            self.assertEqual(len(assets), 4)
+            self.assertEqual(len(assets), 6)
             for name in release.PACKAGES:
                 archive = root / f"{name}.tar.gz"
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -80,8 +84,10 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(checksum.read_text(), f"{digest}  {archive.name}\n")
             with self.assertRaisesRegex(release.ReleaseError, "Wrong commit"):
                 release.verified_packages(root, "b" * 40)
-            files["libMobileGL.so"] = b"corrupt"
-            write(release.PACKAGES[-1])
+            write(release.PACKAGES[-1], release.PACKAGES[-2].encode())
+            with self.assertRaisesRegex(release.ReleaseError, "must differ"):
+                release.verified_packages(root, self.commit)
+            write(release.PACKAGES[-1], corrupt=True)
             with self.assertRaisesRegex(release.ReleaseError, "checksum"):
                 release.verified_packages(root, self.commit)
 
