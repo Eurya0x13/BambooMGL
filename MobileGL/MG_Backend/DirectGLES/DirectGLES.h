@@ -363,10 +363,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Uint64 contextId = 0;
             Uint64 samplingGeneration = 0;
             Uint64 unitBindingsEpoch = 0;
+            Uint64 samplerBindingsEpoch = 0;
             std::span<const SampledTextureBinding> sampledTextures;
             std::span<const Uint> imageUnits;
             Uint64 sampledSerial = 0;
             Int maxTouchedUnit = -1;
+            // Slot selection is shared by capture and bind. Each stage validates its own record.
+            Uint memoSlot = 0;
         };
     } // namespace TextureImpl
 
@@ -409,7 +412,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         Uint32 drawBaseInstance = 0;
         const MG_State::GLState::FramebufferObject* namedDrawFramebuffer = nullptr;
         PreparedIndexedDraw preparedIndexedDraw;
-        TextureImpl::DrawTextureSyncKeys preparedTextureBindings;
     };
 
 #if defined(__GNUC__)

@@ -12,9 +12,15 @@
 #include "TextureObject.h"
 
 namespace MobileGL::MG_State::GLState {
+    class TextureState;
+
     class TextureUnit {
     public:
         TextureUnit();
+        void AttachToState(TextureState* owner, Int unitIndex) {
+            m_owner = owner;
+            m_unitIndex = unitIndex;
+        }
         BindingSlot<ITextureObject>& GetBindingSlot(TextureTarget target);
         const SharedPtr<SamplerObject>& GetSamplerObject() const;
         Array<BindingSlot<ITextureObject>, (int)TextureTarget::TextureTargetCount>& GetAllBindingSlots();
@@ -23,5 +29,7 @@ namespace MobileGL::MG_State::GLState {
     private:
         Array<BindingSlot<ITextureObject>, (int)TextureTarget::TextureTargetCount> m_slots;
         SharedPtr<SamplerObject> m_sampler;
+        TextureState* m_owner = nullptr;
+        Int m_unitIndex = -1;
     };
 } // namespace MobileGL::MG_State::GLState

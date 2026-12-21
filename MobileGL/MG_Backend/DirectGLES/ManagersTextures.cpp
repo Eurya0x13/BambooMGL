@@ -9,6 +9,7 @@
 #include "ManagersInternal.h"
 #include "DirectGLESInternal.h"
 #include <MG_Util/Metrics/TextureMetrics.h>
+#include <bit>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     static Bool IsAngleLlvmpipeRenderer() {
@@ -17,6 +18,42 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     namespace TextureImpl {
         namespace {
+            static_assert(static_cast<SizeT>(TextureTarget::TextureTargetCount) <= 16);
+
+            void SetBoundTextureCacheSlot(Uint unit, SizeT targetN, BackendTextureObject* object) {
+                g_boundTexturesCache[unit][targetN] = object;
+                const Uint16 targetBit = static_cast<Uint16>(Uint16{1} << targetN);
+                if (object != nullptr) {
+                    g_boundTextureTargetsMask[unit] |= targetBit;
+                    g_nonEmptyTextureUnitsMask[unit >> 6u] |= (Uint64{1} << (unit & 63u));
+                } else {
+                    g_boundTextureTargetsMask[unit] &= static_cast<Uint16>(~targetBit);
+                    if (g_boundTextureTargetsMask[unit] == 0) {
+                        g_nonEmptyTextureUnitsMask[unit >> 6u] &= ~(Uint64{1} << (unit & 63u));
+                    }
+                }
+                ++g_boundTexturesCacheVersion;
+            }
+
+            void ScrubBoundTextureFromCache(const BackendTextureObject* object) {
+                for (SizeT wordIdx = 0; wordIdx < g_nonEmptyTextureUnitsMask.size(); ++wordIdx) {
+                    Uint64 word = g_nonEmptyTextureUnitsMask[wordIdx];
+                    while (word != 0) {
+                        const Uint bit = static_cast<Uint>(std::countr_zero(word));
+                        word &= word - 1;
+                        const Uint unit = static_cast<Uint>(wordIdx * 64) + bit;
+                        Uint16 targetMask = g_boundTextureTargetsMask[unit];
+                        while (targetMask != 0) {
+                            const SizeT targetN = static_cast<SizeT>(std::countr_zero(targetMask));
+                            targetMask &= static_cast<Uint16>(targetMask - 1);
+                            if (g_boundTexturesCache[unit][targetN] == object) {
+                                SetBoundTextureCacheSlot(unit, targetN, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
+
             struct RetiredTexture {
                 TwinKey owner;
                 Uint generation;
@@ -93,13 +130,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // or this heap address is recycled - regardless of whether the id can
             // still be deleted.
             ScratchFBOImpl::NoteTextureIdDeleted(m_backendTextureId);
-            for (auto& unitCache : g_boundTexturesCache) {
-                for (auto& boundTexture : unitCache) {
-                    if (boundTexture == this) {
-                        boundTexture = nullptr;
-                    }
-                }
-            }
+            ScrubBoundTextureFromCache(this);
             // TEMP-EXP (leak texture deletes): /sdcard/MG/exp_leak_texture_deletes.
             // Discriminator for the mali-mem-purge hiccup theory: never hand the
             // driver a texture free, so the purge daemon has nothing to reclaim.
@@ -135,7 +166,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (this == g_boundTexturesCache[unit][targetN]) return;
 
             g_GLESFuncs.glBindTexture(target, m_backendTextureId);
-            g_boundTexturesCache[unit][targetN] = this;
+            SetBoundTextureCacheSlot(unit, targetN, this);
         }
 
         Uint BackendTextureObject::GetBackendTextureId() const {
@@ -281,13 +312,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (m_contextGeneration == g_backendContextGeneration) {
                     g_GLESFuncs.glDeleteTextures(1, &m_backendTextureId);
                 }
-                for (auto& unitCache : g_boundTexturesCache) {
-                    for (auto& boundTexture : unitCache) {
-                        if (boundTexture == this) {
-                            boundTexture = nullptr;
-                        }
-                    }
-                }
+                ScrubBoundTextureFromCache(this);
             }
 
             g_GLESFuncs.glGenTextures(1, &m_backendTextureId);
@@ -753,13 +778,47 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
             ActivateTextureUnit(unit);
             g_GLESFuncs.glBindTexture(target, 0);
-            g_boundTexturesCache[unit][targetN] = nullptr;
+            SetBoundTextureCacheSlot(unit, targetN, nullptr);
+        }
+
+        void ClearBoundTextureCacheSlot(Uint unit, TextureTarget target) {
+            const auto targetN = static_cast<SizeT>(target);
+            if (g_boundTexturesCache[unit][targetN] == nullptr) return;
+            SetBoundTextureCacheSlot(unit, targetN, nullptr);
+        }
+
+        void ResetBoundTexturesCache() {
+            g_boundTexturesCache = {};
+            g_boundTextureTargetsMask = {};
+            g_nonEmptyTextureUnitsMask = {};
+            ++g_boundTexturesCacheVersion;
+        }
+
+        void RebuildBoundTexturesCacheTracking() {
+            g_boundTextureTargetsMask = {};
+            g_nonEmptyTextureUnitsMask = {};
+            for (Uint unit = 0; unit < g_boundTexturesCache.size(); ++unit) {
+                Uint16 mask = 0;
+                for (SizeT targetN = 0; targetN < g_boundTexturesCache[unit].size(); ++targetN) {
+                    if (g_boundTexturesCache[unit][targetN] != nullptr) {
+                        mask |= static_cast<Uint16>(Uint16{1} << targetN);
+                    }
+                }
+                g_boundTextureTargetsMask[unit] = mask;
+                if (mask != 0) {
+                    g_nonEmptyTextureUnitsMask[unit >> 6u] |= (Uint64{1} << (unit & 63u));
+                }
+            }
+            ++g_boundTexturesCacheVersion;
         }
 
         Uint g_activeTextureUnit = 0;
         Array<Array<BackendTextureObject*, (SizeT)TextureTarget::TextureTargetCount>,
               MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;
+        Array<Uint16, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> g_boundTextureTargetsMask{};
+        Array<Uint64, MG_State::GLState::TextureState::UNIT_BITMASK_WORDS> g_nonEmptyTextureUnitsMask{};
+        Uint64 g_boundTexturesCacheVersion = 0;
 
         // P5e (id), CONTRACT-P5E §4.1. See Managers.h for the contract.
         void NoteDriverSideTextureWrite(MG_State::GLState::ITextureObject& texture, Bool followsInShadow) {

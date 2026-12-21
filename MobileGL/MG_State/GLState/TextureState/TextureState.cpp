@@ -38,6 +38,7 @@ namespace MobileGL::MG_State::GLState {
         }
         for (int i = 0; i < MAX_TEXTURE_IMAGE_UNITS; ++i) {
             m_textureUnits[i] = TextureUnit();
+            m_textureUnits[i].AttachToState(this, i);
             for (auto& bindingSlot : m_textureUnits[i].GetAllBindingSlots()) {
                 bindingSlot.Bind(m_defaultTextureObjects[(int)bindingSlot.GetTarget()]);
             }

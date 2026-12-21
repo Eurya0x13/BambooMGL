@@ -1520,8 +1520,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // it describes the real ES context, which outlives the MobileGL context that is
         // becoming current. See InvalidateSyncedRenderState.
         RenderStateImpl::InvalidateSyncedRenderState();
-        TextureImpl::g_boundTexturesCache = {};
-        SamplerImpl::g_boundSamplersCache = {};
+        TextureImpl::ResetBoundTexturesCache();
+        SamplerImpl::ResetBoundSamplersCache();
         if (g_GLESFuncs.glActiveTexture) g_GLESFuncs.glActiveTexture(GL_TEXTURE0);
         TextureImpl::g_activeTextureUnit = 0;
     }

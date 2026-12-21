@@ -31,7 +31,12 @@ namespace MobileGL::MG_State::GLState {
         m_sampler = sampler;
         // Both the public bind and delete-unbind paths use this setter. Only a new sampler
         // can change how the unit resolves texture completeness.
-        if (pGLContext) pGLContext->BumpTextureBindGeneration();
+        if (m_owner) {
+            m_owner->NoteSamplerBindingChanged(m_unitIndex, m_sampler != nullptr);
+        } else if (pGLContext) {
+            pGLContext->BumpTextureBindGeneration();
+            pGLContext->BumpSamplerBindGeneration();
+        }
     }
 
     const SharedPtr<SamplerObject>& TextureUnit::GetSamplerObject() const {

@@ -1249,7 +1249,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         extern Array<Array<BackendTextureObject*, (SizeT)TextureTarget::TextureTargetCount>,
                      MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundTexturesCache;
+        extern Array<Uint16, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> g_boundTextureTargetsMask;
+        extern Array<Uint64, MG_State::GLState::TextureState::UNIT_BITMASK_WORDS> g_nonEmptyTextureUnitsMask;
+        extern Uint64 g_boundTexturesCacheVersion;
         extern Uint g_activeTextureUnit;
+
+        void ClearBoundTextureCacheSlot(Uint unit, TextureTarget target);
+        void ResetBoundTexturesCache();
+        void RebuildBoundTexturesCacheTracking();
     } // namespace TextureImpl
 
     namespace FramebufferImpl {
@@ -1930,6 +1937,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         extern Array<BackendSamplerObject*, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS>
             g_boundSamplersCache;
+        extern Array<Uint64, MG_State::GLState::TextureState::UNIT_BITMASK_WORDS> g_nonEmptySamplerUnitsMask;
+        extern Uint64 g_boundSamplersCacheVersion;
+
+        void ResetBoundSamplersCache();
 
         // P4a FABLE SEAM F-4: THE TWIN FOR A CONTENT-ADDRESSED SamplerCso HANDLE.
         //

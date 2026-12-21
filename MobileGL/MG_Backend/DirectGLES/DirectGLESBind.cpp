@@ -12,6 +12,7 @@
 #include <MG_Backend/IndexedDrawBatch.h>
 #include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/Core.h>
+#include <bit>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace BufferImpl {
@@ -395,35 +396,56 @@ namespace MobileGL::MG_Backend::DirectGLES {
     //
     Bool ResolveAndBindUnitTextures(const TextureImpl::DrawTextureSyncKeys& keys) {
         Bool fullyResolved = true;
-        auto next = keys.sampledTextures.begin();
-        for (Int unit = 0; unit <= keys.maxTouchedUnit; ++unit) {
-            Array<Bool, static_cast<SizeT>(TextureTarget::TextureTargetCount)> boundBackendTargets{};
-            if (next != keys.sampledTextures.end() && next->unit == static_cast<Uint>(unit)) {
-                const auto target = next->texture->GetTarget();
-                if (TextureImpl::IsSupportedTextureTarget(target)) {
-                    if (auto* twin = TextureImpl::FindTextureTwin(next->texture)) {
-                        twin->Bind(TextureImpl::ConvertTextureTargetToBackendGLEnum(target), unit);
-                        boundBackendTargets[static_cast<SizeT>(TextureImpl::MapToBackendTextureTarget(target))] = true;
-                    } else {
-                        fullyResolved = false;
-                    }
-                }
-                ++next;
-            }
-            // The backend half of glBindTexture(..., 0) for every native target this unit no
-            // longer claims, driven by the server's own binding shadow.
-            Array<Bool, (SizeT)TextureTarget::TextureTargetCount> visitedBackendTargets{};
-            for (SizeT t = 0; t < (SizeT)TextureTarget::TextureTargetCount; ++t) {
-                const auto target = static_cast<TextureTarget>(t);
-                if (!TextureImpl::IsSupportedTextureTarget(target)) continue;
+        if (keys.maxTouchedUnit < 0) return fullyResolved;
+
+        // Only the prefix populated below is read. Leave the other units uninitialized.
+        struct KeptTarget {
+            Uint unit;
+            Uint16 mask;
+        };
+        Array<KeptTarget, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> keptTargets;
+        SizeT keptCount = 0;
+        for (const auto& binding : keys.sampledTextures) {
+            if (static_cast<Int>(binding.unit) > keys.maxTouchedUnit) break;
+            const auto target = binding.texture->GetTarget();
+            if (!TextureImpl::IsSupportedTextureTarget(target)) continue;
+            if (auto* twin = TextureImpl::FindTextureTwin(binding.texture)) {
+                twin->Bind(TextureImpl::ConvertTextureTargetToBackendGLEnum(target), binding.unit);
                 const auto backendTargetIndex = static_cast<SizeT>(TextureImpl::MapToBackendTextureTarget(target));
-                if (visitedBackendTargets[backendTargetIndex]) continue;
-                visitedBackendTargets[backendTargetIndex] = true;
-                if (boundBackendTargets[backendTargetIndex]) continue;
-                if (TextureImpl::g_boundTexturesCache[static_cast<SizeT>(unit)][backendTargetIndex] == nullptr) {
-                    continue;
+                keptTargets[keptCount++] = {binding.unit, static_cast<Uint16>(Uint16{1} << backendTargetIndex)};
+            } else {
+                fullyResolved = false;
+            }
+        }
+
+        // The backend half of glBindTexture(..., 0) for every native target that a unit no
+        // longer claims, scanning only units with active entries in the driver binding shadow.
+        SizeT keptIndex = 0;
+        for (SizeT wordIdx = 0; wordIdx < TextureImpl::g_nonEmptyTextureUnitsMask.size(); ++wordIdx) {
+            const Int wordBase = static_cast<Int>(wordIdx * 64);
+            if (wordBase > keys.maxTouchedUnit) break;
+            Uint64 word = TextureImpl::g_nonEmptyTextureUnitsMask[wordIdx];
+            if (keys.maxTouchedUnit < wordBase + 63) {
+                const Uint lastBit = static_cast<Uint>(keys.maxTouchedUnit - wordBase);
+                word &= (~Uint64{0} >> (63u - lastBit));
+            }
+            while (word != 0) {
+                const Uint bit = static_cast<Uint>(std::countr_zero(word));
+                word &= word - 1;
+                const Uint unit = static_cast<Uint>(wordBase) + bit;
+                while (keptIndex < keptCount && keptTargets[keptIndex].unit < unit) {
+                    ++keptIndex;
                 }
-                TextureImpl::UnbindTexture(unit, TextureImpl::ConvertTextureTargetToBackendGLEnum(target));
+                const Uint16 keepMask =
+                    (keptIndex < keptCount && keptTargets[keptIndex].unit == unit) ? keptTargets[keptIndex].mask : 0;
+                Uint16 staleTargets = TextureImpl::g_boundTextureTargetsMask[unit] & static_cast<Uint16>(~keepMask);
+                while (staleTargets != 0) {
+                    const SizeT targetN = static_cast<SizeT>(std::countr_zero(staleTargets));
+                    staleTargets &= static_cast<Uint16>(staleTargets - 1);
+                    const auto backendTarget = static_cast<TextureTarget>(targetN);
+                    if (!TextureImpl::IsSupportedTextureTarget(backendTarget)) continue;
+                    TextureImpl::UnbindTexture(unit, MG_Util::ConvertTextureTargetToGLEnum(backendTarget));
+                }
             }
         }
         return fullyResolved;
@@ -434,47 +456,57 @@ namespace MobileGL::MG_Backend::DirectGLES {
     Int g_unitSamplerWalkMaxUnit = -1;
     Uint g_unitSamplerWalkContextGeneration = 0;
     Bool g_unitSamplerWalkValid = false;
-    static decltype(SamplerImpl::g_boundSamplersCache) g_unitSamplerWalkRows{};
     static Uint64 g_unitSamplerWalkSamplingGeneration = 0;
+    static Uint64 g_unitSamplerWalkCacheVersion = 0;
 
     void BindCurrentUnitSamplers(const TextureImpl::DrawTextureSyncKeys& keys) {
         const Int maxTouchedUnit = keys.maxTouchedUnit;
-        const SizeT rowBytes = static_cast<SizeT>(maxTouchedUnit + 1) * sizeof(SamplerImpl::g_boundSamplersCache[0]);
         if (g_unitSamplerWalkValid && g_unitSamplerWalkContextId == keys.contextId &&
-            g_unitSamplerWalkEpoch == keys.unitBindingsEpoch &&
+            g_unitSamplerWalkEpoch == keys.samplerBindingsEpoch &&
             g_unitSamplerWalkSamplingGeneration == keys.samplingGeneration &&
             g_unitSamplerWalkMaxUnit == maxTouchedUnit &&
             g_unitSamplerWalkContextGeneration == g_backendContextGeneration &&
-            std::memcmp(g_unitSamplerWalkRows.data(), SamplerImpl::g_boundSamplersCache.data(), rowBytes) == 0) {
+            g_unitSamplerWalkCacheVersion == SamplerImpl::g_boundSamplersCacheVersion) {
             return;
         }
         g_unitSamplerWalkValid = false;
-        for (Int unit = 0; unit <= maxTouchedUnit; ++unit) {
-            const auto& sampler = MG_State::pGLContext->GetTextureUnitObject(unit).GetSamplerObject();
-            if (sampler) {
-                SamplerImpl::SyncSampler(*sampler).Bind(unit);
-            } else {
-                SamplerImpl::UnbindSampler(unit);
+        if (maxTouchedUnit >= 0) {
+            auto& ctx = *MG_State::pGLContext;
+            const auto& frontendMask = ctx.GetBoundSamplerUnitsMask();
+            for (SizeT wordIdx = 0; wordIdx < frontendMask.size(); ++wordIdx) {
+                const Int wordBase = static_cast<Int>(wordIdx * 64);
+                if (wordBase > maxTouchedUnit) break;
+                Uint64 word = frontendMask[wordIdx] | SamplerImpl::g_nonEmptySamplerUnitsMask[wordIdx];
+                if (maxTouchedUnit < wordBase + 63) {
+                    const Uint lastBit = static_cast<Uint>(maxTouchedUnit - wordBase);
+                    word &= (~Uint64{0} >> (63u - lastBit));
+                }
+                while (word != 0) {
+                    const Uint bit = static_cast<Uint>(std::countr_zero(word));
+                    word &= word - 1;
+                    const Int unit = wordBase + static_cast<Int>(bit);
+                    const auto& sampler = ctx.GetTextureUnitObject(unit).GetSamplerObject();
+                    if (sampler) {
+                        SamplerImpl::SyncSampler(*sampler).Bind(static_cast<Uint>(unit));
+                    } else {
+                        SamplerImpl::UnbindSampler(static_cast<Uint>(unit));
+                    }
+                }
             }
         }
         g_unitSamplerWalkContextId = keys.contextId;
-        g_unitSamplerWalkEpoch = keys.unitBindingsEpoch;
+        g_unitSamplerWalkEpoch = keys.samplerBindingsEpoch;
         g_unitSamplerWalkSamplingGeneration = keys.samplingGeneration;
         g_unitSamplerWalkMaxUnit = maxTouchedUnit;
         g_unitSamplerWalkContextGeneration = g_backendContextGeneration;
-        std::memcpy(g_unitSamplerWalkRows.data(), SamplerImpl::g_boundSamplersCache.data(), rowBytes);
+        g_unitSamplerWalkCacheVersion = SamplerImpl::g_boundSamplersCacheVersion;
         g_unitSamplerWalkValid = true;
     }
-    // Small per-PROGRAM memo set, not one global: the program is part of the key
-    // (it arbitrates aliased native targets), so a frame that cycles a handful of
-    // programs over UNCHANGED unit bindings - Sodium issues 62 glUseProgram per
-    // frame - invalidated a single memo on every switch and re-ran the full
-    // three-pass slot walk for an answer that had not moved. Entries are selected
-    // by raw program pointer; everything a recycled address could confuse is
-    // caught by the full key compare (lifetime id) exactly as before. Round-robin
-    // eviction; 4 entries cover the shader set a Minecraft-shaped frame cycles.
-    Array<ResolvedTextureBindingMemo, 4> g_resolvedTextureBindingMemos;
-    Uint32 g_resolvedTextureBindingMemoCursor = 0;
+
+    // Two-way set-associative per-program memo keyed by monotonic lifetime id and
+    // validated against the driver texture-binding cache version in O(1) time.
+    Array<ResolvedTextureBindingMemo, kResolvedTextureBindingMemoSetCount * kResolvedTextureBindingMemoWays>
+        g_resolvedTextureBindingMemos;
 
     // Rebinds every frontend texture unit's textures (and sampler objects) on the
     // backend context. Needed before draws AND compute dispatches: content syncs
@@ -494,43 +526,28 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         const Uint64 programLifetime = program ? program->GetLifetimeId() : 0;
         const Uint32 programLinkVersion = program ? program->GetLinkVersion() : 0;
-        const Uint32 programBindingVersion = program ? program->GetBackendStateVersion() : 0;
+        const Uint32 programOpaqueUniformVersion = program ? program->GetOpaqueUniformVersion() : 0;
         const Uint64 samplerViewsSerial = keys.sampledSerial;
         const Uint64 contextSerial = keys.contextId;
-        ResolvedTextureBindingMemo* memoSlot = nullptr;
-        for (auto& candidate : g_resolvedTextureBindingMemos) {
-            if (candidate.valid && candidate.programLifetime == programLifetime) {
-                memoSlot = &candidate;
-                break;
-            }
-            continue;
-        }
-        if (!memoSlot) {
-            g_resolvedTextureBindingMemoCursor =
-                (g_resolvedTextureBindingMemoCursor + 1) % g_resolvedTextureBindingMemos.size();
-            memoSlot = &g_resolvedTextureBindingMemos[g_resolvedTextureBindingMemoCursor];
-        }
-        auto& memo = *memoSlot;
-        const SizeT shadowBytes = static_cast<SizeT>(maxTouchedUnit + 1) * sizeof(TextureImpl::g_boundTexturesCache[0]);
+        auto& memo = g_resolvedTextureBindingMemos[keys.memoSlot];
         const Bool keysMatch =
             (memo.valid && memo.maxTouchedUnit == maxTouchedUnit && memo.contextSerial == contextSerial &&
              memo.samplerViewsSerial == samplerViewsSerial && memo.programLifetime == programLifetime &&
-             memo.programLinkVersion == programLinkVersion && memo.programBindingVersion == programBindingVersion &&
-             memo.contextGeneration == g_backendContextGeneration);
-        // Short-circuited: the shadow compare is only meaningful once the key (and with it the
-        // snapshotted row count) matches.
-        if (!keysMatch ||
-            std::memcmp(memo.boundTextures.data(), TextureImpl::g_boundTexturesCache.data(), shadowBytes) != 0) {
+             memo.programLinkVersion == programLinkVersion &&
+             memo.programOpaqueUniformVersion == programOpaqueUniformVersion &&
+             memo.contextGeneration == g_backendContextGeneration &&
+             memo.boundTexturesCacheVersion == TextureImpl::g_boundTexturesCacheVersion);
+        if (!keysMatch) {
             memo.valid = false;
             if (ResolveAndBindUnitTextures(keys)) {
                 memo.maxTouchedUnit = maxTouchedUnit;
                 memo.contextGeneration = g_backendContextGeneration;
                 memo.programLifetime = programLifetime;
                 memo.programLinkVersion = programLinkVersion;
-                memo.programBindingVersion = programBindingVersion;
+                memo.programOpaqueUniformVersion = programOpaqueUniformVersion;
                 memo.samplerViewsSerial = samplerViewsSerial;
                 memo.contextSerial = contextSerial;
-                std::memcpy(memo.boundTextures.data(), TextureImpl::g_boundTexturesCache.data(), shadowBytes);
+                memo.boundTexturesCacheVersion = TextureImpl::g_boundTexturesCacheVersion;
                 memo.valid = true;
             }
         }
@@ -988,11 +1005,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // and every previously touched unit's sampler-shadow row is exactly
             // what this pass last left there, re-running it is a provable no-op.
             auto& samplerPassMemo = backendProgram.GetSamplerPassMemo();
-            const Uint32 programBackendStateVersion = frontendProgram.GetBackendStateVersion();
+            const Uint32 programOpaqueUniformVersion = frontendProgram.GetOpaqueUniformVersion();
             Bool samplerPassClean = samplerPassMemo.valid && samplerPassMemo.contextId == keys.contextId &&
                                     samplerPassMemo.unitBindingsEpoch == keys.unitBindingsEpoch &&
                                     samplerPassMemo.samplingGeneration == keys.samplingGeneration &&
-                                    samplerPassMemo.backendStateVersion == programBackendStateVersion &&
+                                    samplerPassMemo.backendStateVersion == programOpaqueUniformVersion &&
                                     samplerPassMemo.textureContextGeneration == g_backendContextGeneration;
             if (samplerPassClean) {
                 for (Uint i = 0; i < samplerPassMemo.count; ++i) {
@@ -1074,7 +1091,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     samplerPassMemo.contextId = keys.contextId;
                     samplerPassMemo.unitBindingsEpoch = keys.unitBindingsEpoch;
                     samplerPassMemo.samplingGeneration = keys.samplingGeneration;
-                    samplerPassMemo.backendStateVersion = programBackendStateVersion;
+                    samplerPassMemo.backendStateVersion = programOpaqueUniformVersion;
                     samplerPassMemo.textureContextGeneration = g_backendContextGeneration;
                     samplerPassMemo.valid = true;
                 }

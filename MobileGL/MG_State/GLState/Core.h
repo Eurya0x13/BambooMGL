@@ -162,6 +162,11 @@ namespace MobileGL {
                 // per-draw sampled-texture set.
                 Uint64 GetTextureBindGeneration() const { return m_textureState.GetTextureBindGeneration(); }
                 void BumpTextureBindGeneration() { m_textureState.BumpTextureBindGeneration(); }
+                Uint64 GetSamplerBindGeneration() const { return m_textureState.GetSamplerBindGeneration(); }
+                void BumpSamplerBindGeneration() { m_textureState.BumpSamplerBindGeneration(); }
+                const Array<Uint64, TextureState::UNIT_BITMASK_WORDS>& GetBoundSamplerUnitsMask() const {
+                    return m_textureState.GetBoundSamplerUnitsMask();
+                }
                 // Monotonic counter bumped whenever a texture's shape or a sampler object's
                 // parameters change, i.e. whenever a bound texture's mipmap-completeness (and so
                 // whether a backend binds it at all) can have flipped without any bind moving;

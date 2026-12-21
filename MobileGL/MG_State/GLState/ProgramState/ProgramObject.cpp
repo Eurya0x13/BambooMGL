@@ -373,8 +373,33 @@ namespace MobileGL::MG_State::GLState {
         // non-atomic ++ there against the draw path's reads would be exactly the
         // lost-invalidation memo hazard.
         ++m_backendStateVersion;
+        ++m_opaqueUniformVersion;
         ++m_linkVersion;
         MarkUBOContentDirty();
+    }
+
+    void ProgramObject::RebuildOpaqueUniformLocations() const {
+        m_opaqueUniformLocations.clear();
+        const auto& artifacts = Artifacts();
+        if (artifacts.linkStatus) {
+            const SizeT tableSize =
+                std::min(artifacts.uniformSamplerOrImageUnitIndex.size(), artifacts.uniformIndexInTProgram.size());
+            const SizeT locationLimit =
+                std::min<SizeT>(static_cast<SizeT>(artifacts.maxUniformLocation) + 1, tableSize);
+            for (SizeT location = 0; location < locationLimit; ++location) {
+                const Int tIndex = artifacts.uniformIndexInTProgram[location];
+                if (tIndex == glslang::TQualifier::layoutLocationEnd || tIndex < 0) continue;
+                const auto& uniform = UniformAt(tIndex);
+                if (!uniform.type.isImage && !uniform.type.isTexture &&
+                    artifacts.uniformSamplerOrImageUnitIndex[location] < 0) {
+                    continue;
+                }
+                m_opaqueUniformLocations.push_back(
+                    {static_cast<Uint>(location), uniform.glDefineType, uniform.type.isImage});
+            }
+        }
+        m_opaqueUniformLocationsLinkVersion = m_linkVersion;
+        m_opaqueUniformLocationsValid = true;
     }
 
     void ProgramObject::ResetLinkArtifacts(LinkArtifacts& artifacts) {

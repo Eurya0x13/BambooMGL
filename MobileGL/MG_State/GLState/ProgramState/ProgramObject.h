@@ -870,9 +870,25 @@ namespace MobileGL::MG_State::GLState {
         Bool BufferUniformWrite(Uint location, SizeT byteOffsetInUniform, const void* source, SizeT byteSize);
 
         Uint32 GetBackendStateVersion() const { return m_backendStateVersion; }
+        // Bumped by linking and opaque sampler/image uniform unit writes, not by UBO block rebinds.
+        Uint32 GetOpaqueUniformVersion() const { return m_opaqueUniformVersion; }
         // Bumped only by (re)linking — lets backends detect that every piece of
         // link-derived reflection (locations, block order, UBO layout) is stale.
         Uint32 GetLinkVersion() const { return m_linkVersion; }
+
+        struct OpaqueUniformLocation {
+            Uint location = 0;
+            GLenum type = 0;
+            Bool isImage = false;
+        };
+
+        const Vector<OpaqueUniformLocation>& GetOpaqueUniformLocations() const {
+            EnsureLinkJoined();
+            if (!m_opaqueUniformLocationsValid || m_opaqueUniformLocationsLinkVersion != m_linkVersion) {
+                RebuildOpaqueUniformLocations();
+            }
+            return m_opaqueUniformLocations;
+        }
 
         // Content-hash memo for backends: avoids re-hashing the generated SPIR-V on every
         // draw. The memo is keyed by (backendStateVersion, flags); ResetLinkArtifacts and
@@ -919,6 +935,7 @@ namespace MobileGL::MG_State::GLState {
             if (Artifacts().uniformSamplerOrImageUnitIndex[location] == unit) return;
             Artifacts().uniformSamplerOrImageUnitIndex[location] = unit;
             ++m_backendStateVersion;
+            ++m_opaqueUniformVersion;
             // IMAGE units get their own generation, and it is not redundant with the one
             // above. A sampler unit is re-issued to the driver per draw as a plain
             // glUniform1i, so a backend can honor a change without rebuilding anything; an
@@ -1431,6 +1448,7 @@ namespace MobileGL::MG_State::GLState {
         // GL-thread-only companion to ResetLinkArtifacts (see its definition). Const because
         // the publish half of the join calls it; see the mutable counters below.
         void BumpLinkObservableVersions() const;
+        void RebuildOpaqueUniformLocations() const;
         void AddDefaultFragmentShaderIfMissing();
 
         static Uint64 AllocateLifetimeId();
@@ -1442,9 +1460,13 @@ namespace MobileGL::MG_State::GLState {
         Uint32 m_storageBlockBindingVersion = 0;
         mutable Uint32 m_linkVersion = 0;
         mutable Uint32 m_backendStateVersion = 0;
+        mutable Uint32 m_opaqueUniformVersion = 0;
         Uint32 m_imageUnitVersion = 0;
         Uint32 m_blockBindingVersion = 0;
         Uint32 m_uniformWriteSetVersion = 0;
+        mutable Vector<OpaqueUniformLocation> m_opaqueUniformLocations;
+        mutable Uint32 m_opaqueUniformLocationsLinkVersion = ~0u;
+        mutable Bool m_opaqueUniformLocationsValid = false;
         struct Float3UniformMemo {
             char* Bytes = nullptr;
             Int Location = -1;

@@ -1725,8 +1725,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             // rather than names: leaving it claiming THIS object is bound would
                             // make the next Bind(GL_TEXTURE_BUFFER) a no-op and leave the split
                             // view bound in the application texture's place.
-                            g_boundTexturesCache[g_activeTextureUnit]
-                                                [static_cast<SizeT>(TextureTarget::TextureBuffer)] = nullptr;
+                            ClearBoundTextureCacheSlot(g_activeTextureUnit, TextureTarget::TextureBuffer);
                         }
                     }
                 }

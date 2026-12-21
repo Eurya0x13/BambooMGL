@@ -68,6 +68,12 @@ target_include_directories(DrawTextureReadsTest PRIVATE ${MGL_ROOT}/include ${MG
 target_link_libraries(DrawTextureReadsTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(DrawTextureReadsTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
+# Per-draw texture and unit-sampler binding memos.
+add_executable(DrawTextureBindingCacheTest DrawTextureBindingCacheTest.cpp)
+target_include_directories(DrawTextureBindingCacheTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
+target_link_libraries(DrawTextureBindingCacheTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
+gtest_discover_tests(DrawTextureBindingCacheTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
+
 # DirectGLES's narrow integer attributes: the per-draw plan, and an armed vertex stage's ESSL.
 add_executable(IntegerAttributePlanTest IntegerAttributePlanTest.cpp)
 target_include_directories(IntegerAttributePlanTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)

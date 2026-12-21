@@ -8,6 +8,7 @@
 
 #include "ManagersInternal.h"
 #include "DirectGLESInternal.h"
+#include <bit>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     static Bool ShouldAvoidSamplerMipmapMinFilterOnAngleLlvmpipe() {
@@ -19,6 +20,32 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     namespace SamplerImpl {
         namespace {
+            void SetBoundSamplerCacheSlot(Uint unit, BackendSamplerObject* object) {
+                g_boundSamplersCache[unit] = object;
+                const SizeT word = unit >> 6u;
+                const Uint64 bit = Uint64{1} << (unit & 63u);
+                if (object != nullptr) {
+                    g_nonEmptySamplerUnitsMask[word] |= bit;
+                } else {
+                    g_nonEmptySamplerUnitsMask[word] &= ~bit;
+                }
+                ++g_boundSamplersCacheVersion;
+            }
+
+            void ScrubBoundSamplerFromCache(const BackendSamplerObject* object) {
+                for (SizeT wordIdx = 0; wordIdx < g_nonEmptySamplerUnitsMask.size(); ++wordIdx) {
+                    Uint64 word = g_nonEmptySamplerUnitsMask[wordIdx];
+                    while (word != 0) {
+                        const Uint bit = static_cast<Uint>(std::countr_zero(word));
+                        word &= word - 1;
+                        const Uint unit = static_cast<Uint>(wordIdx * 64) + bit;
+                        if (g_boundSamplersCache[unit] == object) {
+                            SetBoundSamplerCacheSlot(unit, nullptr);
+                        }
+                    }
+                }
+            }
+
             struct RetiredSampler {
                 TwinKey owner;
                 Uint generation;
@@ -93,11 +120,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
             // Scrub the unit shadow whether or not the id can still be deleted - the next
             // twin can land on this heap address and would otherwise false-skip its Bind.
-            for (auto& boundSampler : g_boundSamplersCache) {
-                if (boundSampler == this) {
-                    boundSampler = nullptr; // glDeleteSamplers unbinds from every unit
-                }
-            }
+            ScrubBoundSamplerFromCache(this);
             if (m_contextGeneration == g_backendContextGeneration && g_GLESFuncs.glDeleteSamplers) {
                 if (OwnsCurrentNamespace() && IsBackendContextCurrentOnThisThread()) {
                     g_GLESFuncs.glDeleteSamplers(1, &m_backendSamplerId);
@@ -203,7 +226,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (g_boundSamplersCache[unit] == this) return;
 
             g_GLESFuncs.glBindSampler(static_cast<GLenum>(unit), m_backendSamplerId);
-            g_boundSamplersCache[unit] = this;
+            SetBoundSamplerCacheSlot(unit, this);
         }
 
         Uint BackendSamplerObject::GetBackendSamplerId() const {
@@ -217,9 +240,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (g_boundSamplersCache[unit] == nullptr) return;
 
             g_GLESFuncs.glBindSampler(static_cast<GLenum>(unit), 0);
-            g_boundSamplersCache[unit] = nullptr;
+            SetBoundSamplerCacheSlot(unit, nullptr);
+        }
+
+        void ResetBoundSamplersCache() {
+            g_boundSamplersCache = {};
+            g_nonEmptySamplerUnitsMask = {};
+            ++g_boundSamplersCacheVersion;
         }
 
         Array<BackendSamplerObject*, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> g_boundSamplersCache;
+        Array<Uint64, MG_State::GLState::TextureState::UNIT_BITMASK_WORDS> g_nonEmptySamplerUnitsMask{};
+        Uint64 g_boundSamplersCacheVersion = 0;
     } // namespace SamplerImpl
 } // namespace MobileGL::MG_Backend::DirectGLES

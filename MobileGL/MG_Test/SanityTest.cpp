@@ -166,7 +166,7 @@ namespace {
               previousCache(MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache) {
             MobileGL::MG_State::pGLContext = MobileGL::MakeUnique<MobileGL::MG_State::GLState::GLContext>();
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_activeTextureUnit = 0;
-            MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = {};
+            MobileGL::MG_Backend::DirectGLES::TextureImpl::ResetBoundTexturesCache();
 
             MobileGL::MG_External::GLESFunctionsTable functions{};
             functions.glBindTexture = RecordTextureBind;
@@ -179,10 +179,11 @@ namespace {
 
         ~ScopedDirectGLESTextureBindings() {
             g_textureBindCalls = nullptr;
-            MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = {};
+            MobileGL::MG_Backend::DirectGLES::TextureImpl::ResetBoundTexturesCache();
             MobileGL::MG_Backend::DirectGLES::SetGLESFuncsTable(previousFunctions);
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_activeTextureUnit = previousActiveUnit;
             MobileGL::MG_Backend::DirectGLES::TextureImpl::g_boundTexturesCache = previousCache;
+            MobileGL::MG_Backend::DirectGLES::TextureImpl::RebuildBoundTexturesCacheTracking();
             MobileGL::MG_State::pGLContext = MobileGL::Move(previousContext);
         }
 

@@ -236,7 +236,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void PrepareForDraw(DrawSyncFlags syncBit);
 
-    Bool ResolveAndBindUnitTextures(Int maxTouchedUnit);
+    Bool ResolveAndBindUnitTextures(const TextureImpl::DrawTextureSyncKeys& keys);
 
     extern Uint64 g_unitSamplerWalkContextId;
 
@@ -251,22 +251,24 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void BindCurrentUnitSamplers(const TextureImpl::DrawTextureSyncKeys& keys);
 
     // Applied records select the texture bindings. The driver binding shadow
-    // must still match before a draw can reuse the resolved bindings.
+    // version must still match before a draw can reuse the resolved bindings.
     struct ResolvedTextureBindingMemo {
         Bool valid = false;
         Int maxTouchedUnit = -1;
         Uint contextGeneration = 0;
         Uint64 programLifetime = 0;
         Uint32 programLinkVersion = 0;
-        Uint32 programBindingVersion = 0;
+        Uint32 programOpaqueUniformVersion = 0;
         Uint64 samplerViewsSerial = 0;
         Uint64 contextSerial = 0;
-        decltype(TextureImpl::g_boundTexturesCache) boundTextures{};
+        Uint64 boundTexturesCacheVersion = 0;
     };
 
-    extern Array<ResolvedTextureBindingMemo, 4> g_resolvedTextureBindingMemos;
+    inline constexpr SizeT kResolvedTextureBindingMemoSetCount = 32;
+    inline constexpr SizeT kResolvedTextureBindingMemoWays = 2;
 
-    extern Uint32 g_resolvedTextureBindingMemoCursor;
+    extern Array<ResolvedTextureBindingMemo, kResolvedTextureBindingMemoSetCount * kResolvedTextureBindingMemoWays>
+        g_resolvedTextureBindingMemos;
 
     void BindCurrentTextures();
 

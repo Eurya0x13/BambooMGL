@@ -49,6 +49,7 @@ namespace MobileGL::MG_State::GLState {
     public:
         // Capacity of the combined texture-unit state arrays (indexed by glActiveTexture unit).
         static constexpr int MAX_TEXTURE_IMAGE_UNITS = 192;
+        static constexpr SizeT UNIT_BITMASK_WORDS = (MAX_TEXTURE_IMAGE_UNITS + 63) / 64;
         // Per-stage sampler limit advertised through GL_MAX_TEXTURE_IMAGE_UNITS /
         // GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS. Held at the desktop-driver value (32) so it never exceeds
         // host-side fixed arrays sized off this query -- e.g. Minecraft's 128-entry Blaze3D
@@ -129,6 +130,22 @@ namespace MobileGL::MG_State::GLState {
         Int GetMaxTouchedImageUnit() const { return m_maxTouchedImageUnit; }
         Uint64 GetTextureBindGeneration() const { return m_textureBindGeneration; }
         void BumpTextureBindGeneration() { ++m_textureBindGeneration; }
+        Uint64 GetSamplerBindGeneration() const { return m_samplerBindGeneration; }
+        void BumpSamplerBindGeneration() { ++m_samplerBindGeneration; }
+        const Array<Uint64, UNIT_BITMASK_WORDS>& GetBoundSamplerUnitsMask() const { return m_boundSamplerUnitsMask; }
+        void NoteSamplerBindingChanged(Int unit, Bool bound) {
+            if (unit >= 0 && unit < MAX_TEXTURE_IMAGE_UNITS) {
+                const SizeT word = static_cast<SizeT>(unit) >> 6u;
+                const Uint64 bit = Uint64{1} << (static_cast<Uint>(unit) & 63u);
+                if (bound) {
+                    m_boundSamplerUnitsMask[word] |= bit;
+                } else {
+                    m_boundSamplerUnitsMask[word] &= ~bit;
+                }
+            }
+            ++m_textureBindGeneration;
+            ++m_samplerBindGeneration;
+        }
 
         // Sibling of the bind generation for everything that changes WHICH native texture a
         // backend ends up putting on a unit WITHOUT any binding moving. Two families feed it:
@@ -168,7 +185,9 @@ namespace MobileGL::MG_State::GLState {
 
         const Uint64 m_contextId;
         Uint64 m_textureBindGeneration = 0;
+        Uint64 m_samplerBindGeneration = 0;
         Uint64 m_samplingResolutionGeneration = 0;
+        Array<Uint64, UNIT_BITMASK_WORDS> m_boundSamplerUnitsMask{};
         Int m_maxTouchedUnit = -1;
         Int m_activeTextureUnit = 0;
         Uint64 m_contextValuesGeneration = 0;

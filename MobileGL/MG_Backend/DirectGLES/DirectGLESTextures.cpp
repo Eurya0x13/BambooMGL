@@ -13,6 +13,24 @@
 namespace MobileGL::MG_Backend::DirectGLES {
     namespace TextureImpl {
         namespace {
+            struct CaptureMemo {
+                DrawTextureSyncKeys keys;
+                Uint64 lifetime = ~Uint64{0}; // Zero identifies draws without a program.
+                Uint32 link = 0;
+                Uint32 opaqueVersion = 0;
+                Vector<std::pair<Uint, TextureTarget>> samplerUnits;
+                Vector<SampledTextureBinding> textures;
+                Vector<Uint> images;
+            };
+            struct CaptureCache {
+                Array<CaptureMemo, kResolvedTextureBindingMemoSetCount * kResolvedTextureBindingMemoWays> memos;
+                CaptureMemo* last = &memos[0];
+                Array<Uint8, kResolvedTextureBindingMemoSetCount> lru{};
+                Uint64 serial = 0;
+            };
+            // Each record owns the storage behind its spans. Draw-read tracking consumes
+            // the last capture directly, without a second copy of the prepared keys.
+            thread_local CaptureCache g_captureCache;
             PerNativeContext<DrawTextureReads> g_drawTextureReads;
         } // namespace
 
@@ -35,7 +53,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void NoteDrawTextureReads() {
             if (CurrentNativeContextSerial() == 0) return;
             auto& reads = g_drawTextureReads.Current();
-            const auto& keys = DirectGLESHotTls().preparedTextureBindings;
+            const auto& keys = g_captureCache.last->keys;
             if (!reads.NeedsSamplerWalk(keys.contextId, keys.sampledSerial)) return;
             for (const auto& binding : keys.sampledTextures) {
                 const auto& owner = binding.texture->GetViewStorageOwner();
@@ -131,70 +149,88 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         DrawTextureSyncKeys CaptureDrawTextureSyncKeys(const MG_State::GLState::ProgramObject* program) {
             auto& ctx = *MG_State::pGLContext;
-            DrawTextureSyncKeys keys;
-            keys.contextId = ctx.GetTextureContextId();
-            keys.maxTouchedUnit = ctx.GetMaxTouchedTextureUnit();
-            keys.samplingGeneration = ctx.GetShareGroup()->ReadSharedClock(
-                MG_State::GLState::ShareGroupState::SharedClock::SamplingResolution);
-            keys.unitBindingsEpoch = ctx.GetTextureBindGeneration();
-
-            struct Memo {
-                Uint64 context = 0;
-                Uint64 epoch = 0;
-                Uint64 sampling = 0;
-                Uint64 lifetime = 0;
-                Uint32 link = 0;
-                Uint32 version = 0;
-                Int maxTouchedUnit = -1;
-                Uint64 serial = 0;
-                Vector<std::pair<Uint, TextureTarget>> samplerUnits;
-                Vector<SampledTextureBinding> textures;
-                Vector<Uint> images;
-            };
-            static thread_local Array<Memo, 4> memos;
-            static thread_local Uint next = 0;
-            static thread_local Uint64 serial = 0;
+            auto& cache = g_captureCache;
             const Uint64 lifetime = program ? program->GetLifetimeId() : 0;
             const Uint32 link = program ? program->GetLinkVersion() : 0;
-            const Uint32 version = program ? program->GetBackendStateVersion() : 0;
-            auto found = std::find_if(memos.begin(), memos.end(),
-                                      [=](const Memo& m) { return m.serial && m.lifetime == lifetime; });
-            auto& memo = found != memos.end() ? *found : memos[next++ % memos.size()];
+            const Uint32 opaqueVersion = program ? program->GetOpaqueUniformVersion() : 0;
+            const Uint64 sampling = ctx.GetShareGroup()->ReadSharedClock(
+                MG_State::GLState::ShareGroupState::SharedClock::SamplingResolution);
+
+            // Repeated draws already have the most recently used slot. Only a program switch changes the LRU.
+            auto* selected = cache.last;
+            if (selected->lifetime != lifetime) {
+                // Spread IDs separated by 32 while keeping the first 64 programs in distinct slots.
+                static_assert(kResolvedTextureBindingMemoSetCount == 32 && kResolvedTextureBindingMemoWays == 2);
+                const Uint64 index = program ? lifetime - 1 : 0;
+                const SizeT setIndex = (index ^ (index >> 5)) & (kResolvedTextureBindingMemoSetCount - 1);
+                const SizeT base = setIndex * kResolvedTextureBindingMemoWays;
+                auto* ways = &cache.memos[base];
+                SizeT way = cache.lru[setIndex];
+                if (ways[0].lifetime == lifetime) {
+                    way = 0;
+                } else if (ways[1].lifetime == lifetime) {
+                    way = 1;
+                }
+                cache.lru[setIndex] = static_cast<Uint8>(way ^ 1u);
+                selected = &ways[way];
+                cache.last = selected;
+                selected->keys.memoSlot = static_cast<Uint>(base + way);
+            }
+            auto& memo = *selected;
+            auto& keys = memo.keys;
             const Bool programChanged =
-                !memo.serial || memo.lifetime != lifetime || memo.link != link || memo.version != version;
+                memo.lifetime != lifetime || memo.link != link || memo.opaqueVersion != opaqueVersion;
+            const Uint64 context = ctx.GetTextureContextId();
+            const Uint64 epoch = ctx.GetTextureBindGeneration();
+            const Int maxTouchedUnit = ctx.GetMaxTouchedTextureUnit();
+            const Uint64 samplerEpoch = ctx.GetSamplerBindGeneration();
+            const Bool resolve = programChanged || keys.contextId != context || keys.unitBindingsEpoch != epoch ||
+                                 keys.samplingGeneration != sampling || keys.maxTouchedUnit != maxTouchedUnit;
+            if (!resolve && keys.samplerBindingsEpoch == samplerEpoch) return keys;
             if (programChanged) {
                 memo.samplerUnits.clear();
                 memo.images.clear();
-                Array<Uint8, MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS> slots{};
                 if (program && program->GetLinkStatus()) {
-                    for (Uint location = 0; location <= program->GetMaxUniformLocation(); ++location) {
-                        const Int unit = program->GetUniformSamplerOrImageUnitIndex(location);
-                        if (unit < 0 || static_cast<SizeT>(unit) >= slots.size()) continue;
-                        if (program->GetUniformTypeFacts(location).isImage) {
+                    const auto& opaqueLocations = program->GetOpaqueUniformLocations();
+                    constexpr SizeT kMaxUnits = MG_State::GLState::TextureState::MAX_TEXTURE_IMAGE_UNITS;
+                    static_assert(kMaxUnits <= 192);
+                    Array<Uint64, 3> seenSamplerUnits{};
+                    Int lastSamplerUnit = -1;
+                    Bool needsSort = false;
+                    for (const auto& entry : opaqueLocations) {
+                        const Int unit = program->GetUniformSamplerOrImageUnitIndex(entry.location);
+                        if (unit < 0 || static_cast<SizeT>(unit) >= kMaxUnits) continue;
+                        if (entry.isImage) {
                             if (std::ranges::find(memo.images, static_cast<Uint>(unit)) == memo.images.end())
                                 memo.images.push_back(static_cast<Uint>(unit));
                             continue;
                         }
-                        const auto target = SamplerUniformTextureTarget(program->GetUniformType(location));
-                        if (target != TextureTarget::Unknown && !slots[unit])
-                            slots[unit] = static_cast<Uint8>(target) + 1;
+                        const auto target = SamplerUniformTextureTarget(entry.type);
+                        if (target == TextureTarget::Unknown) continue;
+                        const Uint u = static_cast<Uint>(unit);
+                        const Uint64 bit = Uint64{1} << (u & 63u);
+                        if ((seenSamplerUnits[u >> 6u] & bit) != 0) continue;
+                        seenSamplerUnits[u >> 6u] |= bit;
+                        if (unit < lastSamplerUnit) needsSort = true;
+                        lastSamplerUnit = unit;
+                        memo.samplerUnits.emplace_back(u, target);
                     }
-                }
-                for (Uint unit = 0; unit < slots.size(); ++unit) {
-                    if (slots[unit]) memo.samplerUnits.emplace_back(unit, static_cast<TextureTarget>(slots[unit] - 1));
+                    if (needsSort) {
+                        std::sort(memo.samplerUnits.begin(), memo.samplerUnits.end(),
+                                  [](const auto& a, const auto& b) { return a.first < b.first; });
+                    }
                 }
                 memo.lifetime = lifetime;
                 memo.link = link;
-                memo.version = version;
+                memo.opaqueVersion = opaqueVersion;
             }
 
             // Opaque uniform assignments depend on the link and uniform writes. Resolve the
             // actual textures separately, since a bind can change them without touching the program.
-            if (programChanged || memo.context != keys.contextId || memo.epoch != keys.unitBindingsEpoch ||
-                memo.sampling != keys.samplingGeneration || memo.maxTouchedUnit != keys.maxTouchedUnit) {
+            if (resolve) {
                 memo.textures.clear();
                 for (const auto& [unit, target] : memo.samplerUnits) {
-                    if (static_cast<Int>(unit) > keys.maxTouchedUnit) break;
+                    if (static_cast<Int>(unit) > maxTouchedUnit) break;
                     auto& bindings = ctx.GetTextureUnitObject(unit);
                     auto* texture = bindings.GetBindingSlot(target).GetBoundObject().get();
                     const auto* sampler = bindings.GetSamplerObject().get();
@@ -203,16 +239,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (MG_State::GLState::SamplesAsIncompleteTexture(texture, sampler)) continue;
                     memo.textures.push_back({unit, texture});
                 }
-                memo.context = keys.contextId;
-                memo.epoch = keys.unitBindingsEpoch;
-                memo.sampling = keys.samplingGeneration;
-                memo.maxTouchedUnit = keys.maxTouchedUnit;
-                memo.serial = ++serial;
+                keys.sampledSerial = ++cache.serial;
             }
+            keys.contextId = context;
+            keys.maxTouchedUnit = maxTouchedUnit;
+            keys.samplingGeneration = sampling;
+            keys.unitBindingsEpoch = epoch;
+            keys.samplerBindingsEpoch = samplerEpoch;
             keys.sampledTextures = memo.textures;
             keys.imageUnits = memo.images;
-            keys.sampledSerial = memo.serial;
-            DirectGLESHotTls().preparedTextureBindings = keys;
+
             return keys;
         }
 
