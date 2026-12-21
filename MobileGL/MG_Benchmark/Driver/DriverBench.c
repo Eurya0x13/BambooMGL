@@ -1,5 +1,6 @@
 /* MobileGL - MobileGL/MG_Benchmark/Driver/DriverBench.c
  * Copyright (c) 2025-2026 MobileGL-Dev
+ * Copyright (c) 2026 eurya0x13
  * Licensed under the GNU Lesser General Public License v3.0:
  *   https://www.gnu.org/licenses/gpl-3.0.txt
  *   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -110,6 +111,8 @@ typedef unsigned int EGLenum;
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define GL_ALREADY_SIGNALED 0x911A
+#define GL_CONDITION_SATISFIED 0x911C
 #define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
 #define GL_UNIFORM_BUFFER 0x8A11
 #define GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT 0x8A34
@@ -136,6 +139,9 @@ typedef long GLintptr;
 /* ---- resolved entry points ---- */
 static void* (*g_eglGetProcAddress)(const char*);
 static void* g_provider;
+static EGLDisplay g_display;
+static EGLBoolean (*makeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+static EGLBoolean (*terminateDisplay)(EGLDisplay);
 
 #define GLF(ret, name, args) static ret(*name) args;
 GLF(void, glClear, (unsigned))
@@ -241,12 +247,7 @@ static void bench_multi_draw_elements_base_vertex(GLenum mode, const GLsizei* co
 #include "DriverBenchCases.inc"
 
 /* ---- bench driver: fence-paced frames on the offscreen FBO ----------------
- * Frames are closed with a real fence wait, not glFinish: MobileGL implements
- * glFinish and glFlush as no-ops (MG_Impl/GLImpl/Exporting/Definitions.cpp),
- * so a glFinish-paced loop would time only the CPU-side submit on a MobileGL
- * backend while timing submit-plus-GPU on the native driver - the two numbers
- * would not describe the same work. A sync object is honored by every stack
- * measured here.
+ * Use the same fence wait across stacks, falling back to glFinish if necessary.
  */
 typedef void (*case_fn)(int frame, long a, long b);
 static int g_warmup = 30, g_frames = 120;
@@ -255,8 +256,10 @@ static void end_frame_wait(void) {
     if (glFenceSync && glClientWaitSync && glDeleteSync) {
         void* sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (sync) {
-            glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            GLenum status = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
             glDeleteSync(sync);
+            if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
+                bench_gl_failed("glClientWaitSync", "frame fence failed or timed out");
             return;
         }
     }
@@ -319,6 +322,7 @@ static int boot_egl(void) {
     }
     ESYM(eglGetDisplay)
     ESYM(eglInitialize)
+    ESYM(eglTerminate)
     ESYM(eglChooseConfig)
     ESYM(eglBindAPI)
     ESYM(eglCreateContext)
@@ -427,7 +431,10 @@ static int boot_egl(void) {
     EGLSurface surf =
         ((EGLSurface (*)(EGLDisplay, EGLConfig, const EGLint*))p_eglCreatePbufferSurface)(dpy, cfg, pbAttribs);
     if (surf == EGL_NO_SURFACE) fprintf(stderr, "no pbuffer (0x%x), using a surfaceless context\n", getError());
-    if (!((EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext))p_eglMakeCurrent)(dpy, surf, surf, ctx)) {
+    g_display = dpy;
+    makeCurrent = (EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext))p_eglMakeCurrent;
+    terminateDisplay = (EGLBoolean (*)(EGLDisplay))p_eglTerminate;
+    if (!makeCurrent(dpy, surf, surf, ctx)) {
         fprintf(stderr, "FAIL: eglMakeCurrent (0x%x)\n", getError());
         return 1;
     }
@@ -573,5 +580,7 @@ int main(int argc, char** argv) {
         }
         run_case(c->name, c->fn, a, c->b, ops);
     }
+    if (!makeCurrent(g_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) || !terminateDisplay(g_display))
+        bench_gl_failed("EGL", "failed to release the benchmark display");
     return 0;
 }

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/SelfTest/DriverBenchJni.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -112,7 +113,7 @@
 #define glUseProgram MobileGL::MG_Impl::GLImpl::UseProgram
 #define glVertexAttribPointer MobileGL::MG_Impl::GLImpl::VertexAttribPointer
 #define glViewport MobileGL::MG_Impl::GLImpl::Viewport
-#define glFinish() ((void)0) // MobileGL's own glFinish is a no-op; never paced on
+#define glFinish MobileGL::MG_Impl::GLImpl::Finish
 
 #define eglChooseConfig MobileGL::MG_Impl::EGLImpl::ChooseConfig
 #define eglCreateContext MobileGL::MG_Impl::EGLImpl::CreateContext
@@ -160,8 +161,7 @@ namespace {
 
 #include "../../MG_Benchmark/Driver/DriverBenchCases.inc"
 
-    // Frame boundary: a real fence wait. MobileGL's glFinish/glFlush are
-    // deliberate no-ops, so a glFinish-paced loop would time only CPU submit.
+    // Keep pacing comparable with the native benchmark. Finish is the fallback.
     void EndFrameWait() {
         GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (sync != nullptr) {
