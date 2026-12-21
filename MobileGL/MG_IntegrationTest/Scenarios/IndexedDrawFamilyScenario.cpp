@@ -183,6 +183,51 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
 
     } // namespace
 
+#if !defined(__ANDROID__)
+    TEST_F(IndexedDrawFamilyScenario, PersistentReadMapsShareOneDriverWaitPerBarrier) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        if (!GLES::g_GLESCapabilities.SupportsPersistentMapping || !GLES::g_GLESFuncs.glBufferStorageEXT)
+            GTEST_SKIP() << "Persistent mapping unavailable";
+        static decltype(GLES::g_GLESFuncs.glFinish) finish;
+        static unsigned waits;
+        finish = GLES::g_GLESFuncs.glFinish;
+        struct Maps {
+            GLuint ids[4]{};
+            ~Maps() {
+                GLES::g_GLESFuncs.glFinish = finish;
+                glDeleteBuffers(4, ids);
+            }
+        } maps;
+        glGenBuffers(4, maps.ids);
+        constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        for (auto id : maps.ids) {
+            glBindBuffer(GL_ARRAY_BUFFER, id);
+            glBufferStorage(GL_ARRAY_BUFFER, 256, nullptr, flags);
+            ASSERT_NE(glMapBufferRange(GL_ARRAY_BUFFER, 0, 256, flags), nullptr);
+            const auto& buffer = MobileGL::MG_State::pGLContext->GetBufferObject(id);
+            if (!buffer->IsBackendPersistentMapped()) GTEST_SKIP() << "Using shadow mapping";
+            buffer->MarkGpuWritten();
+        }
+        waits = 0;
+        GLES::g_GLESFuncs.glFinish = [] {
+            ++waits;
+            finish();
+        };
+        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        EXPECT_EQ(waits, 1u);
+        for (auto id : maps.ids)
+            EXPECT_FALSE(MobileGL::MG_State::pGLContext->GetBufferObject(id)->HasOutstandingGpuWrite());
+        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        EXPECT_EQ(waits, 1u);
+        for (auto id : maps.ids) {
+            glBindBuffer(GL_ARRAY_BUFFER, id);
+            EXPECT_EQ(glUnmapBuffer(GL_ARRAY_BUFFER), GL_TRUE);
+        }
+        EXPECT_EQ(FirstGLError(), 0u);
+    }
+#endif
+
     TEST_F(IndexedDrawFamilyScenario, DrawAndClearDeferAnIndependentReadFramebufferUntilReadPixels) {
         if (!Ready()) GTEST_SKIP();
         namespace GLES = MobileGL::MG_Backend::DirectGLES;

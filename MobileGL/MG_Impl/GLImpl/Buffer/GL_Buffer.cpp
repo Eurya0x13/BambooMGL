@@ -947,7 +947,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        if (!bufferObject->SyncGpuWrites()) return;
+        if (!bufferObject->SyncGpuWrites(static_cast<SizeT>(offset), static_cast<SizeT>(size))) return;
         bufferObject->DownloadSubData(data, static_cast<SizeT>(offset), static_cast<SizeT>(size));
     }
 
@@ -982,7 +982,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        if (!bufferObject->SyncGpuWrites()) return;
+        if (!bufferObject->SyncGpuWrites(static_cast<SizeT>(offset), static_cast<SizeT>(size))) return;
         bufferObject->DownloadSubData(data, static_cast<SizeT>(offset), static_cast<SizeT>(size));
     }
 

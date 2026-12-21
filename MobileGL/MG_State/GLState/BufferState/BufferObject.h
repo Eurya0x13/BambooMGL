@@ -72,6 +72,8 @@ namespace MobileGL {
             void (*Destroy)(SharedPtr<BackendBufferResource>) = nullptr;
             void (*MapStateChanged)(BufferObject&) = nullptr;
             Bool (*AllowLargePersistentAdoption)() = nullptr;
+            // Drain queued updates for all coherent mappings before waiting on the queue once.
+            Bool (*ReadbackResidentBatch)(const Vector<BufferObject*>&) = nullptr;
         };
 
         const BufferBackendOps* GetBufferBackendOps();
@@ -156,6 +158,7 @@ namespace MobileGL {
             // Refreshes the shadow from the backend when a GPU write is outstanding. Called
             // from every path that reads the shadow on the app's behalf.
             Bool SyncGpuWrites();
+            Bool SyncGpuWrites(SizeT offset, SizeT size);
 
             // ---- P5 b1: the two things a split build has to do that a monolith does not ---
             //
@@ -251,6 +254,7 @@ namespace MobileGL {
             Bool HasDeferredZeroShadow() const { return m_resource.HasDeferredZeroShadow(); }
 
         private:
+            friend Bool SyncPersistentReadMapsFromGpu();
             // Switch a revoked borrowed mapping to newly allocated, undefined shadow storage.
             void CheckResidentStorage() const;
             Bool TryAdoptResidentStorage();
@@ -304,7 +308,8 @@ namespace MobileGL {
             // seq, never a count of writebacks: only a writeback produced by a LATER record
             // can retire the mark (WritebackFromBackend).
             Uint64 m_gpuWriteMarkSeq = 0;
-            // End of the contiguous prefix delivered during the current synchronous readback.
+            // Contiguous shadow bytes confirmed since the last GPU write.
+            SizeT m_readbackVisibleStart = 0;
             SizeT m_readbackVisibleEnd = 0;
             // The last value of MGPResourceDesc::HasLiveHostWrites this object published.
             // Behind the option so the pull build's layout - and therefore every inlined

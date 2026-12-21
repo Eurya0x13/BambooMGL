@@ -519,11 +519,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             const Bool bgra = attrib.IsBgra && !attrib.IsInteger;
             const DataType sourceType = attrib.Type;
             if ((!bgra && sourceType != DataType::Float64) || attrib.Size < 1 || attrib.Size > 4) return false;
-            const Bool sourceGpuWritten = buffer.HasOutstandingGpuWrite();
-            const Uint8* sourceBase = BufferImpl::ReadBufferBytes(&buffer);
             const SizeT sourceSize = buffer.GetSize();
             const SizeT sourceOffset = attrib.Buffer ? attrib.Offset : 0;
-            if (!sourceBase || sourceOffset >= sourceSize) return false;
+            if (sourceOffset >= sourceSize) return false;
             // A BGRA element is always one 32-bit word, and so is its RGBA replacement; a 64-bit
             // element narrows to the float32 vector of the same component count.
             const SizeT componentCount = static_cast<SizeT>(attrib.Size);
@@ -545,15 +543,22 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 return false;
             }
 
+            // Readback advances the shadow serial. An outstanding write outside
+            // this stream does not invalidate an otherwise reusable conversion.
+            const SizeT sourceBytes = (elementCount - 1) * sourceStride + sourceElementSize;
+            if (!buffer.SyncGpuWrites(sourceOffset, sourceBytes)) return false;
+            const Uint8* sourceBase = buffer.MappedData();
+            if (!sourceBase) return false;
+
             auto& stream = m_convertedAttributeStreams[attribIndex];
             Uint& convertedBufferId = m_convertedAttributeBufferIds[attribIndex];
             const Uint64 sourceSerial = buffer.GetChangeSerial();
-            const Bool memoHit =
-                stream.valid && convertedBufferId != 0 && !buffer.IsBackendPersistentMapped() &&
-                !buffer.HasLiveHostWrites() && !sourceGpuWritten && stream.sourceLifetime == buffer.GetLifetimeId() &&
-                stream.sourceChangeSerial == sourceSerial && stream.sourceOffset == sourceOffset &&
-                stream.sourceStride == sourceStride && stream.bgra == bgra && stream.sourceType == attrib.Type &&
-                stream.componentCount == componentCount && stream.elementCount == elementCount;
+            const Bool memoHit = stream.valid && convertedBufferId != 0 && !buffer.IsBackendPersistentMapped() &&
+                                 !buffer.HasLiveHostWrites() && stream.sourceLifetime == buffer.GetLifetimeId() &&
+                                 stream.sourceChangeSerial == sourceSerial && stream.sourceOffset == sourceOffset &&
+                                 stream.sourceStride == sourceStride && stream.bgra == bgra &&
+                                 stream.sourceType == attrib.Type && stream.componentCount == componentCount &&
+                                 stream.elementCount == elementCount;
             if (!memoHit) {
                 if (convertedBufferId == 0) {
                     g_GLESFuncs.glGenBuffers(1, &convertedBufferId);

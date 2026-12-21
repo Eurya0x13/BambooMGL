@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLESReadback.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1450,7 +1451,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     };
 
     static Bool ReadWireColorRowsTight(GLsizei width, GLsizei height, GLenum format, GLenum type, Bool forceOpaqueAlpha,
-                                       const NormalizedImageCarrierRead& carrier, Vector<Uint8>& bytes) {
+                                       const NormalizedImageCarrierRead& carrier, Uint8* destination) {
         ReadbackChannelMapping mapping{};
         if (!GetReadbackChannelMapping(format, mapping)) return false;
         const SizeT pixelBytes = GetReadbackDstPixelSize(mapping, type);
@@ -1539,13 +1540,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
         if (channels < 4) ExpandNarrowWideRead(wide, pixels, channels, wideType);
         if (forceOpaqueAlpha) ForceWideReadAlphaToOne(wide, pixels, wideType);
-        Vector<Uint8> converted(pixels * pixelBytes);
         const SizeT sourceRowBytes = static_cast<SizeT>(width) * 4 * GetReadbackComponentSize(wideType);
         for (GLsizei row = 0; row < height; ++row)
             ClientReadback::ConvertWideReadbackRow(wide.data() + static_cast<SizeT>(row) * sourceRowBytes,
-                                                   converted.data() + static_cast<SizeT>(row) * width * pixelBytes,
-                                                   width, wideType, mapping, type);
-        bytes = Move(converted);
+                                                   destination + static_cast<SizeT>(row) * width * pixelBytes, width,
+                                                   wideType, mapping, type);
         return true;
     }
 
@@ -1572,8 +1571,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             needDepth ? (needStencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT) : GL_STENCIL_ATTACHMENT;
         const SizeT count = static_cast<SizeT>(extent.x()) * extent.y();
         Vector<Uint8> result(count * extent.z() * pixelBytes);
-        if (g_GLESFuncs.glMemoryBarrier) g_GLESFuncs.glMemoryBarrier(GL_ALL_BARRIER_BITS);
-        g_GLESFuncs.glFinish();
+        // The client-memory read synchronizes the result. Order earlier shader stores
+        // against the consuming framebuffer without draining unrelated GPU commands.
+        if (g_GLESFuncs.glMemoryBarrier) g_GLESFuncs.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
         for (GLint z = 0; z < extent.z(); ++z) {
             if (nativeTarget == GL_TEXTURE_3D || nativeTarget == GL_TEXTURE_2D_ARRAY ||
                 nativeTarget == GL_TEXTURE_CUBE_MAP_ARRAY)
@@ -1651,14 +1651,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                      : TextureImpl::ImageBindableStorageWidening{};
         const SizeT sliceBytes = static_cast<SizeT>(extent.x()) * extent.y() * pixelBytes;
         Vector<Uint8> result(sliceBytes * static_cast<SizeT>(extent.z()));
-        if (g_GLESFuncs.glMemoryBarrier) g_GLESFuncs.glMemoryBarrier(GL_ALL_BARRIER_BITS);
-        g_GLESFuncs.glFinish();
 
         // A raw packed word may have redundant encodings or NaN payloads. Read
         // it through R32UI when the source really still uses that native layout.
         const Bool rawPacked = !widening && MG_Util::PixelStoreProcessor::IsRawPackedPixelTransfer(
                                                 logicalFormat, MG_Util::ConvertGLEnumToTextureInputFormat(format),
                                                 MG_Util::ConvertGLEnumToTexturePixelDataType(type));
+        // Packed reads copy the source into a scratch image before reading its framebuffer.
+        if (g_GLESFuncs.glMemoryBarrier)
+            g_GLESFuncs.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | (rawPacked ? GL_TEXTURE_UPDATE_BARRIER_BIT : 0));
         if (rawPacked && pixelBytes == sizeof(Uint32)) {
             const GLint face =
                 uploadTarget >= TextureUploadTarget::CubeMapPositiveX &&
@@ -1695,13 +1696,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              status, texture, level, nativeTarget);
                 return false;
             }
-            Vector<Uint8> slice;
             if (!ReadWireColorRowsTight(extent.x(), extent.y(), format, type,
                                         TextureImpl::BackendTextureFormatAddsAlpha(logicalFormat, target), carrier,
-                                        slice) ||
-                slice.size() != sliceBytes)
+                                        result.data() + static_cast<SizeT>(layer) * sliceBytes))
                 return false;
-            Memcpy(result.data() + static_cast<SizeT>(layer) * sliceBytes, slice.data(), sliceBytes);
         }
         bytes = Move(result);
         return true;

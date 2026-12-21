@@ -1616,7 +1616,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "Unpacking would read past the end of the pixel unpack buffer."));
             return false;
         }
-        return unpackBuffer->SyncGpuWrites();
+        return unpackBuffer->SyncGpuWrites(offset, imageSize);
     }
 
     // Where a compressed upload reads its blocks from: `data` is an offset into the bound unpack
@@ -3925,6 +3925,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                     : bindingSlot.GetBoundObject();
         if (!TextureImpl::ValidateTextureObject(textureObject)) return;
         if (!ValidateTextureMutable(textureObject, __func__)) return;
+        if (!isProxy && !ValidateCompressedUnpackBufferSource(data, expectedImageSize, __func__)) return;
 
         // ======================= Processing ================================
         const TextureInternalFormat textureInternalFormat =
@@ -3950,7 +3951,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         // SetMipmapCompressedImage re-arms it.
         textureMipmapObject->AllocateStorage(textureUploadTarget, level, {{width, height, depth}, internalBytes});
 
-        if (!ValidateCompressedUnpackBufferSource(data, expectedImageSize, __func__)) return;
         const void* compressedBytes = CompressedUnpackSource(data);
         textureMipmapObject->SetMipmapCompressedImage(textureUploadTarget, level, internalformat, compressedBytes,
                                                       expectedImageSize);
@@ -4003,6 +4003,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                     : bindingSlot.GetBoundObject();
         if (!TextureImpl::ValidateTextureObject(textureObject)) return;
         if (!ValidateTextureMutable(textureObject, __func__)) return;
+        if (!isProxy && !ValidateCompressedUnpackBufferSource(data, expectedImageSize, __func__)) return;
 
         // ======================= Processing ================================
         // Texel storage stays uncompressed, exactly the deviation the RGTC/BPTC/ETC2 arms of
@@ -4036,7 +4037,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         // SetMipmapCompressedImage re-arms it.
         textureMipmapObject->AllocateStorage(textureUploadTarget, level, {{width, height, 1}, internalBytes});
 
-        if (!ValidateCompressedUnpackBufferSource(data, expectedImageSize, __func__)) return;
         const void* compressedBytes = CompressedUnpackSource(data);
         textureMipmapObject->SetMipmapCompressedImage(textureUploadTarget, level, internalformat, compressedBytes,
                                                       expectedImageSize);

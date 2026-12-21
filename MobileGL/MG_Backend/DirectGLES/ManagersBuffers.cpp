@@ -689,12 +689,27 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 BufferSubData(buffer, range.start, range.end - range.start);
             }
 
+            Bool ReadbackResidentBatch(const Vector<BufferObject*>& buffers) {
+                if (!g_GLESFuncs.glFinish) return false;
+                for (auto* buffer : buffers) {
+                    // EnsureBufferResource submits any pending subdata copies. All must
+                    // precede the wait, including copies for the last map in the batch.
+                    const auto* resource = EnsureBufferResource(buffer);
+                    if (!resource || !resource->id || !resource->storageInitialized || !resource->persistentMapped ||
+                        resource->storageSize < buffer->GetSize())
+                        return false;
+                }
+                g_GLESFuncs.glFinish();
+                return true;
+            }
+
             Bool BufferReadback(BufferObject& buffer, SizeT offset, SizeT size) {
                 auto* resource = EnsureBufferResource(&buffer);
                 if (!resource || !resource->id || !resource->storageInitialized || !size ||
                     offset > resource->storageSize || size > resource->storageSize - offset)
                     return false;
                 if (resource->persistentMapped) {
+                    if (!g_GLESFuncs.glFinish) return false;
                     g_GLESFuncs.glFinish();
                     return true;
                 }
@@ -768,6 +783,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 .Destroy = DestroyBuffer,
                 .MapStateChanged = BufferMapStateChanged,
                 .AllowLargePersistentAdoption = [] { return !g_GLESCapabilities.AvoidPersistentLargeBufferAdoption; },
+                .ReadbackResidentBatch = ReadbackResidentBatch,
             };
         } // namespace
 

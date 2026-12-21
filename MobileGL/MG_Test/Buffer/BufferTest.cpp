@@ -2998,3 +2998,5 @@ TEST_F(BufferTest, RespecifyingAStoreWhileItIsMappedDoesNotLandTheStagedBytesInt
     DeleteBuffers(1, &buffer);
     g_zeroCopyMock = nullptr;
 }
+
+#include "BufferReadbackCases.inc"
