@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/EGLImpl/Exporting/Definitions.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -258,13 +259,11 @@ MOBILEGL_EGL_API EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface,
 }
 
 MOBILEGL_EGL_API EGLBoolean eglWaitClient(void) {
-    const MobileGL::MG_Impl::EGLImpl::StreamLockScope mglStreamLock;
     MGLOG_D("eglWaitClient()");
     return MobileGL::MG_Impl::EGLImpl::WaitClient();
 }
 
 MOBILEGL_EGL_API EGLBoolean eglWaitGL(void) {
-    const MobileGL::MG_Impl::EGLImpl::StreamLockScope mglStreamLock;
     MGLOG_D("eglWaitGL()");
     return MobileGL::MG_Impl::EGLImpl::WaitGL();
 }

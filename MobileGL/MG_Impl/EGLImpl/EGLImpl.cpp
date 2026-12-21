@@ -12,6 +12,7 @@
 #include "SharedImageFlushPolicy.h"
 #include "WaylandWindow.h"
 #include "../GetProcAddress.h"
+#include "../GLImpl/Sync/GL_Sync.h"
 #include <Init.h>
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/IndexedDrawBatch.h>
@@ -1150,11 +1151,16 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLBoolean WaitClient() {
+        {
+            const std::lock_guard lock(EGLOperationMutex());
+            if (GetCurrentContext() == EGL_NO_CONTEXT) return EGL_TRUE;
+        }
+        GLImpl::Finish();
         return EGL_TRUE;
     }
 
     EGLBoolean WaitGL() {
-        return EGL_TRUE;
+        return WaitClient();
     }
 
     EGLBoolean WaitNative(EGLint engine) {
@@ -1167,7 +1173,20 @@ namespace MobileGL::MG_Impl::EGLImpl {
         if (!state) {
             return EGL_NO_SYNC;
         }
-        return state->CreateSync(dpy, type, attrib_list);
+        if (type != EGL_SYNC_FENCE || !state->IsDisplayInitialized(dpy) || (attrib_list && *attrib_list != EGL_NONE))
+            return state->CreateSync(dpy, type, attrib_list);
+        if (state->GetCurrentDisplay() != dpy || state->GetCurrentContext() == EGL_NO_CONTEXT) {
+            state->SetError(EGL_BAD_MATCH);
+            return EGL_NO_SYNC;
+        }
+        auto* backend = GetBackendObject(state);
+        if (!backend) return EGL_NO_SYNC;
+        auto fence = backend->CreateEGLFence();
+        if (!fence) {
+            state->SetError(EGL_BAD_ALLOC);
+            return EGL_NO_SYNC;
+        }
+        return state->CreateSync(dpy, type, attrib_list, Move(fence));
     }
 
     EGLint DupNativeFenceFD(EGLDisplay dpy, EGLSync sync) {
@@ -1187,11 +1206,14 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLint ClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
-        auto* state = GetState();
-        if (!state) {
-            return EGL_FALSE;
+        SharedPtr<MG_State::EGLState::Fence> fence;
+        {
+            const std::lock_guard lock(EGLOperationMutex());
+            auto* state = GetState();
+            if (!state) return EGL_FALSE;
+            fence = state->AcquireFence(dpy, sync);
         }
-        return state->ClientWaitSync(dpy, sync, flags, timeout);
+        return EGLStateContext::ClientWaitFence(fence, flags, timeout);
     }
 
     EGLBoolean GetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
@@ -1542,11 +1564,18 @@ namespace MobileGL::MG_Impl::EGLImpl {
     }
 
     EGLBoolean WaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
-        auto* state = GetState();
-        if (!state) {
-            return EGL_FALSE;
+        SharedPtr<MG_State::EGLState::Fence> fence;
+        {
+            const std::lock_guard lock(EGLOperationMutex());
+            auto* state = GetState();
+            if (!state) return EGL_FALSE;
+            if (state->GetCurrentDisplay() != dpy || state->GetCurrentContext() == EGL_NO_CONTEXT) {
+                state->SetError(EGL_BAD_MATCH);
+                return EGL_FALSE;
+            }
+            fence = state->AcquireFence(dpy, sync);
         }
-        return state->WaitSync(dpy, sync, flags) ? EGL_TRUE : EGL_FALSE;
+        return EGLStateContext::ServerWaitFence(fence, flags) ? EGL_TRUE : EGL_FALSE;
     }
 
     __eglMustCastToProperFunctionPointerType GetProcAddress(const char* name) {

@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/State/NegativeApiErrorsTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -36,6 +37,7 @@
 
 #include "Includes.h"
 #include "Init.h"
+#include <MG_Backend/BackendFunctions.h>
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/GLImpl/Drawing/GL_Drawing.h>
 #include <MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h>
@@ -486,9 +488,15 @@ void main() { g_color = vec4(1); }
              GL_INVALID_VALUE},
         });
 
-        // The legal fence still works, and with no backend function table it is the always-signaled
-        // fallback - which is all this GPU-free suite needs to reach glWaitSync's own checks.
+        auto& create = MG_Backend::gBackendFunctionsTable.GL.FenceSync;
+        const auto saved = create;
+        create = []() -> void* { return nullptr; };
+        EXPECT_EQ(FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), nullptr);
+        EXPECT_EQ(GetError(), GL_OUT_OF_MEMORY);
+        // Exercise the explicitly backend-free path separately from native failure.
+        create = nullptr;
         const GLsync sync = FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        create = saved;
         ASSERT_NE(sync, nullptr);
         EXPECT_EQ(GetError(), GL_NO_ERROR);
         EXPECT_EQ(IsSync(sync), GL_TRUE);

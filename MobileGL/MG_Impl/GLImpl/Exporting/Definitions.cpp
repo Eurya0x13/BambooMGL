@@ -118,16 +118,11 @@ DECLARE_GL_FUNCTION_HEAD(void, Enable, GLenum cap) DECLARE_GL_FUNCTION_END_NO_RE
 DECLARE_GL_FUNCTION_HEAD(void, EnableVertexAttribArray, GLuint index) DECLARE_GL_FUNCTION_END_NO_RETURN(void, EnableVertexAttribArray, index)
 MOBILEGL_GL_API void glFinish() {
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;
-    // Everything issued has completed, so a persistent read map now has to show the GPU's
-    // writes (GL 4.6 core 7.13).
-    if (MobileGL::MG_State::pGLContext != nullptr) {
-        MobileGL::MG_State::GLState::SyncPersistentReadMapsFromGpu();
-    }
+    MobileGL::MG_Impl::GLImpl::Finish();
 }
 MOBILEGL_GL_API void glFlush() {
     MGLOG_D("Implementing function: %s(...)", __FUNCTION__);
-    const MobileGL::MG_Impl::EGLImpl::GLStreamScope mglStreamScope;
+    MobileGL::MG_Impl::GLImpl::Flush();
 }
 DECLARE_GL_FUNCTION_HEAD(void, FramebufferRenderbuffer, GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer) DECLARE_GL_FUNCTION_END_NO_RETURN(void, FramebufferRenderbuffer, target, attachment, renderbuffertarget, renderbuffer)
 DECLARE_GL_FUNCTION_HEAD(void, FramebufferTexture2D, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) DECLARE_GL_FUNCTION_END_NO_RETURN(void, FramebufferTexture2D, target, attachment, textarget, texture, level)

@@ -771,6 +771,25 @@ TEST(EGLStateNativeFence, AnImportedDescriptorDecidesStatusWaitsAndCopies) {
     ::close(fence[1]);
 }
 
+TEST(EGLStateNativeFence, InvalidFlagsAndDisconnectedDescriptorsCannotReportCompletion) {
+    auto fixture = CreateFixture();
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    const auto sync =
+        fixture->State.CreateNativeFenceSync(fixture->Display, fds[0], EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID);
+    ASSERT_NE(sync, EGL_NO_SYNC);
+    EXPECT_EQ(fixture->State.ClientWaitSync(fixture->Display, sync, 2, 0), EGL_FALSE);
+    EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_PARAMETER);
+    EXPECT_FALSE(fixture->State.WaitSync(fixture->Display, sync, 1));
+    EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_PARAMETER);
+    ::close(fds[1]);
+    EXPECT_EQ(fixture->State.ClientWaitSync(fixture->Display, sync, 0, 0), EGL_FALSE);
+    EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_ACCESS);
+    EXPECT_FALSE(fixture->State.WaitSync(fixture->Display, sync, 0));
+    EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_ACCESS);
+    EXPECT_TRUE(fixture->State.DestroySync(fixture->Display, sync));
+}
+
 // A fence command whose work completed with no descriptor to show for it is signaled, and has no
 // descriptor to copy; a native fence without one is no import either, and an ordinary fence has
 // none to copy.
@@ -792,7 +811,12 @@ TEST(EGLStateNativeFence, AFenceCommandWithoutADescriptorIsSignaledAndHasNoneToC
     EXPECT_EQ(fixture->State.CreateSync(fixture->Display, EGL_SYNC_NATIVE_FENCE_ANDROID, none), EGL_NO_SYNC);
     EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_ATTRIBUTE);
 
-    const EGLSync plain = fixture->State.CreateSync(fixture->Display, EGL_SYNC_FENCE, none);
+    struct PlainFence final : MobileGL::MG_State::EGLState::Fence {
+        EGLint ClientWait(EGLint, EGLTime) const override { return EGL_TIMEOUT_EXPIRED; }
+        bool ServerWait() const override { return true; }
+    };
+    const EGLSync plain =
+        fixture->State.CreateSync(fixture->Display, EGL_SYNC_FENCE, none, MobileGL::MakeShared<PlainFence>());
     ASSERT_NE(plain, EGL_NO_SYNC);
     EXPECT_EQ(fixture->State.DupNativeFenceFD(fixture->Display, plain), EGL_NO_NATIVE_FENCE_FD_ANDROID);
     EXPECT_EQ(fixture->State.ConsumeError(), EGL_BAD_PARAMETER);

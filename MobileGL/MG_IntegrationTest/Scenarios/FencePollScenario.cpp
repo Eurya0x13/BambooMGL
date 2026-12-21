@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/FencePollScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -33,6 +34,7 @@
 #include <GL/gl.h>
 #include <GL/glcorearb.h>
 #undef GL_GLEXT_PROTOTYPES
+#include <EGL/egl.h>
 
 namespace MGITest {
     namespace {
@@ -47,6 +49,25 @@ namespace MGITest {
                 glClear(GL_COLOR_BUFFER_BIT);
             }
         };
+
+        TEST_F(FencePollScenario, DisplayFenceTracksNativeCompletion) {
+            if (!Ready()) return;
+            const auto display = eglGetCurrentDisplay();
+            ASSERT_NE(display, EGL_NO_DISPLAY);
+            QueueWork();
+            const auto fence = eglCreateSync(display, EGL_SYNC_FENCE, nullptr);
+            ASSERT_NE(fence, EGL_NO_SYNC) << std::hex << eglGetError();
+            const auto poll = eglClientWaitSync(display, fence, 0, 0);
+            EXPECT_TRUE(poll == EGL_TIMEOUT_EXPIRED || poll == EGL_CONDITION_SATISFIED);
+            EXPECT_EQ(eglClientWaitSync(display, fence, EGL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull),
+                      EGL_CONDITION_SATISFIED);
+            EGLAttrib status = 0;
+            EXPECT_TRUE(eglGetSyncAttrib(display, fence, EGL_SYNC_STATUS, &status));
+            EXPECT_EQ(status, EGL_SIGNALED);
+            EXPECT_TRUE(eglWaitSync(display, fence, 0));
+            EXPECT_TRUE(eglDestroySync(display, fence));
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        }
 
         // A flushed fence must eventually signal even when polled with a zero timeout.
         TEST_F(FencePollScenario, ZeroTimeoutPollLoopsEndInBoundedTime) {

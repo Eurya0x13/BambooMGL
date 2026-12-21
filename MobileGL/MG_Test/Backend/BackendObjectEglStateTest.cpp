@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/Backend/BackendObjectEglStateTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -48,6 +49,7 @@ extern "C" GLenum GLAPIENTRY glClientWaitSync(GLsync, GLbitfield, GLuint64);
 extern "C" void GLAPIENTRY glDeleteSync(GLsync);
 extern "C" GLboolean GLAPIENTRY glIsSync(GLsync);
 extern "C" void GLAPIENTRY glFlush();
+extern "C" void GLAPIENTRY glFinish();
 extern "C" GLenum GLAPIENTRY glGetError();
 
 using namespace MobileGL;
@@ -214,6 +216,15 @@ namespace {
     // function pointers with no user data, so they reach the live double through a static.
     class EglDouble final : public MG_Backend::BackendObject {
     public:
+        SharedPtr<MG_State::EGLState::Fence> eglFence;
+        SharedPtr<MG_State::EGLState::Fence> CreateEGLFence() override { return Move(eglFence); }
+        MG_Backend::NativeSubmission submission{};
+        MG_Backend::NativeSubmission GetNativeSubmission() override { return submission; }
+        MG_Backend::NativeClientFence nativeFence{};
+        MG_Backend::NativeClientFence GetNativeClientFence(MG_Backend::BackendSyncHandle) override {
+            return nativeFence;
+        }
+
         using EGLCurrentState = MG_Backend::EGLSurfaceRegistry::CurrentState;
         using EGLSurfaceState = MG_Backend::EGLSurfaceRegistry::SurfaceState;
         using SurfaceKind = MG_Backend::EGLSurfaceRegistry::SurfaceKind;

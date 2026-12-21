@@ -109,8 +109,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
     BackendSyncHandle FenceSync() {
         // ES fences can only be created on the thread that owns the ES context
         // (Flywheel and friends fence on the render thread, which does).
-        // Returning null makes the frontend fall back to an always-signaled
-        // sync object.
         if (!IsBackendContextCurrentOnThisThread() || !g_GLESFuncs.glFenceSync) {
             return nullptr;
         }
@@ -136,8 +134,51 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     GLenum ClientWaitSync(BackendSyncHandle handle, GLbitfield flags, GLuint64 timeout) {
         const auto fence = NativeFence(handle);
-        if (!fence || !g_GLESFuncs.glClientWaitSync) return GL_ALREADY_SIGNALED;
+        if (!fence || !g_GLESFuncs.glClientWaitSync) return GL_WAIT_FAILED;
         return g_GLESFuncs.glClientWaitSync(fence, flags, timeout);
+    }
+
+    namespace {
+        class DisplayFence final : public MG_State::EGLState::Fence {
+        public:
+            explicit DisplayFence(EGLSync sync) : m_sync(sync) {}
+            ~DisplayFence() override {
+                if (Live()) m_destroy(m_display, m_sync);
+            }
+            EGLint ClientWait(EGLint flags, EGLTime timeout) const override {
+                return Live() ? m_clientWait(m_display, m_sync, flags, timeout) : EGL_FALSE;
+            }
+            Bool ServerWait() const override {
+                if (!Live()) return false;
+                return m_wait ? m_wait(m_display, m_sync, 0) == EGL_TRUE
+                              : ClientWait(0, EGL_FOREVER) == EGL_CONDITION_SATISFIED;
+            }
+
+        private:
+            Bool Live() const {
+                return !InProcessTeardown() && m_epoch == g_displayTerminations.load(std::memory_order_acquire);
+            }
+            EGLSync m_sync;
+            EGLDisplay m_display = g_Display;
+            Uint64 m_epoch = g_displayTerminations.load(std::memory_order_acquire);
+            decltype(g_EGLFuncs.eglClientWaitSync) m_clientWait = g_EGLFuncs.eglClientWaitSync;
+            decltype(g_EGLFuncs.eglWaitSync) m_wait = g_EGLFuncs.eglWaitSync;
+            decltype(g_EGLFuncs.eglDestroySync) m_destroy = g_EGLFuncs.eglDestroySync;
+        };
+    } // namespace
+
+    SharedPtr<MG_State::EGLState::Fence> BackendObject_DirectGLES::CreateEGLFence() {
+        if (!IsBackendContextCurrentOnThisThread() || !g_EGLFuncs.eglCreateSync || !g_EGLFuncs.eglClientWaitSync ||
+            !g_EGLFuncs.eglDestroySync)
+            return {};
+        const EGLSync sync = g_EGLFuncs.eglCreateSync(g_Display, EGL_SYNC_FENCE, nullptr);
+        if (sync == EGL_NO_SYNC) return {};
+        return MakeShared<DisplayFence>(sync);
+    }
+
+    NativeSubmission BackendObject_DirectGLES::GetNativeSubmission() {
+        if (!IsBackendContextCurrentOnThisThread()) return {};
+        return {g_GLESFuncs.glFlush, g_GLESFuncs.glFinish};
     }
 
     NativeClientFence BackendObject_DirectGLES::GetNativeClientFence(BackendSyncHandle handle) {
@@ -163,8 +204,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     Bool GetSyncStatus(BackendSyncHandle handle) {
         const auto fence = NativeFence(handle);
-        if (!fence || !g_GLESFuncs.glGetSynciv) return true;
-        GLint status = GL_SIGNALED;
+        if (!fence || !g_GLESFuncs.glGetSynciv) return false;
+        GLint status = GL_UNSIGNALED;
         GLsizei length = 0;
         g_GLESFuncs.glGetSynciv(fence, GL_SYNC_STATUS, 1, &length, &status);
         return status == GL_SIGNALED;

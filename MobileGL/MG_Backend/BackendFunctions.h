@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/BackendFunctions.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -151,11 +152,8 @@ namespace MobileGL::MG_Backend {
         // The name is the one coordinate all three agree on, so the frontend resolves the
         // index against its own enumeration and each backend maps the name to its own.
         void (*ShaderStorageBlockBinding)(GLuint program, const GLchar* storageBlockName, GLuint storageBlockBinding);
-        // GL fence sync objects. All entries are optional (may be null); the
-        // frontend then falls back to always-signaled sync semantics.
-        // FenceSync may itself return null when the backend cannot create a
-        // fence right now (e.g. the calling thread does not own the backend
-        // context); the frontend treats such a sync as always signaled.
+        // An absent hook permits synchronous emulation. A null result from an
+        // installed hook means fence creation failed.
         BackendSyncHandle (*FenceSync)();
         GLenum (*ClientWaitSync)(BackendSyncHandle sync, GLbitfield flags, GLuint64 timeout);
         void (*WaitSync)(BackendSyncHandle sync, GLbitfield flags, GLuint64 timeout);

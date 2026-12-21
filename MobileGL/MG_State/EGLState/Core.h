@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/EGLState/Core.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -8,6 +9,7 @@
 
 #pragma once
 #include <Includes.h>
+#include "Fence.h"
 #include <type_traits>
 #include <MG_State/GLState/Core.h>
 
@@ -142,7 +144,11 @@ namespace MobileGL {
                 Bool IsDoubleBufferedSurface(EGLSurfaceHandle surface) const;
 
                 // Sync
-                EGLSyncHandle CreateSync(EGLDisplayHandle display, EGLenum type, const EGLAttrib* attribList);
+                EGLSyncHandle CreateSync(EGLDisplayHandle display, EGLenum type, const EGLAttrib* attribList,
+                                         SharedPtr<Fence> fence = {});
+                SharedPtr<Fence> AcquireFence(EGLDisplayHandle display, EGLSyncHandle sync) const;
+                static EGLint ClientWaitFence(const SharedPtr<Fence>& fence, EGLint flags, EGLTime timeout);
+                static Bool ServerWaitFence(const SharedPtr<Fence>& fence, EGLint flags);
                 Bool DestroySync(EGLDisplayHandle display, EGLSyncHandle sync);
                 EGLint ClientWaitSync(EGLDisplayHandle display, EGLSyncHandle sync, EGLint flags, EGLTime timeout);
                 Bool GetSyncAttrib(EGLDisplayHandle display, EGLSyncHandle sync, EGLint attribute,
@@ -339,9 +345,7 @@ namespace MobileGL {
                     EGLDisplayHandle Display = EGL_NO_DISPLAY;
                     EGLenum Type = EGL_SYNC_FENCE;
                     EGLenum Condition = EGL_SYNC_PRIOR_COMMANDS_COMPLETE;
-                    EGLenum Status = EGL_SIGNALED;
-                    // EGL_SYNC_NATIVE_FENCE_ANDROID only: the owned sync_file, -1 = none (signaled).
-                    int NativeFd = -1;
+                    SharedPtr<Fence> Completion;
                 };
 
                 struct ImageObject {

@@ -287,6 +287,117 @@ TEST_F(FrontendEGLThreadLifetime, SharingContextCanFlushAndDeleteWhileAnotherWai
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
+TEST_F(FrontendEGLThreadLifetime, ExplicitFlushAndFinishReachTheNativeContext) {
+    using namespace MG_Impl::EGLImpl;
+    static int flushes, finishes;
+    flushes = finishes = 0;
+    Backend->submission = {[] { ++flushes; }, [] { ++finishes; }};
+    EXPECT_TRUE(WaitClient());
+    EXPECT_TRUE(WaitGL());
+    EXPECT_EQ(finishes, 0);
+    const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+    glFlush();
+    EXPECT_EQ(flushes, 1);
+    EXPECT_EQ(finishes, 0);
+    glFinish();
+    EXPECT_EQ(finishes, 1);
+    EXPECT_TRUE(WaitGL());
+    EXPECT_TRUE(WaitClient());
+    EXPECT_EQ(finishes, 3);
+}
+
+TEST_F(FrontendEGLThreadLifetime, EglFenceWaitRetainsTheDriverObjectWithoutHoldingTheCommandLock) {
+    using namespace MG_Impl::EGLImpl;
+    struct Probe final : MG_State::EGLState::Fence {
+        mutable Latch entered, complete;
+        EGLint ClientWait(EGLint flags, EGLTime timeout) const override {
+            if (!timeout) return EGL_TIMEOUT_EXPIRED;
+            EXPECT_EQ(flags, EGL_SYNC_FLUSH_COMMANDS_BIT);
+            entered.Set();
+            return complete.WaitFor(2s) ? EGL_CONDITION_SATISFIED : EGL_TIMEOUT_EXPIRED;
+        }
+        Bool ServerWait() const override { return true; }
+    };
+    EXPECT_EQ(eglCreateSync(Display, EGL_SYNC_FENCE, nullptr), EGL_NO_SYNC);
+    EXPECT_EQ(eglGetError(), EGL_BAD_MATCH);
+    const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+    EXPECT_EQ(eglCreateSync(Display, EGL_SYNC_FENCE, nullptr), EGL_NO_SYNC);
+    EXPECT_EQ(eglGetError(), EGL_BAD_ALLOC);
+    auto probe = MakeShared<Probe>();
+    WeakPtr<Probe> lifetime = probe;
+    Backend->eglFence = probe;
+    const auto fence = eglCreateSync(Display, EGL_SYNC_FENCE, nullptr);
+    ASSERT_NE(fence, EGL_NO_SYNC);
+    EGLAttrib status = EGL_SIGNALED;
+    ASSERT_TRUE(eglGetSyncAttrib(Display, fence, EGL_SYNC_STATUS, &status));
+    EXPECT_EQ(status, EGL_UNSIGNALED);
+    EXPECT_EQ(eglClientWaitSync(Display, fence, 0, 0), EGL_TIMEOUT_EXPIRED);
+    EXPECT_TRUE(eglWaitSync(Display, fence, 0));
+    Worker waiter;
+    auto result = waiter.Post([&] { return eglClientWaitSync(Display, fence, EGL_SYNC_FLUSH_COMMANDS_BIT, EGL_FOREVER); });
+    ASSERT_TRUE(probe->entered.WaitFor(2s));
+    EXPECT_TRUE(eglDestroySync(Display, fence));
+    probe.reset();
+    if (const auto held = lifetime.lock()) held->complete.Set();
+    EXPECT_EQ(result.get(), EGL_CONDITION_SATISFIED);
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST_F(FrontendEGLThreadLifetime, ExportedEglWaitLetsAnotherThreadFlush) {
+    using namespace MG_Impl::EGLImpl;
+    static Latch* entered;
+    static Latch* flushed;
+    Latch started, submitted;
+    entered = &started;
+    flushed = &submitted;
+    Backend->submission = {[] { flushed->Set(); }, [] {
+        entered->Set();
+        EXPECT_TRUE(flushed->WaitFor(2s));
+    }};
+    const EGLContext context = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, context));
+    Worker worker;
+    auto result = worker.Post([&] {
+        if (!started.WaitFor(2s)) return false;
+        glFlush();
+        return true;
+    });
+    EXPECT_TRUE(eglWaitGL());
+    EXPECT_TRUE(result.get());
+    Backend->submission = {};
+}
+
+TEST_F(FrontendEGLThreadLifetime, ShortNativeWaitReleasesTheCommandLockButZeroTimeoutOnlyPolls) {
+    using namespace MG_Impl::EGLImpl;
+    const EGLContext first = CreateContext(Display, Config, EGL_NO_CONTEXT, nullptr);
+    const EGLContext second = CreateContext(Display, Config, first, nullptr);
+    const EGLint attributes[] = {EGL_WIDTH, 4, EGL_HEIGHT, 4, EGL_NONE};
+    const EGLSurface other = CreatePbufferSurface(Display, Config, attributes);
+    ASSERT_TRUE(MakeCurrent(Display, Surface, Surface, first));
+    FenceWaitProbe probe;
+    Backend->nativeFence.Handle = reinterpret_cast<GLsync>(&probe);
+    Backend->nativeFence.Wait = [](GLsync handle, GLbitfield, GLuint64 timeout) -> GLenum {
+        auto& probe = *reinterpret_cast<FenceWaitProbe*>(handle);
+        EXPECT_EQ(timeout, 500000u);
+        probe.entered.Set();
+        return probe.flushed.WaitFor(std::chrono::seconds(2)) ? GL_CONDITION_SATISFIED : GL_WAIT_FAILED;
+    };
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ASSERT_NE(fence, nullptr);
+    Worker waiter;
+    ASSERT_TRUE(waiter.Run([&] { return MakeCurrent(Display, other, other, second); }));
+    auto result = waiter.Post([&] { return glClientWaitSync(fence, 0, 500000); });
+    ASSERT_TRUE(probe.entered.WaitFor(std::chrono::seconds(2)));
+    glFlush();
+    probe.flushed.Set();
+    EXPECT_EQ(result.get(), static_cast<GLenum>(GL_CONDITION_SATISFIED));
+    EXPECT_EQ(glClientWaitSync(fence, 0, 0), static_cast<GLenum>(GL_CONDITION_SATISFIED));
+    glDeleteSync(fence);
+    EXPECT_EQ(probe.deletes.load(), 1);
+}
+
 TEST_F(FrontendEGLThreadLifetime, FenceDiesWithItsLastSharingContext) {
     using namespace MG_Impl::EGLImpl;
     FenceWaitProbe probe;

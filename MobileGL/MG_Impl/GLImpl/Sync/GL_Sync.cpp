@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Sync/GL_Sync.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -38,9 +39,12 @@ namespace MobileGL::MG_Impl::GLImpl {
         GLenum WaitForBackend(CommandScope& commands, MG_Backend::BackendSyncHandle handle, GLbitfield flags,
                               GLuint64 timeout) {
             const auto wait = MG_Backend::gBackendFunctionsTable.GL.ClientWaitSync;
-            if (!wait || !handle) return GL_ALREADY_SIGNALED;
+            if (!handle) return GL_ALREADY_SIGNALED;
+            if (!wait) return GL_WAIT_FAILED;
             constexpr GLuint64 quantum = 1000000; // nanoseconds
-            if (timeout <= quantum) return wait(handle, flags, timeout);
+            // Polls do not block. Even short positive native waits must let a
+            // sibling context submit the commands that can signal this fence.
+            if (!timeout) return wait(handle, flags, timeout);
             if (auto* backend = MG_Backend::pActiveBackendObject.get()) {
                 if (auto native = backend->GetNativeClientFence(handle); native.Handle && native.Wait) {
                     commands.reset();
@@ -49,6 +53,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                     return result;
                 }
             }
+            if (timeout <= quantum) return wait(handle, flags, timeout);
             // The command stream and some backends need the current binding throughout each call.
             // Bound each wait, then let other contexts submit the work this fence may depend on.
             using Clock = std::chrono::steady_clock;
@@ -71,6 +76,25 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
     } // namespace
 
+    void Flush() {
+        const EGLImpl::GLStreamScope commands;
+        if (auto* backend = MG_Backend::pActiveBackendObject.get()) {
+            if (auto flush = backend->GetNativeSubmission().Flush) flush();
+        }
+    }
+
+    void Finish() {
+        CommandScope commands(std::in_place);
+        if (auto* backend = MG_Backend::pActiveBackendObject.get()) {
+            if (auto finish = backend->GetNativeSubmission().Finish) {
+                commands.reset();
+                finish();
+                commands.emplace();
+            }
+        }
+        if (MG_State::pGLContext) MG_State::GLState::SyncPersistentReadMapsFromGpu();
+    }
+
     GLsync FenceSync(GLenum condition, GLbitfield flags) {
         // GL 4.6 core 4.1.2: GL_SYNC_GPU_COMMANDS_COMPLETE is the only condition and the only
         // legal flags value is zero; both violations return 0 rather than a handle. A caller that
@@ -92,13 +116,16 @@ namespace MobileGL::MG_Impl::GLImpl {
         auto syncObject = MakeShared<SyncObject>();
         const auto& gl = MG_Backend::gBackendFunctionsTable.GL;
         if (gl.FenceSync) {
-            if (auto handle = gl.FenceSync()) {
-                syncObject->BackendHandle = SharedPtr<void>(handle, [release = gl.DeleteSync](void* native) {
-                    if (release) {
-                        release(native);
-                    }
-                });
+            auto handle = gl.FenceSync();
+            if (!handle) {
+                MG_State::pGLContext->RecordError(
+                    ErrorCode::OutOfMemory,
+                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "Backend fence creation failed."));
+                return nullptr;
             }
+            syncObject->BackendHandle = SharedPtr<void>(handle, [release = gl.DeleteSync](void* native) {
+                if (release) release(native);
+            });
         }
         const GLsync handle = reinterpret_cast<GLsync>(syncObject.get());
         const std::lock_guard<std::mutex> lock(g_syncObjectsMutex);

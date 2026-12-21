@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/EGLState/Core.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -12,6 +13,7 @@
 
 #include <cerrno>
 #include <climits>
+#include <chrono>
 #if !defined(_WIN32)
 #include <poll.h>
 #include <unistd.h>
@@ -231,44 +233,43 @@ namespace MobileGL {
 #endif
                 }
 
-                // Waits up to `timeoutMs` (negative: for ever) for a sync_file to signal; an absent
-                // descriptor has. False on timeout.
-                Bool WaitNativeFd(int fd, int timeoutMs) {
 #if !defined(_WIN32)
-                    if (fd < 0) return true;
-                    pollfd entry{fd, POLLIN, 0};
-                    for (;;) {
-                        const int ready = ::poll(&entry, 1, timeoutMs);
-                        if (ready > 0) return true;
-                        if (ready == 0) return false;
-                        if (errno != EINTR && errno != EAGAIN) return true; // not a fence that can block
+                class NativeFdFence final : public Fence {
+                public:
+                    explicit NativeFdFence(int fd) : m_fd(fd) {}
+                    ~NativeFdFence() override { CloseNativeFd(m_fd); }
+                    int DuplicateFd() const override { return m_fd >= 0 ? ::dup(m_fd) : -1; }
+
+                    EGLint ClientWait(EGLint, EGLTime timeout) const override {
+                        if (m_fd < 0) return EGL_CONDITION_SATISFIED;
+                        using Clock = std::chrono::steady_clock;
+                        const auto start = Clock::now();
+                        EGLTime remaining = timeout;
+                        pollfd entry{m_fd, POLLIN, 0};
+                        for (;;) {
+                            const auto ms = remaining / 1000000u + (remaining % 1000000u != 0);
+                            const int limit =
+                                timeout == EGL_FOREVER ? -1 : static_cast<int>(std::min<EGLTime>(ms, INT_MAX));
+                            const int ready = ::poll(&entry, 1, limit);
+                            if (ready > 0) return (entry.revents & POLLIN) ? EGL_CONDITION_SATISFIED : EGL_FALSE;
+                            if (ready < 0 && errno != EINTR) return EGL_FALSE;
+                            if (timeout == EGL_FOREVER) continue;
+                            const auto elapsed = static_cast<EGLTime>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+                            if (elapsed >= timeout) return EGL_TIMEOUT_EXPIRED;
+                            remaining = timeout - elapsed;
+                        }
                     }
-#else
-                    (void)fd, (void)timeoutMs;
-                    return true;
+
+                    Bool ServerWait() const override {
+                        // The import fallback blocks this thread. Never claim success on a timeout.
+                        return ClientWait(0, 2000000000ull) == EGL_CONDITION_SATISFIED;
+                    }
+
+                private:
+                    int m_fd;
+                };
 #endif
-                }
-
-                int DupNativeFd(int fd) {
-#if !defined(_WIN32)
-                    return fd >= 0 ? ::dup(fd) : -1;
-#else
-                    (void)fd;
-                    return -1;
-#endif
-                }
-
-                // EGLTimeKHR nanoseconds as a poll timeout, rounded up; EGL_FOREVER waits for ever.
-                int NativeWaitTimeoutMs(EGLTime timeout) {
-                    if (timeout == EGL_FOREVER) return -1;
-                    const EGLTime ms = timeout / 1000000u + (timeout % 1000000u != 0 ? 1u : 0u);
-                    return ms > static_cast<EGLTime>(INT_MAX) ? INT_MAX : static_cast<int>(ms);
-                }
-
-                // A server wait on a native fence is a wait of the calling thread: nothing it issues
-                // later reaches the server before the fence signals. Bounded, so a fence that never
-                // signals costs a stall rather than the application.
-                constexpr int kNativeServerWaitMs = 2000;
             } // namespace
 
             const EGLContext::SyncObject* EGLContext::TryGetSync(EGLSyncHandle sync) const {
@@ -368,7 +369,6 @@ namespace MobileGL {
 
                 for (auto syncIt = m_syncs.begin(); syncIt != m_syncs.end();) {
                     if (syncIt->second.Display == display) {
-                        CloseNativeFd(syncIt->second.NativeFd);
                         syncIt = m_syncs.erase(syncIt);
                     } else {
                         ++syncIt;
@@ -1552,7 +1552,7 @@ namespace MobileGL {
             }
 
             EGLContext::EGLSyncHandle EGLContext::CreateSync(EGLDisplayHandle display, EGLenum type,
-                                                             const EGLAttrib* attribList) {
+                                                             const EGLAttrib* attribList, SharedPtr<Fence> fence) {
                 const std::lock_guard<std::recursive_mutex> lock(m_mutex);
                 if (!IsDisplayInitialized(display)) {
                     SetError(EGL_NOT_INITIALIZED);
@@ -1571,23 +1571,17 @@ namespace MobileGL {
                     SetError(EGL_BAD_ATTRIBUTE);
                     return EGL_NO_SYNC;
                 }
-                if (type != EGL_SYNC_FENCE) {
+                if (type != EGL_SYNC_FENCE || (attribList && attribList[0] != EGL_NONE)) {
                     SetError(EGL_BAD_ATTRIBUTE);
                     return EGL_NO_SYNC;
                 }
-
-                SyncObject sync = {
-                    .Display = display,
-                    .Type = type,
-                    .Condition = EGL_SYNC_PRIOR_COMMANDS_COMPLETE,
-                    .Status = EGL_SIGNALED,
-                };
-                if (auto value = ParseAttribValue(attribList, EGL_SYNC_CONDITION); value) {
-                    sync.Condition = static_cast<EGLenum>(*value);
+                if (!fence) {
+                    SetError(EGL_BAD_MATCH);
+                    return EGL_NO_SYNC;
                 }
-
+                SyncObject sync{.Display = display, .Type = type, .Completion = Move(fence)};
                 const auto syncHandle = EncodeHandle<EGLSyncHandle>(m_nextSyncHandle++);
-                m_syncs[syncHandle] = sync;
+                m_syncs[syncHandle] = Move(sync);
                 return syncHandle;
             }
 
@@ -1602,7 +1596,6 @@ namespace MobileGL {
                     SetError(EGL_BAD_MATCH);
                     return false;
                 }
-                CloseNativeFd(syncIt->second.NativeFd);
                 m_syncs.erase(syncIt);
                 return true;
             }
@@ -1624,58 +1617,46 @@ namespace MobileGL {
                     .Display = display,
                     .Type = EGL_SYNC_NATIVE_FENCE_ANDROID,
                     .Condition = condition,
-                    .Status = EGL_UNSIGNALED,
-                    .NativeFd = fd,
+                    .Completion = MakeShared<NativeFdFence>(fd),
                 };
                 const auto syncHandle = EncodeHandle<EGLSyncHandle>(m_nextSyncHandle++);
-                m_syncs[syncHandle] = sync;
+                m_syncs[syncHandle] = Move(sync);
                 return syncHandle;
 #endif
             }
 
+            SharedPtr<Fence> EGLContext::AcquireFence(EGLDisplayHandle display, EGLSyncHandle sync) const {
+                const std::lock_guard lock(m_mutex);
+                const auto* object = TryGetSync(sync);
+                if (!object || object->Display != display) {
+                    SetError(object ? EGL_BAD_MATCH : EGL_BAD_PARAMETER);
+                    return {};
+                }
+                return object->Completion;
+            }
+
             EGLint EGLContext::DupNativeFenceFD(EGLDisplayHandle display, EGLSyncHandle sync) {
-                const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                const auto* syncObject = TryGetSync(sync);
-                if (!syncObject) {
-                    SetError(EGL_BAD_PARAMETER);
-                    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
-                }
-                if (syncObject->Display != display) {
-                    SetError(EGL_BAD_MATCH);
-                    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
-                }
-                const int fd =
-                    syncObject->Type == EGL_SYNC_NATIVE_FENCE_ANDROID ? DupNativeFd(syncObject->NativeFd) : -1;
-                if (fd < 0) {
-                    SetError(EGL_BAD_PARAMETER);
-                    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
-                }
+                const auto fence = AcquireFence(display, sync);
+                if (!fence) return EGL_NO_NATIVE_FENCE_FD_ANDROID;
+                const int fd = fence->DuplicateFd();
+                if (fd < 0) SetError(EGL_BAD_PARAMETER);
                 return fd;
+            }
+
+            EGLint EGLContext::ClientWaitFence(const SharedPtr<Fence>& fence, EGLint flags, EGLTime timeout) {
+                if (!fence) return EGL_FALSE;
+                if (flags & ~EGL_SYNC_FLUSH_COMMANDS_BIT) {
+                    SetError(EGL_BAD_PARAMETER);
+                    return EGL_FALSE;
+                }
+                const EGLint result = fence->ClientWait(flags, timeout);
+                if (result == EGL_FALSE) SetError(EGL_BAD_ACCESS);
+                return result;
             }
 
             EGLint EGLContext::ClientWaitSync(EGLDisplayHandle display, EGLSyncHandle sync, EGLint flags,
                                               EGLTime timeout) {
-                (void)flags;
-                int fd = -1;
-                {
-                    const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                    const auto* syncObject = TryGetSync(sync);
-                    if (!syncObject) {
-                        SetError(EGL_BAD_PARAMETER);
-                        return EGL_FALSE;
-                    }
-                    if (syncObject->Display != display) {
-                        SetError(EGL_BAD_MATCH);
-                        return EGL_FALSE;
-                    }
-                    if (syncObject->Type != EGL_SYNC_NATIVE_FENCE_ANDROID) return EGL_CONDITION_SATISFIED;
-                    // A copy, waited on outside the lock: other threads keep using EGL meanwhile,
-                    // and one may destroy the sync while this waits.
-                    fd = DupNativeFd(syncObject->NativeFd);
-                }
-                const Bool signaled = WaitNativeFd(fd, NativeWaitTimeoutMs(timeout));
-                CloseNativeFd(fd);
-                return signaled ? EGL_CONDITION_SATISFIED : EGL_TIMEOUT_EXPIRED;
+                return ClientWaitFence(AcquireFence(display, sync), flags, timeout);
             }
 
             Bool EGLContext::GetSyncAttrib(EGLDisplayHandle display, EGLSyncHandle sync, EGLint attribute,
@@ -1699,13 +1680,12 @@ namespace MobileGL {
                 case EGL_SYNC_TYPE:
                     *value = static_cast<EGLAttrib>(syncObject->Type);
                     return true;
-                case EGL_SYNC_STATUS:
-                    if (syncObject->Type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
-                        *value = WaitNativeFd(syncObject->NativeFd, 0) ? EGL_SIGNALED : EGL_UNSIGNALED;
-                        return true;
-                    }
-                    *value = static_cast<EGLAttrib>(syncObject->Status);
+                case EGL_SYNC_STATUS: {
+                    const auto result = ClientWaitFence(syncObject->Completion, 0, 0);
+                    if (result == EGL_FALSE) return false;
+                    *value = result == EGL_CONDITION_SATISFIED ? EGL_SIGNALED : EGL_UNSIGNALED;
                     return true;
+                }
                 case EGL_SYNC_CONDITION:
                     *value = static_cast<EGLAttrib>(syncObject->Condition);
                     return true;
@@ -1715,26 +1695,19 @@ namespace MobileGL {
                 }
             }
 
-            Bool EGLContext::WaitSync(EGLDisplayHandle display, EGLSyncHandle sync, EGLint flags) const {
-                (void)flags;
-                int fd = -1;
-                {
-                    const std::lock_guard<std::recursive_mutex> lock(m_mutex);
-                    const auto* syncObject = TryGetSync(sync);
-                    if (!syncObject) {
-                        const_cast<EGLContext*>(this)->SetError(EGL_BAD_PARAMETER);
-                        return false;
-                    }
-                    if (syncObject->Display != display) {
-                        const_cast<EGLContext*>(this)->SetError(EGL_BAD_MATCH);
-                        return false;
-                    }
-                    if (syncObject->Type != EGL_SYNC_NATIVE_FENCE_ANDROID) return true;
-                    fd = DupNativeFd(syncObject->NativeFd);
+            Bool EGLContext::ServerWaitFence(const SharedPtr<Fence>& fence, EGLint flags) {
+                if (!fence) return false;
+                if (flags != 0) {
+                    SetError(EGL_BAD_PARAMETER);
+                    return false;
                 }
-                (void)WaitNativeFd(fd, kNativeServerWaitMs);
-                CloseNativeFd(fd);
-                return true;
+                if (fence->ServerWait()) return true;
+                SetError(EGL_BAD_ACCESS);
+                return false;
+            }
+
+            Bool EGLContext::WaitSync(EGLDisplayHandle display, EGLSyncHandle sync, EGLint flags) const {
+                return ServerWaitFence(AcquireFence(display, sync), flags);
             }
 
             EGLContext::EGLImageHandle EGLContext::CreateImage(EGLDisplayHandle display, EGLContextHandle context,

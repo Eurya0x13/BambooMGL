@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/BackendObject.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -9,6 +10,7 @@
 #pragma once
 #include <Includes.h>
 #include <BackendCaps.h>
+#include <MG_State/EGLState/Fence.h>
 #include <MG_Backend/BackendFunctions.h>
 #include <MG_Backend/BackendRoles.h>
 #include <MG_Backend/EGLSurfaceRegistry.h>
@@ -16,6 +18,13 @@
 
 namespace MobileGL {
     namespace MG_Backend {
+        // Snapshot under the command lock. Finish must be callable on the owning
+        // thread while another context issues commands.
+        struct NativeSubmission {
+            void (*Flush)() = nullptr;
+            void (*Finish)() = nullptr;
+        };
+
         struct NativeClientFence {
             GLsync Handle = nullptr;
             PFNGLCLIENTWAITSYNCPROC Wait = nullptr;
@@ -59,6 +68,8 @@ namespace MobileGL {
             virtual void ReleaseEGLContext(Uint64) {}
             virtual Uint64 SetEGLObjectShareGroup(Uint64) { return 0; }
             virtual void BeginEGLCommands() {}
+            virtual SharedPtr<MG_State::EGLState::Fence> CreateEGLFence() { return {}; }
+            virtual NativeSubmission GetNativeSubmission() { return {}; }
             // The driver can wait on this fence while another context uses the backend.
             virtual NativeClientFence GetNativeClientFence(BackendSyncHandle) { return {}; }
 
