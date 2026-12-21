@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/Buffer/BufferTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -14,6 +15,7 @@
 #include "Includes.h"
 #include "Init.h"
 #include <Config.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/Core.h>
 
 #include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
@@ -228,6 +230,8 @@ TEST_F(BufferTest, AcquireMemoryRangeWithoutExplicit) {
     ASSERT_EQ(actual, expected);
     ASSERT_GT(bufObj->GetChangeSerial(), baseSerial);
 }
+
+#include "PersistentMapCases.inc"
 
 TEST_F(BufferTest, AcquireMemoryRangeWithExplicit) {
     auto& slot = MobileGL::MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::Uniform);

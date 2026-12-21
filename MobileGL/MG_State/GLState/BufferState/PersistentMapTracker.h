@@ -1,11 +1,11 @@
 // MobileGL - MobileGL/MG_State/GLState/BufferState/PersistentMapTracker.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
-
 
 #pragma once
 #include <Includes.h>
@@ -156,6 +156,8 @@ namespace MobileGL::MG_State::GLState {
         static DeclinedFaultReport DeclinedFaults();
 
     private:
+        void RegisterPersistentMap(BufferObject& buffer);
+
         // One live member. tracked is the member's tracker slot when it is on the
         // mprotect arm, nullptr on the hash arm; it is REFRESHED at every
         // NoteMapStateChanged (a resize can re-claim a different slot) and validated

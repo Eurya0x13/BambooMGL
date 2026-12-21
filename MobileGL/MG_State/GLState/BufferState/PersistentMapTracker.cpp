@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/BufferState/PersistentMapTracker.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -458,16 +459,27 @@ namespace MobileGL::MG_State::GLState {
             return MG_Config::PersistentMaps.PersistentMprotect != 0 && g_segvInstalled.load();
         }
 
-        void UntrackWriteMap(Uint64 lifetimeId);
+        TrackedWriteMap* ClaimWriteSlot(TrackedWriteMap* preferred) {
+            auto claim = [](TrackedWriteMap& slot) {
+                uintptr_t empty = 0;
+                return slot.base.compare_exchange_strong(empty, kSlotSettingUp);
+            };
+            if (preferred && claim(*preferred)) return preferred;
+            for (auto& slot : g_trackedMaps) {
+                // Avoid a failed atomic write on every occupied cache line.
+                if (slot.base.load(std::memory_order_relaxed) == 0 && claim(slot)) return &slot;
+            }
+            return nullptr;
+        }
 
         // `shadowExtent` is the shadow allocation's own size in bytes as its allocator
         // sized it (BufferObject::ShadowAllocationBytes), or 0 when the caller cannot vouch
         // for it; it is what decides between the two alignments below.
-        Bool TrackWriteMap(Uint64 lifetimeId, const Uint8* shadow, SizeT rangeBegin, SizeT rangeEnd,
-                           SizeT shadowExtent) {
-            if (shadow == nullptr || rangeEnd <= rangeBegin) return false;
+        TrackedWriteMap* TrackWriteMap(Uint64 lifetimeId, const Uint8* shadow, SizeT rangeBegin, SizeT rangeEnd,
+                                       SizeT shadowExtent, TrackedWriteMap* preferred = nullptr) {
+            if (shadow == nullptr || rangeEnd <= rangeBegin) return nullptr;
             InstallWriteFaultHandler();
-            if (!MprotectArmLive()) return false;
+            if (!MprotectArmLive()) return nullptr;
             // WHICH WAY TO ALIGN IS A QUESTION OF OWNERSHIP, and the reason is a
             // process-killer: a protected page that holds FOREIGN bytes can be written by
             // a thread that does not run our handler - driver and runtime worker threads
@@ -545,29 +557,22 @@ namespace MobileGL::MG_State::GLState {
                 MGLOG_W("Persistent write map of %zu pages exceeds the mprotect "
                         "tracker's %zu-page capacity; this buffer falls back to the hash scan",
                         pageCount, kMaxTrackedPages);
-                return false;
+                return nullptr;
             }
-            // A remap/re-register of the same buffer must not stack a second slot on the
-            // same lifetimeId: retire whatever this id had first. No-op when untracked.
-            UntrackWriteMap(lifetimeId);
-            for (SizeT i = 0; i < kMaxTrackedMaps; ++i) {
-                uintptr_t empty = 0;
-                if (!g_trackedMaps[i].base.compare_exchange_strong(empty, kSlotSettingUp)) {
-                    continue;
-                }
+            if (auto* slot = ClaimWriteSlot(preferred)) {
                 // Claimed. From here until the final base store the slot reads as
                 // (base=1, end=0), which the handler skips on both tests.
-                if (pageCount > 0 && g_trackedMaps[i].pageBits == nullptr) {
-                    g_trackedMaps[i].pageBits = new std::atomic<Uint64>[kPageBitsWords];
+                if (pageCount > 0 && slot->pageBits == nullptr) {
+                    slot->pageBits = new std::atomic<Uint64>[kPageBitsWords];
                 }
-                g_trackedMaps[i].pageCount = pageCount;
-                g_trackedMaps[i].lifetimeId = lifetimeId;
-                g_trackedMaps[i].edgeHashHead = 0;
-                g_trackedMaps[i].edgeHashTail = 0;
+                slot->pageCount = pageCount;
+                slot->lifetimeId = lifetimeId;
+                slot->edgeHashHead = 0;
+                slot->edgeHashTail = 0;
                 // Edges are UNPROTECTED mapped bytes: the range starts before the first
                 // protected page or ends after the last. Outward alignment never leaves
                 // any (base <= rawBegin, end >= rawEnd); inward leaves one per unaligned end.
-                g_trackedMaps[i].hasEdges = base > rawBegin || end < rawEnd;
+                slot->hasEdges = base > rawBegin || end < rawEnd;
                 // EVERY BIT SET, NOT ZEROED - the same "fresh state pushes everything
                 // once" rule the hash arm keeps: the server has never seen these bytes,
                 // so the first push must ship the whole interior, not just the pages the
@@ -583,8 +588,8 @@ namespace MobileGL::MG_State::GLState {
                 const SizeT wordCount = (pageCount + 63) / 64;
                 for (SizeT w = 0; w < wordCount; ++w) {
                     const SizeT bitsInWord = (w == wordCount - 1 && (pageCount & 63) != 0) ? (pageCount & 63) : 64;
-                    g_trackedMaps[i].pageBits[w].store(bitsInWord == 64 ? ~0ull : ((1ull << bitsInWord) - 1),
-                                                       std::memory_order_relaxed);
+                    slot->pageBits[w].store(bitsInWord == 64 ? ~0ull : ((1ull << bitsInWord) - 1),
+                                            std::memory_order_relaxed);
                 }
                 // AND THE RANGE IS *NOT* PROTECTED HERE. REGISTRATION ARMS NOTHING.
                 //
@@ -611,8 +616,8 @@ namespace MobileGL::MG_State::GLState {
                 // where before it was knowingly false for the whole pre-first-push window.
                 // Publish order is end, then base: the handler reads base first, and a base
                 // it can observe is only ever one whose end is already visible.
-                g_trackedMaps[i].end.store(end, std::memory_order_release);
-                g_trackedMaps[i].base.store(base, std::memory_order_release);
+                slot->end.store(end, std::memory_order_release);
+                slot->base.store(base, std::memory_order_release);
                 // AND THE EPOCH MOVES, as it would for a fault of every page: the bits just
                 // set are exactly what a fault leaves behind, and the epoch is the only thing
                 // PushDrawConsumers reads before deciding it has nothing to drain. Without
@@ -638,52 +643,12 @@ namespace MobileGL::MG_State::GLState {
                              static_cast<unsigned long long>(tagged >> 56), shadowExtent, rangeBegin, rangeEnd,
                              static_cast<unsigned long long>(base), static_cast<unsigned long long>(end), pageCount,
                              outward ? "outward" : "inward");
-                return true;
+                return slot;
             }
             MGLOG_W("The mprotect tracker is full (%zu live persistent write maps); "
                     "this buffer falls back to the hash scan",
                     kMaxTrackedMaps);
-            return false;
-        }
-
-        void UntrackWriteMap(Uint64 lifetimeId) {
-            for (SizeT i = 0; i < kMaxTrackedMaps; ++i) {
-                if (g_trackedMaps[i].lifetimeId != lifetimeId ||
-                    g_trackedMaps[i].base.load(std::memory_order_acquire) == 0) {
-                    continue;
-                }
-                const uintptr_t base = g_trackedMaps[i].base.load(std::memory_order_acquire);
-                const uintptr_t end = g_trackedMaps[i].end.load(std::memory_order_acquire);
-                // Retire first, then unprotect: a fault racing the retire falls through to
-                // the previous handler, which is the honest answer for a page we no longer
-                // own; a fault racing the unprotect is impossible, the page is writable.
-                // end goes to 0 with the retire so a later re-claim of this slot reads
-                // (base=1, end=0) for its whole setup, which the handler skips.
-                g_trackedMaps[i].base.store(0, std::memory_order_release);
-                g_trackedMaps[i].end.store(0, std::memory_order_release);
-                g_trackedMaps[i].lifetimeId = 0;
-                if (end > base) {
-                    mprotect(reinterpret_cast<void*>(base), end - base, PROT_READ | PROT_WRITE);
-                }
-                return;
-            }
-        }
-
-        // Every live slot, restored writable and freed. Test teardown only: without it a
-        // cleared fixture would leave its shadow pages PROT_READ behind, and the next
-        // fixture writing the recycled heap would fault into ranges whose owner is gone.
-        void UntrackAllWriteMaps() {
-            for (SizeT i = 0; i < kMaxTrackedMaps; ++i) {
-                const uintptr_t base = g_trackedMaps[i].base.load(std::memory_order_acquire);
-                if (base <= kSlotSettingUp) continue;
-                const uintptr_t end = g_trackedMaps[i].end.load(std::memory_order_acquire);
-                g_trackedMaps[i].base.store(0, std::memory_order_release);
-                g_trackedMaps[i].end.store(0, std::memory_order_release);
-                g_trackedMaps[i].lifetimeId = 0;
-                if (end > base) {
-                    mprotect(reinterpret_cast<void*>(base), end - base, PROT_READ | PROT_WRITE);
-                }
-            }
+            return nullptr;
         }
 
         TrackedWriteMap* TrackedMapFor(Uint64 lifetimeId) {
@@ -694,6 +659,30 @@ namespace MobileGL::MG_State::GLState {
                 }
             }
             return nullptr;
+        }
+
+        void UntrackWriteMap(Uint64 lifetimeId, TrackedWriteMap* slot = nullptr) {
+            if (!slot || slot->lifetimeId != lifetimeId) slot = TrackedMapFor(lifetimeId);
+            if (!slot) return;
+            const uintptr_t base = slot->base.load(std::memory_order_acquire);
+            if (base <= kSlotSettingUp) return;
+            const uintptr_t end = slot->end.load(std::memory_order_acquire);
+            // Retire before restoring writes. A subsequent claim must see end=0 during setup.
+            slot->base.store(0, std::memory_order_release);
+            slot->end.store(0, std::memory_order_release);
+            slot->lifetimeId = 0;
+            if (end > base) {
+                mprotect(reinterpret_cast<void*>(base), end - base, PROT_READ | PROT_WRITE);
+            }
+        }
+
+        // Every live slot, restored writable and freed. Test teardown only: without it a
+        // cleared fixture would leave its shadow pages PROT_READ behind, and the next
+        // fixture writing the recycled heap would fault into ranges whose owner is gone.
+        void UntrackAllWriteMaps() {
+            for (auto& slot : g_trackedMaps) {
+                UntrackWriteMap(slot.lifetimeId, &slot);
+            }
         }
 
         // Whether any page of a live slot is marked - faulted since its last push, or never
@@ -750,47 +739,51 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void PersistentMapTracker::NoteMapStateChanged(BufferObject& buffer) {
-        const Uint64 key = buffer.GetLifetimeId();
-        // Unaccount the OLD state first: a re-notified member keeps its membership but
-        // may move arms (a resize re-registers the tracker), and the epoch skip's veto
-        // set must follow the arm the member actually runs on. Erase is a no-op for a
-        // member that was never large-untracked.
-        m_untrackedMembers.erase(key);
-        m_edgedMembers.erase(key);
-        // A buffer mapped on a LOST context (a thread still on one, or a session that is lost)
-        // never becomes a member: the push before every verb would carry its bytes to whichever
-        // session is current, and a fresh one never created the buffer.
         if (IsLivePersistentMap(buffer)) {
-            const auto range = buffer.GetMappedRange();
-            // The mprotect arm registers beside the hash arm: tracked buffers are pushed
-            // from the fault bitmap, everything else keeps the content scan. A failed
-            // registration (handler unavailable, table full, unaligned zero range) quietly
-            // leaves the buffer on the hash path. The shadow's own extent goes along so
-            // the tracker can align outward (TrackWriteMap): a live member's MappedData()
-            // IS the shadow vector's storage - the predicate's IsBackendPersistentMapped
-            // row keeps every adopted store out - so the extent describes that pointer.
-            TrackWriteMap(key, buffer.MappedData(), static_cast<SizeT>(range.start), static_cast<SizeT>(range.end),
-                          buffer.ShadowAllocationBytes());
-            TrackedWriteMap* slot = TrackedMapFor(key);
-            m_livePersistentMaps[key] = MemberEntry{&buffer, slot};
-            if (slot == nullptr) {
-                m_untrackedMembers[key] = 1;
-            } else if (slot->hasEdges) {
-                m_edgedMembers[key] = 1;
-            }
-            return;
+            RegisterPersistentMap(buffer);
+        } else if (!m_livePersistentMaps.empty()) {
+            Forget(buffer);
         }
-        m_livePersistentMaps.erase(key);
-        UntrackWriteMap(key);
+    }
+
+    void PersistentMapTracker::RegisterPersistentMap(BufferObject& buffer) {
+        const Uint64 key = buffer.GetLifetimeId();
+        auto& member = m_livePersistentMaps[key];
+        if (member.buffer) {
+            // A new registration can fall back to hashing. Retire the old slot before trying it.
+            if (member.tracked) UntrackWriteMap(key, member.tracked);
+            m_untrackedMembers.erase(key);
+            m_edgedMembers.erase(key);
+        }
+        const auto range = buffer.GetMappedRange();
+        // The mprotect arm registers beside the hash arm: tracked buffers are pushed
+        // from the fault bitmap, everything else keeps the content scan. A failed
+        // registration (handler unavailable, table full, unaligned zero range) quietly
+        // leaves the buffer on the hash path. The shadow's own extent goes along so
+        // the tracker can align outward (TrackWriteMap): a live member's MappedData()
+        // IS the shadow vector's storage - the predicate's IsBackendPersistentMapped
+        // row keeps every adopted store out - so the extent describes that pointer.
+        auto* slot = TrackWriteMap(key, buffer.MappedData(), static_cast<SizeT>(range.start),
+                                   static_cast<SizeT>(range.end), buffer.ShadowAllocationBytes(), member.tracked);
+        member = MemberEntry{&buffer, slot};
+        if (slot == nullptr) {
+            m_untrackedMembers[key] = 1;
+        } else if (slot->hasEdges) {
+            m_edgedMembers[key] = 1;
+        }
     }
 
     void PersistentMapTracker::Forget(const BufferObject& buffer) {
+        if (m_livePersistentMaps.empty()) return;
         const Uint64 key = buffer.GetLifetimeId();
+        const auto member = m_livePersistentMaps.find(key);
+        if (member == m_livePersistentMaps.end()) return;
+        if (member->second.tracked) UntrackWriteMap(key, member->second.tracked);
+        m_livePersistentMaps.erase(member);
         m_untrackedMembers.erase(key);
         m_edgedMembers.erase(key);
-        m_livePersistentMaps.erase(key);
+        // The same range may be mapped again after another write replaced its contents.
         m_blockHashes.erase(key);
-        UntrackWriteMap(key);
     }
 
     void PersistentMapTracker::ForgetEndedSession() {
@@ -851,8 +844,8 @@ namespace MobileGL::MG_State::GLState {
 
     const TrackedWriteMap* PersistentMapTracker::TrackForTest(Uint64 lifetimeId, const Uint8* shadow, SizeT rangeBegin,
                                                               SizeT rangeEnd, SizeT shadowExtent) {
-        TrackWriteMap(lifetimeId, shadow, rangeBegin, rangeEnd, shadowExtent);
-        return TrackedMapFor(lifetimeId);
+        UntrackWriteMap(lifetimeId);
+        return TrackWriteMap(lifetimeId, shadow, rangeBegin, rangeEnd, shadowExtent);
     }
 
     void PersistentMapTracker::UntrackForTest(Uint64 lifetimeId) {
@@ -1155,12 +1148,7 @@ namespace MobileGL::MG_State::GLState {
                     consume(element.get());
                 }
             }
-            static constexpr BufferTarget kIndexedTargets[] = {
-                BufferTarget::Uniform,       BufferTarget::ShaderStorage,
-                BufferTarget::AtomicCounter, BufferTarget::TransformFeedback,
-                BufferTarget::CopyRead,      BufferTarget::CopyWrite,
-                BufferTarget::Query,         BufferTarget::Texture};
-            for (const BufferTarget target : kIndexedTargets) {
+            for (const BufferTarget target : BufferBindPointTargets) {
                 const SizeT count = ctx->GetBufferBindingPointCount(target);
                 for (SizeT i = 0; i < count; ++i) {
                     if (const auto& bound = ctx->GetBufferBindingPoint(target, i).GetBoundObject()) {
