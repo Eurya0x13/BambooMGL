@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1995,12 +1996,8 @@ namespace MobileGL::MG_Impl::GLImpl {
         ClearNamedFramebufferuiv_Backend(framebufferObject, buffer, drawbuffer, value);
     }
 
-    // glInvalidateFramebuffer and its three siblings only grant the implementation permission to
-    // throw the named attachments' contents away - "become undefined" is satisfied by keeping them
-    // - so MobileGL validates the call and leaves the contents alone. Discarding is a bandwidth
-    // optimization that would need a backend dependency; it can be added later without changing
-    // what any of these entry points promise. The conformance tests exercise the validation, which
-    // is the part that was missing.
+    // glInvalidateFramebuffer and its three siblings validate attachments and regions here and
+    // forward valid discard hints to the backend so tile-based GPUs can skip unneeded tile stores.
     Bool ValidateInvalidateAttachments_State(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer,
                                              GLsizei numAttachments, const GLenum* attachments, const char* caller) {
         if (numAttachments < 0) {
@@ -2088,45 +2085,37 @@ namespace MobileGL::MG_Impl::GLImpl {
         return framebufferObject;
     }
 
+    static void ValidateAndInvalidateFramebuffer(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer,
+                                                 const char* caller, GLsizei count, const GLenum* attachments,
+                                                 Bool sub = false, GLint x = 0, GLint y = 0, GLsizei width = 0,
+                                                 GLsizei height = 0) {
+        if (!framebuffer || !ValidateInvalidateAttachments_State(framebuffer, count, attachments, caller)) return;
+        if (sub && !ValidateInvalidateSubRegion_State(width, height, caller)) return;
+        if (count == 0 || (sub && (width == 0 || height == 0))) return;
+        if (auto invalidate = MG_Backend::gBackendFunctionsTable.GL.InvalidateFramebuffer)
+            invalidate(framebuffer, count, attachments, sub, x, y, width, height);
+    }
+
     void InvalidateNamedFramebufferData_State(GLuint framebuffer, GLsizei numAttachments, const GLenum* attachments) {
-        auto framebufferObject = GetFramebufferObjectForNamedClear(framebuffer, "InvalidateNamedFramebufferData_State");
-        if (!framebufferObject) return;
-        ValidateInvalidateAttachments_State(framebufferObject, numAttachments, attachments,
-                                            "InvalidateNamedFramebufferData_State");
+        ValidateAndInvalidateFramebuffer(GetFramebufferObjectForNamedClear(framebuffer, __func__), __func__,
+                                         numAttachments, attachments);
     }
 
     void InvalidateNamedFramebufferSubData_State(GLuint framebuffer, GLsizei numAttachments, const GLenum* attachments,
                                                  GLint x, GLint y, GLsizei width, GLsizei height) {
-        (void)x;
-        (void)y;
-        auto framebufferObject =
-            GetFramebufferObjectForNamedClear(framebuffer, "InvalidateNamedFramebufferSubData_State");
-        if (!framebufferObject) return;
-        if (!ValidateInvalidateAttachments_State(framebufferObject, numAttachments, attachments,
-                                                 "InvalidateNamedFramebufferSubData_State")) {
-            return;
-        }
-        ValidateInvalidateSubRegion_State(width, height, "InvalidateNamedFramebufferSubData_State");
+        ValidateAndInvalidateFramebuffer(GetFramebufferObjectForNamedClear(framebuffer, __func__), __func__,
+                                         numAttachments, attachments, true, x, y, width, height);
     }
 
     void InvalidateFramebuffer_State(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
-        auto framebufferObject = GetFramebufferObjectForInvalidate_State(target, "InvalidateFramebuffer_State");
-        if (!framebufferObject) return;
-        ValidateInvalidateAttachments_State(framebufferObject, numAttachments, attachments,
-                                            "InvalidateFramebuffer_State");
+        ValidateAndInvalidateFramebuffer(GetFramebufferObjectForInvalidate_State(target, __func__), __func__,
+                                         numAttachments, attachments);
     }
 
     void InvalidateSubFramebuffer_State(GLenum target, GLsizei numAttachments, const GLenum* attachments, GLint x,
                                         GLint y, GLsizei width, GLsizei height) {
-        (void)x;
-        (void)y;
-        auto framebufferObject = GetFramebufferObjectForInvalidate_State(target, "InvalidateSubFramebuffer_State");
-        if (!framebufferObject) return;
-        if (!ValidateInvalidateAttachments_State(framebufferObject, numAttachments, attachments,
-                                                 "InvalidateSubFramebuffer_State")) {
-            return;
-        }
-        ValidateInvalidateSubRegion_State(width, height, "InvalidateSubFramebuffer_State");
+        ValidateAndInvalidateFramebuffer(GetFramebufferObjectForInvalidate_State(target, __func__), __func__,
+                                         numAttachments, attachments, true, x, y, width, height);
     }
 
     void DeleteRenderbuffers_State(GLsizei n, const GLuint* renderbuffers) {

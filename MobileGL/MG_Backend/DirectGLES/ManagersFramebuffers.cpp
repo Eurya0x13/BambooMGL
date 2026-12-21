@@ -518,6 +518,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return moved;
         }
 
+        Bool BackendFramebufferObject::AttachmentsCurrent() const {
+            using SharedClock = MG_State::GLState::ShareGroupState::SharedClock;
+            return m_attachmentVersion == m_framebuffer.GetObjectVersion() &&
+                   m_syncedBackendIdGeneration == g_attachmentBackendIdGeneration &&
+                   m_sharedAttachmentVersion ==
+                       MG_State::pGLContext->GetShareGroup()->ReadSharedClock(SharedClock::FramebufferAttachment);
+        }
+
         void BackendFramebufferObject::SyncToBackend(FramebufferTarget target) {
             using SharedClock = MG_State::GLState::ShareGroupState::SharedClock;
             const Uint64 sharedVersion =

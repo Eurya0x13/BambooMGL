@@ -1636,6 +1636,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             funcsTable.GL.ClearNamedFramebufferfv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferfv;
             funcsTable.GL.ClearNamedFramebufferiv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferiv;
             funcsTable.GL.ClearNamedFramebufferuiv = BambooMGL_Backend::DirectGLES::ClearNamedFramebufferuiv;
+            funcsTable.GL.InvalidateFramebuffer = BambooMGL_Backend::DirectGLES::InvalidateFramebuffer;
             funcsTable.GL.BlitNamedFramebuffer = BambooMGL_Backend::DirectGLES::BlitNamedFramebuffer;
             funcsTable.GL.PatchParameteri = DirectGLES::PatchParameteri;
             funcsTable.GL.BeginTransformFeedback = BambooMGL_Backend::DirectGLES::BeginTransformFeedback;

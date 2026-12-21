@@ -1,6 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/DirectGLES.h
 // Copyright (c) 2025-2026 MobileGL-Dev
-// Copyright (c) 2026 eurya0x13
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -56,6 +56,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
     void ClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value);
     void ClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value);
     void ClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value);
+    void InvalidateFramebuffer(const MG_State::GLState::FramebufferObject& framebuffer, GLsizei numAttachments,
+                               const GLenum* attachments, Bool isSub, GLint x, GLint y, GLsizei width, GLsizei height);
     void Clear(GLbitfield mask);
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices);
     void DrawArrays(GLenum mode, GLint first, GLsizei count);

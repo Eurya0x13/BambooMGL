@@ -425,6 +425,13 @@ namespace BambooMGL_Backend::DirectGLES {
         ClearNamed(*fbo, [&] { Native::ClearBufferuiv(buffer, drawbuffer, value); });
     }
 
+    void InvalidateFramebuffer(const SharedPtr<MG_State::GLState::FramebufferObject>& fbo, GLsizei numAttachments,
+                               const GLenum* attachments, Bool isSub, GLint x, GLint y, GLsizei width, GLsizei height) {
+        if (!fbo) return;
+        BeforeReadOnlyCommand();
+        Native::InvalidateFramebuffer(*fbo, numAttachments, attachments, isSub, x, y, width, height);
+    }
+
     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
                          GLint dstY1, GLbitfield mask, GLenum filter) {
         BeforeReadOnlyCommand();

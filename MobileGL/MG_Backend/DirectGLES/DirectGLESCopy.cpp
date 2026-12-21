@@ -1231,4 +1231,94 @@ namespace MobileGL::MG_Backend::DirectGLES {
             buffer, drawbuffer,
             SubstituteWidenedClearAlpha(value, IsWidenedBoundDrawBuffer(buffer, drawbuffer), GLuint(1), widenedValue));
     }
+
+    void InvalidateFramebuffer(const MG_State::GLState::FramebufferObject& framebuffer, GLsizei numAttachments,
+                               const GLenum* attachments, Bool isSub, GLint x, GLint y, GLsizei width, GLsizei height) {
+        if (numAttachments <= 0 || !attachments) return;
+        if (isSub && (width <= 0 || height <= 0)) return;
+        if (isSub ? !g_GLESFuncs.glInvalidateSubFramebuffer : !g_GLESFuncs.glInvalidateFramebuffer) return;
+
+        const Bool isDefault = framebuffer.IsDefaultFramebuffer();
+        const auto* twin = isDefault ? nullptr : FramebufferImpl::FindFramebufferTwin(&framebuffer);
+        GLuint backendFboId = 0;
+        if (!isDefault) {
+            // A stale twin may still hold an image the application wants to keep.
+            if (!twin || !twin->AttachmentsCurrent()) return;
+            backendFboId = twin->GetBackendFramebufferId();
+            if (backendFboId == 0) return;
+        }
+
+        // Translate desktop GL tokens into ES 3.x attachment tokens, dropping stereo-only
+        // right buffers and color attachments past the driver's limit so the ES call stays valid.
+        Array<GLenum, 35> translated{};
+        GLsizei translatedCount = 0;
+        const auto appendUnique = [&](GLenum esAttachment) {
+            for (GLsizei i = 0; i < translatedCount; ++i) {
+                if (translated[static_cast<SizeT>(i)] == esAttachment) return;
+            }
+            if (static_cast<SizeT>(translatedCount) < translated.size()) {
+                translated[static_cast<SizeT>(translatedCount++)] = esAttachment;
+            }
+        };
+
+        const Int maxColorAttachments = std::max(g_GLESCapabilities.MaxColorAttachments, 0);
+        for (GLsizei i = 0; i < numAttachments; ++i) {
+            const GLenum attachment = attachments[i];
+            if (isDefault) {
+                switch (attachment) {
+                case GL_COLOR:
+                case GL_FRONT_LEFT:
+                case GL_BACK_LEFT:
+                    appendUnique(GL_COLOR);
+                    break;
+                case GL_DEPTH:
+                    appendUnique(GL_DEPTH);
+                    break;
+                case GL_STENCIL:
+                    appendUnique(GL_STENCIL);
+                    break;
+                default:
+                    break;
+                }
+                continue;
+            }
+
+            if (attachment == GL_DEPTH_ATTACHMENT || attachment == GL_STENCIL_ATTACHMENT ||
+                attachment == GL_DEPTH_STENCIL_ATTACHMENT) {
+                appendUnique(attachment);
+                continue;
+            }
+            if (attachment >= GL_COLOR_ATTACHMENT0 && attachment <= GL_COLOR_ATTACHMENT31) {
+                const Int index = static_cast<Int>(attachment - GL_COLOR_ATTACHMENT0);
+                if (index < maxColorAttachments) {
+                    appendUnique(
+                        twin->GetBackendAttachmentType(MG_Util::ConvertGLEnumToFramebufferAttachmentType(attachment)));
+                }
+            }
+        }
+        if (translatedCount == 0) return;
+
+        const GLuint previousDraw = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw);
+        const GLuint previousRead = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Read);
+        GLenum esTarget = GL_DRAW_FRAMEBUFFER;
+        Bool restoreDraw = false;
+        if (backendFboId == previousDraw) {
+            esTarget = GL_DRAW_FRAMEBUFFER;
+        } else if (backendFboId == previousRead) {
+            esTarget = GL_READ_FRAMEBUFFER;
+        } else {
+            FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, backendFboId);
+            restoreDraw = true;
+        }
+
+        if (isSub) {
+            g_GLESFuncs.glInvalidateSubFramebuffer(esTarget, translatedCount, translated.data(), x, y, width, height);
+        } else {
+            g_GLESFuncs.glInvalidateFramebuffer(esTarget, translatedCount, translated.data());
+        }
+
+        if (restoreDraw) {
+            FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, previousDraw);
+        }
+    }
 } // namespace MobileGL::MG_Backend::DirectGLES
