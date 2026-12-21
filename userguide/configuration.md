@@ -63,6 +63,7 @@ renderer runs on another device, set `MOBILEGL_BACKEND_TYPE` for that server’s
 | `MOBILEGL_ASYNC_SHADER_COMPILE` | auto/on/off | on | Compile and link shaders on worker threads. Off runs them on the calling thread and withdraws `GL_KHR_parallel_shader_compile`. |
 | `MOBILEGL_ASYNC_SHADER_COMPILE_THREADS` | 0-64 | 0 | Worker count; 0 = min(4, number of big cores) |
 | `MOBILEGL_SHADER_CACHE` | auto/on/off | on | In-memory shader translation cache. Turn it off to rule it out when a shader renders wrongly. |
+| `MOBILEGL_ESPRYT_FBO_INVALIDATE` | auto/on/off | auto | Forward explicit framebuffer invalidation hints to DirectGLES. Off skips forwarding after API validation. |
 | `MOBILEGL_ESPRYT_PROGRAM_BINARY_CACHE` | auto/on/off | auto | Reuse linked DirectGLES program binaries when the driver advertises a binary format. Auto requires a writable cache directory. On permits memory-only caching. Turning off `MOBILEGL_SHADER_CACHE` also disables this cache. Programs with transform feedback or generated passthrough tessellation control stages bypass it. |
 | `MOBILEGL_PROGRAM_BINARY_CACHE_DIR` | path | automatic | Use a dedicated private directory. By default the cache uses XDG cache storage, then Android TMPDIR or desktop HOME/.cache. The in-memory LRU holds at most 2 MiB of binary payloads. Disk writes run in the background and may be skipped when the queue is full. |
 | `MOBILEGL_ES_CONTEXT_IDENTITY` | `1` | off | **env only.** Contexts created for the OpenGL ES API report themselves as OpenGL ES 3.2 instead of the desktop version |

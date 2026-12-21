@@ -272,6 +272,8 @@ namespace MobileGL::MG_Config {
         // MOBILEGL_PROGRAM_BINARY_CACHE_DIR: optional directory override for persisted GLES
         // program binaries. Empty uses the platform default cache directory.
         String ProgramBinaryCacheDir;
+        // MOBILEGL_ESPRYT_FBO_INVALIDATE controls forwarding explicit framebuffer discards.
+        QuirkOverride EsprytFboInvalidate = QuirkOverride::Auto;
         // MOBILEGL_ESPRYT_FORCE_VIEWPORT_ARRAY_EMULATION: DirectGLES' gl_ViewportIndex routing
         // emulation - the builtin becomes a flat varying, the fragment stage gets a
         // per-pass gate, and a routed draw is REPLAYED once per distinct viewport state

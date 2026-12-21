@@ -9,6 +9,7 @@
 
 #include "DirectGLESInternal.h"
 #include "ManagersInternal.h"
+#include <Config.h>
 #include <MG_Impl/GLImpl/Texture/MipmapGenerationPlan.h>
 
 namespace MobileGL::MG_Backend::DirectGLES {
@@ -1234,6 +1235,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void InvalidateFramebuffer(const MG_State::GLState::FramebufferObject& framebuffer, GLsizei numAttachments,
                                const GLenum* attachments, Bool isSub, GLint x, GLint y, GLsizei width, GLsizei height) {
+        if (MG_Config::Features.EsprytFboInvalidate == MG_Config::QuirkOverride::ForceOff) return;
         if (numAttachments <= 0 || !attachments) return;
         if (isSub && (width <= 0 || height <= 0)) return;
         if (isSub ? !g_GLESFuncs.glInvalidateSubFramebuffer : !g_GLESFuncs.glInvalidateFramebuffer) return;
@@ -1300,15 +1302,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         const GLuint previousDraw = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw);
         const GLuint previousRead = FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Read);
-        GLenum esTarget = GL_DRAW_FRAMEBUFFER;
-        Bool restoreDraw = false;
-        if (backendFboId == previousDraw) {
-            esTarget = GL_DRAW_FRAMEBUFFER;
-        } else if (backendFboId == previousRead) {
-            esTarget = GL_READ_FRAMEBUFFER;
-        } else {
-            FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, backendFboId);
-            restoreDraw = true;
+        const GLenum esTarget = backendFboId == previousDraw ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER;
+        const Bool restoreRead = esTarget == GL_READ_FRAMEBUFFER && backendFboId != previousRead;
+        if (restoreRead) {
+            FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, backendFboId);
         }
 
         if (isSub) {
@@ -1317,8 +1314,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glInvalidateFramebuffer(esTarget, translatedCount, translated.data());
         }
 
-        if (restoreDraw) {
-            FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, previousDraw);
+        if (restoreRead) {
+            FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, previousRead);
         }
     }
 } // namespace MobileGL::MG_Backend::DirectGLES

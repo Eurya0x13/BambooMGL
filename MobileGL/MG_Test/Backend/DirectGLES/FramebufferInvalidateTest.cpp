@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include <gtest/gtest.h>
+#include <Config.h>
 #include <Init.h>
 #include <MG_Backend/BackendFunctions.h>
 #include <MG_Backend/DirectGLES/DirectGLESInternal.h>
@@ -184,15 +185,17 @@ namespace {
         MG_Impl::GLImpl::InvalidateNamedFramebufferData(fboName, 3, attachments);
         EXPECT_TRUE(env.mock.invalidates.empty());
         twin.SyncToBackend(FramebufferTarget::Draw);
+        constexpr GLuint previousRead = 73;
         FramebufferImpl::BindFramebufferId(GL_DRAW_FRAMEBUFFER, 0);
+        FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, previousRead);
         env.mock.binds.clear();
 
         // DSA invalidate binds twinId temporarily, filters out COLOR_ATTACHMENT5 (>= MaxColorAttachments=4),
-        // and restores draw FBO 0.
+        // and restores the previous read binding without disturbing the draw target.
         MG_Impl::GLImpl::InvalidateNamedFramebufferSubData(fboName, 3, attachments, 4, 8, 32, 64);
         ASSERT_EQ(env.mock.invalidates.size(), 1u);
         const auto& call = env.mock.invalidates[0];
-        EXPECT_EQ(call.target, static_cast<GLenum>(GL_DRAW_FRAMEBUFFER));
+        EXPECT_EQ(call.target, static_cast<GLenum>(GL_READ_FRAMEBUFFER));
         EXPECT_TRUE(call.isSub);
         EXPECT_EQ(call.x, 4);
         EXPECT_EQ(call.y, 8);
@@ -203,8 +206,12 @@ namespace {
         EXPECT_EQ(call.attachments[1], static_cast<GLenum>(GL_DEPTH_ATTACHMENT));
 
         ASSERT_EQ(env.mock.binds.size(), 2u);
+        EXPECT_EQ(env.mock.binds[0].target, static_cast<GLenum>(GL_READ_FRAMEBUFFER));
+        EXPECT_EQ(env.mock.binds[1].target, static_cast<GLenum>(GL_READ_FRAMEBUFFER));
         EXPECT_EQ(env.mock.binds[0].framebuffer, twinId);
-        EXPECT_EQ(env.mock.binds[1].framebuffer, 0u);
+        EXPECT_EQ(env.mock.binds[1].framebuffer, previousRead);
+        EXPECT_EQ(FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Read), previousRead);
+        EXPECT_EQ(FramebufferImpl::CurrentFramebufferBinding(FramebufferTarget::Draw), 0u);
 
         // When already bound on GL_READ_FRAMEBUFFER, reuse that target with zero glBindFramebuffer calls.
         FramebufferImpl::BindFramebufferId(GL_READ_FRAMEBUFFER, twinId);
@@ -252,6 +259,18 @@ namespace {
         MG_Impl::GLImpl::InvalidateNamedFramebufferData(id, 1, colors);
         ASSERT_EQ(env.mock.invalidates.size(), 1u);
         EXPECT_EQ(env.mock.invalidates.front().attachments.front(), GL_COLOR_ATTACHMENT0);
+    }
+
+    TEST(FramebufferInvalidateTest, ForceOffSuppressesFullAndPartialInvalidation) {
+        ScopedMockInvalidateEnv env;
+        const auto previous = MG_Config::Features.EsprytFboInvalidate;
+        MG_Config::Features.EsprytFboInvalidate = MG_Config::QuirkOverride::ForceOff;
+        const GLenum attachment = GL_DEPTH;
+        MG_Impl::GLImpl::InvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+        MG_Impl::GLImpl::InvalidateNamedFramebufferSubData(0, 1, &attachment, 0, 0, 8, 8);
+        MG_Config::Features.EsprytFboInvalidate = previous;
+        EXPECT_TRUE(env.mock.binds.empty());
+        EXPECT_TRUE(env.mock.invalidates.empty());
     }
 
     TEST(FramebufferInvalidateTest, RejectsInvalidFrontendArgumentsWithoutCallingDriver) {

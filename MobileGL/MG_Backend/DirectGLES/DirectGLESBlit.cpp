@@ -178,10 +178,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glBlitFramebuffer(blitX0, blitY0, blitX1, blitY1, dstX0, dstY0, dstX1, dstY1,
                                           GL_COLOR_BUFFER_BIT, filter);
             resolved = g_GLESFuncs.glGetError() == GL_NO_ERROR;
-            if (g_GLESFuncs.glInvalidateFramebuffer) {
-                constexpr GLenum kDiscardAttachment = GL_COLOR_ATTACHMENT0;
-                g_GLESFuncs.glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &kDiscardAttachment);
-            }
         }
 
         g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
@@ -845,17 +841,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glBlitFramebuffer(blitX0, blitY0, blitX1, blitY1, dstX0, dstY0, dstX1, dstY1, stagedMask,
                                           filter);
             copied = g_GLESFuncs.glGetError() == GL_NO_ERROR;
-            if (g_GLESFuncs.glInvalidateFramebuffer) {
-                Array<GLenum, 2> discardAttachments{};
-                GLsizei discardCount = 0;
-                if (colorFormat != 0) discardAttachments[static_cast<SizeT>(discardCount++)] = GL_COLOR_ATTACHMENT0;
-                if (depthStencilAttachment != GL_NONE) {
-                    discardAttachments[static_cast<SizeT>(discardCount++)] = depthStencilAttachment;
-                }
-                if (discardCount > 0) {
-                    g_GLESFuncs.glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, discardCount, discardAttachments.data());
-                }
-            }
         }
 
         g_GLESFuncs.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousRead));
