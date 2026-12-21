@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "BambooFrameTrace.h"
 #include "DirectGLESInternal.h"
 #include <MG_State/GLState/PrimitiveCount.h>
 
@@ -293,7 +294,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     if (feedBaseVertex) SetCurrentBaseVertex(cmd.baseVertex);
                 }
                 ForEachViewportRoutingPass([&] {
-                    g_GLESFuncs.glDrawElementsIndirect(mode, type, reinterpret_cast<const void*>(cmdByteOffset));
+                    MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsIndirect(
+                                               mode, type, reinterpret_cast<const void*>(cmdByteOffset)));
                 });
             }
         } else {
@@ -308,9 +310,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 SetCurrentBaseVertex(cmd.baseVertex);
                 const auto indexByteOffset = static_cast<SizeT>(cmd.firstIndex) * indexSize;
                 ForEachViewportRoutingPass([&] {
-                    g_GLESFuncs.glDrawElementsInstancedBaseVertex(
-                        mode, static_cast<GLsizei>(cmd.count), type, reinterpret_cast<const GLvoid*>(indexByteOffset),
-                        static_cast<GLsizei>(cmd.instanceCount), cmd.baseVertex);
+                    MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstancedBaseVertex(
+                                               mode, static_cast<GLsizei>(cmd.count), type,
+                                               reinterpret_cast<const GLvoid*>(indexByteOffset),
+                                               static_cast<GLsizei>(cmd.instanceCount), cmd.baseVertex));
                 });
             }
         }
@@ -357,8 +360,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     std::memcpy(&cmd, commandBytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
                     SetCurrentBaseInstance(cmd.baseInstance);
                 }
-                ForEachViewportRoutingPass(
-                    [&] { g_GLESFuncs.glDrawArraysIndirect(mode, reinterpret_cast<const void*>(cmdByteOffset)); });
+                ForEachViewportRoutingPass([&] {
+                    MGL_TRACE_DRIVER(
+                        DRAW, g_GLESFuncs.glDrawArraysIndirect(mode, reinterpret_cast<const void*>(cmdByteOffset)));
+                });
             }
         } else {
             for (GLsizei i = 0; i < drawcount; ++i) {
@@ -370,9 +375,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 SetCurrentDrawID(static_cast<Uint32>(i));
                 SetCurrentBaseInstance(cmd.baseInstance);
                 ForEachViewportRoutingPass([&] {
-                    g_GLESFuncs.glDrawArraysInstanced(mode, static_cast<GLint>(cmd.first),
-                                                      static_cast<GLsizei>(cmd.count),
-                                                      static_cast<GLsizei>(cmd.instanceCount));
+                    MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArraysInstanced(mode, static_cast<GLint>(cmd.first),
+                                                                             static_cast<GLsizei>(cmd.count),
+                                                                             static_cast<GLsizei>(cmd.instanceCount)));
                 });
             }
         }
@@ -758,6 +763,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+        MGL_TRACE_WORK(DRAW_PATH);
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
@@ -765,20 +771,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
         PrepareForDraw(syncBit);
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
-        ForEachViewportRoutingPass(
-            [&] { g_GLESFuncs.glDrawElements(mode, count, restart.IndexType(), restart.Indices()); });
+        ForEachViewportRoutingPass([&] {
+            MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElements(mode, count, restart.IndexType(), restart.Indices()));
+        });
     }
 
     void DrawArrays(GLenum mode, GLint first, GLsizei count) {
+        MGL_TRACE_WORK(DRAW_PATH);
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
         DrawSyncFlags syncBit = DrawSyncBit::None;
         PrepareForDraw(syncBit);
-        ForEachViewportRoutingPass([&] { g_GLESFuncs.glDrawArrays(mode, first, count); });
+        ForEachViewportRoutingPass([&] { MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArrays(mode, first, count)); });
     }
 
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex) {
+        MGL_TRACE_WORK(DRAW_PATH);
 #if MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG && MOBILEGL_ENABLE_SCOPE_MARKER
         DebugImpl::OpenGLScopeMarker marker(__func__);
 #endif
@@ -788,7 +797,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);
         ForEachViewportRoutingPass([&] {
-            g_GLESFuncs.glDrawElementsBaseVertex(mode, count, restart.IndexType(), restart.Indices(), basevertex);
+            MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsBaseVertex(mode, count, restart.IndexType(),
+                                                                        restart.Indices(), basevertex));
         });
         SetCurrentBaseVertex(0);
     }
@@ -808,7 +818,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         for (GLsizei i = 0; i < drawcount; ++i) {
             // Client-side arrays are uploaded per sub-draw range, like the single DrawArrays path.
             if (feedDrawID) SetCurrentDrawID(static_cast<Uint32>(i));
-            ForEachViewportRoutingPass([&] { g_GLESFuncs.glDrawArrays(mode, first[i], count[i]); });
+            ForEachViewportRoutingPass(
+                [&] { MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArrays(mode, first[i], count[i])); });
         }
         if (feedDrawID) SetCurrentDrawID(0);
     }
@@ -985,8 +996,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);
         ForEachViewportRoutingPass([&] {
-            g_GLESFuncs.glDrawRangeElementsBaseVertex(mode, start, end, count, restart.IndexType(), restart.Indices(),
-                                                      basevertex);
+            MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawRangeElementsBaseVertex(
+                                       mode, start, end, count, restart.IndexType(), restart.Indices(), basevertex));
         });
         SetCurrentBaseVertex(0);
     }
@@ -996,8 +1007,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
         PrepareForDraw(syncBit);
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
-        ForEachViewportRoutingPass(
-            [&] { g_GLESFuncs.glDrawRangeElements(mode, start, end, count, restart.IndexType(), restart.Indices()); });
+        ForEachViewportRoutingPass([&] {
+            MGL_TRACE_DRIVER(
+                DRAW, g_GLESFuncs.glDrawRangeElements(mode, start, end, count, restart.IndexType(), restart.Indices()));
+        });
     }
 
     // True when the driver will apply baseInstance to the vertex fetch itself, in which case the
@@ -1031,11 +1044,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseVertex(basevertex);
         ForEachViewportRoutingPass([&] {
             if (UseNativeBaseInstance()) {
-                g_GLESFuncs.glDrawElementsInstancedBaseVertexBaseInstanceEXT(
-                    mode, count, restart.IndexType(), restart.Indices(), instancecount, basevertex, baseinstance);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstancedBaseVertexBaseInstanceEXT(
+                                           mode, count, restart.IndexType(), restart.Indices(), instancecount,
+                                           basevertex, baseinstance));
             } else {
-                g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, restart.IndexType(), restart.Indices(),
-                                                              instancecount, basevertex);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, restart.IndexType(),
+                                                                                     restart.Indices(), instancecount,
+                                                                                     basevertex));
             }
         });
         SetCurrentBaseVertex(0);
@@ -1044,14 +1059,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     void DrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                          GLsizei instancecount, GLint basevertex) {
+        MGL_TRACE_WORK(DRAW_PATH);
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::Instancing;
         PrepareForDraw(syncBit);
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);
         ForEachViewportRoutingPass([&] {
-            g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, restart.IndexType(), restart.Indices(),
-                                                          instancecount, basevertex);
+            MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstancedBaseVertex(
+                                       mode, count, restart.IndexType(), restart.Indices(), instancecount, basevertex));
         });
         SetCurrentBaseVertex(0);
     }
@@ -1066,22 +1082,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseInstance(baseinstance);
         ForEachViewportRoutingPass([&] {
             if (UseNativeBaseInstance()) {
-                g_GLESFuncs.glDrawElementsInstancedBaseInstanceEXT(mode, count, restart.IndexType(), restart.Indices(),
-                                                                   instancecount, baseinstance);
+                MGL_TRACE_DRIVER(DRAW,
+                                 g_GLESFuncs.glDrawElementsInstancedBaseInstanceEXT(
+                                     mode, count, restart.IndexType(), restart.Indices(), instancecount, baseinstance));
             } else {
-                g_GLESFuncs.glDrawElementsInstanced(mode, count, restart.IndexType(), restart.Indices(), instancecount);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstanced(mode, count, restart.IndexType(),
+                                                                           restart.Indices(), instancecount));
             }
         });
         SetCurrentBaseInstance(0);
     }
 
     void DrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) {
+        MGL_TRACE_WORK(DRAW_PATH);
         DrawSyncFlags syncBit = DrawSyncBit::IndexBuffer | DrawSyncBit::Instancing;
         PrepareForDraw(syncBit);
         const ScopedRestartIndexSubstitution restart(type, count, indices);
         if (!restart.DrawIsValid()) return;
         ForEachViewportRoutingPass([&] {
-            g_GLESFuncs.glDrawElementsInstanced(mode, count, restart.IndexType(), restart.Indices(), instancecount);
+            MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstanced(mode, count, restart.IndexType(),
+                                                                       restart.Indices(), instancecount));
         });
     }
 
@@ -1113,18 +1133,21 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseInstance(baseinstance);
         ForEachViewportRoutingPass([&] {
             if (UseNativeBaseInstance()) {
-                g_GLESFuncs.glDrawArraysInstancedBaseInstanceEXT(mode, first, count, instancecount, baseinstance);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArraysInstancedBaseInstanceEXT(mode, first, count,
+                                                                                        instancecount, baseinstance));
             } else {
-                g_GLESFuncs.glDrawArraysInstanced(mode, first, count, instancecount);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArraysInstanced(mode, first, count, instancecount));
             }
         });
         SetCurrentBaseInstance(0);
     }
 
     void DrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
+        MGL_TRACE_WORK(DRAW_PATH);
         DrawSyncFlags syncBit = DrawSyncBit::Instancing;
         PrepareForDraw(syncBit);
-        ForEachViewportRoutingPass([&] { g_GLESFuncs.glDrawArraysInstanced(mode, first, count, instancecount); });
+        ForEachViewportRoutingPass(
+            [&] { MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawArraysInstanced(mode, first, count, instancecount)); });
     }
 
     void DrawArraysIndirect(GLenum mode, const void* indirect) {

@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "BambooFrameTrace.h"
 #include "DirectGLESInternal.h"
 #include "ManagersInternal.h"
 #include <MG_Util/BackendLoaders/OpenGL/ArenaCopyShader.h>
@@ -265,8 +266,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 BindBufferId(TempBufferTarget, resource.id);
                 if (UseUnmappedImmutableStorage(size)) {
                     // Keep the CPU shadow. A mapped destination can corrupt queued vertex fetches.
-                    g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size), initialData,
-                                                   kDynamicStorageBit | GL_MAP_READ_BIT);
+                    MGL_TRACE_DRIVER(BUFFER,
+                                     g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size),
+                                                                    initialData, kDynamicStorageBit | GL_MAP_READ_BIT));
                     GLint immutable = GL_FALSE;
                     g_GLESFuncs.glGetBufferParameteriv(TempBufferTarget, GL_BUFFER_IMMUTABLE_STORAGE, &immutable);
                     resource.immutableStorage = immutable == GL_TRUE;
@@ -279,7 +281,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                 }
                 if (!resource.immutableStorage)
-                    g_GLESFuncs.glBufferData(TempBufferTarget, static_cast<GLsizeiptr>(size), initialData, usage);
+                    MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glBufferData(TempBufferTarget, static_cast<GLsizeiptr>(size),
+                                                                      initialData, usage));
                 {
                     const std::lock_guard<std::mutex> lock(resource.pendingMutex);
                     resource.storageSize = size;
@@ -329,14 +332,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // The host bytes a range upload/flush reads. On the legacy arm the frontend object's
             // shadow; on the handle arm the base the last content-carrying call handed over.
             void UploadRangeFrom(GLESBufferResource& resource, const Uint8* hostBase, SizeT start, SizeT end) {
+                MGL_TRACE_WORK(BUFFER_UPLOAD);
 #ifdef TRACY_ENABLE
                 ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
                 if (start >= end || hostBase == nullptr) return;
 
                 BindBufferId(TempBufferTarget, resource.id);
-                g_GLESFuncs.glBufferSubData(TempBufferTarget, (GLintptr)start, (GLsizeiptr)(end - start),
-                                            hostBase + start);
+                MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glBufferSubData(TempBufferTarget, (GLintptr)start,
+                                                                     (GLsizeiptr)(end - start), hostBase + start));
             }
 
             void UploadRangeNow(GLESBufferResource& resource, BufferObject& bufferObject, SizeT start, SizeT end) {
@@ -448,8 +452,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     Memcpy(UploadRing().store.mappedPtr + ringOffset, hostBase + start, size);
                     BindBufferId(GL_COPY_READ_BUFFER, UploadRing().store.id);
                     BindBufferId(GL_COPY_WRITE_BUFFER, resource.id);
-                    g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)ringOffset,
-                                                    (GLintptr)start, (GLsizeiptr)size);
+                    MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                                                                             (GLintptr)ringOffset, (GLintptr)start,
+                                                                             (GLsizeiptr)size));
                     // Commands recorded now retire with the fence the next Present inserts.
                     resource.ringCopyRetireSerial = DirectGLES::CurrentFrameSerial() + 1;
                 } else {
@@ -527,12 +532,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     Memcpy(UploadRing().store.mappedPtr + ringOffset, write.bytes.data(), size);
                     BindBufferId(GL_COPY_READ_BUFFER, UploadRing().store.id);
                     BindBufferId(GL_COPY_WRITE_BUFFER, resource.id);
-                    g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)ringOffset,
-                                                    (GLintptr)write.offset, (GLsizeiptr)size);
+                    MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                                                                             (GLintptr)ringOffset,
+                                                                             (GLintptr)write.offset, (GLsizeiptr)size));
                 } else {
                     BindBufferId(TempBufferTarget, resource.id);
-                    g_GLESFuncs.glBufferSubData(TempBufferTarget, (GLintptr)write.offset, (GLsizeiptr)size,
-                                                write.bytes.data());
+                    MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glBufferSubData(TempBufferTarget, (GLintptr)write.offset,
+                                                                         (GLsizeiptr)size, write.bytes.data()));
                 }
             }
         }
@@ -748,8 +754,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit;
                 const Bool zeroSeed = buffer.HasDeferredZeroShadow();
                 const auto* seed = !zeroSeed && buffer.HasDefinedContent() ? buffer.MappedData() : nullptr;
-                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size), seed,
-                                               mapFlags | kDynamicStorageBit);
+                MGL_TRACE_DRIVER(BUFFER, g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(size),
+                                                                        seed, mapFlags | kDynamicStorageBit));
                 resource.immutableStorage = true;
                 void* pointer =
                     g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), mapFlags);
@@ -979,7 +985,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     resource.id = AcquireFromPool(size);
                 if (resource.id) {
                     BindBufferId(TempBufferTarget, resource.id);
-                    g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), bytes);
+                    MGL_TRACE_DRIVER(
+                        BUFFER, g_GLESFuncs.glBufferSubData(TempBufferTarget, 0, static_cast<GLsizeiptr>(size), bytes));
                     resource.storageSize = size;
                     resource.storageInitialized = true;
                     resource.pendingRespecify = false;
@@ -1301,8 +1308,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             std::memcpy(ring.store.mappedPtr + offset, bytes + start, end - start);
                             BindBufferId(GL_COPY_READ_BUFFER, ring.store.id);
                             BindBufferId(GL_COPY_WRITE_BUFFER, resource.id);
-                            g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, start,
-                                                            end - start);
+                            MGL_TRACE_DRIVER(BUFFER,
+                                             g_GLESFuncs.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                                                                             offset, start, end - start));
                             resource.ringCopyRetireSerial = DirectGLES::CurrentFrameSerial() + 1;
                         } else {
                             UploadRangeFrom(resource, bytes, start, end);
@@ -1398,8 +1406,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glGenBuffers(1, &id);
             if (id != 0) {
                 BindBufferId(TempBufferTarget, id);
-                g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(newSize), nullptr,
-                                               GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit);
+                MGL_TRACE_DRIVER(
+                    BUFFER, g_GLESFuncs.glBufferStorageEXT(TempBufferTarget, static_cast<GLsizeiptr>(newSize), nullptr,
+                                                           GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit));
                 void* ptr = g_GLESFuncs.glMapBufferRange(TempBufferTarget, 0, static_cast<GLsizeiptr>(newSize),
                                                          GL_MAP_WRITE_BIT | kMapPersistentBit | kMapCoherentBit);
                 if (!ptr) {

@@ -9,6 +9,10 @@
 
 #include "DirectGLESInternal.h"
 #include "BackendObject_DirectGLES.h"
+#if defined(MOBILEGL_ANDROID_FRAME_TRACE)
+#include "AndroidFrameObserver.h"
+#include "BambooFrameTrace.h"
+#endif
 #if defined(__ANDROID__)
 #include <MG_Backend/AndroidWindowSwap.h>
 #endif
@@ -20,6 +24,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
     extern "C" __attribute__((visibility("default"))) void MobileGL_SetAndroidWindowSwapHook(WindowSwapHook hook) {
         g_windowSwapHook.store(hook, std::memory_order_release);
+    }
+#endif
+
+#if defined(MOBILEGL_ANDROID_FRAME_TRACE)
+    extern "C" __attribute__((visibility("default"))) void MobileGL_SetAndroidWindowSwapObserver(
+        BambooMGL_Backend::DirectGLES::WindowSwapObserver observer) {
+        BambooMGL_Backend::DirectGLES::windowSwapObserver.store(observer, std::memory_order_release);
+    }
+
+    extern "C" __attribute__((visibility("default"))) void MobileGL_SetAndroidFrameTraceSample(bool active) {
+        BambooMGL_Backend::DirectGLES::frameTraceSample = active;
     }
 #endif
 
@@ -705,6 +720,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void Present() {
+#if defined(MOBILEGL_ANDROID_FRAME_TRACE)
+        const BambooMGL_Backend::DirectGLES::PresentTrace presentTrace;
+#endif
         // Damage rectangles are supported only on window surfaces.
         NativeSessionState& session = ActiveNativeSession();
         const EGLSurface drawSurface = CurrentContextDrawSurface();
@@ -743,7 +761,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
         //
         EGLBoolean mglSwapped = EGL_FALSE;
         const auto swapNativeWindow = [&](auto swap) {
-#if defined(__ANDROID__)
+#if defined(MOBILEGL_ANDROID_FRAME_TRACE)
+            if (windowSurface)
+                return BambooMGL_Backend::DirectGLES::TraceWindowSwap(
+                    g_Display, drawSurface, reinterpret_cast<void*>(window), swap, g_EGLFuncs.eglGetError);
+#elif defined(__ANDROID__)
             if (windowSurface) return BambooMGL_Backend::AndroidWindowSwap::Attempt(swap, g_EGLFuncs.eglGetError);
 #endif
             return swap();

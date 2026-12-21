@@ -1,3 +1,4 @@
+# Copyright (c) 2026 eurya0x13
 cmake_minimum_required(VERSION 3.22.1)
 
 project("MobileGL")
@@ -103,6 +104,20 @@ if (ANDROID)
     unset(_mobilegl_android_api)
     unset(_mobilegl_api_var)
     unset(_mobilegl_api_triple)
+endif()
+
+option(MOBILEGL_ANDROID_FRAME_TRACE "Include Android frame timeline callbacks and sampled driver tracing" OFF)
+if (MOBILEGL_ANDROID_FRAME_TRACE)
+    if (NOT ANDROID)
+        message(FATAL_ERROR "MOBILEGL_ANDROID_FRAME_TRACE requires an Android target")
+    endif()
+    set_property(SOURCE
+        MobileGL/MG_Backend/DirectGLES/DirectGLESBind.cpp
+        MobileGL/MG_Backend/DirectGLES/DirectGLESDraw.cpp
+        MobileGL/MG_Backend/DirectGLES/DirectGLESSync.cpp
+        MobileGL/MG_Backend/DirectGLES/ManagersBuffers.cpp
+        MobileGL/MG_Backend/DirectGLES/ManagersTextureSync.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS MOBILEGL_ANDROID_FRAME_TRACE=1)
 endif()
 
 option(MOBILEGL_ENABLE_LTO "Build with ThinLTO/IPO and the release optimization flags" OFF)

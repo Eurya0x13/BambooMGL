@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "BambooFrameTrace.h"
 #include "DirectGLESInternal.h"
 #include "GpuWriteSet.h"
 #include <MG_Backend/IndexedDrawBatch.h>
@@ -720,6 +721,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
         Bool TryNativeIndexedDraw(State& batch, GLenum mode, GLsizei count, GLenum type, const void* indices,
                                   GLint baseVertex, GLsizei instanceCount) {
+            MGL_TRACE_WORK(DRAW_PATH);
             auto& prepared = *static_cast<PreparedIndexedDraw*>(batch.nativeDrawState);
             auto& context = *prepared.frontendContext;
             auto& program = *prepared.frontendProgram;
@@ -824,15 +826,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
             if (baseVertex) {
                 backend.SetBaseVertex(baseVertex);
                 if (instanced)
-                    g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, type, indices, instanceCount,
-                                                                  baseVertex);
+                    MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, type, indices,
+                                                                                         instanceCount, baseVertex));
                 else
-                    g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, baseVertex);
+                    MGL_TRACE_DRIVER(DRAW,
+                                     g_GLESFuncs.glDrawElementsBaseVertex(mode, count, type, indices, baseVertex));
                 backend.SetBaseVertex(0);
             } else if (instanced) {
-                g_GLESFuncs.glDrawElementsInstanced(mode, count, type, indices, instanceCount);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElementsInstanced(mode, count, type, indices, instanceCount));
             } else {
-                g_GLESFuncs.glDrawElements(mode, count, type, indices);
+                MGL_TRACE_DRIVER(DRAW, g_GLESFuncs.glDrawElements(mode, count, type, indices));
             }
             return true;
         }

@@ -1,11 +1,13 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/ManagersTextureSync.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
+#include "BambooFrameTrace.h"
 #include "ManagersInternal.h"
 #include "DirectGLESInternal.h"
 #include "PackedTextureUploader.h"
@@ -372,6 +374,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                  const IntVec3& texelSize, const void* data, SizeT byteSize,
                                                  GLenum uploadType, Vector<Float>& convertedData,
                                                  Vector<Uint8>& widenedData) {
+            MGL_TRACE_WORK(TEXTURE_CONVERT);
             const void* uploadData =
                 PrepareNormFloatFallbackUpload(format, texelSize, data, byteSize, uploadType, convertedData);
             // The component-count switch first: it rules out every format that cannot be widened
@@ -520,6 +523,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         static const void* PrepareImageWidenedUpload(const TextureImpl::ImageBindableStorageWidening& widening,
                                                      const IntVec3& texelSize, const void* data, SizeT byteSize,
                                                      Vector<Uint8>& widenedData) {
+            MGL_TRACE_WORK(TEXTURE_CONVERT);
             if (!widening || widening.SourceChannels == 0 || widening.SourceChannels > 4) {
                 return data;
             }
@@ -568,6 +572,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         static const void* PreparePackedNormUpload(TextureInternalFormat format, const IntVec3& texelSize,
                                                    const void* data, SizeT byteSize, GLenum* inOutType,
                                                    Vector<Uint8>& packedData) {
+            MGL_TRACE_WORK(TEXTURE_CONVERT);
             if (format != TextureInternalFormat::RGB5 && format != TextureInternalFormat::RGB5A1) {
                 return data;
             }
@@ -799,7 +804,32 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MGLOG_D("Packed texture upload rejected for texture %u", m_backendTextureId);
         }
 
+        static void DefineLevel2D(GLenum target, GLint level, GLint internalFormat, const IntVec3& size, GLenum format,
+                                  GLenum type, const void* data) {
+            MGL_TRACE_DRIVER(TEXTURE, g_GLESFuncs.glTexImage2D(target, level, internalFormat, size.x(), size.y(), 0,
+                                                               format, type, data));
+        }
+
+        static void DefineLevel3D(GLenum target, GLint level, GLint internalFormat, const IntVec3& size, GLenum format,
+                                  GLenum type, const void* data) {
+            MGL_TRACE_DRIVER(TEXTURE, g_GLESFuncs.glTexImage3D(target, level, internalFormat, size.x(), size.y(),
+                                                               size.z(), 0, format, type, data));
+        }
+
+        static void UpdateLevel2D(GLenum target, GLint level, const IntVec3& size, GLenum format, GLenum type,
+                                  const void* data) {
+            MGL_TRACE_DRIVER(TEXTURE,
+                             g_GLESFuncs.glTexSubImage2D(target, level, 0, 0, size.x(), size.y(), format, type, data));
+        }
+
+        static void UpdateLevel3D(GLenum target, GLint level, const IntVec3& size, GLenum format, GLenum type,
+                                  const void* data) {
+            MGL_TRACE_DRIVER(TEXTURE, g_GLESFuncs.glTexSubImage3D(target, level, 0, 0, 0, size.x(), size.y(), size.z(),
+                                                                  format, type, data));
+        }
+
         void BackendTextureObject::SyncMipmapsToBackend(MG_State::GLState::ITextureObject& texture) {
+            MGL_TRACE_WORK(TEXTURE_SYNC);
             auto* stateTextureObject = &texture;
             if (texture.IsTextureView()) {
                 SyncTextureViewToBackend(texture);
@@ -937,20 +967,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             switch (MapToBackendTextureTarget(MGB_TEXTURE_TARGET(stateTextureObject))) {
                             case TextureTarget::Texture2D:
                             case TextureTarget::TextureCubeMap:
-                                g_GLESFuncs.glTexImage2D(glUploadTarget, static_cast<GLint>(level),
-                                                         (GLint)glInternalFormat, static_cast<GLsizei>(uploadSize.x()),
-                                                         static_cast<GLsizei>(uploadSize.y()), 0, glFormat, glType,
-                                                         uploadData);
+                                DefineLevel2D(glUploadTarget, static_cast<GLint>(level),
+                                              static_cast<GLint>(glInternalFormat), uploadSize, glFormat, glType,
+                                              uploadData);
                                 break;
                             case TextureTarget::Texture3D:
                             case TextureTarget::Texture2DArray:
                             // ES 3.2 has GL_TEXTURE_CUBE_MAP_ARRAY natively and it stores exactly
                             // like a 2D array whose depth is 6 * the cube count.
                             case TextureTarget::TextureCubeMapArray:
-                                g_GLESFuncs.glTexImage3D(
-                                    glUploadTarget, static_cast<GLint>(level), (GLint)glInternalFormat,
-                                    static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()),
-                                    static_cast<GLsizei>(uploadSize.z()), 0, glFormat, glType, uploadData);
+                                DefineLevel3D(glUploadTarget, static_cast<GLint>(level),
+                                              static_cast<GLint>(glInternalFormat), uploadSize, glFormat, glType,
+                                              uploadData);
                                 break;
                             default:
                                 MGLOG_E_ONCE("Unhandled texture target %s", MG_Util::ConvertTextureTargetToString(
@@ -1129,18 +1157,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                     switch (MapToBackendTextureTarget(targetInternal)) {
                                     case TextureTarget::Texture2D:
                                     case TextureTarget::TextureCubeMap:
-                                        g_GLESFuncs.glTexSubImage2D(glUploadTarget, static_cast<GLint>(level), 0, 0,
-                                                                    static_cast<GLsizei>(uploadSize.x()),
-                                                                    static_cast<GLsizei>(uploadSize.y()), glFormat,
-                                                                    glType, uploadData);
+                                        UpdateLevel2D(glUploadTarget, static_cast<GLint>(level), uploadSize, glFormat,
+                                                      glType, uploadData);
                                         break;
                                     case TextureTarget::Texture3D:
                                     case TextureTarget::Texture2DArray:
                                     case TextureTarget::TextureCubeMapArray:
-                                        g_GLESFuncs.glTexSubImage3D(
-                                            glUploadTarget, static_cast<GLint>(level), 0, 0, 0,
-                                            static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()),
-                                            static_cast<GLsizei>(uploadSize.z()), glFormat, glType, uploadData);
+                                        UpdateLevel3D(glUploadTarget, static_cast<GLint>(level), uploadSize, glFormat,
+                                                      glType, uploadData);
                                         break;
                                     default:
                                         break;
@@ -1199,19 +1223,17 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                 switch (MapToBackendTextureTarget(textureTarget)) {
                                 case TextureTarget::Texture2D:
                                 case TextureTarget::TextureCubeMap: {
-                                    g_GLESFuncs.glTexImage2D(
-                                        glUploadTarget, static_cast<GLint>(level), (GLint)glInternalFormat,
-                                        static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()), 0,
-                                        glFormat, glType, uploadData);
+                                    DefineLevel2D(glUploadTarget, static_cast<GLint>(level),
+                                                  static_cast<GLint>(glInternalFormat), uploadSize, glFormat, glType,
+                                                  uploadData);
                                     break;
                                 }
                                 case TextureTarget::Texture3D:
                                 case TextureTarget::Texture2DArray:
                                 case TextureTarget::TextureCubeMapArray: {
-                                    g_GLESFuncs.glTexImage3D(
-                                        glUploadTarget, static_cast<GLint>(level), (GLint)glInternalFormat,
-                                        static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()),
-                                        static_cast<GLsizei>(uploadSize.z()), 0, glFormat, glType, uploadData);
+                                    DefineLevel3D(glUploadTarget, static_cast<GLint>(level),
+                                                  static_cast<GLint>(glInternalFormat), uploadSize, glFormat, glType,
+                                                  uploadData);
                                     break;
                                 }
                                 default: {
@@ -1517,30 +1539,31 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                     if (!ringStaged) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, texelSize.x());
                                     for (SizeT r = 0; r < uploadRectCount; ++r) {
                                         const auto& rect = uploadRects[r];
-                                        g_GLESFuncs.glTexSubImage2D(
-                                            glUploadTarget, static_cast<GLint>(level), rect.lo.x(), rect.lo.y(),
-                                            static_cast<GLsizei>(rect.hi.x() - rect.lo.x()),
-                                            static_cast<GLsizei>(rect.hi.y() - rect.lo.y()), glFormat, glType,
-                                            ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
-                                                       : static_cast<const void*>(rectUploadPtr(rect)));
+                                        MGL_TRACE_DRIVER(
+                                            TEXTURE,
+                                            g_GLESFuncs.glTexSubImage2D(
+                                                glUploadTarget, static_cast<GLint>(level), rect.lo.x(), rect.lo.y(),
+                                                static_cast<GLsizei>(rect.hi.x() - rect.lo.x()),
+                                                static_cast<GLsizei>(rect.hi.y() - rect.lo.y()), glFormat, glType,
+                                                ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
+                                                           : static_cast<const void*>(rectUploadPtr(rect))));
                                     }
                                     // The surrounding ScopedDefaultUnpackState shadow says 0.
                                     if (!ringStaged) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                                 } else if (subRectEligible) {
                                     if (!ringStaged) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, texelSize.x());
-                                    g_GLESFuncs.glTexSubImage2D(
-                                        glUploadTarget, static_cast<GLint>(level), dirtyRegion.lo.x(),
-                                        dirtyRegion.lo.y(), static_cast<GLsizei>(regionSize.x()),
-                                        static_cast<GLsizei>(regionSize.y()), glFormat, glType,
-                                        ringStaged ? UnpackRingPixelOffset(stagingBlocks[0].offset)
-                                                   : static_cast<const void*>(regionPtr));
+                                    MGL_TRACE_DRIVER(TEXTURE,
+                                                     g_GLESFuncs.glTexSubImage2D(
+                                                         glUploadTarget, static_cast<GLint>(level), dirtyRegion.lo.x(),
+                                                         dirtyRegion.lo.y(), static_cast<GLsizei>(regionSize.x()),
+                                                         static_cast<GLsizei>(regionSize.y()), glFormat, glType,
+                                                         ringStaged ? UnpackRingPixelOffset(stagingBlocks[0].offset)
+                                                                    : static_cast<const void*>(regionPtr)));
                                     // The surrounding ScopedDefaultUnpackState shadow says 0.
                                     if (!ringStaged) g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                                 } else {
-                                    g_GLESFuncs.glTexSubImage2D(
-                                        glUploadTarget, static_cast<GLint>(level), 0, 0,
-                                        static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()),
-                                        glFormat, glType,
+                                    UpdateLevel2D(
+                                        glUploadTarget, static_cast<GLint>(level), uploadSize, glFormat, glType,
                                         ringStaged ? UnpackRingPixelOffset(stagingBlocks[0].offset) : uploadData);
                                 }
                                 break;
@@ -1556,11 +1579,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                     }
                                     for (SizeT r = 0; r < uploadRectCount; ++r) {
                                         const auto box = ToBackendBox(uploadRects[r]);
-                                        g_GLESFuncs.glTexSubImage3D(
-                                            glUploadTarget, static_cast<GLint>(level), box.x, box.y, box.z, box.w,
-                                            box.h, box.d, glFormat, glType,
-                                            ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
-                                                       : static_cast<const void*>(rectUploadPtr(uploadRects[r])));
+                                        MGL_TRACE_DRIVER(
+                                            TEXTURE,
+                                            g_GLESFuncs.glTexSubImage3D(
+                                                glUploadTarget, static_cast<GLint>(level), box.x, box.y, box.z, box.w,
+                                                box.h, box.d, glFormat, glType,
+                                                ringStaged ? UnpackRingPixelOffset(stagingBlocks[r].offset)
+                                                           : static_cast<const void*>(rectUploadPtr(uploadRects[r]))));
                                     }
                                     if (!ringStaged) {
                                         g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -1572,20 +1597,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                         g_GLESFuncs.glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, imageHeight);
                                     }
                                     const auto box = ToBackendBox(dirtyRegion);
-                                    g_GLESFuncs.glTexSubImage3D(glUploadTarget, static_cast<GLint>(level), box.x, box.y,
-                                                                box.z, box.w, box.h, box.d, glFormat, glType,
-                                                                ringStaged
-                                                                    ? UnpackRingPixelOffset(stagingBlocks[0].offset)
-                                                                    : static_cast<const void*>(regionPtr));
+                                    MGL_TRACE_DRIVER(TEXTURE,
+                                                     g_GLESFuncs.glTexSubImage3D(
+                                                         glUploadTarget, static_cast<GLint>(level), box.x, box.y, box.z,
+                                                         box.w, box.h, box.d, glFormat, glType,
+                                                         ringStaged ? UnpackRingPixelOffset(stagingBlocks[0].offset)
+                                                                    : static_cast<const void*>(regionPtr)));
                                     if (!ringStaged) {
                                         g_GLESFuncs.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                                         g_GLESFuncs.glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
                                     }
                                 } else {
-                                    g_GLESFuncs.glTexSubImage3D(
-                                        glUploadTarget, static_cast<GLint>(level), 0, 0, 0,
-                                        static_cast<GLsizei>(uploadSize.x()), static_cast<GLsizei>(uploadSize.y()),
-                                        static_cast<GLsizei>(uploadSize.z()), glFormat, glType,
+                                    UpdateLevel3D(
+                                        glUploadTarget, static_cast<GLint>(level), uploadSize, glFormat, glType,
                                         ringStaged ? UnpackRingPixelOffset(stagingBlocks[0].offset) : uploadData);
                                 }
                                 break;
