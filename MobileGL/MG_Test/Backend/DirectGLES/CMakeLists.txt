@@ -81,6 +81,12 @@ target_include_directories(FramebufferInvalidateTest PRIVATE ${MGL_ROOT}/include
 target_link_libraries(FramebufferInvalidateTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(FramebufferInvalidateTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
+# Persistent DirectGLES program binary cache.
+add_executable(ProgramBinaryCacheTest ProgramBinaryCacheTest.cpp)
+target_include_directories(ProgramBinaryCacheTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
+target_link_libraries(ProgramBinaryCacheTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
+gtest_discover_tests(ProgramBinaryCacheTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
+
 # DirectGLES's narrow integer attributes: the per-draw plan, and an armed vertex stage's ESSL.
 add_executable(IntegerAttributePlanTest IntegerAttributePlanTest.cpp)
 target_include_directories(IntegerAttributePlanTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)

@@ -1,4 +1,5 @@
-# Copyright (c) 2026 eurya0x13
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Copyright (c) 2026 Eurya0x13
 cmake_minimum_required(VERSION 3.22.1)
 
 project("MobileGL")
@@ -456,6 +457,7 @@ set(SOURCE_FILES
     MobileGL/MG_Backend/DirectGLES/ManagersBuffers.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersFramebuffers.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersPrograms.cpp
+    MobileGL/MG_Backend/DirectGLES/ProgramBinaryCache.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersSamplers.cpp
     MobileGL/MG_Backend/DirectGLES/ManagersTextureSync.cpp
     MobileGL/MG_Backend/DirectGLES/PackedTextureUploader.cpp

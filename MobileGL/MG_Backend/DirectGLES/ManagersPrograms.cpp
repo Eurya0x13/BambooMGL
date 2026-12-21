@@ -8,6 +8,7 @@
 // End of Source File Header
 
 #include "ManagersInternal.h"
+#include "ProgramBinaryCache.h"
 
 namespace MobileGL::MG_Backend::DirectGLES {
     // ES has no atomic-counter buffers: glslang lowers every atomic_uint onto a synthesized
@@ -1451,6 +1452,66 @@ namespace MobileGL::MG_Backend::DirectGLES {
             g_GLESFuncs.glDeleteShader(backendShaderId);
         }
 
+        namespace {
+            struct PreparedStageSource {
+                GLenum shaderType = 0;
+                String source;
+            };
+
+            void CompileAndAttachPreparedStages(GLuint backendProgramId, Uint stateProgramId,
+                                                const Vector<PreparedStageSource>& stages, Bool& backendProgramUsable) {
+                for (const auto& stage : stages) {
+                    const GLuint backendShaderId = g_GLESFuncs.glCreateShader(stage.shaderType);
+                    if (backendShaderId == 0) {
+                        MGLOG_E_ONCE("Failed to create backend shader for attachment.");
+                        backendProgramUsable = false;
+                        continue;
+                    }
+                    const char* sourceCStr = stage.source.c_str();
+                    MGLOG_D("Setting shader source for backend shader ID: %u\nsrc:\n%s", backendShaderId, sourceCStr);
+                    g_GLESFuncs.glShaderSource(backendShaderId, 1, &sourceCStr, nullptr);
+                    g_GLESFuncs.glCompileShader(backendShaderId);
+
+                    GLint compileStatus = GL_FALSE;
+                    g_GLESFuncs.glGetShaderiv(backendShaderId, GL_COMPILE_STATUS, &compileStatus);
+                    if (compileStatus == GL_FALSE) {
+                        GLint logLength = 0;
+                        g_GLESFuncs.glGetShaderiv(backendShaderId, GL_INFO_LOG_LENGTH, &logLength);
+                        if (logLength < 0) logLength = 0;
+                        Vector<GLchar> log(static_cast<SizeT>(logLength) + 1, '\0');
+                        g_GLESFuncs.glGetShaderInfoLog(backendShaderId, logLength, nullptr, log.data());
+                        log.back() = '\0';
+                        constexpr SizeT kMaxLoggedSourceBytes = 2048;
+                        String truncatedSource;
+                        const char* sourceForLog = stage.source.c_str();
+                        if (stage.source.size() > kMaxLoggedSourceBytes) {
+                            SizeT cut = kMaxLoggedSourceBytes;
+                            if (const SizeT lastNewline = stage.source.rfind('\n', cut);
+                                lastNewline != String::npos && lastNewline > 0) {
+                                cut = lastNewline + 1;
+                            }
+                            truncatedSource = stage.source.substr(0, cut);
+                            truncatedSource += "... [" + std::to_string(stage.source.size() - cut) +
+                                               " more bytes; the whole stage is printed at the DEBUG level]\n";
+                            sourceForLog = truncatedSource.c_str();
+                        }
+                        MGLOG_E("Shader compilation failed. State program ID: %u, stage: %s, backend shader ID: "
+                                "%u, driver log: %s\nSource:\n%s",
+                                stateProgramId, MG_Util::ConvertGLEnumToString(stage.shaderType).c_str(),
+                                backendShaderId, log.data(), sourceForLog);
+                        backendProgramUsable = false;
+                        g_GLESFuncs.glDeleteShader(backendShaderId);
+                        continue;
+                    }
+
+                    MGLOG_D("Attaching shader ID: %u to program %u", backendShaderId, backendProgramId);
+                    g_GLESFuncs.glAttachShader(backendProgramId, backendShaderId);
+                    // Flag immediately so the program owns the shader's lifetime across relinks and deletes.
+                    g_GLESFuncs.glDeleteShader(backendShaderId);
+                }
+            }
+        } // namespace
+
         // ---- THE PROGRAM BUILD, AND THE ONE SOURCE IT READS (P5e pg) ----------------------
         //
         // ONE BODY, TWO HEADS, AND THE PULL BUILD'S HEAD IS THE ORIGINAL ONE. In the pull build
@@ -1749,14 +1810,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 std::find(linkedStages.begin(), linkedStages.end(), ShaderStage::Fragment) != linkedStages.end();
             const Bool viewportEmulationForThisProgram = ViewportArrayEmulationEnabled() && programHasFragmentStage;
 
+            Vector<PreparedStageSource> preparedStages;
+            preparedStages.reserve(stageOrder.size());
+
             for (const SizeT index : stageOrder) {
                 GLenum glShaderType = MG_Util::ConvertShaderStageToGLEnum(linkedStages[index]);
-                GLuint backendShaderId = g_GLESFuncs.glCreateShader(glShaderType);
-
-                if (backendShaderId == 0) {
-                    MGLOG_E_ONCE("Failed to create backend shader for attachment.");
-                    continue;
-                }
                 String source;
                 auto& spirvCode = shaderSpirvs[index];
 
@@ -1775,7 +1833,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                             m_backendProgramId, MG_Util::ConvertGLEnumToString(glShaderType).c_str(),
                             GetBufferTextureTierName());
                     m_backendProgramUsable = false;
-                    g_GLESFuncs.glDeleteShader(backendShaderId);
                     continue;
                 }
 
@@ -2143,90 +2200,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
 
                 NoteNarrowIntegerSeedSource(m_narrowIntegerSeeds, source, glShaderType);
-                const char* sourceCStr = source.c_str();
-                MGLOG_D("Setting shader source for backend shader ID: %u\nsrc:\n%s", backendShaderId, sourceCStr);
-                g_GLESFuncs.glShaderSource(backendShaderId, 1, &sourceCStr, nullptr);
-                g_GLESFuncs.glCompileShader(backendShaderId);
-
-                // GL_FALSE, not GL_TRUE: an unwritten out-param must read as "compile failed", never
-                // as a silent success that attaches an uncompiled shader.
-                GLint compileStatus = GL_FALSE;
-                g_GLESFuncs.glGetShaderiv(backendShaderId, GL_COMPILE_STATUS, &compileStatus);
-                if (compileStatus == GL_FALSE) {
-                    GLint logLength = 0;
-                    g_GLESFuncs.glGetShaderiv(backendShaderId, GL_INFO_LOG_LENGTH, &logLength);
-                    if (logLength < 0) logLength = 0;
-                    // +1 and zero-filled: GL_INFO_LOG_LENGTH already counts the terminator,
-                    // but a driver that reports 0 (or fails the query) must still leave
-                    // log.data() a readable empty C string for the %s below.
-                    Vector<GLchar> log(static_cast<SizeT>(logLength) + 1, '\0');
-                    g_GLESFuncs.glGetShaderInfoLog(backendShaderId, logLength, nullptr, log.data());
-                    log.back() = '\0';
-                    // MGLOG_E, unlatched. This was parked at MGLOG_I while the level ordering
-                    // compiled E and W out of every INFO build: the Android retrace artifact
-                    // carried 294 INFO lines and zero ERROR lines while two generated shaders
-                    // were being rejected outright, and the lane could not say why it was
-                    // rendering an empty translucent layer. A shader the driver refuses is
-                    // never noise.
-                    //
-                    // A BOUNDED EXCERPT of the source goes with it. The driver log names a line
-                    // and a column in text that exists nowhere but here, so without any source at
-                    // all the only way to read "`gl_PointSize' undeclared" is to rebuild the whole
-                    // library at DEBUG - but the full dump cannot go at E either. This is not
-                    // "one line per refused shader": SyncToBackend's rebuild gate keys on
-                    // per-draw state (the enabled-draw-buffer count among it), so a program used
-                    // across passes with different draw-buffer counts re-transpiles, re-compiles
-                    // and re-fails on every alternation, i.e. per frame. At E - live at the
-                    // production INFO level - each of those records would push the whole
-                    // post-SPIRV-Cross ESSL through the global log mutex with a forced flush onto
-                    // /sdcard/MG/latest.log, the file users are asked to share. The excerpt keeps
-                    // the record O(1); the full text is still there at D, printed against this
-                    // same backend shader id by the "Setting shader source" line above, so
-                    // nothing needs to be dumped twice.
-                    constexpr SizeT kMaxLoggedSourceBytes = 2048;
-                    String truncatedSource;
-                    const char* sourceForLog = source.c_str();
-                    if (source.size() > kMaxLoggedSourceBytes) {
-                        // Back up to a line boundary when there is one inside the window, so the
-                        // excerpt ends on a whole statement rather than mid-token. Built only on
-                        // this branch: a stage that fits keeps its own buffer and is not copied.
-                        SizeT cut = kMaxLoggedSourceBytes;
-                        if (const SizeT lastNewline = source.rfind('\n', cut);
-                            lastNewline != String::npos && lastNewline > 0) {
-                            cut = lastNewline + 1;
-                        }
-                        truncatedSource = source.substr(0, cut);
-                        truncatedSource += "... [" + std::to_string(source.size() - cut) +
-                                           " more bytes; the whole stage is printed at the DEBUG level]\n";
-                        sourceForLog = truncatedSource.c_str();
-                    }
-                    MGLOG_E("Shader compilation failed. State program ID: %u, stage: %s, backend shader ID: "
-                            "%u, driver log: %s\nSource:\n%s",
-                            src.GetExternalIndex(), MG_Util::ConvertGLEnumToString(glShaderType).c_str(),
-                            backendShaderId, log.data(), sourceForLog);
-                    m_backendProgramUsable = false;
-                    // Nothing will ever attach this one, so nothing else can free it.
-                    g_GLESFuncs.glDeleteShader(backendShaderId);
-                    continue;
-                }
-
-                MGLOG_D("Attaching shader ID: %u to program %u", backendShaderId, m_backendProgramId);
-                g_GLESFuncs.glAttachShader(m_backendProgramId, backendShaderId);
-                // Hand the shader's lifetime to the program, immediately and unconditionally.
-                //
-                // glDeleteShader only FLAGS a shader; the driver frees it when it is attached to
-                // nothing. Flagging it here is what makes the program own it, so deleting the
-                // program (or the detach loop above, on a relink) is what actually frees it.
-                // Without this call every program build leaked its shader objects for the process
-                // lifetime, and a relink leaked them twice - the detach loop above dropped the
-                // program's reference to shaders nothing had flagged, so they became unreachable
-                // AND undeletable. The GL swizzle conformance test builds 1,296 programs per case,
-                // so a handful of cases left tens of thousands of live driver shaders behind and
-                // the driver started mis-serving them (KHR-GL33/GL40.texture_swizzle.smoke_*).
-                // Same class of defect as the missing framebuffer/renderbuffer/sampler destructors
-                // fixed in Wave 1, and the last of that family: this is the one backend GL object
-                // MobileGL creates without an owning wrapper to destroy it.
-                g_GLESFuncs.glDeleteShader(backendShaderId);
 
                 // Kept AFTER every text-level pass, so what the synthesized control stage mirrors
                 // is the text the driver actually sees, not an intermediate form.
@@ -2239,11 +2212,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 }
 
                 MGLOG_D("Processed shader source length: %zu", source.length());
-            }
-
-            if (needsPassthroughTessControl) {
-                AttachPassthroughTessControlStage(src, tessEvalShaderIndex, shaderSpirvs, vertexStageEssl,
-                                                  tessEvalStageEssl);
+                preparedStages.push_back({glShaderType, Move(source)});
             }
 
             // A counter buffer declared by several stages was recorded once per stage; the draw
@@ -2256,146 +2225,145 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     m_atomicCounterGlBindings.end());
             }
 
-            // Transform feedback capture runs on the real driver (see XfbImpl in
-            // DirectGLES.cpp), so the capture set has to be declared on the backend
-            // program before it links. SPIRV-Cross keeps user output names verbatim in
-            // the transpiled ESSL (`out vec4 result_0;` stays `result_0`), so the
-            // frontend's requested names carry over unchanged.
-            SizeT declaredXfbVaryingCount = 0;
-            if (src.GetTransformFeedbackVaryingCount() > 0 && g_GLESFuncs.glTransformFeedbackVaryings != nullptr) {
-                const auto& xfbVaryings = src.GetTransformFeedbackVaryings();
-                Vector<const GLchar*> xfbNames;
-                xfbNames.reserve(xfbVaryings.size());
-                // A block this build flattened no longer HAS the member the application asked
-                // for; it has the variable that replaced it. Everything else - including a
-                // member of a block that was left alone - keeps the application's spelling.
-                // Storage first, pointers after: xfbNames holds pointers into these strings.
-                //
-                // Same rule for a demoted gl_PointSize: the capture stage's ESSL no longer
-                // spells the built-in at all - the value lives in the carrier the demotion
-                // named - so the driver-side request has to follow it there. Only when the
-                // capture stage IS a demoted one (geometry, else evaluation): a program whose
-                // capture stage is the vertex shader keeps the built-in and its spelling,
-                // whatever happened to a control stage behind it.
-                Bool captureStageDemoted = false;
-                if (src.PointSizeDemoted()) {
-                    for (const ShaderStage linkedStage : linkedStages) {
-                        if (linkedStage == ShaderStage::TessEval || linkedStage == ShaderStage::Geometry) {
-                            captureStageDemoted = true;
-                            break;
-                        }
-                    }
+            const Bool binaryCacheActive = IsProgramBinaryCacheEnabled() && m_backendProgramUsable &&
+                                           !preparedStages.empty() && !needsPassthroughTessControl &&
+                                           src.GetTransformFeedbackVaryingCount() == 0;
+            ProgramBinaryKey binaryKey{};
+            Bool loadedFromBinaryCache = false;
+            if (binaryCacheActive) {
+                Vector<ProgramBinaryStage> keyStages;
+                keyStages.reserve(preparedStages.size());
+                for (const auto& stage : preparedStages) {
+                    keyStages.push_back({stage.shaderType, stage.source});
                 }
-                Vector<String> rewrittenXfbNames(xfbVaryings.size());
-                for (SizeT nameIndex = 0; nameIndex < xfbVaryings.size(); ++nameIndex) {
-                    String flatName;
-                    if (!flattenedXfbBlockNames.empty() &&
-                        MG_Util::ShaderTranspiler::ShaderCompiler::RewriteXfbCaptureNameForFlattenedBlock(
-                            xfbVaryings[nameIndex].name, flattenedXfbBlockNames, flatName)) {
-                        rewrittenXfbNames[nameIndex] = std::move(flatName);
-                    } else if (captureStageDemoted && xfbVaryings[nameIndex].name == "gl_PointSize") {
-                        rewrittenXfbNames[nameIndex] =
-                            MG_Util::ShaderTranspiler::ShaderCompiler::POINT_SIZE_CAPTURE_CARRIER_NAME;
-                    } else {
-                        rewrittenXfbNames[nameIndex] = xfbVaryings[nameIndex].name;
-                    }
-                }
-                for (const auto& xfbName : rewrittenXfbNames) {
-                    xfbNames.push_back(xfbName.c_str());
-                }
-                MGLOG_D("Declaring %zu transform feedback varyings on program %u", xfbNames.size(), m_backendProgramId);
-                // Bounded: a lost context never answers GL_NO_ERROR, and this runs on the
-                // thread that would then spin forever.
-                for (Int i = 0; i < kMaxDrainedProgramErrors && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
-                g_GLESFuncs.glTransformFeedbackVaryings(m_backendProgramId, static_cast<GLsizei>(xfbNames.size()),
-                                                        xfbNames.data(), src.GetTransformFeedbackBufferMode());
-                // Unchecked before. A rejected capture set leaves the program linking happily
-                // with NO capture set at all, and then every draw of every span records
-                // nothing while the application reads its buffer's pre-draw bytes and
-                // GL_NO_ERROR - the signature four conformance families were stuck on.
-                if (const GLenum xfbError = g_GLESFuncs.glGetError(); xfbError != GL_NO_ERROR) {
-                    String declared;
-                    for (const auto& xfbName : rewrittenXfbNames) {
-                        if (!declared.empty()) declared += ", ";
-                        declared += xfbName;
-                    }
-                    MGLOG_E("The ES driver REJECTED the transform feedback capture set for backend program %u with "
-                            "%s (mode %s): [%s]. Every capture made with GL program %u will record nothing.",
-                            m_backendProgramId, MG_Util::ConvertGLEnumToString(xfbError).c_str(),
-                            MG_Util::ConvertGLEnumToString(src.GetTransformFeedbackBufferMode()).c_str(),
-                            declared.c_str(), src.GetExternalIndex());
-                }
-                declaredXfbVaryingCount = xfbNames.size();
+                binaryKey = ComputeProgramBinaryKey(
+                    g_GLESCapabilities.GLESVendorString, g_GLESCapabilities.GLESRendererString,
+                    g_GLESCapabilities.GLESVersionString, g_GLESCapabilities.GLESShadingLanguageVersionString,
+                    g_GLESCapabilities.ProgramBinaryFormats, keyStages);
+                loadedFromBinaryCache = TryLoadCachedProgramBinary(m_backendProgramId, binaryKey);
             }
 
-            // Link program
-            MGLOG_D("Linking program %u", m_backendProgramId);
-            g_GLESFuncs.glLinkProgram(m_backendProgramId);
+            if (!loadedFromBinaryCache) {
+                CompileAndAttachPreparedStages(m_backendProgramId, src.GetExternalIndex(), preparedStages,
+                                               m_backendProgramUsable);
+                if (needsPassthroughTessControl) {
+                    AttachPassthroughTessControlStage(src, tessEvalShaderIndex, shaderSpirvs, vertexStageEssl,
+                                                      tessEvalStageEssl);
+                }
 
-            GLint linkStatus = GL_FALSE;
-            g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_LINK_STATUS, &linkStatus);
-            m_backendProgramUsable = m_backendProgramUsable && linkStatus == GL_TRUE;
-            if (linkStatus != GL_TRUE) {
-                GLint logLength = 0;
-                g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_INFO_LOG_LENGTH, &logLength);
-                if (logLength < 0) logLength = 0;
-                Vector<GLchar> log(static_cast<SizeT>(logLength) + 1, '\0');
-                g_GLESFuncs.glGetProgramInfoLog(m_backendProgramId, logLength, nullptr, log.data());
-                log.back() = '\0';
-                // MGLOG_I for the same reason as the compile failure above: a program that
-                // links nothing no-ops every draw that uses it, and that has to be readable
-                // in an INFO-level artifact.
-                MGLOG_E("Program linking failed. State program ID: %u, backend program ID: %u, driver log: %s",
-                        src.GetExternalIndex(), m_backendProgramId, log.data());
-                // The one link failure MobileGL can name a cause for that the driver's log never
-                // will: ESSL has no legal single declaration for a read+write image outside
-                // r32f/r32i/r32ui, so those are split into a coherent pair and the stage ends up
-                // declaring more image uniforms than the application did - against a
-                // GL_MAX_*_IMAGE_UNIFORMS that is still the driver's raw number, because lowering
-                // it would fail basic-api and NotSupported-out every case that only ever uses
-                // readonly/writeonly images. A shader declaring more than half a stage's budget in
-                // read+write images therefore links here and nowhere else, and without this line
-                // the next reader has only a generic driver message to go on.
-                for (const SplitImageUniformStage& split : splitImageUniformStages) {
-                    MGLOG_E("...and %u read+write image uniform(s) in stage %s were split into coherent "
+                // Transform feedback capture runs on the real driver (see XfbImpl in
+                // DirectGLES.cpp), so the capture set has to be declared on the backend
+                // program before it links. SPIRV-Cross keeps user output names verbatim in
+                // the transpiled ESSL (`out vec4 result_0;` stays `result_0`), so the
+                // frontend's requested names carry over unchanged.
+                SizeT declaredXfbVaryingCount = 0;
+                if (src.GetTransformFeedbackVaryingCount() > 0 && g_GLESFuncs.glTransformFeedbackVaryings != nullptr) {
+                    const auto& xfbVaryings = src.GetTransformFeedbackVaryings();
+                    Vector<const GLchar*> xfbNames;
+                    xfbNames.reserve(xfbVaryings.size());
+                    Bool captureStageDemoted = false;
+                    if (src.PointSizeDemoted()) {
+                        for (const ShaderStage linkedStage : linkedStages) {
+                            if (linkedStage == ShaderStage::TessEval || linkedStage == ShaderStage::Geometry) {
+                                captureStageDemoted = true;
+                                break;
+                            }
+                        }
+                    }
+                    Vector<String> rewrittenXfbNames(xfbVaryings.size());
+                    for (SizeT nameIndex = 0; nameIndex < xfbVaryings.size(); ++nameIndex) {
+                        String flatName;
+                        if (!flattenedXfbBlockNames.empty() &&
+                            MG_Util::ShaderTranspiler::ShaderCompiler::RewriteXfbCaptureNameForFlattenedBlock(
+                                xfbVaryings[nameIndex].name, flattenedXfbBlockNames, flatName)) {
+                            rewrittenXfbNames[nameIndex] = std::move(flatName);
+                        } else if (captureStageDemoted && xfbVaryings[nameIndex].name == "gl_PointSize") {
+                            rewrittenXfbNames[nameIndex] =
+                                MG_Util::ShaderTranspiler::ShaderCompiler::POINT_SIZE_CAPTURE_CARRIER_NAME;
+                        } else {
+                            rewrittenXfbNames[nameIndex] = xfbVaryings[nameIndex].name;
+                        }
+                    }
+                    for (const auto& xfbName : rewrittenXfbNames) {
+                        xfbNames.push_back(xfbName.c_str());
+                    }
+                    MGLOG_D("Declaring %zu transform feedback varyings on program %u", xfbNames.size(),
+                            m_backendProgramId);
+                    for (Int i = 0; i < kMaxDrainedProgramErrors && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
+                    g_GLESFuncs.glTransformFeedbackVaryings(m_backendProgramId, static_cast<GLsizei>(xfbNames.size()),
+                                                            xfbNames.data(), src.GetTransformFeedbackBufferMode());
+                    if (const GLenum xfbError = g_GLESFuncs.glGetError(); xfbError != GL_NO_ERROR) {
+                        String declared;
+                        for (const auto& xfbName : rewrittenXfbNames) {
+                            if (!declared.empty()) declared += ", ";
+                            declared += xfbName;
+                        }
+                        MGLOG_E("The ES driver REJECTED the transform feedback capture set for backend program %u with "
+                                "%s (mode %s): [%s]. Every capture made with GL program %u will record nothing.",
+                                m_backendProgramId, MG_Util::ConvertGLEnumToString(xfbError).c_str(),
+                                MG_Util::ConvertGLEnumToString(src.GetTransformFeedbackBufferMode()).c_str(),
+                                declared.c_str(), src.GetExternalIndex());
+                    }
+                    declaredXfbVaryingCount = xfbNames.size();
+                }
+
+                if (binaryCacheActive && g_GLESFuncs.glProgramParameteri) {
+                    g_GLESFuncs.glProgramParameteri(m_backendProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+                }
+
+                // Link program
+                MGLOG_D("Linking program %u", m_backendProgramId);
+                g_GLESFuncs.glLinkProgram(m_backendProgramId);
+
+                GLint linkStatus = GL_FALSE;
+                g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_LINK_STATUS, &linkStatus);
+                m_backendProgramUsable = m_backendProgramUsable && linkStatus == GL_TRUE;
+                if (linkStatus != GL_TRUE) {
+                    GLint logLength = 0;
+                    g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_INFO_LOG_LENGTH, &logLength);
+                    if (logLength < 0) logLength = 0;
+                    Vector<GLchar> log(static_cast<SizeT>(logLength) + 1, '\0');
+                    g_GLESFuncs.glGetProgramInfoLog(m_backendProgramId, logLength, nullptr, log.data());
+                    log.back() = '\0';
+                    MGLOG_E("Program linking failed. State program ID: %u, backend program ID: %u, driver log: %s",
+                            src.GetExternalIndex(), m_backendProgramId, log.data());
+                    for (const SplitImageUniformStage& split : splitImageUniformStages) {
+                        MGLOG_E(
+                            "...and %u read+write image uniform(s) in stage %s were split into coherent "
                             "read/write pairs, so that stage declares %u image uniform(s) more than the "
                             "program did; GL_MAX_*_IMAGE_UNIFORMS for it is %d. If the driver log names "
                             "image uniforms, that is the cause.",
                             split.splitCount,
                             MG_Util::ConvertGLEnumToString(MG_Util::ConvertShaderStageToGLEnum(split.stage)).c_str(),
                             split.splitCount, AdvertisedStageImageUniformLimit(split.stage));
-                }
-            } else {
-                MGLOG_D("Program linked successfully. ID: %u", m_backendProgramId);
-                // A link that SUCCEEDS can still have dropped the capture set: ESSL rejects a
-                // requested name the transpiled shader does not actually declare by simply not
-                // capturing it, and a program whose last vertex-processing stage was rewritten
-                // by a SPIR-V pass (viewport-index lowering, gl_PerVertex handling, the
-                // synthesized pass-through tessellation control stage) can end up spelling its
-                // outputs differently from the frontend's request. Asking the driver what it
-                // ACTUALLY linked is the only way to tell that apart from a driver that just
-                // captures nothing - which is the whole ambiguity the empty-capture failures
-                // across geometry_shader / tessellation_shader / gpu_shader5 / DSA sat on.
-                if (declaredXfbVaryingCount > 0) {
-                    GLint linkedXfbVaryings = 0;
-                    GLint linkedXfbBufferMode = 0;
-                    g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_TRANSFORM_FEEDBACK_VARYINGS, &linkedXfbVaryings);
-                    g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_TRANSFORM_FEEDBACK_BUFFER_MODE,
-                                               &linkedXfbBufferMode);
-                    for (Int i = 0; i < kMaxDrainedProgramErrors && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
-                    const GLenum requestedMode = src.GetTransformFeedbackBufferMode();
-                    if (static_cast<SizeT>(std::max(linkedXfbVaryings, 0)) != declaredXfbVaryingCount ||
-                        static_cast<GLenum>(linkedXfbBufferMode) != requestedMode) {
-                        MGLOG_E("Backend program %u (GL program %u) linked with a capture set the driver does not "
-                                "agree with: asked for %zu varying(s) in mode %s, the driver reports %d varying(s) "
-                                "in mode %s. Captures made with it will be empty or wrongly laid out.",
-                                m_backendProgramId, src.GetExternalIndex(), declaredXfbVaryingCount,
-                                MG_Util::ConvertGLEnumToString(requestedMode).c_str(), linkedXfbVaryings,
-                                MG_Util::ConvertGLEnumToString(static_cast<GLenum>(linkedXfbBufferMode)).c_str());
-                    } else {
-                        MGLOG_D("Backend program %u capture set confirmed by the driver: %d varying(s), mode %s",
-                                m_backendProgramId, linkedXfbVaryings,
-                                MG_Util::ConvertGLEnumToString(static_cast<GLenum>(linkedXfbBufferMode)).c_str());
+                    }
+                } else {
+                    MGLOG_D("Program linked successfully. ID: %u", m_backendProgramId);
+                    if (m_backendProgramUsable && binaryCacheActive) {
+                        SaveProgramBinaryToCache(m_backendProgramId, binaryKey);
+                    }
+                    if (declaredXfbVaryingCount > 0) {
+                        GLint linkedXfbVaryings = 0;
+                        GLint linkedXfbBufferMode = 0;
+                        g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_TRANSFORM_FEEDBACK_VARYINGS,
+                                                   &linkedXfbVaryings);
+                        g_GLESFuncs.glGetProgramiv(m_backendProgramId, GL_TRANSFORM_FEEDBACK_BUFFER_MODE,
+                                                   &linkedXfbBufferMode);
+                        for (Int i = 0; i < kMaxDrainedProgramErrors && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
+                        const GLenum requestedMode = src.GetTransformFeedbackBufferMode();
+                        if (static_cast<SizeT>(std::max(linkedXfbVaryings, 0)) != declaredXfbVaryingCount ||
+                            static_cast<GLenum>(linkedXfbBufferMode) != requestedMode) {
+                            MGLOG_E("Backend program %u (GL program %u) linked with a capture set the driver does not "
+                                    "agree with: asked for %zu varying(s) in mode %s, the driver reports %d varying(s) "
+                                    "in mode %s. Captures made with it will be empty or wrongly laid out.",
+                                    m_backendProgramId, src.GetExternalIndex(), declaredXfbVaryingCount,
+                                    MG_Util::ConvertGLEnumToString(requestedMode).c_str(), linkedXfbVaryings,
+                                    MG_Util::ConvertGLEnumToString(static_cast<GLenum>(linkedXfbBufferMode)).c_str());
+                        } else {
+                            MGLOG_D("Backend program %u capture set confirmed by the driver: %d varying(s), mode %s",
+                                    m_backendProgramId, linkedXfbVaryings,
+                                    MG_Util::ConvertGLEnumToString(static_cast<GLenum>(linkedXfbBufferMode)).c_str());
+                        }
                     }
                 }
             }

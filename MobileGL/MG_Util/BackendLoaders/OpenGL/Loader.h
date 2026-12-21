@@ -1101,6 +1101,8 @@ namespace MobileGL {
             Uint MaxVertexBindingStride = 0;
             Bool IsMaliGRenderer = false;
             Bool MaliGNoErrorContextVerified = false;
+            Int NumProgramBinaryFormats = 0;
+            Vector<GLenum> ProgramBinaryFormats;
             Bool SupportsReadDepth = false;
             Bool SupportsReadStencil = false;
             Bool SupportsReadDepthStencil = false;

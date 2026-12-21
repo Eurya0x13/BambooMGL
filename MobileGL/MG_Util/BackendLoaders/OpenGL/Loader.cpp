@@ -1224,6 +1224,24 @@ namespace MobileGL::MG_Util::BackendLoader {
         caps.GLESVendorString = String((char*)vendorName);
         caps.GLESShadingLanguageVersionString = String((char*)glesFuncs.glGetString(GL_SHADING_LANGUAGE_VERSION));
 
+        caps.NumProgramBinaryFormats = 0;
+        caps.ProgramBinaryFormats.clear();
+        if (glesFuncs.glGetIntegerv && glesFuncs.glGetProgramBinary && glesFuncs.glProgramBinary) {
+            GLint binaryFormatCount = 0;
+            glesFuncs.glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binaryFormatCount);
+            // glGetIntegerv writes the entire list and takes no destination capacity.
+            if (binaryFormatCount > 0 && binaryFormatCount <= 64) {
+                const SizeT count = static_cast<SizeT>(binaryFormatCount);
+                Vector<GLint> rawFormats(count, 0);
+                glesFuncs.glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, rawFormats.data());
+                caps.ProgramBinaryFormats.reserve(count);
+                for (GLint fmt : rawFormats) {
+                    caps.ProgramBinaryFormats.push_back(static_cast<GLenum>(fmt));
+                }
+                caps.NumProgramBinaryFormats = static_cast<Int>(caps.ProgramBinaryFormats.size());
+            }
+        }
+
         GLint extCount = 0;
         glesFuncs.glGetIntegerv(GL_NUM_EXTENSIONS, &extCount);
         MGLOG_I("Detected %d OpenGL ES extensions:", extCount);

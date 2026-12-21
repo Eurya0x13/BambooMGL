@@ -266,6 +266,13 @@ namespace MobileGL::MG_Config {
         // miscompiled shader: if a device ever renders differently with the cache
         // on, one run with this falsy says so.
         QuirkOverride ShaderTranslationCache = QuirkOverride::Auto;
+        // MOBILEGL_ESPRYT_PROGRAM_BINARY_CACHE: persistent driver program binary cache using
+        // glGetProgramBinary / glProgramBinary on DirectGLES. Auto enables it whenever the
+        // driver advertises program binary formats and ShaderTranslationCache is not ForceOff.
+        QuirkOverride EsprytProgramBinaryCache = QuirkOverride::Auto;
+        // MOBILEGL_PROGRAM_BINARY_CACHE_DIR: optional directory override for persisted GLES
+        // program binaries. Empty uses the platform default cache directory.
+        String ProgramBinaryCacheDir;
         // MOBILEGL_ESPRYT_FORCE_VIEWPORT_ARRAY_EMULATION: DirectGLES' gl_ViewportIndex routing
         // emulation - the builtin becomes a flat varying, the fragment stage gets a
         // per-pass gate, and a routed draw is REPLAYED once per distinct viewport state

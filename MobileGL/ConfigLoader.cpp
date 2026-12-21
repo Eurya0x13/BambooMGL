@@ -338,6 +338,8 @@ namespace MobileGL::MG_ConfigLoader {
         features.DisableShaderPrewarm = QueryEnvFlag("MOBILEGL_DISABLE_SHADER_PREWARM");
         features.AsyncOptimisticShaderStatus = QueryEnvQuirkOverride("MOBILEGL_ASYNC_OPTIMISTIC_SHADER_STATUS");
         features.ShaderTranslationCache = QueryEnvQuirkOverride("MOBILEGL_SHADER_CACHE");
+        features.EsprytProgramBinaryCache = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_PROGRAM_BINARY_CACHE");
+        features.ProgramBinaryCacheDir = FilePathSetting("MOBILEGL_PROGRAM_BINARY_CACHE_DIR", "");
         features.EsprytViewportArrayEmulation = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_FORCE_VIEWPORT_ARRAY_EMULATION");
         features.EsprytWidenPacked16Storage = QueryEnvQuirkOverride("MOBILEGL_ESPRYT_WIDEN_PACKED16_STORAGE");
     }

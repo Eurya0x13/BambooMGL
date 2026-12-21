@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/BackendLoader/BackendLoaderTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 Eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -113,6 +114,8 @@ namespace {
         // suffixed one: a resolver that only looks for the core name declares every extension
         // driver unsupported, which is exactly the bug these knobs exist to pin.
         GLint maxTextureBufferSize = 131072;
+        GLint binaryFormatCount = 0;
+        bool binaryFormatsQueried = false;
         bool maxTextureBufferSizeQueried = false;
         bool textureBufferSizeQueryRaisesError = false;
         bool hasCoreTexBufferEntryPoint = true;
@@ -251,6 +254,13 @@ namespace {
                 } else {
                     *data = g_fake.fragmentInterpolationOffsetBits;
                 }
+                break;
+            case GL_NUM_PROGRAM_BINARY_FORMATS:
+                *data = g_fake.binaryFormatCount;
+                break;
+            case GL_PROGRAM_BINARY_FORMATS:
+                g_fake.binaryFormatsQueried = true;
+                *data = 0x8741;
                 break;
             case GL_MAX_TEXTURE_BUFFER_SIZE:
                 g_fake.maxTextureBufferSizeQueried = true;
@@ -661,6 +671,21 @@ TEST(IndirectInstanceIdProbe, DrawErrorIsInconclusive) {
 
     EXPECT_TRUE(g_fake.drawIssued);
     ExpectProbeReleasedAllObjects();
+}
+
+TEST(ProgramBinaryFormats, RejectsOversizedListsBeforeTheUnboundedDriverQuery) {
+    for (GLint count : {0, 1, 65}) {
+        ResetFakeDriver();
+        g_fake.binaryFormatCount = count;
+        auto funcs = MakeFakeGLESFunctions();
+        funcs.glGetProgramBinary = [](GLuint, GLsizei, GLsizei*, GLenum*, void*) {};
+        funcs.glProgramBinary = [](GLuint, GLenum, const void*, GLsizei) {};
+        MobileGL::MG_External::GLESCapabilities caps;
+        ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(caps, funcs));
+        EXPECT_EQ(g_fake.binaryFormatsQueried, count == 1);
+        EXPECT_EQ(caps.NumProgramBinaryFormats, count == 1 ? 1 : 0);
+        EXPECT_EQ(caps.ProgramBinaryFormats.size(), count == 1 ? 1u : 0u);
+    }
 }
 
 // End-to-end through the real capability query: FillInGLESCapabilities must run the
