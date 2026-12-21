@@ -226,6 +226,44 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
         }
         EXPECT_EQ(FirstGLError(), 0u);
     }
+
+    TEST_F(IndexedDrawFamilyScenario, FullUploadRingPreservesLiveSlotsAndFallsBackWithoutFinishing) {
+        if (!Ready()) GTEST_SKIP();
+        namespace GLES = MobileGL::MG_Backend::DirectGLES;
+        namespace Buffers = GLES::BufferImpl;
+        if (!Buffers::UboRingAvailable()) GTEST_SKIP() << "Persistent rings unavailable";
+        Buffers::PersistentRing ring{};
+        ring.initialBytes = ring.maxBytes = 1024;
+        ring.fixedAlignment = 64;
+        ring.store.contextGeneration = Buffers::g_bufferContextGeneration;
+        ring.store.id = 1;
+        ring.store.alignment = 64;
+        ring.store.size = 1024;
+        ring.store.head = 960;
+        ring.store.tail = 64;
+        struct Restore {
+            decltype(GLES::g_GLESFuncs.glFinish) finish = GLES::g_GLESFuncs.glFinish;
+            ~Restore() { GLES::g_GLESFuncs.glFinish = finish; }
+        } restore;
+        static unsigned finishes;
+        finishes = 0;
+        GLES::g_GLESFuncs.glFinish = [] { ++finishes; };
+        MobileGL::SizeT offset = 99;
+        EXPECT_FALSE(Buffers::RingAllocate(ring, 128, offset));
+        EXPECT_EQ(finishes, 0u);
+        EXPECT_EQ(ring.store.head, 960u);
+        EXPECT_EQ(ring.store.tail, 64u);
+        EXPECT_EQ(offset, 99u);
+        EXPECT_TRUE(Buffers::RingAllocate(ring, 64, offset));
+        EXPECT_EQ(offset, 960u);
+        EXPECT_TRUE(Buffers::RingAllocate(ring, 64, offset));
+        EXPECT_EQ(offset, 0u);
+        EXPECT_FALSE(Buffers::RingAllocate(ring, 1025, offset));
+        EXPECT_FALSE(Buffers::RingAllocate(ring, ~MobileGL::SizeT{0}, offset));
+        EXPECT_EQ(finishes, 0u);
+        EXPECT_EQ(ring.store.head, 1088u);
+        EXPECT_EQ(ring.store.tail, 64u);
+    }
 #endif
 
     TEST_F(IndexedDrawFamilyScenario, DrawAndClearDeferAnIndependentReadFramebufferUntilReadPixels) {

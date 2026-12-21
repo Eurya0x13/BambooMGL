@@ -536,21 +536,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             }
         }
 
-        const FrameFence* OldestPendingFrameFence() {
-            const FrameFence* oldest = nullptr;
-            const auto consider = [&](const FrameFence& slot) {
-                if (slot.Pending() && slot.contextGeneration == g_syncContextGeneration &&
-                    (!oldest || slot.serial < oldest->serial)) {
-                    oldest = &slot;
-                }
-            };
-            for (const FrameFence& slot : g_frameFenceRing)
-                consider(slot);
-            for (const FrameFence& slot : g_overflowFrameFences)
-                consider(slot);
-            return oldest;
-        }
-
         const FrameFence* FindPendingFrameFence(Uint64 serial) {
             const auto& slot = g_frameFenceRing[serial % kFrameFenceRingDepth];
             if (slot.serial == serial && slot.Pending() && slot.contextGeneration == g_syncContextGeneration) {
@@ -587,19 +572,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
             ReleaseFrameFence(slot);
         g_overflowFrameFences.clear();
     }
-
-    Bool WaitForFrameSerialCompleted(Uint64 serial, Uint64 timeoutNs) {
-        if (CompletedFrameSerial() >= serial) return true;
-        if (!IsBackendContextCurrentOnThisThread()) return false;
-        PollFrameFences();
-        for (Int i = 0; i <= kFrameFenceRingDepth && CompletedFrameSerial() < serial; ++i) {
-            const FrameFence* oldest = OldestPendingFrameFence();
-            if (!oldest || !WaitOnFrameFence(*oldest, timeoutNs)) return false;
-            PollFrameFences(oldest);
-        }
-        return CompletedFrameSerial() >= serial;
-    }
-
 
     void Present() {
         // Damage rectangles are supported only on window surfaces.

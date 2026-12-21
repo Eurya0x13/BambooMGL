@@ -1380,6 +1380,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // An oversized request preserves the current store. Driver failure latches
         // creationFailed until the context is reset.
         Bool CreateRingStorage(PersistentRing& ring, SizeT minBytes) {
+            if (minBytes > ring.maxBytes) return false;
             SizeT newSize = ring.initialBytes;
             while (newSize < minBytes)
                 newSize *= 2;
@@ -1463,7 +1464,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Allocate within the mapped ring without GL calls or polling fences. A stale tail
         // accounts for extra bytes in flight, so it can only make this check more conservative.
         static Bool TryAllocateMappedRing(PersistentRing& ring, SizeT size, SizeT& outOffset) {
-            if (size == 0) return false;
+            if (!size || size > ring.maxBytes) return false;
             auto& store = ring.store;
             if (store.id != 0 && store.contextGeneration == g_bufferContextGeneration) {
                 const SizeT alignedSize = RingAlignUp(size, store.alignment);
@@ -1490,7 +1491,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         }
 
         Bool RingAllocateSlow(PersistentRing& ring, SizeT size, SizeT& outOffset) {
-            if (!RingAvailable(ring)) return false;
+            if (!size || size > ring.maxBytes || !RingAvailable(ring)) return false;
             auto& store = ring.store;
             // Round against the allocated store's actual alignment.
             if (store.id == 0 && !CreateRingStorage(ring, RingAlignUp(size, store.alignment))) {
@@ -1511,58 +1512,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                       ring.frameMarks.begin() + static_cast<std::ptrdiff_t>(retiredMarks));
             }
 
-            // A slot may not straddle the ring end; pad the cursor to the boundary.
+            // Do not consume wrap padding until we know the allocation fits. A smaller
+            // upload can still use the end of the store after a failed large request.
+            if (alignedSize > ring.maxBytes) return false;
             SizeT offset = static_cast<SizeT>(store.head % store.size);
-            if (offset + alignedSize > store.size) {
-                store.head += store.size - offset;
+            const SizeT padding = offset + alignedSize > store.size ? store.size - offset : 0;
+            const Bool idle = store.head == store.tail;
+            const Uint64 occupied = idle ? 0 : store.head - store.tail + padding;
+            if (occupied + alignedSize > store.size) {
+                // All callers have an ordered upload fallback. At the cap, use it
+                // until Present retires live slots instead of blocking every context.
+                if (store.size >= ring.maxBytes || !CreateRingStorage(ring, std::max(store.size * 2, alignedSize)))
+                    return false;
                 offset = 0;
-            }
-
-            if (store.head + alignedSize - store.tail > store.size) {
-                // In-flight span would overrun live slots: grow instead of overwrite.
-                if (CreateRingStorage(ring, std::max(store.size * 2, alignedSize))) {
-                    offset = 0;
-                } else if (store.creationFailed) {
-                    return false; // store lost; callers fall back to their legacy path
-                } else {
-                    // At the size cap (>maxBytes in flight). First try to free room
-                    // by waiting for the OLDEST in-flight frames to retire - a
-                    // bounded wait that ends as soon as enough tail space exists,
-                    // instead of draining the entire queue.
-                    constexpr Uint64 kFrameWaitNs = 50ull * 1000 * 1000; // 50ms per frame
-                    while (!ring.frameMarks.empty() && store.head + alignedSize - store.tail > store.size) {
-                        const auto& oldest = ring.frameMarks.front();
-                        if (!DirectGLES::WaitForFrameSerialCompleted(oldest.frameSerial, kFrameWaitNs)) {
-                            break;
-                        }
-                        if (oldest.headAtPresent > store.tail) store.tail = oldest.headAtPresent;
-                        ring.frameMarks.erase(ring.frameMarks.begin());
-                    }
-                    if (store.head + alignedSize - store.tail <= store.size) {
-                        offset = static_cast<SizeT>(store.head % store.size);
-                        if (offset + alignedSize > store.size) {
-                            store.head += store.size - offset;
-                            offset = 0;
-                        }
-                        store.head += alignedSize;
-                        outOffset = offset;
-                        return true;
-                    }
-                    // No usable fence covers the oldest frames: drain once rather than
-                    // corrupt live slots.
-                    if (g_GLESFuncs.glFinish) g_GLESFuncs.glFinish();
-                    store.tail = store.head;
-                    ring.frameMarks.clear();
-                    // Same-frame slots written before the drain may now be recycled by
-                    // the very next allocations; a generation bump keeps later draws
-                    // from rebinding those cached offsets.
-                    ++store.generation;
-                    offset = static_cast<SizeT>(store.head % store.size);
-                    if (offset + alignedSize > store.size) {
-                        store.head += store.size - offset;
-                        offset = 0;
-                    }
-                }
+            } else if (padding) {
+                store.head += padding;
+                if (idle) store.tail = store.head;
+                offset = 0;
             }
 
             store.head += alignedSize;

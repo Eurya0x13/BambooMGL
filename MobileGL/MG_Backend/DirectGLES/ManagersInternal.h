@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/ManagersInternal.h
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -78,7 +79,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // monotonic head/tail cursors, and reclamation riding the Present()
         // frame-fence watermark. The two rings differ only in size cap, offset
         // alignment and log label - the reclamation, context-loss and
-        // emergency-drain rules are the part that was hard to get right, so they
+        // fallback rules are the part that was hard to get right, so they
         // are shared rather than copied.
         constexpr SizeT kUboRingInitialBytes = 4u * 1024u * 1024u;
         constexpr SizeT kUboRingMaxBytes = 64u * 1024u * 1024u;
@@ -244,10 +245,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
 
 
         Bool CreateRingStorage(PersistentRing& ring, SizeT minBytes);
-        Bool RingAllocateSlow(PersistentRing& ring, SizeT size, SizeT& outOffset);
-
-        Bool RingAllocate(PersistentRing& ring, SizeT size, SizeT& outOffset);
-
         Bool RingAllocateSlow(PersistentRing& ring, SizeT size, SizeT& outOffset);
 
         Bool UnpackRingAvailable();
