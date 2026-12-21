@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Backend/DirectGLES/MultiDraw.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -92,25 +93,16 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
         constexpr SizeT kMaxComputeWorkGroups = 65535;
         constexpr SizeT kMaxComputeFlattenedIndices = kMaxComputeWorkGroups * kComputeWorkGroupSize;
 
-        // BoundDrawIndirectBufferId MOVED (P5e ra2, ID-136) to sit beside BoundIndexBufferId,
-        // which is the same question about the other target and now has the same two arms.
-
-
-        // How much of the index buffer a caller needs. DELIBERATELY not nested levels: each
-        // value is exactly the work its original call site did, in its original order, so the
-        // monolith arm makes the same calls in the same sequence it made before this package.
         enum class IndexBufferQuestion {
             Presence,          // is an element array buffer bound at all
             DriverName,        // + the GL name currently bound to GL_ELEMENT_ARRAY_BUFFER
             DriverNameAndSize, // + the store's size in bytes (the compute tier's source)
-            HostBytes,         // a CPU-readable copy of the whole store, and its size
         };
 
         struct BoundIndexBufferView {
             Bool Present = false;
             Uint Id = 0;                      // DriverName*: 0 when there is no backend store yet
-            SizeT Size = 0;                   // DriverNameAndSize / HostBytes
-            const Uint8* HostBytes = nullptr; // HostBytes: null when there is no CPU copy
+            SizeT Size = 0;
         };
 
         BoundIndexBufferView ResolveBoundIndexBuffer(IndexBufferQuestion question, const char*) {
@@ -119,12 +111,6 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
             if (!buffer) return view;
             view.Present = true;
             if (question == IndexBufferQuestion::Presence) return view;
-
-            if (question == IndexBufferQuestion::HostBytes) {
-                view.Size = buffer->GetSize();
-                view.HostBytes = BufferImpl::ReadBufferBytes(buffer);
-                return view;
-            }
 
             if (const auto* resource = BufferImpl::EnsureBufferResource(buffer)) view.Id = resource->id;
             if (question == IndexBufferQuestion::DriverNameAndSize) view.Size = buffer->GetSize();
@@ -383,26 +369,6 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
             }
         }
 
-        // CPU-readable bytes of one sub-draw's indices, from the CPU copy of the bound index
-        // buffer (the frontend shadow on the monolith arm, the server's staged shadow on the
-        // record arm) or straight from the client array. Null when the sub-draw would read
-        // outside the buffer.
-        //
-        // P5e (mv): `hasIndexBuffer` is a Bool and not the frontend object it used to be,
-        // because presence is the only thing this function ever asked of it - and on the record
-        // arm there is no such object on this side to hand it.
-        const Uint8* ResolveSubDrawIndices(Bool hasIndexBuffer, const Uint8* indexBufferBytes, SizeT indexBufferSize,
-                                           const void* indices, SizeT indexCount, SizeT indexSize) {
-            if (!hasIndexBuffer) {
-                return static_cast<const Uint8*>(indices);
-            }
-            if (!indexBufferBytes) return nullptr;
-            const SizeT byteOffset = reinterpret_cast<SizeT>(indices);
-            const SizeT byteEnd = byteOffset + indexCount * indexSize;
-            if (byteEnd > indexBufferSize || byteEnd < byteOffset) return nullptr;
-            return indexBufferBytes + byteOffset;
-        }
-
         // ---------------------------------------------------------------------------
         // Tier: Ext - one glMultiDrawElementsBaseVertexEXT
         // ---------------------------------------------------------------------------
@@ -529,17 +495,33 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
             const SizeT indexSize = IndexTypeSize(type);
             if (indexSize == 0) return false;
 
-            SizeT total = 0;
+            auto* buffer = VertexArrayImpl::BoundIndexBuffer();
+            const SizeT size = buffer ? buffer->GetSize() : 0;
+            SizeT first = size, end = 0, total = 0;
             for (GLsizei i = 0; i < drawcount; ++i) {
-                if (count[i] > 0) total += static_cast<SizeT>(count[i]);
+                if (count[i] <= 0) continue;
+                const SizeT n = static_cast<SizeT>(count[i]);
+                if (n > kMaxFlattenedIndices - total) return false;
+                total += n;
+                if (!buffer) {
+                    if (!indices[i]) return false;
+                    continue;
+                }
+                const SizeT offset = reinterpret_cast<SizeT>(indices[i]);
+                if (offset > size || n > (size - offset) / indexSize) return false;
+                first = std::min(first, offset);
+                end = std::max(end, offset + n * indexSize);
             }
-            if (total == 0) return true;
-            if (total > kMaxFlattenedIndices) return false;
+            if (!total) return true;
 
-            const BoundIndexBufferView indexBuffer =
-                ResolveBoundIndexBuffer(IndexBufferQuestion::HostBytes, "RunRebasedDrawElements");
-            const Uint8* const indexBufferBytes = indexBuffer.HostBytes;
-            const SizeT indexBufferSize = indexBuffer.Size;
+            // Sub-draw offsets can be unordered or overlap. Map their enclosing
+            // range once so a large batch does not wait once per draw.
+            const Uint8* indexBufferBytes = nullptr;
+            if (buffer) {
+                if (!buffer->SyncGpuWrites(first, end - first)) return false;
+                indexBufferBytes = buffer->MappedData();
+                if (!indexBufferBytes) return false;
+            }
 
             const Bool restartActive = RestartActive();
             const Uint32 restartSentinel = RestartSentinelFor(type);
@@ -558,14 +540,8 @@ namespace MobileGL::MG_Backend::DirectGLES::MultiDrawImpl {
             for (GLsizei i = 0; i < drawcount; ++i) {
                 if (count[i] <= 0) continue;
                 const SizeT subDrawCount = static_cast<SizeT>(count[i]);
-                const Uint8* source = ResolveSubDrawIndices(indexBuffer.Present, indexBufferBytes, indexBufferSize,
-                                                            indices[i], subDrawCount, indexSize);
-                if (!source) {
-                    MGLOG_E_ONCE("DirectGLES multi-draw (drawelements tier): sub-draw %d reads outside the bound index "
-                                 "buffer; skipping the batch",
-                                 i);
-                    return false;
-                }
+                const Uint8* source = buffer ? indexBufferBytes + reinterpret_cast<SizeT>(indices[i])
+                                             : static_cast<const Uint8*>(indices[i]);
                 RebaseIndices(source, subDrawCount, indexSize, basevertex ? basevertex[i] : 0, restartActive,
                               restartSentinel, g_indexStaging.data() + cursor);
                 cursor += subDrawCount;

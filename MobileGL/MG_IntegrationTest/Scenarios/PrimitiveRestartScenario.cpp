@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/PrimitiveRestartScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -23,11 +24,13 @@
 // entirely about what the backend does with the index buffer.
 
 #include <cstddef>
+#include <algorithm>
 #include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../Harness/BufferReadProbe.h"
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
 
@@ -357,6 +360,40 @@ void main()
             DrainErrors();
         }
 
+#if !defined(__ANDROID__)
+        TEST_F(PrimitiveRestartScenario, DirectRestartReadsOnlyTheDrawRange) {
+            if (!Ready()) GTEST_SKIP();
+            namespace GLES = MobileGL::MG_Backend::DirectGLES;
+            if (!GLES::g_GLESFuncs.glMapBufferRange) GTEST_SKIP();
+            constexpr GLintptr start = 8192;
+            std::vector<GLuint> data(1 << 18, 6);
+            std::copy(std::begin(kIndices), std::end(kIndices), data.begin() + start / sizeof(GLuint));
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, data.size() * sizeof(GLuint), data.data(), GL_STATIC_DRAW);
+            glEnable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(kRestartIndex);
+            const auto offset = reinterpret_cast<const void*>(start);
+            glDrawElements(GL_TRIANGLE_STRIP, 7, GL_UNSIGNED_INT, offset);
+            const auto& buffer = MobileGL::MG_State::pGLContext->GetBufferObject(m_ebo);
+            ASSERT_TRUE(buffer);
+            if (buffer->IsBackendPersistentMapped()) GTEST_SKIP() << "No shadow readback";
+            buffer->MarkGpuWritten();
+            BufferReadProbe probe;
+            glDrawElements(GL_TRIANGLE_STRIP, 0, GL_UNSIGNED_INT, nullptr);
+            EXPECT_EQ(probe.bytes, 0);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawElements(GL_TRIANGLE_STRIP, 7, GL_UNSIGNED_INT, offset);
+            EXPECT_EQ(probe.bytes, sizeof(kIndices));
+            EXPECT_EQ(probe.lastOffset, start);
+            std::vector<Pixel> pixels(kSurface * kSurface);
+            glReadPixels(0, 0, kSurface, kSurface, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            EXPECT_TRUE(IsGreen(At(pixels, kLeftX, kLeftY)));
+            EXPECT_TRUE(IsGreen(At(pixels, kRightX, kRightY)));
+            EXPECT_FALSE(IsGreen(At(pixels, kGapX, kGapY)));
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        }
+#endif
+
         // The all-ones value of an index type is an ordinary vertex index whenever the array uses
         // the type's full range, which is exactly why an application picks an arbitrary restart
         // index in the first place. Substituting the sentinel in place would either steal that
@@ -365,15 +402,17 @@ void main()
         TEST_F(PrimitiveRestartScenario, AnAllOnesVertexIndexSurvivesTheSubstitution) {
             if (!Ready()) GTEST_SKIP();
 
-            // The buffer carries the 16-bit all-ones value as an ordinary element. It sits past
-            // the seven indices this draw reads, because the vertex array has only eight entries
-            // and fetching index 65535 would be out of range - what is under test is that its
-            // mere PRESENCE forces the widened copy, and that the draw still finds its own
-            // indices at the right offsets in a copy whose element width has changed underneath
-            // it. Narrowly substituting in place instead would rewrite this element to 0xFFFE.
-            const GLushort shortIndices[] = {0, 1, 2, static_cast<GLushort>(kRestartIndex), 3, 4, 5, 0xFFFFu};
+            // Vertex 255 is a real vertex, so the driver needs 16-bit indices to
+            // distinguish it from the fixed restart token. Leave a prefix in the EBO.
+            std::vector<GLfloat> vertices(257 * 2, 0.f);
+            std::copy(std::begin(kVertices), std::end(kVertices), vertices.begin() + 2);
+            vertices[512] = kVertices[10];
+            vertices[513] = kVertices[11];
+            glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+            glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(GLfloat), vertices.data(), GL_STATIC_DRAW);
+            const GLubyte indices[] = {6, 0, 1, 2, kRestartIndex, 3, 4, 255};
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ebo);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(shortIndices), shortIndices, GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
 
             glEnable(GL_PRIMITIVE_RESTART);
             glPrimitiveRestartIndex(kRestartIndex);
@@ -381,9 +420,7 @@ void main()
 
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            // Only the first seven indices are drawn, so the 0xFFFF element is never fetched - what
-            // is under test is that its PRESENCE does not break the substitution or the offsets.
-            glDrawElements(GL_TRIANGLE_STRIP, 7, GL_UNSIGNED_SHORT, nullptr);
+            glDrawElementsInstancedBaseVertex(GL_TRIANGLE_STRIP, 7, GL_UNSIGNED_BYTE, reinterpret_cast<void*>(1), 2, 1);
             EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 
             std::vector<Pixel> pixels(static_cast<std::size_t>(kSurface) * kSurface);

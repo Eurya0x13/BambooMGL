@@ -10,6 +10,7 @@
 #include "GL_Drawing.h"
 #include <Config.h>
 #include <MG_State/GLState/Core.h>
+#include <MG_State/GLState/PrimitiveCount.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_Backend/BackendObjects.h>
@@ -173,62 +174,29 @@ namespace MobileGL::MG_Impl::GLImpl {
         return true;
     }
 
-    // Primitives a draw of `count` vertices in `mode` assembles (0 for
-    // incomplete primitives). Used for the CPU-side transform feedback
-    // primitive accounting.
-    static Uint64 CountPrimitivesForDraw(GLenum mode, GLsizei count) {
-        if (count <= 0) return 0;
-        switch (mode) {
-        case GL_POINTS:
-            return static_cast<Uint64>(count);
-        case GL_LINES:
-            return static_cast<Uint64>(count / 2);
-        case GL_LINE_STRIP:
-            return count >= 2 ? static_cast<Uint64>(count - 1) : 0;
-        case GL_LINE_LOOP:
-            return count >= 2 ? static_cast<Uint64>(count) : 0;
-        case GL_TRIANGLES:
-            return static_cast<Uint64>(count / 3);
-        case GL_TRIANGLE_STRIP:
-        case GL_TRIANGLE_FAN:
-            return count >= 3 ? static_cast<Uint64>(count - 2) : 0;
-        // Adjacency primitives (GL 4.6 core table 10.1). Only a geometry stage can consume
-        // them, and it is the ADJACENT-free primitive count that reaches it: 4 vertices per
-        // line, 6 per triangle, one per step for the strips. Answering 0 here - which is what
-        // the default arm did - made AccountTransformFeedbackPrimitives bail before it had
-        // recorded anything, so an adjacency capture advanced neither the captured-vertex
-        // counter the scattered-capture path is bounded by nor the geometry-capture-draw flag
-        // that routes the transform feedback queries to the driver's own counter.
-        case GL_LINES_ADJACENCY:
-            return static_cast<Uint64>(count / 4);
-        case GL_LINE_STRIP_ADJACENCY:
-            return count >= 4 ? static_cast<Uint64>(count - 3) : 0;
-        case GL_TRIANGLES_ADJACENCY:
-            return static_cast<Uint64>(count / 6);
-        case GL_TRIANGLE_STRIP_ADJACENCY:
-            return count >= 6 ? static_cast<Uint64>((count - 4) / 2) : 0;
-        // GL_PATCHES is deliberately absent: the tessellator's amplification is not knowable
-        // on the CPU, and answering 0 is what defers GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
-        // to the driver's own counter, which is the only correct source for a patch capture.
-        default:
-            return 0;
-        }
-    }
-
     // Accumulate the transform feedback primitive counter for a captured draw.
     // Draws without a geometry stage write exactly the primitives they assemble,
     // clamped by the capture buffers' remaining capacity (a full buffer stops
     // recording whole primitives, which is what PRIMITIVES_WRITTEN reports).
     // Geometry amplification is not modeled here.
-    static void AccountTransformFeedbackPrimitives(GLenum mode, GLsizei count) {
+    static void AccountTransformFeedbackPrimitives(GLenum mode, GLsizei count, GLsizei instances = 1,
+                                                   Bool indexed = false) {
         if (!MG_State::pGLContext->IsTransformFeedbackActive()) return;
+        Uint64 primitives = MG_State::GLState::CountPrimitivesForDraw(mode, count) * static_cast<Uint64>(instances);
         // A paused span captures nothing, so a draw made while paused contributes to
         // PRIMITIVES_GENERATED but not to TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN.
         if (MG_State::pGLContext->IsTransformFeedbackPaused()) {
-            MG_State::pGLContext->AddTransformFeedbackPausedPrimitives(CountPrimitivesForDraw(mode, count));
+            MG_State::pGLContext->AddTransformFeedbackPausedPrimitives(primitives);
             return;
         }
-        Uint64 primitives = CountPrimitivesForDraw(mode, count);
+        // Restart cuts the index stream into runs. Avoid reading the index buffer back
+        // just to decide whether a driver query can be replaced by our estimate.
+        if (count > 0 && instances > 0 &&
+            (mode == GL_PATCHES ||
+             (indexed && (MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::PrimitiveRestart) ||
+                          MG_State::pGLContext->IsCapabilityEnabled(CapabilityInput::PrimitiveRestartFixedIndex))))) {
+            MG_State::pGLContext->AddTransformFeedbackUnaccountedDraw();
+        }
         if (primitives == 0) return;
         MG_State::pGLContext->AddTransformFeedbackInputPrimitives(primitives);
 
@@ -260,7 +228,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             // amplification factor lives in the shader. Record that this span contained such
             // a draw so the transform feedback queries keep their backend result for it.
             if (program->HasLinkedShaderStage(ShaderStage::Geometry)) {
-                MG_State::pGLContext->AddTransformFeedbackGeometryCaptureDraw();
+                MG_State::pGLContext->AddTransformFeedbackUnaccountedDraw();
             }
             // Capacity in captured vertices = the tightest bound buffer.
             Uint64 capacityVertices = ~0ull;
@@ -281,10 +249,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         MG_State::pGLContext->AddTransformFeedbackPrimitives(primitives);
         MG_State::pGLContext->AddTransformFeedbackCapturedVertices(primitives * verticesPerPrimitive);
-        // Only draws that get this far are in the written counter at all. The instanced and
-        // indirect entry points never call this function, so a span that contains one is NOT
-        // fully accounted, and the queries must be able to tell: they compare this counter's
-        // delta against zero before standing in for the backend's own result.
         MG_State::pGLContext->AddTransformFeedbackAccountedCaptureDraw();
     }
 
@@ -514,7 +478,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return false;
         }
 
-        if (offset + commandBytes > buffer->GetSize()) {
+        if (offset > buffer->GetSize() || commandBytes > buffer->GetSize() - offset) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", functionName,
@@ -544,7 +508,7 @@ namespace MobileGL::MG_Impl::GLImpl {
     // INVALID_VALUE error is generated". The same sentence covers instancecount and the
     // MultiDraw* drawcount, so one helper serves all of them; the parameter is named for the
     // caller so the message says which argument the application actually got wrong.
-    static Bool ValidateNonNegativeDrawArgument(const char* functionName, const char* argumentName, GLsizei value) {
+    static Bool ValidateNonNegativeDrawArgument(const char* functionName, const char* argumentName, GLint64 value) {
         if (value >= 0) return true;
         MG_State::pGLContext->RecordError(
             ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", functionName,
@@ -564,14 +528,48 @@ namespace MobileGL::MG_Impl::GLImpl {
         return false;
     }
 
-    // GL 4.6 core 10.9: inside a conditional block whose predicate did not pass, the drawing
-    // commands, Clear, ClearBuffer* and the compute dispatches are DISCARDED. The gate sits on the
-    // wrappers that ISSUE the backend call rather than at the top of each entry point, so that
-    // everything a real driver would still do inside the block - argument validation and the
-    // errors it raises - happens exactly as it does outside one, and only the command itself is
-    // dropped. It is deliberately not on the frontend's transform-feedback accounting either:
-    // that mirrors what the capture stage would have written, and a conditional block around a
-    // capturing draw has no test coverage in either direction.
+    static Bool ValidateMultiDrawCounts(const char* function, const GLsizei* counts, GLsizei draws) {
+        if (!ValidateNonNegativeDrawArgument(function, "drawcount", draws)) return false;
+        if (counts) {
+            for (GLsizei i = 0; i < draws; ++i)
+                if (!ValidateNonNegativeDrawArgument(function, "count", counts[i])) return false;
+        }
+        return true;
+    }
+
+    static Bool ValidateIndirectCommands(const char* function, const void* indirect, GLsizei draws, GLsizei stride,
+                                         SizeT commandSize) {
+        if (!ValidateNonNegativeDrawArgument(function, "drawcount", draws)) return false;
+        if (stride < 0 || stride % 4 != 0) {
+            MG_State::pGLContext->RecordError(
+                ErrorCode::InvalidValue,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", function, "Invalid indirect draw stride."));
+            return false;
+        }
+        const SizeT step = stride ? static_cast<SizeT>(stride) : commandSize;
+        if (draws > 0 && static_cast<SizeT>(draws - 1) > (SIZE_MAX - commandSize) / step) {
+            MG_State::pGLContext->RecordError(
+                ErrorCode::InvalidOperation,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", function, "Indirect command range overflow."));
+            return false;
+        }
+        return ValidateIndirectDrawSource(function, indirect, draws ? (draws - 1) * step + commandSize : 0);
+    }
+
+    // Draws without a CPU primitive count must keep the GPU query result for the entire span.
+    static void AccountMultiDraw(GLenum mode, const GLsizei* counts, GLsizei draws, Bool indexed = false) {
+        if (!counts || !MG_State::pGLContext->IsTransformFeedbackActive()) return;
+        for (GLsizei i = 0; i < draws; ++i)
+            AccountTransformFeedbackPrimitives(mode, counts[i], 1, indexed);
+    }
+
+    static void NoteUnaccountedDraw() {
+        auto& context = *MG_State::pGLContext;
+        if (context.IsTransformFeedbackActive() && !context.IsTransformFeedbackPaused())
+            context.AddTransformFeedbackUnaccountedDraw();
+    }
+
+    // Validate even discarded commands, but count only draws that reach the backend.
     static Bool ConditionalRenderDiscardsCommand() {
         return MG_State::pGLContext->ConditionalRenderDiscardsCommands();
     }
@@ -589,6 +587,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, 1, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElements(mode, count, type, indices);
     }
 
@@ -598,6 +597,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountMultiDraw(mode, count, drawcount, true);
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawElements(mode, count, type, indices, drawcount);
     }
 
@@ -607,6 +607,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountMultiDraw(mode, count, drawcount, true);
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawElementsBaseVertex(mode, count, type, indices, drawcount,
                                                                           basevertex);
     }
@@ -616,6 +617,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count);
         MG_Backend::gBackendFunctionsTable.GL.DrawArrays(mode, first, count);
     }
 
@@ -624,6 +626,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountMultiDraw(mode, count, drawcount);
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawArrays(mode, first, count, drawcount);
     }
 
@@ -633,6 +636,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, 1, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsBaseVertex(mode, count, type, indices, basevertex);
     }
 
@@ -642,6 +646,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawElementsIndirect(mode, type, indirect, drawcount, stride);
     }
 
@@ -650,6 +655,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawArraysIndirect(mode, indirect, drawcount, stride);
     }
 
@@ -659,6 +665,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawElementsIndirectCount(mode, type, indirect, drawcount,
                                                                              maxdrawcount, stride);
     }
@@ -669,6 +676,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.MultiDrawArraysIndirectCount(mode, indirect, drawcount, maxdrawcount,
                                                                            stride);
     }
@@ -679,6 +687,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, 1, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawRangeElementsBaseVertex(mode, start, end, count, type, indices,
                                                                           basevertex);
     }
@@ -689,6 +698,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, 1, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawRangeElements(mode, start, end, count, type, indices);
     }
 
@@ -699,6 +709,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsInstancedBaseVertexBaseInstance(
             mode, count, type, indices, instancecount, basevertex, baseinstance);
     }
@@ -709,6 +720,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount,
                                                                               basevertex);
     }
@@ -719,6 +731,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsInstancedBaseInstance(mode, count, type, indices,
                                                                                 instancecount, baseinstance);
     }
@@ -729,6 +742,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount, true);
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsInstanced(mode, count, type, indices, instancecount);
     }
 
@@ -737,6 +751,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.DrawElementsIndirect(mode, type, indirect);
     }
     void DrawArraysInstancedBaseInstance_Backend(GLenum mode, GLint first, GLsizei count, GLsizei instancecount,
@@ -745,6 +760,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount);
         MG_Backend::gBackendFunctionsTable.GL.DrawArraysInstancedBaseInstance(mode, first, count, instancecount,
                                                                               baseinstance);
     }
@@ -754,6 +770,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        AccountTransformFeedbackPrimitives(mode, count, instancecount);
         MG_Backend::gBackendFunctionsTable.GL.DrawArraysInstanced(mode, first, count, instancecount);
     }
 
@@ -762,6 +779,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         ZoneScopedC(TRACY_ZONECOLOR_BACKEND);
 #endif
         if (ConditionalRenderDiscardsCommand()) return;
+        NoteUnaccountedDraw();
         MG_Backend::gBackendFunctionsTable.GL.DrawArraysIndirect(mode, indirect);
     }
 
@@ -982,6 +1000,8 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void MultiDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei drawcount, GLsizei stride) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateIndirectCommands(__func__, indirect, drawcount, stride, kDrawElementsIndirectCommandBytes)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         MultiDrawElementsIndirect_Backend(mode, type, indirect, drawcount, stride);
@@ -989,6 +1009,7 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void MultiDrawArraysIndirect(GLenum mode, const void* indirect, GLsizei drawcount, GLsizei stride) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateIndirectCommands(__func__, indirect, drawcount, stride, kDrawArraysIndirectCommandBytes)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         MultiDrawArraysIndirect_Backend(mode, indirect, drawcount, stride);
@@ -1022,30 +1043,9 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "the end of the one that is."));
             return false;
         }
-        if (maxdrawcount < 0 || stride < 0 || indirect < 0) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", funcName,
-                                             "indirect, maxdrawcount and stride must all be non-negative."));
-            return false;
-        }
-        const SizeT effectiveStride = stride != 0 ? static_cast<SizeT>(stride) : commandSize;
-        const auto& indirectBuffer =
-            MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::DrawIndirect).GetBoundObject();
-        // A zero maxdrawcount sources nothing, so it cannot run past anything.
-        const SizeT requiredBytes =
-            maxdrawcount == 0
-                ? 0
-                : static_cast<SizeT>(indirect) + static_cast<SizeT>(maxdrawcount - 1) * effectiveStride + commandSize;
-        if (!indirectBuffer || requiredBytes > indirectBuffer->GetSize()) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", funcName,
-                                             "maxdrawcount commands would be sourced from beyond the end of the "
-                                             "buffer bound to GL_DRAW_INDIRECT_BUFFER."));
-            return false;
-        }
-        return true;
+        if (!ValidateNonNegativeDrawArgument(funcName, "indirect", indirect)) return false;
+        return ValidateIndirectCommands(funcName, reinterpret_cast<const void*>(indirect), maxdrawcount, stride,
+                                        commandSize);
     }
 
     void MultiDrawElementsIndirectCount(GLenum mode, GLenum type, const void* indirect, GLintptr drawcount,
@@ -1066,7 +1066,10 @@ namespace MobileGL::MG_Impl::GLImpl {
         // NegativeApiErrorsTest.IndirectParameterDrawsCheckBothBuffers pins the INVALID_VALUE
         // they produce for a call made with no program bound. Same precedence decision, and
         // the same reason, as DispatchComputeIndirect above.
+        if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         auto multiDrawElementsIndirectCount = MG_Backend::gBackendFunctionsTable.GL.MultiDrawElementsIndirectCount;
         if (!multiDrawElementsIndirectCount) {
             MG_State::pGLContext->RecordError(
@@ -1087,7 +1090,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         // See MultiDrawElementsIndirectCount, including why this one goes last.
+        if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         auto multiDrawArraysIndirectCount = MG_Backend::gBackendFunctionsTable.GL.MultiDrawArraysIndirectCount;
         if (!multiDrawArraysIndirectCount) {
             MG_State::pGLContext->RecordError(
@@ -1102,16 +1107,19 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
                                      const void* indices, GLint basevertex) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
-        if (!PrepareCurrentProgramForDraw(__func__)) return;
-        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         if (!ValidateDrawElementsIndexType(__func__, type)) return;
         if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
         if (!ValidateDrawElementsRange(__func__, start, end)) return;
+        if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawRangeElementsBaseVertex_Backend(mode, start, end, count, type, indices, basevertex);
     }
 
     void DrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateDrawElementsRange(__func__, start, end)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawRangeElements_Backend(mode, start, end, count, type, indices);
@@ -1120,6 +1128,9 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                                      GLsizei instancecount, GLint basevertex, GLuint baseinstance) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElementsInstancedBaseVertexBaseInstance_Backend(mode, count, type, indices, instancecount, basevertex,
@@ -1129,17 +1140,20 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                          GLsizei instancecount, GLint basevertex) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
-        if (!PrepareCurrentProgramForDraw(__func__)) return;
-        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         if (!ValidateDrawElementsIndexType(__func__, type)) return;
         if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
         if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
+        if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElementsInstancedBaseVertex_Backend(mode, count, type, indices, instancecount, basevertex);
     }
 
     void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                            GLsizei instancecount, GLuint baseinstance) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElementsInstancedBaseInstance_Backend(mode, count, type, indices, instancecount, baseinstance);
@@ -1147,6 +1161,9 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void DrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElementsInstanced_Backend(mode, count, type, indices, instancecount);
@@ -1164,6 +1181,8 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instancecount,
                                          GLuint baseinstance) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawArraysInstancedBaseInstance_Backend(mode, first, count, instancecount, baseinstance);
@@ -1171,6 +1190,8 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void DrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "instancecount", instancecount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawArraysInstanced_Backend(mode, first, count, instancecount);
@@ -1193,38 +1214,34 @@ namespace MobileGL::MG_Impl::GLImpl {
     void DrawElementsBaseVertexWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                               GLint basevertex) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
-        if (!PrepareCurrentProgramForDraw(__func__)) return;
-        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         if (!ValidateDrawElementsIndexType(__func__, type)) return;
         if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
-        AccountTransformFeedbackPrimitives(mode, count);
+        if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElementsBaseVertex_Backend(mode, count, type, indices, basevertex);
     }
 
     void DrawArrays(GLenum mode, GLint first, GLsizei count) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
-        AccountTransformFeedbackPrimitives(mode, count);
         DrawArrays_Backend(mode, first, count);
     }
 
     void MultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateMultiDrawCounts(__func__, count, drawcount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
-        if (drawcount < 0) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", __func__, "drawcount must be non-negative."));
-            return;
-        }
         MultiDrawArrays_Backend(mode, first, count, drawcount);
     }
 
     void MultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices,
                            GLsizei drawcount) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateMultiDrawCounts(__func__, count, drawcount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         MultiDrawElements_Backend(mode, count, type, indices, drawcount);
@@ -1233,21 +1250,10 @@ namespace MobileGL::MG_Impl::GLImpl {
     void MultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices,
                                      GLsizei drawcount, const GLint* basevertex) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
+        if (!ValidateDrawElementsIndexType(__func__, type)) return;
+        if (!ValidateMultiDrawCounts(__func__, count, drawcount)) return;
         if (!PrepareCurrentProgramForDraw(__func__)) return;
         if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
-        if (!ValidateDrawElementsIndexType(__func__, type)) return;
-        if (!ValidateNonNegativeDrawArgument(__func__, "drawcount", drawcount)) return;
-        // GL 4.6 core 10.5 defines MultiDrawElementsBaseVertex as drawcount separate
-        // DrawElementsBaseVertex calls, so each element of the count array carries the same
-        // non-negative requirement the single-draw entry point applies to its own count. The
-        // whole call is rejected before any sub-draw is issued, which is what makes the error
-        // observable at all - a driver that drew the valid prefix first would leave the
-        // framebuffer half-written.
-        if (count != nullptr) {
-            for (GLsizei draw = 0; draw < drawcount; ++draw) {
-                if (!ValidateNonNegativeDrawArgument(__func__, "every element of count", count[draw])) return;
-            }
-        }
         MultiDrawElementsBaseVertex_Backend(mode, count, type, indices, drawcount, basevertex);
     }
 
@@ -1263,11 +1269,10 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void DrawElementsWithValidation(GLenum mode, GLsizei count, GLenum type, const void* indices) {
         if (!ValidatePrimitiveModeEnum(__func__, mode)) return;
-        if (!PrepareCurrentProgramForDraw(__func__)) return;
-        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         if (!ValidateDrawElementsIndexType(__func__, type)) return;
         if (!ValidateNonNegativeDrawArgument(__func__, "count", count)) return;
-        AccountTransformFeedbackPrimitives(mode, count);
+        if (!PrepareCurrentProgramForDraw(__func__)) return;
+        if (!ValidatePrimitiveModeForBackend(__func__, mode)) return;
         DrawElements_Backend(mode, count, type, indices);
     }
 
@@ -1415,24 +1420,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (const auto endXfb = MG_Backend::gBackendFunctionsTable.GL.EndTransformFeedback) {
             endXfb();
         }
-        // P5 (b1), the second producer the client-side GPU-write set ADDS, and it has to be
-        // taken HERE - before GLContext::EndTransformFeedback clears the live bindings, since
-        // a mark taken after it marks nothing.
         MG_State::pGLContext->EndTransformFeedback();
-        // Captured results must be visible to MapBuffer/GetBufferSubData after
-        // End; the capture targets are host-coherent GPU memory, so completing
-        // the GPU work is all that is required.
-        //
-        // P5 (b1): UNDER SPLIT THE UNBOUNDED WAIT GOES AND THE MARK ABOVE REPLACES IT. The
-        // wait exists for one reason - so that a later MapBuffer sees real captured results -
-        // and that is precisely what m_gpuWritePending says; SyncGpuWrites then pays for it
-        // once, on the first read that actually wants the bytes, instead of on every
-        // glEndTransformFeedback. A ~0ull ClientWaitSync on the GL thread is also the one
-        // shape a verb barrier cannot make cheap, because it is the driver's wait and not the
-        // barrier's.
+        // A native capture marks its targets for lazy readback at the first CPU
+        // consumer. Only the host-side fallback needs to retire writes here.
         auto& backendGL = MG_Backend::gBackendFunctionsTable.GL;
-        const Bool waitForTheCapture = true;
-        if (waitForTheCapture && backendGL.FenceSync && backendGL.ClientWaitSync) {
+        if (!backendGL.EndTransformFeedback && backendGL.FenceSync && backendGL.ClientWaitSync) {
             if (auto sync = backendGL.FenceSync()) {
                 backendGL.ClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, ~0ull);
                 if (backendGL.DeleteSync) {
@@ -1766,7 +1758,6 @@ namespace MobileGL::MG_Impl::GLImpl {
         const Uint64 vertices = MG_State::pGLContext->GetTransformFeedbackRecordedVertices(id);
         if (vertices == 0) return;
         const auto count = static_cast<GLsizei>(vertices);
-        AccountTransformFeedbackPrimitives(mode, count);
         if (instancecount == 1) {
             DrawArrays_Backend(mode, 0, count);
         } else {

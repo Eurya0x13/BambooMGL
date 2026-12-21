@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/GpuWrittenDrawInputScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -11,8 +12,7 @@
 // Espryt emulates five desktop-GL draw features on the CPU, and each one reads a buffer's bytes
 // on the side that applies the draw:
 //
-//   * the primitive-restart rewrite (an application restart index that is not the all-ones value
-//     of the index type): the whole element array buffer, rewritten into a scratch copy;
+//   * the primitive-restart rewrite of the selected indices into a scratch copy;
 //   * the multi-draw rebase tier, which a batch with such a restart index is forced onto;
 //   * *IndirectCount: the count word of the parameter buffer (GLES has no counted indirect draw);
 //   * a native indirect draw's gl_BaseVertex, fed to the shader as a uniform from the command;
@@ -23,22 +23,13 @@
 // is therefore read stale unless the server refreshes its copy first. Every case below writes
 // the buffer on the GPU only (the staged copy holds a poison the correct picture cannot come
 // from), so a stale read is a wrong picture, never a lucky one.
-//
-// MONOLITH ARMS KNOWN BROKEN HERE SKIP BY NAME (SkipBrokenMonolith). Espryt reads three from the
-// frontend shadow without SyncGpuWrites: *IndirectCount (OPEN-QUESTIONS 15), an indirect
-// gl_BaseVertex (the comment beside it in DirectGLES.cpp says so) and a GL_DOUBLE vertex array
-// (the M-3 deviation declared in Managers.cpp). Magma reads MultiDrawArraysIndirectCount's count
-// the same way, and its restart rewrite and GL_DOUBLE conversion call SyncGpuWrites while the
-// draw is being recorded, so the draw then records into an ended command buffer (SIGSEGV in
-// lavapipe). Those arms are dev's to fix (ID-P8-3); the skip keeps the ambient monolith lane
-// honest without hiding the split arms, which run the same cases under DirectGLES.Split/Spawn/Tcp,
-// DirectVulkan.*.Full and the inproc A/B.
 
 #include <cstdint>
 #include <iterator>
 #include <string>
 #include <vector>
 
+#include "../Harness/BufferReadProbe.h"
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
 
@@ -449,11 +440,21 @@ void main() {
         if (!Ready()) return;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
-        BuildRestartScene(/*orphaned=*/false);
+        BindVertices(kRestartVertices, sizeof(kRestartVertices));
+        const std::vector<GLuint> poison(16384, 6u);
+        Store(m_ebo, GL_ELEMENT_ARRAY_BUFFER, poison.size() * sizeof(GLuint), poison.data());
+        WriteWithCompute(kWriteRestartIndices, m_ebo, 0, GL_ELEMENT_ARRAY_BARRIER_BIT);
+        ArmRestart();
         const GLsizei counts[2] = {3, 4};
         const void* offsets[2] = {nullptr, reinterpret_cast<const void*>(3 * sizeof(GLuint))};
-        const Image image =
-            Render(program, [&] { glMultiDrawElements(GL_TRIANGLE_STRIP, counts, GL_UNSIGNED_INT, offsets, 2); });
+        const Image image = Render(program, [&] {
+            BufferReadProbe probe;
+            glMultiDrawElements(GL_TRIANGLE_STRIP, counts, GL_UNSIGNED_INT, offsets, 2);
+            if (probe.ObservesShadow(m_ebo)) {
+                EXPECT_EQ(probe.calls, 1u);
+                EXPECT_EQ(probe.bytes, kRestartIndexCount * sizeof(GLuint));
+            }
+        });
         EXPECT_EQ(FirstGLError(), 0u);
         ExpectSplitStrip(image, "glMultiDrawElements over compute-written restart indices");
     }
@@ -633,6 +634,52 @@ void main() { command[0] = 6u; command[1] = 1u; command[2] = 0u; command[3] = 3u
         ExpectSplitStrip(image, "glDrawElements over restart indices a scattered capture composed");
     }
 
+    TEST_F(GpuWrittenDrawInputScenario, InstancedCaptureKeepsScatterHolesAndUntouchedTail) {
+        if (!Ready()) return;
+        const char* varyings[] = {"idx", "gl_SkipComponents1"};
+        const GLuint capture = XfbProgram(kCaptureScatteredVertex, kCaptureFragment, varyings, 2);
+        ASSERT_NE(capture, 0u);
+        Store(m_ebo, GL_ELEMENT_ARRAY_BUFFER, sizeof(kScatterStaged), kScatterStaged);
+        glUseProgram(capture);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, m_ebo);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArraysInstanced(GL_POINTS, 1, 1, 2);
+        glEndTransformFeedback();
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        glDisable(GL_RASTERIZER_DISCARD);
+        GLuint result[8]{};
+        glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(result), result);
+        EXPECT_EQ(FirstGLError(), 0u);
+        for (int i = 0; i < 8; ++i)
+            EXPECT_EQ(result[i], i == 0 || i == 2 ? 2u : kScatterStaged[i]) << "word " << i;
+    }
+
+    TEST_F(GpuWrittenDrawInputScenario, IndirectCountCaptureKeepsScatterHolesAndUntouchedTail) {
+        if (!Ready()) return;
+        const char* varyings[] = {"idx", "gl_SkipComponents1"};
+        const GLuint capture = XfbProgram(kCaptureScatteredVertex, kCaptureFragment, varyings, 2);
+        ASSERT_NE(capture, 0u);
+        Store(m_ebo, GL_ELEMENT_ARRAY_BUFFER, sizeof(kScatterStaged), kScatterStaged);
+        const ArraysCommand commands[] = {{1, 2, 1, 0}, {1, 0, 2, 0}, {1, 1, 2, 0}, {1, 1, 3, 0}};
+        const GLuint draws = 3;
+        Store(m_commands, GL_DRAW_INDIRECT_BUFFER, sizeof(commands), commands);
+        Store(m_parameters, GL_PARAMETER_BUFFER, sizeof(draws), &draws);
+        glUseProgram(capture);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, m_ebo);
+        glBeginTransformFeedback(GL_POINTS);
+        glMultiDrawArraysIndirectCount(GL_POINTS, nullptr, 0, 4, 0);
+        glEndTransformFeedback();
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        glDisable(GL_RASTERIZER_DISCARD);
+        GLuint result[8]{};
+        glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(result), result);
+        EXPECT_EQ(FirstGLError(), 0u);
+        for (int i = 0; i < 8; ++i)
+            EXPECT_EQ(result[i], i == 0 || i == 2 ? 2u : i == 4 ? 3u : kScatterStaged[i]) << "word " << i;
+    }
+
     // ...and over indices IMAGE STORES wrote through a buffer texture on the element buffer.
     TEST_F(GpuWrittenDrawInputScenario, RestartIndicesImageStoresWroteSplitTheStrip) {
         if (!Ready()) return;
@@ -710,28 +757,73 @@ void main() {
         EXPECT_TRUE(IsGreen(Half(image, 1))) << "command 1 did not draw (" << Half(image, 1) << ")";
     }
 
+    TEST_F(GpuWrittenDrawInputScenario, CompressedUploadReadsOnlyTheSelectedShaderWrittenBlock) {
+        if (!Ready()) return;
+        const std::vector<GLuint> poison(16384, 0u);
+        Store(m_vbo, GL_PIXEL_UNPACK_BUFFER, poison.size() * sizeof(GLuint), poison.data());
+        WriteWithCompute(R"(#version 430 core
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Blocks { uint words[]; };
+void main() {
+    words[16] = 0x12345678u;
+    words[17] = 0x90abcdefu;
+}
+)",
+                         m_vbo, 0, GL_PIXEL_BUFFER_BARRIER_BIT);
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_vbo);
+        {
+            BufferReadProbe probe;
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1, 4, 4, 0, 8,
+                                   reinterpret_cast<const void*>(64));
+            if (probe.ObservesShadow(m_vbo)) {
+                EXPECT_EQ(probe.lastOffset, 64);
+                EXPECT_EQ(probe.bytes, 8);
+            }
+        }
+        EXPECT_EQ(FirstGLError(), 0u);
+        // Reject a replacement whose source extends beyond the store.
+        // Both the dimensions and the original block must survive.
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1, 8, 8, 0, 32,
+                               reinterpret_cast<const void*>(poison.size() * sizeof(GLuint) - 8));
+        EXPECT_EQ(FirstGLError(), GL_INVALID_OPERATION);
+        GLint width = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+        EXPECT_EQ(width, 4);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        GLuint block[8]{};
+        glGetCompressedTexImage(GL_TEXTURE_2D, 0, block);
+        glDeleteTextures(1, &texture);
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_EQ(block[0], 0x12345678u);
+        EXPECT_EQ(block[1], 0x90abcdefu);
+    }
+
     // ---- fp64 vertex narrowing (Managers.cpp SyncConvertedAttributeByHandle) ----
     //
     // A GL_DOUBLE vertex array is narrowed to float on the CPU from the source buffer's bytes,
-    // and the narrowed copy is memoised on the source's serial - which a GPU write never moves.
+    // and the narrowed copy is memoised on the serial updated by readback.
     // Two rounds: the first catches a stale read, the second a stale memo. The compute shader
     // writes each double as its two IEEE-754 words (low word 0), so it needs no fp64 itself.
     TEST_F(GpuWrittenDrawInputScenario, DoubleVerticesAComputeShaderWroteAreNarrowedFromTheWrittenBytes) {
         if (!Ready()) return;
         const GLuint program = Program(kFlatVertex, kFlatFragment);
         ASSERT_NE(program, 0u);
-        // Four vertices, x then y, all 100.0: a strip wholly off the surface.
-        const double poison[8] = {100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0};
+        // The shader replaces just the last four vertices of a larger store.
+        constexpr std::size_t prefix = 4096;
+        const std::vector<double> poison(prefix / sizeof(double) + 8, 100.0);
         glBindVertexArray(m_vao);
-        Store(m_vbo, GL_ARRAY_BUFFER, sizeof(poison), poison);
+        Store(m_vbo, GL_ARRAY_BUFFER, poison.size() * sizeof(double), poison.data());
         glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_DOUBLE, GL_FALSE, 2 * sizeof(double), nullptr);
+        glVertexAttribPointer(0, 2, GL_DOUBLE, GL_FALSE, 2 * sizeof(double), reinterpret_cast<void*>(prefix));
 
         // High words: -1.0 = 0xBFF00000, 1.0 = 0x3FF00000, 0.0 = 0.
         const auto writeQuad = [&](const char* highWords) {
             const std::string source = std::string(R"(#version 430 core
 layout(local_size_x = 1) in;
-layout(std430, binding = 0) buffer Positions { uint word[]; };
+layout(std430, binding = 0) buffer Positions { uint prefix[1024]; uint word[]; };
 void main() {
     const uint hi[8] = uint[8]()") + highWords +
                                        R"();
@@ -744,7 +836,14 @@ void main() {
         // Round 1: the whole surface, (-1,-1) (1,-1) (-1,1) (1,1).
         writeQuad("0xBFF00000u, 0xBFF00000u, 0x3FF00000u, 0xBFF00000u, 0xBFF00000u, 0x3FF00000u, "
                   "0x3FF00000u, 0x3FF00000u");
-        Image image = Render(program, [] { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); });
+        Image image = Render(program, [&] {
+            BufferReadProbe probe;
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            if (probe.ObservesShadow(m_vbo)) {
+                EXPECT_EQ(probe.lastOffset, prefix);
+                EXPECT_EQ(probe.bytes, 8 * sizeof(double));
+            }
+        });
         EXPECT_EQ(FirstGLError(), 0u);
         EXPECT_TRUE(IsGreen(Half(image, 0)) && IsGreen(Half(image, 1)))
             << "round 1: the quad is " << Half(image, 0) << " / " << Half(image, 1)
@@ -759,13 +858,5 @@ void main() {
             << "round 2: the right half still drew - the narrowed copy of round 1 was reused after the "
                "second GPU write";
     }
-
-    // P13 W4a (ID-P8-14a): AN INDIRECT DRAW WITH NO CLIENT-MEMORY ARRAY READS NOTHING BACK. The
-    // monolith indirect executors used to pull a GPU-written command buffer back into its shadow
-    // once PER COMMAND, PER VIEWPORT PASS - before asking whether any attribute came from client
-    // memory, which is the only reason the words are read on the CPU at all. On a phone that was a
-    // multi-minute hang (62bfe461). The positive control is the same draw with a client-memory
-    // attribute: there the words ARE needed, so the readback must still happen and still draw.
-
 
 } // namespace MGITest

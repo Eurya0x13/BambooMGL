@@ -206,6 +206,10 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              bufferCount);
             }
 
+            // A later indexed draw can enable restart mid-capture. Count from
+            // the first draw so unused scatter records remain untouched, even
+            // when indirect commands and indices only exist on the GPU.
+            if (xfb.scattered) xfb.scatterLayout->Counter = BeginScatterCount();
             g_GLESFuncs.glBeginTransformFeedback(xfb.primitiveMode);
             // Unchecked before. Every ES error condition here (already active, a current
             // program with no capture set, a capture point the program uses with no buffer)

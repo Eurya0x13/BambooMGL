@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Getter/GL_Getter.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1719,6 +1720,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (count != nullptr) *count = written;
     }
 
+    static GLint BoundBufferName(BufferTarget target) {
+        const auto& buffer = MG_State::pGLContext->GetBufferBindingSlot(target).GetBoundObject();
+        return buffer ? static_cast<GLint>(buffer->GetExternalIndex()) : 0;
+    }
+
     void GetIntegerv(GLenum pname, GLint* params) {
         MGLOG_D("glGetIntegerv, pname: %s", MG_Util::ConvertGLEnumToString(pname).c_str());
         if (!params) {
@@ -2322,26 +2328,17 @@ namespace MobileGL::MG_Impl::GLImpl {
             *params = MG_State::pGLContext->GetPixelStoreParam(PixelStoreParam::PackSwapBytes);
             return;
         case GL_PIXEL_PACK_BUFFER_BINDING:
-            if (const auto& obj =
-                    MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelPack).GetBoundObject()) {
-                *params = static_cast<GLint>(obj->GetExternalIndex());
-            } else {
-                *params = 0;
-            }
+            *params = BoundBufferName(BufferTarget::PixelPack);
             return;
         case GL_PIXEL_UNPACK_BUFFER_BINDING:
-            if (const auto& obj =
-                    MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelUnpack).GetBoundObject()) {
-                *params = static_cast<GLint>(obj->GetExternalIndex());
-            } else {
-                *params = 0;
-            }
+            *params = BoundBufferName(BufferTarget::PixelUnpack);
             return;
-        case GL_PARAMETER_BUFFER_BINDING_ARB: {
-            auto& obj = MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::Parameter).GetBoundObject();
-            *params = obj ? static_cast<GLint>(obj->GetExternalIndex()) : 0;
+        case GL_QUERY_BUFFER_BINDING:
+            *params = BoundBufferName(BufferTarget::Query);
             return;
-        }
+        case GL_PARAMETER_BUFFER_BINDING_ARB:
+            *params = BoundBufferName(BufferTarget::Parameter);
+            return;
         case GL_POINT_FADE_THRESHOLD_SIZE:
             *params = static_cast<GLint>(std::lround(MG_State::pGLContext->GetPointFadeThresholdSize()));
             return;

@@ -513,6 +513,22 @@ void main() { g_color = vec4(1); }
         EXPECT_EQ(GetError(), GL_NO_ERROR);
     }
 
+    TEST_F(NegativeApiErrorsTest, DrawArgumentsAreCheckedBeforeProgramResolution) {
+        const GLsizei counts[] = {3, -1};
+        RunRows({
+            {"reversed index range", [] { DrawRangeElements(GL_TRIANGLES, 4, 2, 3, GL_UNSIGNED_INT, nullptr); },
+             GL_INVALID_VALUE},
+            {"invalid index type", [] { DrawElementsInstanced(GL_TRIANGLES, 3, GL_FLOAT, nullptr, 1); },
+             GL_INVALID_ENUM},
+            {"negative instance count", [] { DrawArraysInstancedBaseInstance(GL_POINTS, 0, 1, -1, 0); },
+             GL_INVALID_VALUE},
+            {"negative vertex count", [] { DrawArrays(GL_POINTS, 0, -1); }, GL_INVALID_VALUE},
+            {"negative second count", [&] { MultiDrawElements(GL_POINTS, counts, GL_UNSIGNED_INT, nullptr, 2); },
+             GL_INVALID_VALUE},
+            {"unaligned indirect stride", [] { MultiDrawArraysIndirect(GL_POINTS, nullptr, 1, 17); }, GL_INVALID_VALUE},
+        });
+    }
+
     // KHR-GL31.api.coverage's first two calls are glDrawArraysInstanced / glDrawElementsInstanced
     // with mode GL_POINTS-1 against a context that has no program and no VAO bound, and they must
     // answer GL_INVALID_ENUM. MobileGL's own "there is no current program" guard - which the spec

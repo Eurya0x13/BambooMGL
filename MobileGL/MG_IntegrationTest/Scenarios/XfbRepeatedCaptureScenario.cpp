@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/XfbRepeatedCaptureScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -45,8 +46,10 @@
 #include <utility>
 #include <vector>
 
+#include "../Harness/BufferReadProbe.h"
 #include "../Harness/HeadlessGL.h"
 #include "../Harness/ScenarioFixture.h"
+#include <MG_Backend/BackendFunctions.h>
 
 #ifdef GLAPI
 #undef GLAPI
@@ -346,6 +349,104 @@ void main()
             GLuint m_vao = 0;
             GLuint m_vbo = 0;
         };
+
+        TEST_F(XfbRepeatedCaptureScenario, RestartIndicesLeaveUnusedScatterRecordsUntouched) {
+            if (!Ready() || !BackendHostsGeometry()) GTEST_SKIP();
+            const GLuint program = BuildCaptureProgram({{GL_VERTEX_SHADER, kPassthroughVertexSource}},
+                                                       std::vector<const char*>{"vs_out_value", "gl_SkipComponents1"});
+            ASSERT_NE(program, 0u) << m_buildLog;
+            GLuint buffers[2]{};
+            glGenBuffers(2, buffers);
+            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffers[0]);
+            std::vector<int> data(10, kPoison);
+            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, data.size() * sizeof(int), data.data(), GL_STATIC_COPY);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[0]);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+            const GLuint indices[] = {0, 1, 7, 2, 3};
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+            glUseProgram(program);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glEnable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(7);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawElements(GL_POINTS, 5, GL_UNSIGNED_INT, nullptr);
+            glEndTransformFeedback();
+            glDisable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(0);
+            glDisable(GL_RASTERIZER_DISCARD);
+            // The scatter upload has already populated the CPU shadow for
+            // the four captured records. Only the untouched tail may need a map.
+            {
+                BufferReadProbe probe;
+                glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 8 * sizeof(int), data.data());
+                if (probe.ObservesShadow(buffers[0])) EXPECT_EQ(probe.calls, 0u);
+            }
+            glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 8 * sizeof(int), 2 * sizeof(int), data.data() + 8);
+            for (int i = 0; i < 10; ++i)
+                EXPECT_EQ(data[i], i < 8 && !(i % 2) ? 10 + i / 2 : kPoison) << "word " << i;
+            glDeleteBuffers(2, buffers);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        }
+
+#if !defined(__ANDROID__)
+        TEST_F(XfbRepeatedCaptureScenario, EndingNativeCaptureDefersSynchronizationUntilReadback) {
+            if (!Ready()) GTEST_SKIP();
+            auto& gl = MobileGL::MG_Backend::gBackendFunctionsTable.GL;
+            if (!gl.EndTransformFeedback || !gl.ClientWaitSync) GTEST_SKIP();
+            const GLuint program = BuildCaptureProgram({{GL_VERTEX_SHADER, kPassthroughVertexSource}}, "vs_out_value");
+            ASSERT_NE(program, 0u) << m_buildLog;
+            static decltype(gl.ClientWaitSync) driverWait;
+            static unsigned waits;
+            driverWait = gl.ClientWaitSync;
+            waits = 0;
+            gl.ClientWaitSync = [](void* sync, GLbitfield flags, GLuint64 timeout) {
+                ++waits;
+                return driverWait(sync, flags, timeout);
+            };
+            const auto data = RunCaptureSpan(program, GL_POINTS, GL_POINTS, kInputVertices, kInputVertices);
+            gl.ClientWaitSync = driverWait;
+            EXPECT_EQ(waits, 0u);
+            EXPECT_TRUE(CapturedIs(data, {10, 11, 12, 13}));
+        }
+#endif
+
+        TEST_F(XfbRepeatedCaptureScenario, ScatteredGeometryCountsEmittedPointsAcrossQueryAndPauseBoundaries) {
+            if (!Ready() || !BackendHostsGeometry()) GTEST_SKIP();
+            const GLuint program = BuildCaptureProgram(
+                {{GL_VERTEX_SHADER, kPassthroughVertexSource}, {GL_GEOMETRY_SHADER, kPointAmplifyingGeometrySource}},
+                std::vector<const char*>{"gs_out_value", "gl_SkipComponents1"});
+            ASSERT_NE(program, 0u) << m_buildLog;
+            GLuint buffer = 0, query = 0;
+            glGenQueries(1, &query);
+            glGenBuffers(1, &buffer);
+            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+            std::vector<int> data(18, kPoison);
+            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, data.size() * sizeof(int), data.data(), GL_STATIC_COPY);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+            glUseProgram(program);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 0, 1);
+            glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+            glDrawArrays(GL_POINTS, 1, 1);
+            glPauseTransformFeedback();
+            glDrawArrays(GL_POINTS, 0, 1);
+            glResumeTransformFeedback();
+            glDrawArrays(GL_POINTS, 2, 1);
+            glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            glDrawArrays(GL_POINTS, 3, 1);
+            glEndTransformFeedback();
+            glDisable(GL_RASTERIZER_DISCARD);
+            GLuint written = 0;
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+            EXPECT_EQ(written, 4u);
+            glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, data.size() * sizeof(int), data.data());
+            for (int i = 0; i < 18; ++i)
+                EXPECT_EQ(data[i], i < 16 && !(i % 2) ? 10 + i / 4 : kPoison) << "word " << i;
+            glDeleteQueries(1, &query);
+            glDeleteBuffers(1, &buffer);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        }
 
         // THE REGRESSION GUARD FOR THE WHOLE FAMILY. Two geometry-stage captures in one
         // process with the conformance suite's own state reset between them; the assertion

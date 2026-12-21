@@ -161,16 +161,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     static_cast<SizeT>(MG_State::pGLContext->GetTransformFeedbackCapturedVertices());
                 const SizeT vertices = std::min<SizeT>(modeledVertices, xfb.scatterCapacityVertices);
                 if (packedStride == 0 || vertices == 0) {
-                    // The scatter path redirected the DRIVER's capture into the scratch buffer,
-                    // so bailing here leaves the application's buffers holding their pre-draw
-                    // bytes - a total data loss, not a no-op. The vertex count is the CPU model
-                    // (AccountTransformFeedbackPrimitives), which is 0 for any draw mode
-                    // CountPrimitivesForDraw does not know and for the instanced/indirect entry
-                    // points that never call it.
-                    MGLOG_E_ONCE("EndTransformFeedback: scattered capture discarded - packedStride=%zu, "
-                                 "CPU-modeled captured vertices=%zu, scratch capacity=%zu. The capture buffers keep "
-                                 "their pre-draw contents.",
-                                 packedStride, modeledVertices, xfb.scatterCapacityVertices);
+                    // Zero instances or a zero indirect count leave all destinations unchanged.
+                    xfb.targets.clear();
                     return;
                 }
 
@@ -182,20 +174,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     return;
                 }
 
-                // One staged copy per destination buffer: start from what the application had
-                // (the shadow is authoritative - uploads go shadow -> ES, and previous captures
-                // were mirrored back into it), patch the captured varyings in, then push the
-                // whole range down once.
+                // Preserve skipped components without reading or uploading the untouched tail.
                 for (SizeT targetIndex = 0; targetIndex < xfb.targets.size(); ++targetIndex) {
                     const auto& target = xfb.targets[targetIndex];
                     // By BUFFER index, not by position in the compacted list - see XfbCaptureTarget.
                     const SizeT stride = layout->Strides[target.bufferIndex];
-                    if (stride == 0) continue;
-                    const SizeT rangeBytes = target.end - target.start;
-                    Vector<Uint8> staged(rangeBytes);
+                    if (stride == 0 || target.end <= target.start) continue;
+                    const SizeT rangeBytes = std::min<SizeT>(vertices, (target.end - target.start) / stride) * stride;
                     const auto& buffer = target.buffer;
-                    const auto* bytes = BufferImpl::ReadBufferBytes(buffer.get());
+                    if (!rangeBytes || !buffer || !buffer->SyncGpuWrites(target.start, rangeBytes)) continue;
+                    const auto* bytes = buffer->MappedData();
                     if (!bytes) continue;
+                    Vector<Uint8> staged(rangeBytes);
                     Memcpy(staged.data(), bytes + target.start, rangeBytes);
 
                     for (const auto& varying : layout->Varyings) {
@@ -215,8 +205,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
                         resource && !resource->persistentMapped) {
                         buffer->WritebackFromBackend({staged.data(), rangeBytes}, target.start);
                         resource->syncedChangeSerial = buffer->GetChangeSerial();
+                    } else {
+                        buffer->MarkGpuWritten();
                     }
-                    buffer->MarkGpuWritten();
                     BufferImpl::BindBufferId(BufferImpl::TempBufferTarget, g_scatterBufferId);
                 }
                 g_GLESFuncs.glUnmapBuffer(BufferImpl::TempBufferTarget);
@@ -279,6 +270,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                              MG_Util::ConvertGLEnumToString(endError).c_str());
             }
             if (xfb.scattered) {
+                if (const auto& counter = xfb.scatterLayout->Counter) {
+                    SuspendScatterCount(counter);
+                    Uint64 primitives = 0;
+                    if (ReadScatterCount(counter, primitives)) {
+                        const Uint64 width = xfb.primitiveMode == GL_TRIANGLES ? 3
+                                             : xfb.primitiveMode == GL_LINES   ? 2
+                                                                               : 1;
+                        const Uint64 captured =
+                            std::min<Uint64>(primitives, xfb.scatterCapacityVertices / width) * width;
+                        MG_State::pGLContext->SetTransformFeedbackCapturedVertices(captured);
+                    }
+                }
                 ScatterCapturedRecords(xfb);
                 xfb.scattered = false;
                 xfb.scatterLayout.reset();
@@ -294,12 +297,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // pause; the flag above is what holds the deferred Begin back until the resume.
             if (!xfb.started || g_GLESFuncs.glPauseTransformFeedback == nullptr) return;
             g_GLESFuncs.glPauseTransformFeedback();
+            if (xfb.scattered && xfb.scatterLayout->Counter) SuspendScatterCount(xfb.scatterLayout->Counter);
         }
 
         void ResumeTransformFeedback() {
             auto& xfb = CurrentXfb();
             xfb.paused = false;
             if (!xfb.started || g_GLESFuncs.glResumeTransformFeedback == nullptr) return;
+            if (xfb.scattered && xfb.scatterLayout->Counter) ResumeScatterCount(xfb.scatterLayout->Counter);
             g_GLESFuncs.glResumeTransformFeedback();
         }
 

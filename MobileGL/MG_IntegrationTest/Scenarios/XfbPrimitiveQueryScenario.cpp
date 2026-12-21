@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_IntegrationTest/Scenarios/XfbPrimitiveQueryScenario.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -205,6 +206,30 @@ void main() {
             GLuint m_vbo = 0;
             GLuint m_queries[2] = {0, 0};
         };
+
+        TEST_F(XfbPrimitiveQueryScenario, MixedDrawsAndPartialReadsPreserveEveryRecord) {
+            if (!Ready()) GTEST_SKIP();
+            const GLuint capture = MakeCaptureBuffer(4);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glUseProgram(m_program);
+            glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, m_queries[0]);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 0, 2);
+            glDrawArraysInstanced(GL_POINTS, 2, 1, 2);
+            glEndTransformFeedback();
+            glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            glDisable(GL_RASTERIZER_DISCARD);
+            GLuint written = 0;
+            glGetQueryObjectuiv(m_queries[0], GL_QUERY_RESULT, &written);
+            EXPECT_EQ(written, 4u);
+            for (int slot : {3, 0, 2, 1}) {
+                float vertex[kFloatsPerVertex]{};
+                glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, slot * kBytesPerVertex, kBytesPerVertex, vertex);
+                EXPECT_TRUE(CapturedVertexIs(vertex, slot == 3 ? 2 : slot));
+            }
+            glDeleteBuffers(1, &capture);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        }
 
         // The negative control: the buffer holds every point the draw produces, so both
         // targets must report the same 4. A "written" that is really the generated count

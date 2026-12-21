@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Impl/GLImpl/Query/GL_Query.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -12,12 +13,9 @@
 #include <MG_Backend/BackendObjects.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/ErrorState/ErrorInfo.h>
-// CONTRACT-P5.md §7 / ID-14: a null check on a GLFunctionsTable slot may not survive into the
-// client under split - it becomes a caps-mirror read, whatever class the slot itself is in.
-// The two macros carry that rule; in a pull build each expands to exactly the check it replaced.
 
-namespace MobileGL::MG_Impl::GLImpl {
-    namespace {
+namespace MobileGL::MG_State::GLState {
+    struct QueryState {
         // Frontend query object (GL_ARB_timer_query): wraps an optional backend
         // timer-query handle. A null backend handle (backend has no timer-query
         // support, timer queries are disabled by config, or the backend could
@@ -37,35 +35,45 @@ namespace MobileGL::MG_Impl::GLImpl {
             // The transform feedback primitive counter matching this query's target, at
             // BeginQuery time.
             Uint64 counterSnapshot = 0;
-            // Capture-draw counters at BeginQuery time: how many capture draws the CPU
-            // accounting had reproduced exactly, and how many of those it could not (a
-            // geometry stage amplifies). Their deltas decide whether the CPU result may
-            // stand in for the backend's.
+            // Only a fully accounted span can substitute the CPU counter for the GPU result.
             Uint64 accountedCaptureDrawSnapshot = 0;
-            Uint64 geometryCaptureDrawSnapshot = 0;
+            Uint64 unaccountedDrawSnapshot = 0;
         };
 
-        // Query calls may arrive from any thread (launchers migrate the context
-        // across JVM threads), so the live-object registry is mutex-guarded,
-        // like the sync-object registry in GL_Sync.cpp. Entries left at process
-        // shutdown are simply dropped; their backend handles die with the
-        // backend.
+        UnorderedMap<GLuint, QueryObject> objects;
+        GLuint nextId = 1;
+        GLuint timeElapsed = 0;
+        GLuint primitivesWritten = 0;
+        GLuint primitivesGenerated = 0;
+        GLuint samplesPassed = 0;
+        UnorderedMap<GLenum, GLuint> pipelineStatistics;
+
+        ~QueryState() {
+            if (auto release = MG_Backend::gBackendFunctionsTable.GL.DeleteBackendQuery) {
+                for (auto& [_, query] : objects)
+                    if (query.backendHandle) release(query.backendHandle);
+            }
+        }
+    };
+} // namespace MobileGL::MG_State::GLState
+
+namespace MobileGL::MG_Impl::GLImpl {
+    namespace {
+        using QueryState = MG_State::GLState::QueryState;
+        using QueryObject = QueryState::QueryObject;
         std::mutex g_queryObjectsMutex;
-        UnorderedMap<GLuint, QueryObject*> g_liveQueryObjects;
-        // Monotonically increasing id allocator; ids are valid query objects
-        // immediately after GenQueries.
-        GLuint g_nextQueryId = 1;
-        // Id of the query currently active on GL_TIME_ELAPSED (0 = none).
-        GLuint g_activeTimeElapsedQueryId = 0;
-        // Ids of the queries active on the transform feedback targets (0 = none).
-        GLuint g_activePrimitivesWrittenQueryId = 0;
-        GLuint g_activePrimitivesGeneratedQueryId = 0;
-        // Id of the query active on GL_SAMPLES_PASSED (0 = none).
-        GLuint g_activeSamplesPassedQueryId = 0;
-        // Ids of the queries active on the GL_ARB_pipeline_statistics_query targets, one slot per
-        // target (0 = none). A map rather than a field per target: the eleven behave identically
-        // and none of them has any state beyond "which object is counting".
-        UnorderedMap<GLenum, GLuint> g_activePipelineStatisticsQueryIds;
+        Vector<WeakPtr<MG_State::GLState::GLContext>> g_queryContexts;
+
+        // Query objects are context-local even when buffers and syncs are shared.
+        QueryState& Queries() {
+            auto& state = MG_State::pGLContext->Queries();
+            if (!state) {
+                state = MakeShared<QueryState>();
+                std::erase_if(g_queryContexts, [](const auto& context) { return context.expired(); });
+                g_queryContexts.emplace_back(MG_State::pGLContext.Shared());
+            }
+            return *state;
+        }
 
         // Whether MobileGL puts GL_ARB_tessellation_shader in its extension string. Read from the
         // ADVERTISED list rather than from a capability bit for the same reason
@@ -127,38 +135,11 @@ namespace MobileGL::MG_Impl::GLImpl {
             MG_State::pGLContext->RecordError(code, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", function, message));
         }
 
-        // The by-buffer query getters write the result into a buffer object instead of client
-        // memory. Everything about the query itself - the name, whether it is still active, the
-        // parameter - is checked by GetQueryObjectValue; what is left is the destination, so this
-        // resolves the buffer and confirms the write lands inside it (GL 4.6 core 4.2.1).
-        Bool ResolveQueryResultDestination(GLuint buffer, GLintptr offset, SizeT writeSize, const char* function,
-                                           SharedPtr<MG_State::GLState::BufferObject>& outBuffer) {
-            if (offset < 0) {
-                RecordQueryError(ErrorCode::InvalidValue, function, "Offset cannot be negative.");
-                return false;
-            }
-            if (!MG_State::pGLContext->ValidateBufferObject(buffer)) {
-                RecordQueryError(ErrorCode::InvalidOperation, function, "Buffer object does not exist.");
-                return false;
-            }
-            auto bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
-            if (!bufferObject) {
-                RecordQueryError(ErrorCode::InvalidOperation, function, "Buffer object does not exist.");
-                return false;
-            }
-            if (static_cast<SizeT>(offset) + writeSize > bufferObject->GetSize()) {
-                RecordQueryError(ErrorCode::InvalidOperation, function,
-                                 "The query result does not fit in the buffer object at this offset.");
-                return false;
-            }
-            outBuffer = bufferObject;
-            return true;
-        }
-
         // Callers must hold g_queryObjectsMutex.
         QueryObject* FindQueryObjectLocked(GLuint id) {
-            const auto it = g_liveQueryObjects.find(id);
-            return it != g_liveQueryObjects.end() ? it->second : nullptr;
+            auto& objects = Queries().objects;
+            const auto it = objects.find(id);
+            return it != objects.end() ? &it->second : nullptr;
         }
 
         // Callers must hold g_queryObjectsMutex. Releases the backend handle
@@ -184,7 +165,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
             queryObject->active = false;
             queryObject->ended = true;
-            g_activeTimeElapsedQueryId = 0;
+            Queries().timeElapsed = 0;
         }
 
         // The CPU accounting counter a transform feedback query target reads: what the capture
@@ -212,14 +193,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         //     whether or not a capture is active, and the accounting only ever sees capture
         //     draws, so the backend's counter is the more complete answer there;
         //   * the span was fully accounted: at least one capture draw reached the accounting
-        //     (the instanced, indirect and multi-draw entry points do not call it at all, so a
-        //     span made of those is invisible to it) and none of them amplified through a
-        //     geometry stage, which the CPU cannot model.
+        //     and no draw required driver-side counting.
         Bool PrefersCpuTransformFeedbackResult(const QueryObject* queryObject) {
             if (!MG_Backend::gBackendFunctionsTable.GL.PrefersCpuXfbPrimitiveAccounting) return false;
             if (queryObject->target != GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) return false;
-            if (MG_State::pGLContext->GetTransformFeedbackGeometryCaptureDraws() !=
-                queryObject->geometryCaptureDrawSnapshot) {
+            if (MG_State::pGLContext->GetTransformFeedbackUnaccountedDraws() != queryObject->unaccountedDrawSnapshot) {
                 return false;
             }
             return MG_State::pGLContext->GetTransformFeedbackAccountedCaptureDraws() !=
@@ -258,8 +236,10 @@ namespace MobileGL::MG_Impl::GLImpl {
                 }
                 Uint64 result = 0;
                 const auto getQueryResult64 = MG_Backend::gBackendFunctionsTable.GL.GetQueryResult64;
+                const auto available = MG_Backend::gBackendFunctionsTable.GL.IsQueryResultAvailable;
                 if (queryObject->backendHandle && getQueryResult64 &&
-                    !getQueryResult64(queryObject->backendHandle, /*wait=*/false, &result)) {
+                    ((available && !available(queryObject->backendHandle)) ||
+                     !getQueryResult64(queryObject->backendHandle, /*wait=*/false, &result))) {
                     // Not ready. The whole point of the no-wait form is that the caller's
                     // destination keeps whatever it already held.
                     if (outValueProduced) *outValueProduced = false;
@@ -333,18 +313,43 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
 
         template <typename T>
-        void GetQueryBufferObject(GLuint id, GLuint buffer, GLenum pname, GLintptr offset, const char* function) {
-            SharedPtr<MG_State::GLState::BufferObject> bufferObject;
-            if (!ResolveQueryResultDestination(buffer, offset, sizeof(T), function, bufferObject)) return;
-
+        void ReadQuery(GLuint id, GLenum pname, T* params, const SharedPtr<MG_State::GLState::BufferObject>& buffer,
+                       GLintptr offset, const char* function) {
+            if (buffer &&
+                (offset < 0 || static_cast<SizeT>(offset) + sizeof(T) > buffer->GetSize() ||
+                 (buffer->IsMapped() && !(buffer->GetMappingAccess() & BufferMappingAccessBit::Persistent)))) {
+                RecordQueryError(ErrorCode::InvalidOperation, function, "Invalid query buffer destination.");
+                return;
+            }
             Uint64 value = 0;
-            Bool valueProduced = false;
-            if (!GetQueryObjectValue(id, pname, function, value, &valueProduced)) return;
-            // GL_QUERY_RESULT_NO_WAIT on a result that has not landed writes nothing at all.
-            if (!valueProduced) return;
+            Bool produced = false;
+            if (!GetQueryObjectValue(id, pname, function, value, &produced) || !produced) return;
+            if constexpr (std::is_same_v<T, GLint>) value = std::min<Uint64>(value, INT_MAX);
+            T result = static_cast<T>(value);
+            if (buffer)
+                buffer->UploadSubData({&result, sizeof(T)}, static_cast<SizeT>(offset));
+            else if (params)
+                *params = result;
+        }
 
-            const T narrowed = static_cast<T>(value);
-            bufferObject->UploadSubData({const_cast<T*>(&narrowed), sizeof(T)}, static_cast<SizeT>(offset));
+        template <typename T>
+        void GetQueryBufferObject(GLuint id, GLuint buffer, GLenum pname, GLintptr offset, const char* function) {
+            if (offset < 0) {
+                RecordQueryError(ErrorCode::InvalidValue, function, "Offset cannot be negative.");
+                return;
+            }
+            const auto& object = MG_State::pGLContext->GetBufferObject(buffer);
+            if (!object) {
+                RecordQueryError(ErrorCode::InvalidOperation, function, "Buffer object does not exist.");
+                return;
+            }
+            ReadQuery<T>(id, pname, nullptr, object, offset, function);
+        }
+
+        template <typename T>
+        void GetQueryObject(GLuint id, GLenum pname, T* params, const char* function) {
+            const auto& buffer = MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::Query).GetBoundObject();
+            ReadQuery(id, pname, params, buffer, reinterpret_cast<GLintptr>(params), function);
         }
     } // namespace
 
@@ -358,10 +363,12 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
         for (GLsizei i = 0; i < n; ++i) {
-            const GLuint id = g_nextQueryId++;
-            auto* queryObject = new QueryObject;
+            auto& state = Queries();
+            while (!state.nextId || state.objects.find(state.nextId) != state.objects.end())
+                ++state.nextId;
+            const GLuint id = state.nextId++;
+            auto* queryObject = &state.objects[id];
             queryObject->id = id;
-            g_liveQueryObjects[id] = queryObject;
             ids[i] = id;
         }
     }
@@ -391,12 +398,14 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
         for (GLsizei i = 0; i < n; ++i) {
-            const GLuint id = g_nextQueryId++;
-            auto* queryObject = new QueryObject;
+            auto& state = Queries();
+            while (!state.nextId || state.objects.find(state.nextId) != state.objects.end())
+                ++state.nextId;
+            const GLuint id = state.nextId++;
+            auto* queryObject = &state.objects[id];
             queryObject->id = id;
             queryObject->target = target;
             queryObject->created = true;
-            g_liveQueryObjects[id] = queryObject;
             ids[i] = id;
         }
     }
@@ -411,11 +420,12 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
         for (GLsizei i = 0; i < n; ++i) {
-            const auto it = g_liveQueryObjects.find(ids[i]);
-            if (it == g_liveQueryObjects.end()) {
+            auto& objects = Queries().objects;
+            const auto it = objects.find(ids[i]);
+            if (it == objects.end()) {
                 continue; // unknown ids are silently ignored
             }
-            QueryObject* queryObject = it->second;
+            QueryObject* queryObject = &it->second;
             if (queryObject->active) {
                 // Implicitly end before deletion, releasing the matching active slot.
                 if (queryObject->target == GL_SAMPLES_PASSED || queryObject->target == GL_ANY_SAMPLES_PASSED ||
@@ -425,16 +435,19 @@ namespace MobileGL::MG_Impl::GLImpl {
                         endOcclusionQuery(queryObject->backendHandle);
                     }
                     queryObject->active = false;
-                    g_activeSamplesPassedQueryId = 0;
+                    Queries().samplesPassed = 0;
                 } else if (IsPipelineStatisticsQueryTarget(queryObject->target)) {
                     queryObject->active = false;
-                    g_activePipelineStatisticsQueryIds[queryObject->target] = 0;
+                    Queries().pipelineStatistics[queryObject->target] = 0;
                 } else if (queryObject->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ||
                            queryObject->target == GL_PRIMITIVES_GENERATED) {
+                    if (const auto end = MG_Backend::gBackendFunctionsTable.GL.EndXfbPrimitivesQuery;
+                        end && queryObject->backendHandle)
+                        end(queryObject->backendHandle);
                     queryObject->active = false;
-                    (queryObject->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
-                         ? g_activePrimitivesWrittenQueryId
-                         : g_activePrimitivesGeneratedQueryId) = 0;
+                    (queryObject->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? Queries().primitivesWritten
+                                                                                     : Queries().primitivesGenerated) =
+                        0;
                 } else {
                     EndTimeElapsedQueryLocked(queryObject);
                 }
@@ -445,8 +458,7 @@ namespace MobileGL::MG_Impl::GLImpl {
                 }
                 queryObject->backendHandle = nullptr;
             }
-            g_liveQueryObjects.erase(it);
-            delete queryObject;
+            objects.erase(it);
         }
     }
 
@@ -487,11 +499,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         GLuint& activeQueryId =
             isPipelineStatisticsQuery
-                ? g_activePipelineStatisticsQueryIds[target]
+                ? Queries().pipelineStatistics[target]
                 : (isTransformFeedbackQuery
-                       ? (target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? g_activePrimitivesWrittenQueryId
-                                                                             : g_activePrimitivesGeneratedQueryId)
-                       : (isOcclusionQuery ? g_activeSamplesPassedQueryId : g_activeTimeElapsedQueryId));
+                       ? (target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? Queries().primitivesWritten
+                                                                             : Queries().primitivesGenerated)
+                       : (isOcclusionQuery ? Queries().samplesPassed : Queries().timeElapsed));
         if (activeQueryId != 0) {
             RecordQueryError(ErrorCode::InvalidOperation, __FUNCTION__, "A query is already active on this target.");
             return;
@@ -523,7 +535,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             queryObject->counterSnapshot = TransformFeedbackCounterForTarget(target);
             queryObject->accountedCaptureDrawSnapshot =
                 MG_State::pGLContext->GetTransformFeedbackAccountedCaptureDraws();
-            queryObject->geometryCaptureDrawSnapshot = MG_State::pGLContext->GetTransformFeedbackGeometryCaptureDraws();
+            queryObject->unaccountedDrawSnapshot = MG_State::pGLContext->GetTransformFeedbackUnaccountedDraws();
         } else if (isOcclusionQuery) {
             queryObject->backendHandle = MG_Backend::gBackendFunctionsTable.GL.BeginOcclusionQuery();
         } else {
@@ -549,11 +561,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
         GLuint& activeQueryId =
             isPipelineStatisticsQuery
-                ? g_activePipelineStatisticsQueryIds[target]
+                ? Queries().pipelineStatistics[target]
                 : (isTransformFeedbackQuery
-                       ? (target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? g_activePrimitivesWrittenQueryId
-                                                                             : g_activePrimitivesGeneratedQueryId)
-                       : (isOcclusionQuery ? g_activeSamplesPassedQueryId : g_activeTimeElapsedQueryId));
+                       ? (target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? Queries().primitivesWritten
+                                                                             : Queries().primitivesGenerated)
+                       : (isOcclusionQuery ? Queries().samplesPassed : Queries().timeElapsed));
         if (activeQueryId == 0) {
             RecordQueryError(ErrorCode::InvalidOperation, __FUNCTION__, "No query is active on this target.");
             return;
@@ -698,14 +710,17 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
         }
 
-        // Resolved ONCE, here, and by WAITING even for the _NO_WAIT modes: the spec lets those
-        // render instead of stalling, so always waiting is conforming and is the only choice that
-        // gives the whole block one deterministic verdict. Reading it per command instead would
-        // let a result that lands mid-block change the answer half way through.
+        // Resolve once for the whole block. An unavailable NO_WAIT predicate lets
+        // rendering proceed, including in inverted modes.
+        const Bool noWait = mode == GL_QUERY_NO_WAIT || mode == GL_QUERY_BY_REGION_NO_WAIT ||
+                            mode == GL_QUERY_NO_WAIT_INVERTED || mode == GL_QUERY_BY_REGION_NO_WAIT_INVERTED;
         Uint64 samplesPassed = 0;
-        if (!GetQueryObjectValue(id, GL_QUERY_RESULT, __FUNCTION__, samplesPassed)) return;
+        Bool produced = false;
+        if (!GetQueryObjectValue(id, noWait ? GL_QUERY_RESULT_NO_WAIT : GL_QUERY_RESULT, __FUNCTION__, samplesPassed,
+                                 &produced))
+            return;
         const Bool passed = samplesPassed != 0;
-        MG_State::pGLContext->BeginConditionalRender(id, mode, inverted ? passed : !passed);
+        MG_State::pGLContext->BeginConditionalRender(id, mode, produced && (inverted ? passed : !passed));
     }
 
     void EndConditionalRender() {
@@ -725,23 +740,23 @@ namespace MobileGL::MG_Impl::GLImpl {
             const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
             switch (target) {
             case GL_TIME_ELAPSED:
-                *params = static_cast<GLint>(g_activeTimeElapsedQueryId);
+                *params = static_cast<GLint>(Queries().timeElapsed);
                 break;
             case GL_SAMPLES_PASSED:
             case GL_ANY_SAMPLES_PASSED:
             case GL_ANY_SAMPLES_PASSED_CONSERVATIVE:
-                *params = static_cast<GLint>(g_activeSamplesPassedQueryId);
+                *params = static_cast<GLint>(Queries().samplesPassed);
                 break;
             case GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN:
-                *params = static_cast<GLint>(g_activePrimitivesWrittenQueryId);
+                *params = static_cast<GLint>(Queries().primitivesWritten);
                 break;
             case GL_PRIMITIVES_GENERATED:
-                *params = static_cast<GLint>(g_activePrimitivesGeneratedQueryId);
+                *params = static_cast<GLint>(Queries().primitivesGenerated);
                 break;
             default:
                 if (IsPipelineStatisticsQueryTarget(target)) {
-                    const auto it = g_activePipelineStatisticsQueryIds.find(target);
-                    *params = it != g_activePipelineStatisticsQueryIds.end() ? static_cast<GLint>(it->second) : 0;
+                    const auto it = Queries().pipelineStatistics.find(target);
+                    *params = it != Queries().pipelineStatistics.end() ? static_cast<GLint>(it->second) : 0;
                 } else {
                     *params = 0;
                 }
@@ -799,40 +814,19 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void GetQueryObjectiv(GLuint id, GLenum pname, GLint* params) {
-        Uint64 value = 0;
-        Bool valueProduced = false;
-        if (!GetQueryObjectValue(id, pname, __FUNCTION__, value, &valueProduced) || !valueProduced || !params) {
-            return;
-        }
-        constexpr Uint64 kMaxInt = static_cast<Uint64>(INT_MAX);
-        *params = value > kMaxInt ? INT_MAX : static_cast<GLint>(value);
+        GetQueryObject(id, pname, params, __FUNCTION__);
     }
 
     void GetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) {
-        Uint64 value = 0;
-        Bool valueProduced = false;
-        if (!GetQueryObjectValue(id, pname, __FUNCTION__, value, &valueProduced) || !valueProduced || !params) {
-            return;
-        }
-        *params = static_cast<GLuint>(value & 0xFFFFFFFFull);
+        GetQueryObject(id, pname, params, __FUNCTION__);
     }
 
     void GetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params) {
-        Uint64 value = 0;
-        Bool valueProduced = false;
-        if (!GetQueryObjectValue(id, pname, __FUNCTION__, value, &valueProduced) || !valueProduced || !params) {
-            return;
-        }
-        *params = static_cast<GLint64>(value);
+        GetQueryObject(id, pname, params, __FUNCTION__);
     }
 
     void GetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params) {
-        Uint64 value = 0;
-        Bool valueProduced = false;
-        if (!GetQueryObjectValue(id, pname, __FUNCTION__, value, &valueProduced) || !valueProduced || !params) {
-            return;
-        }
-        *params = static_cast<GLuint64>(value);
+        GetQueryObject(id, pname, params, __FUNCTION__);
     }
 
     namespace {
@@ -885,37 +879,14 @@ namespace MobileGL::MG_Impl::GLImpl {
     }
 
     void DestroyAllQueryObjects() {
-        // Detach the registry under the lock, release outside it - same discipline
-        // (and the same accepted teardown race) as DestroyAllSyncObjects. Without
-        // this drain, every query the app left undeleted survived full library
-        // teardown in the process-global registry: the objects and their backend
-        // wrappers leaked across Destroy/Initialize cycles, stale ids kept
-        // answering IsQuery == GL_TRUE in the re-initialized library, and a later
-        // glDeleteQueries could hand the OLD backend's handle to a DIFFERENT
-        // backend's DeleteBackendQuery, which casts it to the wrong wrapper type.
-        UnorderedMap<GLuint, QueryObject*> orphans;
+        // Drop backend handles before the function table is replaced, including contexts
+        // still held by an EGL thread or a test fixture.
+        Vector<SharedPtr<QueryState>> retired;
         {
-            const std::lock_guard<std::mutex> lock(g_queryObjectsMutex);
-            orphans.swap(g_liveQueryObjects);
-            g_activeTimeElapsedQueryId = 0;
-            g_activePrimitivesWrittenQueryId = 0;
-            g_activePrimitivesGeneratedQueryId = 0;
-            g_activeSamplesPassedQueryId = 0;
+            const std::lock_guard lock(g_queryObjectsMutex);
+            for (const auto& weak : g_queryContexts)
+                if (auto context = weak.lock()) retired.push_back(Move(context->Queries()));
+            g_queryContexts.clear();
         }
-        if (orphans.empty()) {
-            return;
-        }
-        // Backend handles must be released by the backend that created them, so
-        // this runs while the function table is still populated. Both backends'
-        // DeleteBackendQuery are generation-guarded, so a handle whose renderer
-        // or ES context is already gone frees only the wrapper.
-        const auto deleteBackendQuery = MG_Backend::gBackendFunctionsTable.GL.DeleteBackendQuery;
-        for (const auto& [_, queryObject] : orphans) {
-            if (deleteBackendQuery && queryObject->backendHandle) {
-                deleteBackendQuery(queryObject->backendHandle);
-            }
-            delete queryObject;
-        }
-        MGLOG_D("DestroyAllQueryObjects: reclaimed %zu query object(s) the app left undeleted", orphans.size());
     }
 } // namespace MobileGL::MG_Impl::GLImpl

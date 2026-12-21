@@ -8,6 +8,7 @@
 // End of Source File Header
 
 #include "DirectGLESInternal.h"
+#include <MG_State/GLState/PrimitiveCount.h>
 
 namespace MobileGL::MG_Backend::DirectGLES {
     using MG_State::GLState::BufferObject;
@@ -16,15 +17,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return MG_State::pGLContext->GetBufferBindingSlot(target).GetBoundObject().get();
         }
 
-        const Uint8* ResolveIndirectCommandBytes(const void* indirect, SizeT requiredBytes, const char* label) {
+        BufferObject* ResolveIndirectBuffer(const void* indirect, SizeT requiredBytes, const char* label) {
             auto* buffer = BoundIndirectBuffer();
             const SizeT offset = reinterpret_cast<SizeT>(indirect);
             if (!buffer || offset > buffer->GetSize() || requiredBytes > buffer->GetSize() - offset) {
                 MGLOG_E_ONCE("%s skipped: invalid GL_DRAW_INDIRECT_BUFFER binding or range", label);
                 return nullptr;
             }
-            const auto* bytes = buffer->MappedData();
-            return bytes ? bytes + offset : nullptr;
+            return buffer;
         }
     } // namespace
 
@@ -209,42 +209,44 @@ namespace MobileGL::MG_Backend::DirectGLES {
         return g_GLESCapabilities.SupportsDrawIndirect;
     }
 
-    // P8-C: the command bytes an indirect executor is about to CONSUME on the CPU, made current.
-    // Consumed means: every field on the CPU path (no native indirect), or on the native path the
-    // uniforms fed from the command - gl_BaseVertex whenever the program reads it, and
-    // gl_BaseInstance when the program reads it without the mg_IndirectParams storage view that
-    // would give it the GPU's word. A native draw that feeds neither reads nothing and keeps its
-    // pointer, so a compute-culled indirect buffer drawn every frame costs no readback.
-    static const Uint8* CurrentIndirectCommandBytes(BufferObject* buffer, const Uint8* commandBytes,
-                                                    SizeT commandOffset, Bool useNative, Bool indexed) {
-        if (!buffer) return commandBytes;
-        if (useNative) {
-            const auto program = GetCurrentBackendProgram();
-            if (program == nullptr) return commandBytes;
-            const Bool baseVertexFromCpu = indexed && program->ReadsBaseVertex();
-            const Bool baseInstanceFromCpu = program->GetIndirectParamsBinding() < 0 && program->ReadsBaseInstance();
-            if (!baseVertexFromCpu && !baseInstanceFromCpu) return commandBytes;
-        }
-        const auto* base = BufferImpl::ReadBufferBytes(buffer);
-        return base != nullptr ? base + commandOffset : commandBytes;
+    // Only the CPU fallback and shader parameters without a GPU view need host bytes.
+    template <typename Command>
+    static const Uint8* ReadIndirectCommands(BufferObject& buffer, SizeT offset, GLsizei count, GLsizei stride) {
+        const SizeT size = static_cast<SizeT>(count - 1) * stride + sizeof(Command);
+        if (!buffer.SyncGpuWrites(offset, size)) return nullptr;
+        const auto* bytes = buffer.MappedData();
+        return bytes ? bytes + offset : nullptr;
     }
 
-    // Runs an (indexed) indirect multi-draw. When a GL_DRAW_INDIRECT_BUFFER is bound the draws
-    // execute natively on the GPU so commands written by compute shaders (e.g. Flywheel's
-    // culling pipeline updating instanceCount) are honored; the CPU shadow is still consulted
-    // for the per-command baseInstance, which is CPU-authored, to feed the mg_BaseInstance
-    // shader emulation. Without GL_EXT_base_instance a non-zero baseInstance in the command is
-    // technically undefined in ES; mobile drivers ignore the reserved word, instanced-array
-    // fetches were never baseInstance-offset here anyway, and the CPU fallback cannot see
-    // GPU-written command fields at all - so native is never worse. ANGLE-on-Vulkan instead
-    // leaks the word into gl_InstanceID (it becomes vkCmdDrawIndexedIndirect's firstInstance);
-    // the shader rewrite compensates by rebasing gl_InstanceID during these draws when
-    // IndirectDrawInstanceIdIncludesBaseInstance is set (PromoteDrawParameterGlobalsToUniforms).
-    // Only client-memory commands take the CPU per-command loop.
-    static void ExecuteIndexedIndirectCommands(GLenum mode, GLenum type, SizeT indexSize, const Uint8* commandBytes,
-                                               SizeT commandOffset,
-                                               GLsizei drawcount, GLsizei stride, const char* label) {
-        (void)label;
+    // Only a scattered capture needs the number of records on the CPU. Native
+    // captures and ordinary indirect draws stay entirely on the GPU.
+    static Bool NeedsScatterCount() {
+        const auto& context = *MG_State::pGLContext;
+        if (!context.IsTransformFeedbackActive() || context.IsTransformFeedbackPaused()) return false;
+        const auto& xfb = XfbImpl::CurrentXfb();
+        return xfb.started && xfb.scattered && !xfb.scatterLayout->Counter;
+    }
+
+    template <typename Command>
+    static void AccountIndirectCapture(GLenum mode, const Uint8* bytes, GLsizei draws, GLsizei stride) {
+        const auto& xfb = XfbImpl::CurrentXfb();
+        const Uint64 width = xfb.primitiveMode == GL_TRIANGLES ? 3 : xfb.primitiveMode == GL_LINES ? 2 : 1;
+        const Uint64 used = MG_State::pGLContext->GetTransformFeedbackCapturedVertices();
+        if (used >= xfb.scatterCapacityVertices) return;
+        const Uint64 capacity = (xfb.scatterCapacityVertices - used) / width;
+        Uint64 written = 0;
+        for (GLsizei i = 0; i < draws && written < capacity; ++i) {
+            Command cmd{};
+            std::memcpy(&cmd, bytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
+            const Uint64 primitives = MG_State::GLState::CountPrimitivesForDraw(mode, cmd.count) * cmd.instanceCount;
+            written += std::min(primitives, capacity - written);
+        }
+        if (written) MG_State::pGLContext->AddTransformFeedbackCapturedVertices(written * width);
+    }
+
+    static void ExecuteIndexedIndirectCommands(GLenum mode, GLenum type, BufferObject* buffer, SizeT commandOffset,
+                                               GLsizei drawcount, GLsizei stride) {
+        if (drawcount <= 0) return;
         // An indirect command's firstIndex/count live in GPU memory, so the substitution has
         // to rewrite the whole element array buffer rather than this draw's range - which is
         // exactly what it does when no CPU-known count is handed to it. Held for the whole
@@ -253,19 +255,23 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // firstIndex counts ELEMENTS, so it survives a widened copy untouched; what does not
         // survive is the type and the element size, which are re-taken from the substitution
         // below for both the native and the CPU-unrolled path.
-        const ScopedRestartIndexSubstitution restart(type, /*count=*/0, /*indices=*/nullptr);
+        const ScopedRestartIndexSubstitution restart(type, Nullopt, nullptr);
         if (!restart.DrawIsValid()) return;
         type = restart.IndexType();
-        indexSize = MG_Util::GetGLTypeSize(type);
-        auto* buffer = BoundIndirectBuffer();
-        const Bool useNative = buffer != nullptr && SupportsNativeIndirectDraws();
-        commandBytes = CurrentIndirectCommandBytes(buffer, commandBytes, commandOffset, useNative,
-                                                   /*indexed=*/true);
+        const SizeT indexSize = MG_Util::GetGLTypeSize(type);
+        const Bool useNative = SupportsNativeIndirectDraws();
+        const auto backendProgram = useNative ? GetCurrentBackendProgram() : nullptr;
+        const Int paramsBinding = backendProgram ? backendProgram->GetIndirectParamsBinding() : -1;
+        const Bool feedBaseInstance = backendProgram && paramsBinding < 0 && backendProgram->ReadsBaseInstance();
+        const Bool feedBaseVertex = backendProgram && backendProgram->ReadsBaseVertex();
+        const Uint8* commandBytes = nullptr;
+        const Bool scatter = NeedsScatterCount();
+        if (!useNative || feedBaseInstance || feedBaseVertex || scatter) {
+            commandBytes = ReadIndirectCommands<DrawElementsIndirectCommand>(*buffer, commandOffset, drawcount, stride);
+            if (!commandBytes) return;
+            if (scatter) AccountIndirectCapture<DrawElementsIndirectCommand>(mode, commandBytes, drawcount, stride);
+        }
         if (useNative) {
-            // gl_BaseInstance must observe GPU-written command fields; expose the indirect
-            // buffer to the program's mg_IndirectParams SSBO view and address it per draw.
-            const auto backendProgram = GetCurrentBackendProgram();
-            const Int paramsBinding = backendProgram ? backendProgram->GetIndirectParamsBinding() : -1;
             if (paramsBinding >= 0) {
                 auto* resource = BufferImpl::EnsureBufferResource(buffer);
                 if (resource && resource->id != 0) {
@@ -273,28 +279,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
                                                      resource->id);
                 }
             }
-            // gl_BaseVertex has no SSBO view of its own: the command's baseVertex word is read
-            // from the CPU shadow, so a command whose baseVertex a compute shader wrote this
-            // frame is not observable here (baseInstance is, through the view above). Feeding
-            // the stale-but-usually-correct shadow beats leaving the uniform at the previous
-            // draw's value, which is what a program reading gl_BaseVertex saw before.
-            const Bool feedBaseVertex = CurrentProgramReadsBaseVertex();
             for (GLsizei i = 0; i < drawcount; ++i) {
                 const SizeT cmdByteOffset = commandOffset + static_cast<SizeT>(i) * stride;
                 SetCurrentDrawID(static_cast<Uint32>(i));
                 if (paramsBinding >= 0 && backendProgram) {
                     // baseInstance is the 5th word of DrawElementsIndirectCommand.
                     backendProgram->SetBaseInstanceWordIndex(static_cast<Int32>((cmdByteOffset + 16) / 4));
-                    if (feedBaseVertex) {
-                        DrawElementsIndirectCommand cmd{};
-                        std::memcpy(&cmd, commandBytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
-                        SetCurrentBaseVertex(cmd.baseVertex);
-                    }
-                } else {
+                }
+                if (commandBytes) {
                     DrawElementsIndirectCommand cmd{};
                     std::memcpy(&cmd, commandBytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
-                    SetCurrentBaseInstance(cmd.baseInstance);
-                    SetCurrentBaseVertex(cmd.baseVertex);
+                    if (feedBaseInstance) SetCurrentBaseInstance(cmd.baseInstance);
+                    if (feedBaseVertex) SetCurrentBaseVertex(cmd.baseVertex);
                 }
                 ForEachViewportRoutingPass([&] {
                     g_GLESFuncs.glDrawElementsIndirect(mode, type, reinterpret_cast<const void*>(cmdByteOffset));
@@ -323,21 +319,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SetCurrentBaseVertex(0);
     }
 
-    static void ExecuteArraysIndirectCommands(GLenum mode, const Uint8* commandBytes, SizeT commandOffset,
-                                              GLsizei drawcount, GLsizei stride, const char* label) {
-        (void)label;
+    static void ExecuteArraysIndirectCommands(GLenum mode, BufferObject* buffer, SizeT commandOffset, GLsizei drawcount,
+                                              GLsizei stride) {
+        if (drawcount <= 0) return;
         // DrawArraysIndirectCommand has no baseVertex word, so gl_BaseVertex is zero for every
         // command here. Written BEFORE the draws, not merely restored after them: the previous
         // draw is what leaves a stale value, and restoring afterwards would only protect the
         // NEXT draw while these commands ran with the stale one.
         SetCurrentBaseVertex(0);
-        auto* buffer = BoundIndirectBuffer();
-        const Bool useNative = buffer != nullptr && SupportsNativeIndirectDraws();
-        commandBytes = CurrentIndirectCommandBytes(buffer, commandBytes, commandOffset, useNative,
-                                                   /*indexed=*/false);
+        const Bool useNative = SupportsNativeIndirectDraws();
+        const auto backendProgram = useNative ? GetCurrentBackendProgram() : nullptr;
+        const Int paramsBinding = backendProgram ? backendProgram->GetIndirectParamsBinding() : -1;
+        const Bool feedBaseInstance = backendProgram && paramsBinding < 0 && backendProgram->ReadsBaseInstance();
+        const Uint8* commandBytes = nullptr;
+        const Bool scatter = NeedsScatterCount();
+        if (!useNative || feedBaseInstance || scatter) {
+            commandBytes = ReadIndirectCommands<DrawArraysIndirectCommand>(*buffer, commandOffset, drawcount, stride);
+            if (!commandBytes) return;
+            if (scatter) AccountIndirectCapture<DrawArraysIndirectCommand>(mode, commandBytes, drawcount, stride);
+        }
         if (useNative) {
-            const auto backendProgram = GetCurrentBackendProgram();
-            const Int paramsBinding = backendProgram ? backendProgram->GetIndirectParamsBinding() : -1;
             if (paramsBinding >= 0) {
                 auto* resource = BufferImpl::EnsureBufferResource(buffer);
                 if (resource && resource->id != 0) {
@@ -351,14 +352,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 if (paramsBinding >= 0 && backendProgram) {
                     // baseInstance is the 4th word of DrawArraysIndirectCommand.
                     backendProgram->SetBaseInstanceWordIndex(static_cast<Int32>((cmdByteOffset + 12) / 4));
-                } else {
+                } else if (feedBaseInstance) {
                     DrawArraysIndirectCommand cmd{};
                     std::memcpy(&cmd, commandBytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
                     SetCurrentBaseInstance(cmd.baseInstance);
                 }
-                ForEachViewportRoutingPass([&] {
-                    g_GLESFuncs.glDrawArraysIndirect(mode, reinterpret_cast<const void*>(cmdByteOffset));
-                });
+                ForEachViewportRoutingPass(
+                    [&] { g_GLESFuncs.glDrawArraysIndirect(mode, reinterpret_cast<const void*>(cmdByteOffset)); });
             }
         } else {
             for (GLsizei i = 0; i < drawcount; ++i) {
@@ -529,12 +529,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // ---------------------------------------------------------------------------
 
     namespace {
-        struct RestartScratchBuffer {
-            Uint id = 0;
-            SizeT capacity = 0;
-        };
-
-        RestartScratchBuffer g_restartIndices;
+        PerNativeContext<GLuint> g_restartIndices;
         Vector<Uint8> g_restartStaging;
 
         // Past this the rewrite would stage and re-upload hundreds of megabytes on EVERY
@@ -631,25 +626,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // Whole-buffer respecify through the manager-wide staging target, so binding it
         // disturbs no VAO state. glBufferData orphans the previous store, so the upload
         // never waits on a draw still reading the old contents out of the same name.
-        Bool UploadRestartScratch(SizeT bytes, const void* data) {
-            if (g_restartIndices.id == 0) {
-                GLuint id = 0;
-                g_GLESFuncs.glGenBuffers(1, &id);
-                if (id == 0) return false;
-                g_restartIndices.id = id;
-                g_restartIndices.capacity = 0;
-            }
-            BufferImpl::BindBufferId(BufferImpl::TempBufferTarget, g_restartIndices.id);
-            SizeT capacity = g_restartIndices.capacity == 0 ? bytes : g_restartIndices.capacity;
-            while (capacity < bytes)
-                capacity *= 2;
-            g_GLESFuncs.glBufferData(BufferImpl::TempBufferTarget, static_cast<GLsizeiptr>(capacity), nullptr,
+        GLuint UploadRestartScratch(SizeT bytes, const void* data) {
+            auto& id = g_restartIndices.Current();
+            if (!id) g_GLESFuncs.glGenBuffers(1, &id);
+            if (!id) return 0;
+            BufferImpl::BindBufferId(BufferImpl::TempBufferTarget, id);
+            g_GLESFuncs.glBufferData(BufferImpl::TempBufferTarget, static_cast<GLsizeiptr>(bytes), data,
                                      GL_STREAM_DRAW);
-            g_restartIndices.capacity = capacity;
-            if (data != nullptr && bytes != 0) {
-                g_GLESFuncs.glBufferSubData(BufferImpl::TempBufferTarget, 0, static_cast<GLsizeiptr>(bytes), data);
-            }
-            return true;
+            return id;
         }
     } // namespace
 
@@ -671,7 +655,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     void OnRestartSubstitutionContextDestroyed() {
-        g_restartIndices = {};
+        g_restartIndices.Clear();
         g_restartStaging.clear();
         g_restartStaging.shrink_to_fit();
     }
@@ -691,7 +675,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         g_GLESFuncs.glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
     }
 
-    ScopedRestartIndexSubstitution::ScopedRestartIndexSubstitution(GLenum indexType, GLsizei count, const void* indices)
+    ScopedRestartIndexSubstitution::ScopedRestartIndexSubstitution(GLenum indexType, Optional<GLsizei> count,
+                                                                   const void* indices)
         : m_kind(ResolveRestartSubstitution(indexType)), m_capOverride(m_kind), m_indices(indices),
           m_indexType(indexType) {
         if (m_kind != RestartSubstitutionKind::RewriteIndices) {
@@ -701,62 +686,33 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const Uint32 fixedMax = MG_Util::FixedRestartIndexForGLType(indexType);
         const Uint32 applicationRestartIndex = MG_State::pGLContext->GetPrimitiveRestartIndex();
 
-        const Uint8* source = nullptr;
-        SizeT indexCount = 0;
-        SizeT sourceByteOffset = 0;
-        Bool hasElementBuffer = false;
+        if (count && *count <= 0) return;
+        if (!sourceIndexSize || (count && static_cast<SizeT>(*count) > kMaxRestartRewriteBytes / sourceIndexSize)) {
+            m_valid = false;
+            return;
+        }
+        const auto* source = static_cast<const Uint8*>(indices);
+        SizeT indexCount = count ? static_cast<SizeT>(*count) : 0;
         Uint elementBinding = 0;
         if (auto* elements = VertexArrayImpl::BoundIndexBuffer()) {
-            // The WHOLE buffer is rewritten, not just this draw's range, so that every
-            // index keeps its position: an indirect draw's firstIndex lives in GPU memory
-            // and cannot be adjusted from here. It is an ELEMENT index, so it survives
-            // widening unchanged.
-            const SizeT sizeBytes = elements->GetSize();
-            if (sizeBytes < sourceIndexSize) {
-                return; // Nothing to restart on; let the driver see the draw unchanged.
-            }
-            if (sizeBytes > kMaxRestartRewriteBytes) {
-                MGLOG_E_ONCE("Draw skipped: GL_PRIMITIVE_RESTART with restart index %u needs the %zu-byte element "
-                             "array buffer rewritten every draw, which is past the %zu-byte ceiling. Use "
-                             "GL_PRIMITIVE_RESTART_FIXED_INDEX, or set glPrimitiveRestartIndex to the all-ones "
-                             "value of the index type.",
-                             applicationRestartIndex, sizeBytes, kMaxRestartRewriteBytes);
+            // A direct draw can start at scratch offset zero. An indirect command
+            // retains its GPU-supplied firstIndex, so keep the entire element layout.
+            const SizeT offset = count ? reinterpret_cast<SizeT>(indices) : 0;
+            const SizeT size = elements->GetSize();
+            if (!count) indexCount = size / sourceIndexSize;
+            if (!indexCount || offset > size || indexCount > (size - offset) / sourceIndexSize ||
+                indexCount > kMaxRestartRewriteBytes / sourceIndexSize ||
+                !elements->SyncGpuWrites(offset, indexCount * sourceIndexSize)) {
                 m_valid = false;
                 return;
             }
-            const auto* hostBytes = BufferImpl::ReadBufferBytes(elements);
-            if (hostBytes == nullptr) {
-                MGLOG_E_ONCE("Draw skipped: GL_PRIMITIVE_RESTART with restart index %u needs a CPU-readable copy of "
-                             "the bound element array buffer and none is available.",
-                             applicationRestartIndex);
-                m_valid = false;
-                return;
-            }
-            hasElementBuffer = true;
+            source = elements->MappedData();
+            if (source) source += offset;
             if (const auto* resource = BufferImpl::FindBufferResource(elements)) elementBinding = resource->id;
-            source = hostBytes;
-            indexCount = sizeBytes / sourceIndexSize;
-            sourceByteOffset = reinterpret_cast<SizeT>(indices);
         }
-        if (!hasElementBuffer) {
-            // No element array buffer: `indices` is a client pointer, so only the draw's own
-            // range is readable and an indirect draw has nothing to read at all.
-            if (count <= 0 || indices == nullptr || sourceIndexSize == 0) {
-                MGLOG_E_ONCE("Draw skipped: GL_PRIMITIVE_RESTART with restart index %u needs either a bound element "
-                             "array buffer or a client index array with a CPU-known count.",
-                             applicationRestartIndex);
-                m_valid = false;
-                return;
-            }
-            if (static_cast<SizeT>(count) * sourceIndexSize > kMaxRestartRewriteBytes) {
-                MGLOG_E_ONCE("Draw skipped: GL_PRIMITIVE_RESTART index rewrite of %zu bytes is past the %zu-byte "
-                             "ceiling.",
-                             static_cast<SizeT>(count) * sourceIndexSize, kMaxRestartRewriteBytes);
-                m_valid = false;
-                return;
-            }
-            source = static_cast<const Uint8*>(indices);
-            indexCount = static_cast<SizeT>(count);
+        if (!source || !indexCount) {
+            m_valid = false;
+            return;
         }
 
         // Widen only when the source really does use the all-ones value as a vertex index -
@@ -766,11 +722,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
         SizeT destinationIndexSize = sourceIndexSize;
         if (ContainsFixedRestartIndex(source, indexCount, sourceIndexSize, fixedMax)) {
             const GLenum wider = WiderIndexType(indexType);
-            // An element-array offset that is not a whole number of indices cannot be rescaled
-            // into the widened copy, so such a draw keeps the narrow (lossy) form.
-            const Bool offsetIsWholeIndices = sourceIndexSize != 0 && (sourceByteOffset % sourceIndexSize) == 0;
-            if (wider != 0 && offsetIsWholeIndices &&
-                indexCount * MG_Util::GetGLTypeSize(wider) <= kMaxRestartRewriteBytes) {
+            if (wider && indexCount <= kMaxRestartRewriteBytes / MG_Util::GetGLTypeSize(wider)) {
                 destinationType = wider;
                 destinationIndexSize = MG_Util::GetGLTypeSize(wider);
             } else {
@@ -786,22 +738,18 @@ namespace MobileGL::MG_Backend::DirectGLES {
         RewriteRestartIndices(source, indexCount, sourceIndexSize, destinationIndexSize, applicationRestartIndex,
                               destinationFixedMax, g_restartStaging);
 
-        if (!UploadRestartScratch(g_restartStaging.size(), g_restartStaging.data())) {
+        const GLuint scratch = UploadRestartScratch(g_restartStaging.size(), g_restartStaging.data());
+        if (!scratch) {
             MGLOG_E_ONCE("Draw skipped: could not allocate the scratch element array buffer for GL_PRIMITIVE_RESTART "
                          "index substitution.");
             m_valid = false;
             return;
         }
         m_previousBinding = elementBinding;
-        BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, g_restartIndices.id);
+        BufferImpl::BindBufferId(GL_ELEMENT_ARRAY_BUFFER, scratch);
         m_substituted = true;
         m_indexType = destinationType;
-        // The rewritten copy starts at byte 0 of the scratch buffer and holds one
-        // destination-width element per source element, so an EBO-sourced draw keeps its ELEMENT
-        // offset (rescaled to the new width) and a client-memory draw reads from the front.
-        m_indices = hasElementBuffer
-                        ? reinterpret_cast<const void*>((sourceByteOffset / sourceIndexSize) * destinationIndexSize)
-                        : nullptr;
+        m_indices = nullptr;
     }
 
     ScopedRestartIndexSubstitution::~ScopedRestartIndexSubstitution() {
@@ -898,16 +846,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return;
         }
 
-        const auto* commandBytes = ResolveIndirectCommandBytes(
-            indirect,
-            static_cast<SizeT>(stride) * static_cast<SizeT>(drawcount - 1) + sizeof(DrawElementsIndirectCommand),
-            "MultiDrawElementsIndirect");
-        if (!commandBytes) {
+        auto* commandBuffer = ResolveIndirectBuffer(indirect,
+                                                    static_cast<SizeT>(stride) * static_cast<SizeT>(drawcount - 1) +
+                                                        sizeof(DrawElementsIndirectCommand),
+                                                    "MultiDrawElementsIndirect");
+        if (!commandBuffer) {
             return;
         }
 
-        ExecuteIndexedIndirectCommands(mode, type, indexSize, commandBytes, reinterpret_cast<SizeT>(indirect),
-                                       drawcount, stride, "MultiDrawElementsIndirect");
+        ExecuteIndexedIndirectCommands(mode, type, commandBuffer, reinterpret_cast<SizeT>(indirect), drawcount, stride);
     }
 
     void MultiDrawElementsIndirectCount(GLenum mode, GLenum type, const void* indirect, GLintptr drawcount,
@@ -939,18 +886,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const SizeT commandOffset = reinterpret_cast<SizeT>(indirect);
         const SizeT commandBytes =
             static_cast<SizeT>(stride) * static_cast<SizeT>(maxdrawcount - 1) + sizeof(DrawElementsIndirectCommand);
-        const auto* drawBytes = ResolveIndirectCommandBytes(indirect, commandBytes, __func__);
+        auto* commandBuffer = ResolveIndirectBuffer(indirect, commandBytes, __func__);
         auto* parameter = BoundIndirectBuffer(BufferTarget::Parameter);
-        if (!drawBytes || !parameter || drawcount < 0 || static_cast<SizeT>(drawcount) > parameter->GetSize() ||
+        if (!commandBuffer || !parameter || drawcount < 0 || static_cast<SizeT>(drawcount) > parameter->GetSize() ||
             sizeof(Uint32) > parameter->GetSize() - static_cast<SizeT>(drawcount))
             return;
-        const auto* parameterBytes = BufferImpl::ReadBufferBytes(parameter);
+        if (!parameter->SyncGpuWrites(static_cast<SizeT>(drawcount), sizeof(Uint32))) return;
+        const auto* parameterBytes = parameter->MappedData();
         if (!parameterBytes) return;
         Uint32 actualDrawCount = 0;
         std::memcpy(&actualDrawCount, parameterBytes + drawcount, sizeof(actualDrawCount));
         actualDrawCount = std::min<Uint32>(actualDrawCount, static_cast<Uint32>(maxdrawcount));
-        ExecuteIndexedIndirectCommands(mode, type, indexSize, drawBytes, commandOffset,
-                                       static_cast<GLsizei>(actualDrawCount), stride, "MultiDrawElementsIndirectCount");
+        ExecuteIndexedIndirectCommands(mode, type, commandBuffer, commandOffset, static_cast<GLsizei>(actualDrawCount),
+                                       stride);
         return;
     }
 
@@ -973,16 +921,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DrawSyncFlags syncBit = DrawSyncBit::IndirectBuffer | DrawSyncBit::Instancing;
         PrepareForDraw(syncBit);
 
-        const auto* commandBytes = ResolveIndirectCommandBytes(
-            indirect,
-            static_cast<SizeT>(stride) * static_cast<SizeT>(drawcount - 1) + sizeof(DrawArraysIndirectCommand),
-            "MultiDrawArraysIndirect");
-        if (!commandBytes) {
+        auto* commandBuffer = ResolveIndirectBuffer(indirect,
+                                                    static_cast<SizeT>(stride) * static_cast<SizeT>(drawcount - 1) +
+                                                        sizeof(DrawArraysIndirectCommand),
+                                                    "MultiDrawArraysIndirect");
+        if (!commandBuffer) {
             return;
         }
 
-        ExecuteArraysIndirectCommands(mode, commandBytes, reinterpret_cast<SizeT>(indirect), drawcount, stride,
-                                      "MultiDrawArraysIndirect");
+        ExecuteArraysIndirectCommands(mode, commandBuffer, reinterpret_cast<SizeT>(indirect), drawcount, stride);
     }
 
     // The non-indexed twin of MultiDrawElementsIndirectCount, and structurally identical to it:
@@ -1014,18 +961,19 @@ namespace MobileGL::MG_Backend::DirectGLES {
         const SizeT commandOffset = reinterpret_cast<SizeT>(indirect);
         const SizeT commandBytes =
             static_cast<SizeT>(stride) * static_cast<SizeT>(maxdrawcount - 1) + sizeof(DrawArraysIndirectCommand);
-        const auto* drawBytes = ResolveIndirectCommandBytes(indirect, commandBytes, __func__);
+        auto* commandBuffer = ResolveIndirectBuffer(indirect, commandBytes, __func__);
         auto* parameter = BoundIndirectBuffer(BufferTarget::Parameter);
-        if (!drawBytes || !parameter || drawcount < 0 || static_cast<SizeT>(drawcount) > parameter->GetSize() ||
+        if (!commandBuffer || !parameter || drawcount < 0 || static_cast<SizeT>(drawcount) > parameter->GetSize() ||
             sizeof(Uint32) > parameter->GetSize() - static_cast<SizeT>(drawcount))
             return;
-        const auto* parameterBytes = BufferImpl::ReadBufferBytes(parameter);
+        if (!parameter->SyncGpuWrites(static_cast<SizeT>(drawcount), sizeof(Uint32))) return;
+        const auto* parameterBytes = parameter->MappedData();
         if (!parameterBytes) return;
         Uint32 actualDrawCount = 0;
         std::memcpy(&actualDrawCount, parameterBytes + drawcount, sizeof(actualDrawCount));
         actualDrawCount = std::min<Uint32>(actualDrawCount, static_cast<Uint32>(maxdrawcount));
-        ExecuteArraysIndirectCommands(mode, drawBytes, commandOffset, static_cast<GLsizei>(actualDrawCount), stride,
-                                      "MultiDrawArraysIndirectCount");
+        ExecuteArraysIndirectCommands(mode, commandBuffer, commandOffset, static_cast<GLsizei>(actualDrawCount),
+                                      stride);
         return;
     }
 
@@ -1102,8 +1050,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!restart.DrawIsValid()) return;
         SetCurrentBaseVertex(basevertex);
         ForEachViewportRoutingPass([&] {
-            g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, type, restart.Indices(), instancecount,
-                                                          basevertex);
+            g_GLESFuncs.glDrawElementsInstancedBaseVertex(mode, count, restart.IndexType(), restart.Indices(),
+                                                          instancecount, basevertex);
         });
         SetCurrentBaseVertex(0);
     }
@@ -1147,14 +1095,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return;
         }
 
-        const auto* commandBytes =
-            ResolveIndirectCommandBytes(indirect, sizeof(DrawElementsIndirectCommand), "DrawElementsIndirect");
-        if (!commandBytes) {
+        auto* commandBuffer =
+            ResolveIndirectBuffer(indirect, sizeof(DrawElementsIndirectCommand), "DrawElementsIndirect");
+        if (!commandBuffer) {
             return;
         }
 
-        ExecuteIndexedIndirectCommands(mode, type, indexSize, commandBytes, reinterpret_cast<SizeT>(indirect), 1,
-                                       sizeof(DrawElementsIndirectCommand), "DrawElementsIndirect");
+        ExecuteIndexedIndirectCommands(mode, type, commandBuffer, reinterpret_cast<SizeT>(indirect), 1,
+                                       sizeof(DrawElementsIndirectCommand));
     }
 
     void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instancecount,
@@ -1183,14 +1131,13 @@ namespace MobileGL::MG_Backend::DirectGLES {
         DrawSyncFlags syncBit = DrawSyncBit::IndirectBuffer | DrawSyncBit::Instancing;
         PrepareForDraw(syncBit);
 
-        const auto* commandBytes =
-            ResolveIndirectCommandBytes(indirect, sizeof(DrawArraysIndirectCommand), "DrawArraysIndirect");
-        if (!commandBytes) {
+        auto* commandBuffer = ResolveIndirectBuffer(indirect, sizeof(DrawArraysIndirectCommand), "DrawArraysIndirect");
+        if (!commandBuffer) {
             return;
         }
 
-        ExecuteArraysIndirectCommands(mode, commandBytes, reinterpret_cast<SizeT>(indirect), 1,
-                                      sizeof(DrawArraysIndirectCommand), "DrawArraysIndirect");
+        ExecuteArraysIndirectCommands(mode, commandBuffer, reinterpret_cast<SizeT>(indirect), 1,
+                                      sizeof(DrawArraysIndirectCommand));
     }
 
     // Empties the ES driver's error queue, BOUNDED. A driver that never answers GL_NO_ERROR - a

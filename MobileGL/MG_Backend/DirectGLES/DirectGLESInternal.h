@@ -93,6 +93,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
     // the default object alone would not do.
 
     namespace XfbImpl {
+        struct WrittenCounter;
+        SharedPtr<WrittenCounter> BeginScatterCount();
+        void SuspendScatterCount(const SharedPtr<WrittenCounter>& counter);
+        void ResumeScatterCount(const SharedPtr<WrittenCounter>& counter);
+        Bool ReadScatterCount(const SharedPtr<WrittenCounter>& counter, Uint64& primitives);
+
         struct XfbCaptureTarget {
             SharedPtr<MG_State::GLState::BufferObject> buffer;
             Uint backendId = 0;
@@ -123,6 +129,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             Bool scattered = false;
             SizeT captureBufferCount = 0;
             struct ScatterLayout {
+                SharedPtr<WrittenCounter> Counter;
                 Uint32 PackedStride = 0;
                 Vector<Uint32> Strides;
                 Vector<MG_State::GLState::ProgramObject::XfbVarying> Varyings;

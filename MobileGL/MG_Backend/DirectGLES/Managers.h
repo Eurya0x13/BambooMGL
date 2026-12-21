@@ -163,11 +163,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
     class ScopedRestartIndexSubstitution {
     public:
         // count/indices describe the draw's index range when the CPU knows it. Pass
-        // count == 0 for an indirect draw, whose count lives in GPU memory: the whole bound
+        // Nullopt for an indirect draw, whose count lives in GPU memory: the whole bound
         // element array buffer is rewritten instead, so every element keeps its position and
         // a GPU-resident firstIndex - an ELEMENT index, so it survives widening too - still
         // addresses the index it named.
-        ScopedRestartIndexSubstitution(GLenum indexType, GLsizei count, const void* indices);
+        ScopedRestartIndexSubstitution(GLenum indexType, Optional<GLsizei> count, const void* indices);
         ~ScopedRestartIndexSubstitution();
         ScopedRestartIndexSubstitution(const ScopedRestartIndexSubstitution&) = delete;
         ScopedRestartIndexSubstitution& operator=(const ScopedRestartIndexSubstitution&) = delete;

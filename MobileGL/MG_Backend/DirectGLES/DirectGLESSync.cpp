@@ -42,6 +42,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
             // glGetQueryObjectui64vEXT is timer-specific and may be entirely absent on
             // drivers that otherwise fully support these core ES queries.
             GLenum coreTarget = 0;
+            SharedPtr<XfbImpl::WrittenCounter> written;
         };
     } // namespace
     // EGL ground-truth verification stamp. glvnd's eglGetCurrentContext performs
@@ -346,6 +347,89 @@ namespace MobileGL::MG_Backend::DirectGLES {
                g_GLESFuncs.glEndQuery && g_GLESFuncs.glGetQueryObjectuiv;
     }
 
+    namespace XfbImpl {
+        // ES has one PRIMITIVES_WRITTEN counter per context. Split it only when
+        // a scatter copy and an application query cover different draw ranges.
+        struct WrittenCounter {
+            struct Segment {
+                GLuint id = 0;
+                Uint64 context = CurrentNativeContextSerial();
+                Optional<GLuint> cached;
+
+                ~Segment() {
+                    if (id && !InProcessTeardown() && context == CurrentNativeContextSerial() &&
+                        IsBackendContextCurrentOnThisThread() && g_GLESFuncs.glDeleteQueries)
+                        g_GLESFuncs.glDeleteQueries(1, &id);
+                }
+            };
+            Vector<SharedPtr<Segment>> segments;
+            Bool valid = true;
+        };
+
+        namespace {
+            struct WrittenState {
+                WeakPtr<WrittenCounter> application;
+                WeakPtr<WrittenCounter> scatter;
+                Bool running = false;
+
+                void Rotate() {
+                    constexpr GLenum target = GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN;
+                    if (running) g_GLESFuncs.glEndQuery(target);
+                    running = false;
+                    auto app = application.lock();
+                    auto copy = scatter.lock();
+                    if (!app && !copy) return;
+                    auto segment = MakeShared<WrittenCounter::Segment>();
+                    g_GLESFuncs.glGenQueries(1, &segment->id);
+                    if (!segment->id) {
+                        if (app) app->valid = false;
+                        if (copy) copy->valid = false;
+                        return;
+                    }
+                    if (app) app->segments.push_back(segment);
+                    if (copy) copy->segments.push_back(segment);
+                    g_GLESFuncs.glBeginQuery(target, segment->id);
+                    running = true;
+                }
+            };
+            PerNativeContext<WrittenState> g_written;
+        } // namespace
+
+        SharedPtr<WrittenCounter> BeginScatterCount() {
+            if (!IsBackendContextCurrentOnThisThread() || !AreCoreQueriesSupported()) return {};
+            auto counter = MakeShared<WrittenCounter>();
+            ResumeScatterCount(counter);
+            return counter;
+        }
+
+        void SuspendScatterCount(const SharedPtr<WrittenCounter>& counter) {
+            auto& state = g_written.Current();
+            if (state.scatter.lock() != counter) return;
+            state.scatter.reset();
+            state.Rotate();
+        }
+
+        void ResumeScatterCount(const SharedPtr<WrittenCounter>& counter) {
+            auto& state = g_written.Current();
+            state.scatter = counter;
+            state.Rotate();
+        }
+
+        Bool ReadScatterCount(const SharedPtr<WrittenCounter>& counter, Uint64& primitives) {
+            if (!counter->valid) return false;
+            primitives = 0;
+            for (const auto& segment : counter->segments) {
+                if (!segment->cached) {
+                    GLuint value = 0;
+                    g_GLESFuncs.glGetQueryObjectuiv(segment->id, GL_QUERY_RESULT, &value);
+                    segment->cached = value;
+                }
+                primitives += *segment->cached;
+            }
+            return true;
+        }
+    } // namespace XfbImpl
+
     static BackendQueryHandle BeginCoreQuery(GLenum target) {
         if (!IsBackendContextCurrentOnThisThread() || !AreCoreQueriesSupported()) {
             return nullptr;
@@ -390,11 +474,26 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (generated && g_GLESCapabilities.GLESVersion.Major * 10 + g_GLESCapabilities.GLESVersion.Minor < 32) {
             return nullptr;
         }
-        return BeginCoreQuery(generated ? GL_PRIMITIVES_GENERATED : GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+        if (generated) return BeginCoreQuery(GL_PRIMITIVES_GENERATED);
+        if (!IsBackendContextCurrentOnThisThread() || !AreCoreQueriesSupported()) return nullptr;
+        auto& state = XfbImpl::g_written.Current();
+        auto counter = MakeShared<XfbImpl::WrittenCounter>();
+        state.application = counter;
+        state.Rotate();
+        if (!counter->valid) return nullptr;
+        return new GLESQueryObject{0, CurrentNativeContextSerial(), GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
+                                   Move(counter)};
     }
 
     void EndXfbPrimitivesQuery(BackendQueryHandle handle) {
-        EndCoreQuery(handle);
+        const auto* query = static_cast<GLESQueryObject*>(handle);
+        if (!query || !query->written) return EndCoreQuery(handle);
+        if (query->nativeContextSerial != CurrentNativeContextSerial() || !IsBackendContextCurrentOnThisThread())
+            return;
+        auto& state = XfbImpl::g_written.Current();
+        if (state.application.lock() != query->written) return;
+        state.application.reset();
+        state.Rotate();
     }
 
     Bool IsQueryResultAvailable(BackendQueryHandle handle) {
@@ -409,6 +508,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             return true;
         }
         GLuint available = GL_FALSE;
+        if (query->written) {
+            for (const auto& segment : query->written->segments) {
+                if (segment->cached) continue;
+                g_GLESFuncs.glGetQueryObjectuiv(segment->id, GL_QUERY_RESULT_AVAILABLE, &available);
+                if (!available) return false;
+            }
+            return true;
+        }
         g_GLESFuncs.glGetQueryObjectuiv(query->queryId, GL_QUERY_RESULT_AVAILABLE, &available);
         return available != GL_FALSE;
     }
@@ -434,33 +541,16 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (!IsBackendContextCurrentOnThisThread()) {
             return false;
         }
-        if (wait) {
-            // Reading GL_QUERY_RESULT blocks in the driver until the result
-            // lands, but only after the commands were flushed; flush once,
-            // then poll availability for a bounded ~100ms before dropping to
-            // a glFinish as the last resort (ClientWaitSync has no polling
-            // loop to mirror - it delegates its timeout to the driver, which
-            // a query-object read cannot do).
-            if (g_GLESFuncs.glFlush) {
-                g_GLESFuncs.glFlush();
-            }
-            constexpr Int kMaxAvailabilityPolls = 1000; // ~100ms at 100us per poll
-            GLuint available = GL_FALSE;
-            for (Int i = 0; i < kMaxAvailabilityPolls && available == GL_FALSE; ++i) {
-                g_GLESFuncs.glGetQueryObjectuiv(query->queryId, GL_QUERY_RESULT_AVAILABLE, &available);
-                if (available == GL_FALSE) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
-                }
-            }
-            if (available == GL_FALSE && g_GLESFuncs.glFinish) {
-                g_GLESFuncs.glFinish();
-            }
-        }
+        // NO_WAIT callers have checked availability. GL_QUERY_RESULT already waits
+        // for the requested query, so a timed polling loop and a whole-device finish
+        // would just keep the GL command lock occupied longer.
+        if (wait && g_GLESFuncs.glFlush) g_GLESFuncs.glFlush();
         // GL_EXT_disjoint_timer_query's GPU_DISJOINT_EXT signal is
         // deliberately ignored: after a disjoint event (power state change,
         // context switch) the result may be garbage, which is tolerable for
         // an F3 GPU% readout, and consuming the latched flag here could hide
         // the event from another observer.
+        if (query->written) return XfbImpl::ReadScatterCount(query->written, *outNanoseconds);
         if (query->coreTarget != 0) {
             GLuint result32 = 0;
             g_GLESFuncs.glGetQueryObjectuiv(query->queryId, GL_QUERY_RESULT, &result32);
@@ -478,8 +568,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
         if (query == nullptr) {
             return;
         }
-        if (query->nativeContextSerial == CurrentNativeContextSerial() && IsBackendContextCurrentOnThisThread() &&
-            g_GLESFuncs.glDeleteQueries) {
+        if (query->queryId && query->nativeContextSerial == CurrentNativeContextSerial() &&
+            IsBackendContextCurrentOnThisThread() && g_GLESFuncs.glDeleteQueries) {
             g_GLESFuncs.glDeleteQueries(1, &query->queryId);
         }
         // Otherwise the GL query object is abandoned; the ES context reclaims

@@ -507,8 +507,10 @@ namespace BambooMGL_Backend::DirectGLES {
 
     void EndTransformFeedback() {
         BeforeReadOnlyCommand();
-        Native::XfbImpl::EndTransformFeedback();
+        // A scatter copy publishes the captured bytes back to the shadow
+        // during End. Invalidate first so that delivery remains visible.
         MarkEndTransformFeedbackCaptureTargets();
+        Native::XfbImpl::EndTransformFeedback();
     }
 
     void BindTransformFeedback(GLuint name) {

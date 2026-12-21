@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/Query/QueryTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <ios>
 
 #include "Includes.h"
@@ -18,6 +20,7 @@
 #include <Config.h>
 
 #include <MG_Backend/BackendFunctions.h>
+#include <MG_Impl/GLImpl/Buffer/GL_Buffer.h>
 #include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_Impl/GLImpl/Query/GL_Query.h>
 #include <MG_State/GLState/Core.h>
@@ -199,7 +202,7 @@ namespace {
     void SimulateAccountedCaptureDraw(Uint64 assembled, Uint64 written, Bool throughGeometryStage = false) {
         MG_State::pGLContext->AddTransformFeedbackInputPrimitives(assembled);
         if (throughGeometryStage) {
-            MG_State::pGLContext->AddTransformFeedbackGeometryCaptureDraw();
+            MG_State::pGLContext->AddTransformFeedbackUnaccountedDraw();
         }
         MG_State::pGLContext->AddTransformFeedbackPrimitives(written);
         MG_State::pGLContext->AddTransformFeedbackAccountedCaptureDraw();
@@ -653,10 +656,8 @@ TEST_F(QueryTest, AGeometryStageCaptureKeepsTheBackendPrimitiveResult) {
     MG_Impl::GLImpl::DeleteQueries(1, &id);
 }
 
-// The other half of that gate: the instanced, indirect and multi-draw entry points never
-// reach the CPU accounting, so a span made of those moves no counter at all. Its delta would
-// be zero, which is not "nothing was written" - it is "nothing was counted" - and the
-// backend's result has to stand.
+// An indirect-only capture can leave the CPU counter untouched even when the driver
+// captured primitives. Keep the backend result for that span.
 TEST_F(QueryTest, ACaptureSpanTheAccountingNeverSawKeepsTheBackendResult) {
     const ScopedBackendFunctionsOverride backendGuard;
     InstallStubBackendXfbQueries();
@@ -1002,4 +1003,134 @@ TEST_F(QueryTest, PipelineStatisticsQueryObjectRefusesASecondTargetAndTargetsAre
 TEST_F(QueryTest, EndQueryOnAPipelineStatisticsTargetWithNoActiveQueryIsInvalidOperation) {
     MG_Impl::GLImpl::EndQuery(GL_FRAGMENT_SHADER_INVOCATIONS);
     EXPECT_EQ(MG_Impl::GLImpl::GetError(), GL_INVALID_OPERATION);
+}
+
+TEST_F(QueryTest, QueryNamesAndActiveTargetsAreLocalEvenInAShareGroup) {
+    using namespace MG_Impl::GLImpl;
+    auto owner = MG_State::pGLContext.Shared();
+    GLuint first = 0;
+    GenQueries(1, &first);
+    BeginQuery(GL_VERTICES_SUBMITTED_ARB, first);
+    MG_State::pGLContext = MakeShared<MG_State::GLState::GLContext>(owner->GetShareGroup());
+    EXPECT_FALSE(IsQuery(first));
+    GLint active = -1;
+    GetQueryiv(GL_VERTICES_SUBMITTED_ARB, GL_CURRENT_QUERY, &active);
+    EXPECT_EQ(active, 0);
+    GLuint second = 0;
+    GenQueries(1, &second);
+    BeginQuery(GL_VERTICES_SUBMITTED_ARB, second);
+    EXPECT_EQ(GetError(), GL_NO_ERROR);
+    EndQuery(GL_VERTICES_SUBMITTED_ARB);
+    DeleteQueries(1, &second);
+    MG_State::pGLContext = owner;
+    GetQueryiv(GL_VERTICES_SUBMITTED_ARB, GL_CURRENT_QUERY, &active);
+    EXPECT_EQ(active, static_cast<GLint>(first));
+    EndQuery(GL_VERTICES_SUBMITTED_ARB);
+    DeleteQueries(1, &first);
+    EXPECT_EQ(GetError(), GL_NO_ERROR);
+}
+
+TEST_F(QueryTest, ContextDestructionReleasesUnreadBackendQueries) {
+    using namespace MG_Impl::GLImpl;
+    const ScopedBackendFunctionsOverride backendGuard;
+    InstallStubBackendOcclusionQueries();
+    auto owner = MG_State::pGLContext.Shared();
+    MG_State::pGLContext = MakeShared<MG_State::GLState::GLContext>(owner->GetShareGroup());
+    GLuint id = 0;
+    GenQueries(1, &id);
+    BeginQuery(GL_ANY_SAMPLES_PASSED, id);
+    EndQuery(GL_ANY_SAMPLES_PASSED);
+    EXPECT_EQ(GetError(), GL_NO_ERROR);
+    EXPECT_EQ(g_stubDeleteCount, 0);
+    MG_State::pGLContext = owner;
+    EXPECT_EQ(g_stubDeleteCount, 1);
+}
+
+TEST_F(QueryTest, BoundQueryBufferAcceptsZeroAndNonzeroOffsets) {
+    using namespace MG_Impl::GLImpl;
+    GLuint query = 0, buffer = 0;
+    GenQueries(1, &query);
+    BeginQuery(GL_VERTICES_SUBMITTED_ARB, query);
+    EndQuery(GL_VERTICES_SUBMITTED_ARB);
+    GenBuffers(1, &buffer);
+    BindBuffer(GL_QUERY_BUFFER, buffer);
+    GLint binding = 0;
+    GetIntegerv(GL_QUERY_BUFFER_BINDING, &binding);
+    EXPECT_EQ(binding, static_cast<GLint>(buffer));
+    GLuint values[4] = {777, 777, 777, 777};
+    BufferData(GL_QUERY_BUFFER, sizeof(values), values, GL_STATIC_DRAW);
+    GetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, nullptr);
+    GetQueryObjectui64v(query, GL_QUERY_RESULT_AVAILABLE, reinterpret_cast<GLuint64*>(8));
+    GetBufferSubData(GL_QUERY_BUFFER, 0, sizeof(values), values);
+    EXPECT_EQ(values[0], 1u);
+    EXPECT_EQ(values[1], 777u);
+    GLuint64 wide = 0;
+    std::memcpy(&wide, values + 2, sizeof(wide));
+    EXPECT_EQ(wide, 1u);
+    EXPECT_EQ(GetError(), GL_NO_ERROR);
+    GetQueryObjectiv(query, GL_QUERY_RESULT_AVAILABLE, reinterpret_cast<GLint*>(16));
+    EXPECT_EQ(GetError(), GL_INVALID_OPERATION);
+    DeleteBuffers(1, &buffer);
+    DeleteQueries(1, &query);
+}
+
+TEST_F(QueryTest, UnavailableNoWaitQueryPreservesDestinationAndAllowsRendering) {
+    using namespace MG_Impl::GLImpl;
+    const ScopedBackendFunctionsOverride guard;
+    InstallStubBackendOcclusionQueries();
+    GLuint id = 0;
+    GenQueries(1, &id);
+    BeginQuery(GL_ANY_SAMPLES_PASSED, id);
+    EndQuery(GL_ANY_SAMPLES_PASSED);
+    g_stubResultAvailable = false;
+    GLuint result = 77;
+    GetQueryObjectuiv(id, GL_QUERY_RESULT_NO_WAIT, &result);
+    EXPECT_EQ(result, 77u);
+    for (GLenum mode : {GL_QUERY_NO_WAIT, GL_QUERY_BY_REGION_NO_WAIT_INVERTED}) {
+        BeginConditionalRender(id, mode);
+        EXPECT_FALSE(MG_State::pGLContext->ConditionalRenderDiscardsCommands());
+        EndConditionalRender();
+    }
+    EXPECT_EQ(g_stubDeleteCount, 0);
+    g_stubResultAvailable = true;
+    GetQueryObjectuiv(id, GL_QUERY_RESULT_NO_WAIT, &result);
+    EXPECT_EQ(result, 0u);
+    EXPECT_EQ(g_stubDeleteCount, 1);
+    DeleteQueries(1, &id);
+}
+
+TEST_F(QueryTest, MixedCaptureKeepsTheBackendCount) {
+    using namespace MG_Impl::GLImpl;
+    const ScopedBackendFunctionsOverride guard;
+    InstallStubBackendXfbQueries();
+    MG_Backend::gBackendFunctionsTable.GL.PrefersCpuXfbPrimitiveAccounting = true;
+    g_stubResultNs = 15;
+    GLuint id = 0;
+    GenQueries(1, &id);
+    BeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, id);
+    SimulateAccountedCaptureDraw(3, 3);
+    MG_State::pGLContext->AddTransformFeedbackUnaccountedDraw();
+    EndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    GLuint result = 0;
+    GetQueryObjectuiv(id, GL_QUERY_RESULT, &result);
+    EXPECT_EQ(result, 15u);
+    DeleteQueries(1, &id);
+}
+
+TEST_F(QueryTest, DeletingAnActiveFeedbackQueryEndsItsDriverCounter) {
+    using namespace MG_Impl::GLImpl;
+    const ScopedBackendFunctionsOverride backendGuard;
+    InstallStubBackendXfbQueries();
+    GLuint ids[2]{};
+    GenQueries(2, ids);
+    BeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, ids[0]);
+    DeleteQueries(1, ids);
+    EXPECT_EQ(g_stubXfbEndCount, 1);
+    EXPECT_EQ(g_stubDeleteCount, 1);
+    BeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, ids[1]);
+    EndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    DeleteQueries(1, ids + 1);
+    EXPECT_EQ(g_stubXfbEndCount, 2);
+    EXPECT_EQ(g_stubDeleteCount, 2);
+    EXPECT_EQ(GetError(), GL_NO_ERROR);
 }

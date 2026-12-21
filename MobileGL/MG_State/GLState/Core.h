@@ -67,6 +67,8 @@ namespace MobileGL {
                 Bool HasExplicitRange = false;
             };
 
+            struct QueryState;
+
             class GLContext {
             public:
                 // A context with a share group of its own. Created through EGL, a context
@@ -83,6 +85,7 @@ namespace MobileGL {
                 // its table entry and the Draw/Read bindings the context starts with.
                 void InstallDefaultFramebuffer(const SharedPtr<FramebufferObject>& framebuffer);
 
+                SharedPtr<QueryState>& Queries() { return m_queries; }
 
                 // Error
                 void RecordError(ErrorCode code, UniquePtr<ErrorInfo> info);
@@ -411,9 +414,12 @@ namespace MobileGL {
                 }
                 // Vertices already captured since BeginTransformFeedback (drives the
                 // buffer-capacity clamp on the primitives-written accounting).
-                void AddTransformFeedbackCapturedVertices(Uint64 vertices) {
+                void SetTransformFeedbackCapturedVertices(Uint64 vertices) {
                     ++m_transformFeedbackValuesGeneration;
-                    m_transformFeedbackCapturedVertices += vertices;
+                    m_transformFeedbackCapturedVertices = vertices;
+                }
+                void AddTransformFeedbackCapturedVertices(Uint64 vertices) {
+                    SetTransformFeedbackCapturedVertices(m_transformFeedbackCapturedVertices + vertices);
                 }
                 // P14: moves whenever any input of set_context_values does (the active texture
                 // unit, the two touched high-water marks, the transform feedback state of the bound
@@ -439,19 +445,13 @@ namespace MobileGL {
                 Uint64 GetTransformFeedbackGeneratedCounter() const {
                     return m_transformFeedbackGeneratedPrimitiveCounter;
                 }
-                // Capture draws whose written-primitive count the CPU accounting reproduced
-                // exactly, and the subset it could not: a program with a geometry stage amplifies
-                // by whatever the shader emits, which only the driver's own counter knows. The
-                // transform feedback queries diff both over their span to decide whether the CPU
-                // delta may stand in for the backend's GPU result (GL_Query.cpp).
+                // Queries can use the CPU count only if the whole span was accounted for.
                 void AddTransformFeedbackAccountedCaptureDraw() { ++m_transformFeedbackAccountedCaptureDraws; }
                 Uint64 GetTransformFeedbackAccountedCaptureDraws() const {
                     return m_transformFeedbackAccountedCaptureDraws;
                 }
-                void AddTransformFeedbackGeometryCaptureDraw() { ++m_transformFeedbackGeometryCaptureDraws; }
-                Uint64 GetTransformFeedbackGeometryCaptureDraws() const {
-                    return m_transformFeedbackGeometryCaptureDraws;
-                }
+                void AddTransformFeedbackUnaccountedDraw() { ++m_transformFeedbackUnaccountedDraws; }
+                Uint64 GetTransformFeedbackUnaccountedDraws() const { return m_transformFeedbackUnaccountedDraws; }
 
                 // Conditional rendering (GL 4.6 core 10.9). `discard` is the verdict already
                 // resolved from the query object at glBeginConditionalRender - the predicate is
@@ -580,6 +580,7 @@ namespace MobileGL {
 
                 // The GL objects shared with every context that shares with this one.
                 SharedPtr<ShareGroupState> m_shareGroup;
+                SharedPtr<QueryState> m_queries;
                 // State Components
                 ErrorState m_errorState;
                 BufferState m_bufferState;
@@ -601,7 +602,7 @@ namespace MobileGL {
                 Uint64 m_transformFeedbackInputPrimitives = 0;
                 Uint64 m_transformFeedbackGeneratedPrimitiveCounter = 0;
                 Uint64 m_transformFeedbackAccountedCaptureDraws = 0;
-                Uint64 m_transformFeedbackGeometryCaptureDraws = 0;
+                Uint64 m_transformFeedbackUnaccountedDraws = 0;
 
                 // Conditional rendering. Context state, not object state: GL 4.6 core 10.9 allows
                 // exactly one block open at a time and no object owns it.
