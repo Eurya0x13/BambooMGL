@@ -407,6 +407,64 @@ void main() {
         EXPECT_FALSE(IsProgramBinaryCacheEnabled());
     }
 
+    TEST(ProgramBinaryCacheTest, AutoRequiresWritableStorageBeforeRequestingBinaries) {
+        ScopedTempDir dir("probe");
+        ScopedMockProgramEnv env("");
+        EXPECT_FALSE(IsProgramBinaryCacheEnabled());
+        const auto file = dir.path / "file";
+        std::ofstream(file) << "keep";
+        auto& cache = ProgramBinaryCache::Instance();
+        cache.SetDiskDirectory((file / "cache").string());
+        EXPECT_FALSE(IsProgramBinaryCacheEnabled());
+        auto prog = LinkFrontendProgram(1);
+        BackendProgramObjectImpl backend;
+        backend.Sync(*prog);
+        EXPECT_TRUE(backend.IsBackendProgramUsable());
+        EXPECT_EQ(env.mock.retrievableHintCalls, 0);
+        EXPECT_EQ(env.mock.getProgramBinaryCalls, 0);
+        MG_Config::Features.EsprytProgramBinaryCache = MG_Config::QuirkOverride::ForceOn;
+        EXPECT_TRUE(IsProgramBinaryCacheEnabled());
+        MG_Config::Features.EsprytProgramBinaryCache = MG_Config::QuirkOverride::Auto;
+        cache.SetDiskDirectory((dir.path / "valid").string());
+        EXPECT_TRUE(IsProgramBinaryCacheEnabled());
+        EXPECT_TRUE(std::filesystem::is_empty(dir.path / "valid"));
+    }
+
+    TEST(ProgramBinaryCacheTest, LargeBinaryBypassesMemoryButStillPersists) {
+        ScopedTempDir dir("large");
+        ProgramBinaryCache cache(dir.path.string());
+        const ProgramBinaryKey key{1, 2};
+        Vector<Uint8> bytes((2u << 20) + 1, 42);
+        cache.Store(key, 1, bytes);
+        cache.Flush();
+        GLenum format = 0;
+        Vector<Uint8> result;
+        ASSERT_TRUE(cache.Lookup(key, format, result));
+        EXPECT_EQ(result, bytes);
+        std::filesystem::remove_all(dir.path);
+        EXPECT_FALSE(cache.Lookup(key, format, result));
+    }
+
+    TEST(ProgramBinaryCacheTest, StartupBurstExceedingMemoryBudgetStillPersistsToDisk) {
+        ScopedTempDir dir("burst");
+        ProgramBinaryCache cache(dir.path.string());
+        const Vector<Uint8> payload(512u << 10, 7);
+        constexpr Uint64 kBurstCount = 8; // 4 MiB total, exceeding the 2 MiB resident LRU cap
+        for (Uint64 i = 0; i < kBurstCount; ++i) {
+            cache.Store({100 + i, i}, 1, payload);
+        }
+        cache.Flush();
+
+        ProgramBinaryCache reader(dir.path.string());
+        for (Uint64 i = 0; i < kBurstCount; ++i) {
+            GLenum format = 0;
+            Vector<Uint8> result;
+            ASSERT_TRUE(reader.Lookup({100 + i, i}, format, result));
+            EXPECT_EQ(format, 1u);
+            EXPECT_EQ(result.size(), payload.size());
+        }
+    }
+
     TEST(ProgramBinaryCacheTest, MissingStageNeverPopulatesTheCache) {
         ScopedTempDir dir("missing");
         ScopedMockProgramEnv env(dir.path.string());

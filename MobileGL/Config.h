@@ -267,8 +267,7 @@ namespace MobileGL::MG_Config {
         // on, one run with this falsy says so.
         QuirkOverride ShaderTranslationCache = QuirkOverride::Auto;
         // MOBILEGL_ESPRYT_PROGRAM_BINARY_CACHE: persistent driver program binary cache using
-        // glGetProgramBinary / glProgramBinary on DirectGLES. Auto enables it whenever the
-        // driver advertises program binary formats and ShaderTranslationCache is not ForceOff.
+        // glGetProgramBinary / glProgramBinary. Auto requires a writable cache directory.
         QuirkOverride EsprytProgramBinaryCache = QuirkOverride::Auto;
         // MOBILEGL_PROGRAM_BINARY_CACHE_DIR: optional directory override for persisted GLES
         // program binaries. Empty uses the platform default cache directory.

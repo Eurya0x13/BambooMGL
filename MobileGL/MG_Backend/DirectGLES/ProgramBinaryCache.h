@@ -10,6 +10,7 @@
 
 #include <Includes.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -45,7 +46,8 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
     // hash, and is written atomically via temp file + rename so crashes never leave corrupt blobs.
     class ProgramBinaryCache {
     public:
-        static constexpr SizeT kDefaultMaxMemoryBytes = 32u << 20;
+        static constexpr SizeT kDefaultMaxMemoryBytes = 2u << 20;
+        static constexpr SizeT kMaxPendingWriteBytes = 32u << 20;
         static constexpr SizeT kDefaultMaxDiskBytes = 128u << 20;
         static constexpr SizeT kDefaultMaxDiskFiles = 2048;
         static constexpr SizeT kMaxSingleBinaryBytes = 16u << 20;
@@ -56,6 +58,7 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
 
         ~ProgramBinaryCache();
         void Flush();
+        Bool HasWritableDirectory();
         Bool Lookup(const ProgramBinaryKey& key, GLenum& outFormat, Vector<Uint8>& outBinary);
         void Store(const ProgramBinaryKey& key, GLenum format, std::span<const Uint8> binary);
         void Evict(const ProgramBinaryKey& key);
@@ -95,7 +98,8 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         SizeT m_diskBytes = 0;
         SizeT m_diskFiles = 0;
         SizeT m_writesSinceScan = 0;
-        Bool m_diskWritable = true;
+        Bool m_directoryChecked = false;
+        std::atomic_bool m_diskWritable{true};
         SizeT m_maxMemoryBytes = kDefaultMaxMemoryBytes;
         SizeT m_maxDiskBytes = kDefaultMaxDiskBytes;
         SizeT m_maxDiskFiles = kDefaultMaxDiskFiles;
@@ -105,7 +109,7 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         UnorderedMap<ProgramBinaryKey, std::list<MemoryEntry>::iterator, ProgramBinaryKeyHash> m_index;
     };
 
-    Bool IsProgramBinaryCacheEnabled();
+    Bool IsProgramBinaryCacheEnabled(ProgramBinaryCache& cache = ProgramBinaryCache::Instance());
     Bool TryLoadCachedProgramBinary(GLuint backendProgramId, const ProgramBinaryKey& key,
                                     ProgramBinaryCache& cache = ProgramBinaryCache::Instance());
     void SaveProgramBinaryToCache(GLuint backendProgramId, const ProgramBinaryKey& key,

@@ -61,6 +61,23 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
             return String(buffer);
         }
 
+        Bool ProbeDirectory(const String& directory) {
+            if (directory.empty()) return false;
+            std::error_code ec;
+            std::filesystem::create_directories(directory, ec);
+            if (ec) return false;
+
+            static std::atomic<Uint64> sequence{0};
+            const auto name = ".probe-" + std::to_string(CurrentProcessId()) + "-" + std::to_string(++sequence);
+            const auto path = std::filesystem::path(directory) / name;
+            auto* file = std::fopen(path.string().c_str(), "wbx");
+            if (!file) return false;
+            const Bool written = std::fputc(0, file) != EOF;
+            const Bool closed = std::fclose(file) == 0;
+            std::filesystem::remove(path, ec);
+            return written && closed && !ec;
+        }
+
         void DrainProgramBinaryErrors() {
             if (!g_GLESFuncs.glGetError) return;
             for (Int i = 0; i < kMaxDrainedBinaryErrors && g_GLESFuncs.glGetError() != GL_NO_ERROR; ++i) {}
@@ -195,8 +212,19 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         m_memoryBytes = 0;
         m_diskDirectory = Move(directory);
         m_diskDirectoryInitialized = true;
+        m_directoryChecked = false;
         m_diskWritable = !m_diskDirectory.empty();
         m_writesSinceScan = 0;
+    }
+
+    Bool ProgramBinaryCache::HasWritableDirectory() {
+        std::lock_guard lock(m_mutex);
+        InitializeDirectoryLocked();
+        if (!m_directoryChecked) {
+            m_directoryChecked = true;
+            if (!ProbeDirectory(m_diskDirectory)) m_diskWritable = false;
+        }
+        return m_diskWritable;
     }
 
     String ProgramBinaryCache::GetDiskDirectory() const {
@@ -316,12 +344,14 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
             output.flush();
             if (!output.good()) {
                 output.close();
+                m_diskWritable = false;
                 std::filesystem::remove(tempPath, ec);
                 return;
             }
         }
         std::filesystem::rename(tempPath, finalPath, ec);
         if (ec) {
+            m_diskWritable = false;
             std::filesystem::remove(tempPath, ec);
             return;
         }
@@ -404,7 +434,9 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         if (!ReadFromDiskLocked(key, outFormat, outBinary)) {
             return false;
         }
-        InsertMemoryLocked({key, outFormat, MakeShared<Vector<Uint8>>(outBinary)});
+        if (outBinary.size() <= m_maxMemoryBytes) {
+            InsertMemoryLocked({key, outFormat, MakeShared<Vector<Uint8>>(outBinary)});
+        }
         return true;
     }
 
@@ -414,8 +446,10 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         MemoryEntry entry{key, format, MakeShared<Vector<Uint8>>(binary.begin(), binary.end())};
         InsertMemoryLocked(entry);
         InitializeDirectoryLocked();
-        if (m_diskDirectory.empty() || m_pending.size() >= 64 ||
-            m_pendingBytes + binary.size() > kDefaultMaxMemoryBytes)
+        // Keep the transient disk-write queue budget separate from the resident LRU cap so
+        // startup shader bursts and single large binaries are not dropped before reaching disk.
+        if (!m_diskWritable || m_diskDirectory.empty() || m_pending.size() >= 64 ||
+            (!m_pending.empty() && m_pendingBytes + binary.size() > kMaxPendingWriteBytes))
             return;
         if (!m_writer.joinable()) {
             try {
@@ -449,15 +483,17 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
         RemoveFromDiskLocked(key);
     }
 
-    Bool IsProgramBinaryCacheEnabled() {
+    Bool IsProgramBinaryCacheEnabled(ProgramBinaryCache& cache) {
         if (MG_Config::Features.ShaderTranslationCache == MG_Config::QuirkOverride::ForceOff) return false;
         if (MG_Config::Features.EsprytProgramBinaryCache == MG_Config::QuirkOverride::ForceOff) return false;
         return g_GLESCapabilities.NumProgramBinaryFormats > 0 && g_GLESFuncs.glProgramBinary != nullptr &&
-               g_GLESFuncs.glGetProgramBinary != nullptr && g_GLESFuncs.glGetProgramiv != nullptr;
+               g_GLESFuncs.glGetProgramBinary != nullptr && g_GLESFuncs.glGetProgramiv != nullptr &&
+               (MG_Config::Features.EsprytProgramBinaryCache == MG_Config::QuirkOverride::ForceOn ||
+                cache.HasWritableDirectory());
     }
 
     Bool TryLoadCachedProgramBinary(GLuint backendProgramId, const ProgramBinaryKey& key, ProgramBinaryCache& cache) {
-        if (backendProgramId == 0 || !IsProgramBinaryCacheEnabled()) return false;
+        if (backendProgramId == 0 || !IsProgramBinaryCacheEnabled(cache)) return false;
 
         GLenum format = 0;
         Vector<Uint8> binary;
@@ -483,7 +519,7 @@ namespace MobileGL::MG_Backend::DirectGLES::PrgramImpl {
     }
 
     void SaveProgramBinaryToCache(GLuint backendProgramId, const ProgramBinaryKey& key, ProgramBinaryCache& cache) {
-        if (backendProgramId == 0 || !IsProgramBinaryCacheEnabled()) return;
+        if (backendProgramId == 0 || !IsProgramBinaryCacheEnabled(cache)) return;
 
         GLint binaryLength = 0;
         g_GLESFuncs.glGetProgramiv(backendProgramId, GL_PROGRAM_BINARY_LENGTH, &binaryLength);
