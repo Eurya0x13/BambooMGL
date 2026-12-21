@@ -51,6 +51,27 @@ namespace MobileGL {
             return;
         }
 
+        auto mergeForward = [&](size_t writeIdx) {
+            Range1D& cur = (*this)[writeIdx];
+            size_t readIdx = writeIdx + 1;
+            while (readIdx < this->size()) {
+                const Range1D& nxt = (*this)[readIdx];
+                const SizeT gap = calc_gap(cur, nxt);
+                const SizeT threshold = calc_threshold(cur, nxt);
+                if (gap <= threshold) {
+                    cur.end = std::max(cur.end, nxt.end);
+                    ++readIdx;
+                } else {
+                    break;
+                }
+            }
+            m_overallMaxEnd = std::max(m_overallMaxEnd, cur.end);
+            if (readIdx > writeIdx + 1) {
+                this->erase(this->begin() + static_cast<std::ptrdiff_t>(writeIdx + 1),
+                            this->begin() + static_cast<std::ptrdiff_t>(readIdx));
+            }
+        };
+
         bool merged = false;
         if (pos > 0) {
             Range1D& prev = (*this)[pos - 1];
@@ -59,24 +80,7 @@ namespace MobileGL {
 
             if (gapPrev <= thresholdPrev) {
                 prev.end = std::max(prev.end, newRange.end);
-                m_overallMaxEnd = std::max(m_overallMaxEnd, prev.end);
-
-                size_t writeIdx = pos - 1;
-                while (writeIdx + 1 < this->size()) {
-                    Range1D& cur = (*this)[writeIdx];
-                    Range1D& nxt = (*this)[writeIdx + 1];
-                    SizeT gap = calc_gap(cur, nxt);
-                    SizeT threshold = calc_threshold(cur, nxt);
-                    if (gap <= threshold) {
-                        // merge nxt into cur
-                        cur.end = std::max(cur.end, nxt.end);
-                        this->erase(this->begin() + (writeIdx + 1));
-                        m_overallMaxEnd = std::max(m_overallMaxEnd, cur.end);
-                    } else {
-                        break;
-                    }
-                }
-
+                mergeForward(pos - 1);
                 merged = true;
             }
         }
@@ -90,23 +94,7 @@ namespace MobileGL {
             if (gapCur <= thresholdCur) {
                 cur.start = std::min(cur.start, newRange.start);
                 cur.end = std::max(cur.end, newRange.end);
-                m_overallMaxEnd = std::max(m_overallMaxEnd, cur.end);
-
-                size_t writeIdx = pos;
-                while (writeIdx + 1 < this->size()) {
-                    Range1D& cur2 = (*this)[writeIdx];
-                    Range1D& nxt = (*this)[writeIdx + 1];
-                    SizeT gap = calc_gap(cur2, nxt);
-                    SizeT threshold = calc_threshold(cur2, nxt);
-                    if (gap <= threshold) {
-                        cur2.end = std::max(cur2.end, nxt.end);
-                        this->erase(this->begin() + (writeIdx + 1));
-                        m_overallMaxEnd = std::max(m_overallMaxEnd, cur2.end);
-                    } else {
-                        break;
-                    }
-                }
-
+                mergeForward(pos);
                 merged = true;
             } else {
                 this->insert(this->begin() + pos, newRange);

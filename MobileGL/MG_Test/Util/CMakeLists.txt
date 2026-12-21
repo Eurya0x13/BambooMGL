@@ -129,3 +129,9 @@ add_executable(TextureUploadPackingTest TextureUploadPackingTest.cpp)
 target_include_directories(TextureUploadPackingTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
 target_link_libraries(TextureUploadPackingTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(TextureUploadPackingTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
+
+# Contiguous 1D range merging in VecRange1D::Add.
+add_executable(VecRange1DTest VecRange1DTest.cpp)
+target_include_directories(VecRange1DTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
+target_link_libraries(VecRange1DTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
+gtest_discover_tests(VecRange1DTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
