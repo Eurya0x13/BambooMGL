@@ -35,7 +35,25 @@
 namespace MGITest {
     namespace {
 
-        class DefaultScissorFollowsSurfaceScenario : public ScenarioTest {};
+        class DefaultScissorFollowsSurfaceScenario : public ScenarioTest {
+        protected:
+            void SetUp() override {
+                ScenarioTest::SetUp();
+                if (!Ready()) return;
+                // A previous test may have called glScissor. Only a fresh
+                // context has a box the application has never specified.
+                m_context = Gl().CreateSharingContext();
+                ASSERT_NE(m_context, nullptr);
+                ASSERT_TRUE(Gl().MakeContextCurrent(m_context));
+            }
+
+            void TearDown() override {
+                if (m_context) Gl().DestroySharingContext(m_context);
+                ScenarioTest::TearDown();
+            }
+
+            void* m_context = nullptr;
+        };
 
         TEST_F(DefaultScissorFollowsSurfaceScenario, IndexedDrawsRefreshScissorAfterChangingOnlyTheSurface) {
             if (!Ready() || IsSkipped()) return;

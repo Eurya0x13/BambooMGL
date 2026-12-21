@@ -1,5 +1,6 @@
 # MobileGL - MobileGL/MG_IntegrationTest/CMakeLists.txt
 # Copyright (c) 2025-2026 MobileGL-Dev
+# Copyright (c) 2026 eurya0x13
 # Licensed under the GNU Lesser General Public License v3.0:
 #   https://www.gnu.org/licenses/gpl-3.0.txt
 #   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -297,26 +298,8 @@ if (MOBILEGL_ITEST_REQUIRE_GPU)
     list(APPEND MGL_ITEST_COMMON_ENV "MOBILEGL_ITEST_REQUIRE_GPU=1")
 endif()
 
-# The ENVIRONMENT test property is itself a `;`-list, and gtest_discover_tests
-# forwards PROPERTIES as a flat list - so a plain `;`-joined value arrives as
-# four separate arguments and everything after the first is silently read as
-# another property name. Escaping the separators keeps the whole thing one list
-# element until set_tests_properties expands it back. Without this only
-# MOBILEGL_BACKEND_TYPE reaches the test and the vendor/ICD pinning is lost.
-function(mgl_itest_join_environment outVar)
-    set(joined "")
-    foreach(entry IN LISTS ARGN)
-        if (joined)
-            string(APPEND joined "\\;${entry}")
-        else()
-            set(joined "${entry}")
-        endif()
-    endforeach()
-    set(${outVar} "${joined}" PARENT_SCOPE)
-endfunction()
-
 # One lane of the integration binary: the cases FILTER selects, registered as PREFIX<suite.case>
-# with the environment ENV (a list joined by mgl_itest_join_environment). LABELS defaults to
+# with the environment ENV. LABELS defaults to
 # integration-gpu and TIMEOUT to the scenario timeout. LOCK serializes lanes that share a resource
 # such as a log file; TEST_LIST names the ctest-time variable listing the lane's tests; FAIL_REGEX
 # and FIXTURES set those properties; PROPERTIES passes further property pairs through.
@@ -333,9 +316,9 @@ function(mgl_itest_lane prefix filter)
     endif()
     # A value may itself be a list (two resource locks); escaped, it stays one argument when the
     # optional pair is expanded into the call below.
-    set(listArgs "")
-    if (lane_TEST_LIST)
-        set(listArgs TEST_LIST "${lane_TEST_LIST}")
+    string(SHA1 laneId "${prefix}:${filter}")
+    if (NOT lane_TEST_LIST)
+        set(lane_TEST_LIST "mgl_tests_${laneId}")
     endif()
     set(lockArgs "")
     if (lane_LOCK)
@@ -347,30 +330,35 @@ function(mgl_itest_lane prefix filter)
         string(REPLACE ";" "\;" fixtures "${lane_FIXTURES}")
         set(fixtureArgs FIXTURES_REQUIRED "${fixtures}")
     endif()
+    set(failArgs "")
     if (DEFINED lane_FAIL_REGEX)
-        gtest_discover_tests(MobileGLIntegrationTest
-            TEST_PREFIX "${prefix}" ${listArgs}
-            TEST_FILTER "${filter}"
-            DISCOVERY_TIMEOUT 30
-            PROPERTIES LABELS "${labels}" TIMEOUT ${timeout} ${lockArgs} ${fixtureArgs}
-                FAIL_REGULAR_EXPRESSION "${lane_FAIL_REGEX}" ${lane_PROPERTIES} ENVIRONMENT "${lane_ENV}")
-    else()
-        gtest_discover_tests(MobileGLIntegrationTest
-            TEST_PREFIX "${prefix}" ${listArgs}
-            TEST_FILTER "${filter}"
-            DISCOVERY_TIMEOUT 30
-            PROPERTIES LABELS "${labels}" TIMEOUT ${timeout} ${lockArgs} ${fixtureArgs}
-                ${lane_PROPERTIES} ENVIRONMENT "${lane_ENV}")
+        set(failArgs FAIL_REGULAR_EXPRESSION "${lane_FAIL_REGEX}")
     endif()
+    gtest_discover_tests(MobileGLIntegrationTest
+        TEST_PREFIX "${prefix}" TEST_LIST "${lane_TEST_LIST}"
+        TEST_FILTER "${filter}"
+        DISCOVERY_TIMEOUT 30
+        PROPERTIES TIMEOUT ${timeout} ${lockArgs} ${fixtureArgs} ${failArgs} ${lane_PROPERTIES})
+
+    # GoogleTest modules differ in how they escape list-valued properties.
+    # Apply the lists directly in CTest after this lane's discovery include.
+    set(laneFile "${CMAKE_CURRENT_BINARY_DIR}/lane-${laneId}.cmake")
+    file(CONFIGURE OUTPUT "${laneFile}" CONTENT [=[
+if(@lane_TEST_LIST@)
+    set_tests_properties(${@lane_TEST_LIST@} PROPERTIES
+        ENVIRONMENT [==[@lane_ENV@]==] LABELS [==[@labels@]==])
+endif()
+]=] @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${laneFile}")
 endfunction()
 
 # --- capability markers: what this tree implements, answered at configure time ----------
 #
 target_compile_definitions(MobileGLIntegrationTest PRIVATE MGITEST_PERSISTENT_MAP_TRACKER=1)
 
-mgl_itest_join_environment(MGL_ITEST_GLES_ENVIRONMENT
+set(MGL_ITEST_GLES_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_FORCED_DS_ENVIRONMENT
+set(MGL_ITEST_GLES_FORCED_DS_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ESPRYT_FORCE_DS_READBACK_EMULATION=1" ${MGL_ITEST_COMMON_ENV})
 
 # Environments for AsyncCompileScenario's compiler configurations and ViewportArrayScenario's
@@ -378,25 +366,25 @@ mgl_itest_join_environment(MGL_ITEST_GLES_FORCED_DS_ENVIRONMENT
 # first GL call (the compile pool, the advertised extension list), and on Android this module
 # links the shipping library, which exports no MG_Config, so each is an environment variable on
 # a ctest entry of its own. Every list appends MGL_ITEST_COMMON_ENV / MGL_ITEST_VULKAN_ENV; an
-mgl_itest_join_environment(MGL_ITEST_GLES_ASYNC_ON_ENVIRONMENT
+set(MGL_ITEST_GLES_ASYNC_ON_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ASYNC_SHADER_COMPILE=1" ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_ASYNC_OFF_ENVIRONMENT
+set(MGL_ITEST_GLES_ASYNC_OFF_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ASYNC_SHADER_COMPILE=0" ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_OPTIMISTIC_ENVIRONMENT
+set(MGL_ITEST_GLES_OPTIMISTIC_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ASYNC_SHADER_COMPILE=1"
     "MOBILEGL_ASYNC_OPTIMISTIC_SHADER_STATUS=1" ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_NO_VIEWPORT_EMULATION_ENVIRONMENT
+set(MGL_ITEST_GLES_NO_VIEWPORT_EMULATION_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ESPRYT_FORCE_VIEWPORT_ARRAY_EMULATION=0" ${MGL_ITEST_COMMON_ENV})
 # MOBILEGL_LOG_FILE_PATH alongside the pin, because the arming assertion needs somewhere to
 # read the library's own report from. The strip's arming signal is a latched MGLOG_I and there
 # is no other way for a test process to learn that it fired - MG_Config is not reachable from
 # this module on Android, where it links the shipping library. The path is per-lane so nothing
 # else appends to it, and the case only trusts the bytes written after it started.
-mgl_itest_join_environment(MGL_ITEST_GLES_UNLOCATED_IO_BLOCKS_ENVIRONMENT
+set(MGL_ITEST_GLES_UNLOCATED_IO_BLOCKS_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ESPRYT_UNLOCATED_IO_BLOCKS=1"
     "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/unlocated-io-blocks.log"
     ${MGL_ITEST_COMMON_ENV})
-mgl_itest_join_environment(MGL_ITEST_GLES_WIDENED_PACKED16_ENVIRONMENT
+set(MGL_ITEST_GLES_WIDENED_PACKED16_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_ESPRYT_WIDEN_PACKED16_STORAGE=1" ${MGL_ITEST_COMMON_ENV})
 # Same shape as the UnlocatedIoBlocks entry: the log path is where the reroute's latched
 # MGLOG_I lands, and the arming case only trusts the bytes written after it started.
@@ -406,7 +394,7 @@ mgl_itest_join_environment(MGL_ITEST_GLES_WIDENED_PACKED16_ENVIRONMENT
 # assertion - the same MOBILEGL_LOG_FILE_PATH reasoning as the UnlocatedIoBlocks lane above.
 # Two lanes because the demotion runs in the SHARED phase-B chain and each backend then
 # SPIR-V Xfb decorations to the carrier).
-mgl_itest_join_environment(MGL_ITEST_GLES_POINT_SIZE_DEMOTION_ENVIRONMENT
+set(MGL_ITEST_GLES_POINT_SIZE_DEMOTION_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MOBILEGL_POINT_SIZE_DEMOTION=1"
     "MOBILEGL_LOG_FILE_PATH=${CMAKE_CURRENT_BINARY_DIR}/point-size-demotion-gles.log"
     ${MGL_ITEST_COMMON_ENV})
@@ -438,25 +426,24 @@ mgl_itest_lane("DirectGLES." "-${MGL_ITEST_GLES_VIEW_FILTER}:${MGL_ITEST_EXPLICI
 # ScenarioIsolationScenario's two cases in ONE process: the first leaves a deleted program current
 # and an error unread, the second asserts ScenarioTest::SetUp cleared both. The entries above run
 # one case per process, where both cases are green either way. add_test because
-# gtest_discover_tests registers cases one at a time; a PLAIN list (see the arena pair below).
-string(REPLACE "\\;" ";" mglItestIsolationEnv "${MGL_ITEST_GLES_ENVIRONMENT}")
+# gtest_discover_tests registers cases one at a time.
 add_test(NAME "DirectGLES.ScenarioIsolationScenario.CasesInOneProcess"
     COMMAND MobileGLIntegrationTest "--gtest_filter=ScenarioIsolationScenario.*"
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 set_tests_properties("DirectGLES.ScenarioIsolationScenario.CasesInOneProcess" PROPERTIES
-    LABELS integration-gpu TIMEOUT ${MGL_ITEST_TIMEOUT} ENVIRONMENT "${mglItestIsolationEnv}")
+    LABELS integration-gpu TIMEOUT ${MGL_ITEST_TIMEOUT} ENVIRONMENT "${MGL_ITEST_GLES_ENVIRONMENT}")
 
 
 # This is Espryt's existing feature opt-in, independent of transport. Exercise
 # the actual view implementation instead of inheriting its default-off skip.
 mgl_itest_lane("DirectGLES." "${MGL_ITEST_GLES_VIEW_FILTER}"
-    ENV "${MGL_ITEST_GLES_ENVIRONMENT}\;MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1")
+    ENV "${MGL_ITEST_GLES_ENVIRONMENT};MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1")
 
 # The scenario intercepts the native GLES dispatch table through the desktop static library.
 if (NOT ANDROID)
     target_sources(MobileGLIntegrationTest PRIVATE Scenarios/PackedMipCopyTexScenario.cpp)
     mgl_itest_lane("DirectGLES." "PackedMipCopyTexScenario.*"
-        LABELS "integration-gpu\;integration-monolith-control"
+        LABELS "integration-gpu;integration-monolith-control"
         ENV "${MGL_ITEST_GLES_ENVIRONMENT}")
 endif()
 
@@ -488,7 +475,7 @@ mgl_itest_lane("DirectGLES.UnlocatedIoBlocks." "UnlocatedIoBlockScenario.*"
 # block, so the ambient registrations above run the case as the application would see it and
 # these two run it with MALLOC_PERTURB_ set, where a resolved-but-dead pointer faults rather
 # than passes. Both backends: the death path is backend-neutral by ruling (ID-8).
-mgl_itest_join_environment(MGL_ITEST_GLES_MALLOC_PERTURB_ENVIRONMENT
+set(MGL_ITEST_GLES_MALLOC_PERTURB_ENVIRONMENT
     "MOBILEGL_BACKEND_TYPE=DirectGLES" "MALLOC_PERTURB_=165" ${MGL_ITEST_COMMON_ENV})
 mgl_itest_lane("DirectGLES.MallocPerturb." "P4aFinalFixScenario.ADirtyTextureDeletedBeforeAnyVerbIsWalkedByTheNextDrain"
     ENV "${MGL_ITEST_GLES_MALLOC_PERTURB_ENVIRONMENT}")
@@ -567,4 +554,4 @@ mgl_itest_lane("DirectGLES.PointSizeDemotion." "PointSizeDemotionScenario.*"
     LOCK point-size-demotion-gles.log ENV "${MGL_ITEST_GLES_POINT_SIZE_DEMOTION_ENVIRONMENT}")
 
 mgl_itest_lane("DirectGLES.AdoptedArena." "LargeArenaAdoptionScenario.TheArenaLandsInTheTierItsLaneDeclares"
-    ENV "${MGL_ITEST_GLES_ENVIRONMENT}\;MGITEST_PERSISTENT_MAP_ARM=adopted")
+    ENV "${MGL_ITEST_GLES_ENVIRONMENT};MGITEST_PERSISTENT_MAP_ARM=adopted")

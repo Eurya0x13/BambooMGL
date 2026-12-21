@@ -540,14 +540,37 @@ void main() { word = 0xC0FFEEu; }
             gl.glBufferData(GL_SHADER_STORAGE_BUFFER, alignment + 256, nullptr, GL_DYNAMIC_DRAW);
         }
         const auto [base, range, generic] = other.ids;
-        Buffers::BindBufferBaseCached(GL_SHADER_STORAGE_BUFFER, 0, base);
-        Buffers::BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, 1, range, alignment, 256);
-        Buffers::BindBufferId(GL_SHADER_STORAGE_BUFFER, generic);
+        // A draw synchronizes the frontend's indexed bindings. Check the
+        // native bindings around each copy before a draw can replace them.
+        const auto bindStorage = [&] {
+            Buffers::BindBufferBaseCached(GL_SHADER_STORAGE_BUFFER, 0, base);
+            Buffers::BindBufferRangeCached(GL_SHADER_STORAGE_BUFFER, 1, range, alignment, 256);
+            Buffers::BindBufferId(GL_SHADER_STORAGE_BUFFER, generic);
+        };
+        const auto expectStorage = [&] {
+            GLint current = 0, binding0 = 0, binding1 = 0, genericBinding = 0;
+            GLint64 start = 0, size = 0;
+            gl.glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+            gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &genericBinding);
+            gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 0, &binding0);
+            gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 1, &binding1);
+            gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 1, &start);
+            gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 1, &size);
+            EXPECT_EQ(current, appProgram);
+            EXPECT_EQ(genericBinding, generic);
+            EXPECT_EQ(binding0, base);
+            EXPECT_EQ(binding1, range);
+            EXPECT_EQ(start, alignment);
+            EXPECT_EQ(size, 256);
+            ASSERT_EQ(gl.glGetError(), GL_NO_ERROR);
+        };
 
         std::vector<unsigned char> bulk(updateBytes, 0x5a);
         const auto green = QuadVertices(0.f, 1.f, 0.f);
         std::memcpy(bulk.data(), green.data(), green.size() * sizeof(Vertex));
+        bindStorage();
         glNamedBufferSubData(m_arena, kVertexOffset, bulk.size(), bulk.data());
+        expectStorage();
         // Split a subsequent update across both word boundaries and leave the surrounding bytes live.
         const auto red = QuadVertices(1.f, 0.f, 0.f);
         const auto* redBytes = reinterpret_cast<const unsigned char*>(red.data());
@@ -558,26 +581,12 @@ void main() { word = 0xC0FFEEu; }
         glEnable(GL_SCISSOR_TEST);
         glScissor(0, 0, Gl().Width() / 2, Gl().Height());
         glDrawArrays(GL_TRIANGLES, 0, 6);
+        bindStorage();
         glNamedBufferSubData(m_arena, kVertexOffset + 2, patchSize, redBytes + 2);
+        expectStorage();
         glScissor(Gl().Width() / 2, 0, Gl().Width() - Gl().Width() / 2, Gl().Height());
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glDisable(GL_SCISSOR_TEST);
-
-        GLint current = 0, binding0 = 0, binding1 = 0, genericBinding = 0;
-        GLint64 start = 0, size = 0;
-        gl.glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-        gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &genericBinding);
-        gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 0, &binding0);
-        gl.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 1, &binding1);
-        gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 1, &start);
-        gl.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 1, &size);
-        EXPECT_EQ(current, appProgram);
-        EXPECT_EQ(genericBinding, generic);
-        EXPECT_EQ(binding0, base);
-        EXPECT_EQ(binding1, range);
-        EXPECT_EQ(start, alignment);
-        EXPECT_EQ(size, 256);
-        ASSERT_EQ(gl.glGetError(), GL_NO_ERROR);
 
         const auto image = ReadPixels(Gl().Width(), Gl().Height());
         for (int y = 0; y < Gl().Height(); ++y) {
