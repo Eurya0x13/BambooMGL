@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Util/Texture/PixelStoreProcessor.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -9,6 +10,7 @@
 #include "PixelStoreProcessor.h"
 #include "MG_Util/Math/HalfFloat.h"
 #include "MG_Util/Math/SmallFloat.h"
+#include <bit>
 #include <cmath>
 
 namespace MobileGL::MG_Util::PixelStoreProcessor {
@@ -24,6 +26,19 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
         if (size <= 1) return;
 
         Uint8* bytes = static_cast<Uint8*>(data);
+        // Fixed element widths let the compiler reverse multiple components per vector.
+        if (size == 2) {
+            for (SizeT i = 0; i < count; ++i) {
+                std::swap(bytes[2 * i], bytes[2 * i + 1]);
+            }
+            return;
+        }
+        if (size == 4) {
+            for (SizeT i = 0; i < count; ++i) {
+                std::reverse(bytes + 4 * i, bytes + 4 * i + 4);
+            }
+            return;
+        }
         for (SizeT i = 0; i < count; ++i) {
             Uint8* pixel = bytes + i * size;
             std::reverse(pixel, pixel + size);
@@ -909,6 +924,33 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
         }
 
         void ConvertUnpackRow(const Uint8* src, Uint8* dst, SizeT pixelCount, const UnpackConversionSpec& conv) {
+            // Byte channels round-trip exactly through UNorm8. Select the permutation once per row.
+            if (!conv.internalIsPacked && conv.internal.component == ShadowComponent::UNorm8 &&
+                conv.internal.channelCount == 4) {
+                const Bool byteInput = conv.type == TexturePixelDataType::UnsignedByte;
+                const Bool reversedWord =
+                    conv.type == TexturePixelDataType::UnsignedInt8888Rev && std::endian::native == std::endian::little;
+                if ((byteInput || reversedWord) && conv.mapping.channelCount == 4 &&
+                    conv.mapping.formatPosition[0] == 2) {
+                    for (SizeT i = 0; i < pixelCount; ++i) {
+                        dst[4 * i] = src[4 * i + 2];
+                        dst[4 * i + 1] = src[4 * i + 1];
+                        dst[4 * i + 2] = src[4 * i];
+                        dst[4 * i + 3] = src[4 * i + 3];
+                    }
+                    return;
+                }
+                if (byteInput && conv.mapping.channelCount == 3 && conv.mapping.formatPosition[0] == 0) {
+                    for (SizeT i = 0; i < pixelCount; ++i) {
+                        dst[4 * i] = src[3 * i];
+                        dst[4 * i + 1] = src[3 * i + 1];
+                        dst[4 * i + 2] = src[3 * i + 2];
+                        dst[4 * i + 3] = 255;
+                    }
+                    return;
+                }
+            }
+
             const SizeT dstComponentSize = GetShadowComponentSize(conv.internal.component);
             const SizeT srcComponentSize = conv.isPacked ? 0 : GetBaseTexturePixelDataTypeSize(conv.type);
             for (SizeT i = 0; i < pixelCount; ++i) {
@@ -1013,6 +1055,15 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
     void ProcessColorSwizzle(void* data, SizeT pixelCount, const Vector<TextureSwizzleParam>& swizzle) {
         const auto bpp = swizzle.size();
         Uint8* bytes = static_cast<Uint8*>(data);
+        if (bpp == 4 && swizzle[1] == TextureSwizzleParam::Green && swizzle[3] == TextureSwizzleParam::Alpha) {
+            if (swizzle[0] == TextureSwizzleParam::Red && swizzle[2] == TextureSwizzleParam::Blue) return;
+            if (swizzle[0] == TextureSwizzleParam::Blue && swizzle[2] == TextureSwizzleParam::Red) {
+                for (SizeT i = 0; i < pixelCount; ++i) {
+                    std::swap(bytes[4 * i], bytes[4 * i + 2]);
+                }
+                return;
+            }
+        }
         Uint8 pixelScratch[4];
         for (SizeT i = 0; i < pixelCount; ++i) {
             Uint8* pixel = bytes + i * bpp;
@@ -1135,6 +1186,13 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
 
         const Bool isByteType =
             (inputDataType == TexturePixelDataType::UnsignedByte || inputDataType == TexturePixelDataType::Byte);
+        // The initial skips are already applied. Only gaps between rows or layers prevent a bulk copy.
+        if (!needConversion && (!params.SwapBytes || isByteType) && !(params.LSBFirst && isBitmap) &&
+            inputRowStride == outputRowStride && (copyDepth == 1 || effectiveHeight == copyHeight)) {
+            Memcpy(dst, src, outSize);
+            return outputPixels;
+        }
+
         // UNPACK_SWAP_BYTES applies to the input elements (packed word / component) before conversion.
         const Bool conversionSwapsBytes = needConversion && params.SwapBytes && conversion.swapGroupSize > 1;
         Vector<Uint8> swapScratch;
@@ -1229,66 +1287,38 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
             return nullptr;
         }
 
-        // TODO: take care of PixelStoreParameters
-        const SizeT outputRowStride = width * pixelSize;
-        const Int effectiveHeight = height;
-        const SizeT inputRowStride = outputRowStride;
-
-        outSize = static_cast<SizeT>(outputRowStride) * static_cast<SizeT>(effectiveHeight) * static_cast<SizeT>(depth);
+        // The caller validates a tight layout. Transform the owned copy in place.
+        const SizeT rowBytes = static_cast<SizeT>(width) * pixelSize;
+        const SizeT rows = static_cast<SizeT>(height) * static_cast<SizeT>(depth);
+        outSize = rowBytes * rows;
         void* outputPixels = malloc(outSize);
         if (!outputPixels) {
             outSize = 0;
             return nullptr;
         }
+        if (outSize == 0) return outputPixels;
+        Memcpy(outputPixels, inputPixels, outSize);
 
-        Memset(outputPixels, 0, outSize);
+        const Bool bgra =
+            srcInternalFormat == TextureInternalFormat::RGBA && dstInputFormat == TextureInputFormat::BGRA;
+        const Bool reverse = dstDataType == TexturePixelDataType::UnsignedInt8888;
+        const Bool swap = params.SwapBytes && pixelSize > 1;
+        const Bool reverseBits = params.LSBFirst && isBitmap;
+        if (!bgra && !reverse && !swap && !reverseBits) return outputPixels;
 
-        const Uint8* src = static_cast<const Uint8*>(inputPixels);
-        Uint8* dst = static_cast<Uint8*>(outputPixels);
-
-        Vector<Uint8> tempRow(static_cast<SizeT>(width) * pixelSize);
-
-        bool needSwizzle = false;
-        static Vector<TextureSwizzleParam> swizzle;
-        swizzle = {TextureSwizzleParam::Red, TextureSwizzleParam::Green, TextureSwizzleParam::Blue,
-                   TextureSwizzleParam::Alpha};
-        if (srcInternalFormat == TextureInternalFormat::RGBA && dstInputFormat == TextureInputFormat::BGRA) {
-            swizzle = {TextureSwizzleParam::Blue, TextureSwizzleParam::Green, TextureSwizzleParam::Red,
+        Vector<TextureSwizzleParam> swizzle;
+        if (bgra || reverse) {
+            swizzle = {TextureSwizzleParam::Red, TextureSwizzleParam::Green, TextureSwizzleParam::Blue,
                        TextureSwizzleParam::Alpha};
-            needSwizzle = true;
+            if (bgra) std::swap(swizzle[0], swizzle[2]);
+            if (reverse) std::reverse(swizzle.begin(), swizzle.end());
         }
-        if (dstDataType == TexturePixelDataType::UnsignedInt8888) {
-            std::reverse(swizzle.begin(), swizzle.end());
-            needSwizzle = true;
-        }
-
-        for (Int z = 0; z < depth; ++z) {
-            Uint8* layerDst = dst;
-            const Uint8* layerSrc = src;
-
-            for (Int y = 0; y < height; ++y) {
-                Memcpy(tempRow.data(), layerSrc, static_cast<SizeT>(width) * pixelSize);
-
-                if (params.SwapBytes && pixelSize > 1) {
-                    SwapBytes(tempRow.data(), pixelSize, static_cast<SizeT>(width));
-                }
-
-                if (params.LSBFirst && isBitmap) {
-                    ProcessLSBFirst(tempRow.data(), static_cast<SizeT>(width), 1);
-                }
-
-                if (needSwizzle) {
-                    ProcessColorSwizzle(tempRow.data(), static_cast<SizeT>(width), swizzle);
-                }
-
-                Memcpy(layerDst, tempRow.data(), static_cast<SizeT>(width) * pixelSize);
-
-                layerSrc += inputRowStride;
-                layerDst += outputRowStride;
-            }
-
-            src += static_cast<SizeT>(height) * inputRowStride;
-            dst += static_cast<SizeT>(effectiveHeight) * outputRowStride;
+        auto* row = static_cast<Uint8*>(outputPixels);
+        for (SizeT i = 0; i < rows; ++i) {
+            if (swap) SwapBytes(row, pixelSize, static_cast<SizeT>(width));
+            if (reverseBits) ProcessLSBFirst(row, static_cast<SizeT>(width), 1);
+            if (!swizzle.empty()) ProcessColorSwizzle(row, static_cast<SizeT>(width), swizzle);
+            row += rowBytes;
         }
 
         return outputPixels;
@@ -1382,6 +1412,13 @@ namespace MobileGL::MG_Util::PixelStoreProcessor {
             outIsSigned = layout.component == ShadowComponent::Int8 || layout.component == ShadowComponent::Int16 ||
                           layout.component == ShadowComponent::Int32;
             outWide.resize(pixelCount * 16);
+            if (layout.component == ShadowComponent::UNorm8 && layout.channelCount == 4) {
+                auto* dst = reinterpret_cast<Float*>(outWide.data());
+                for (SizeT i = 0; i < pixelCount * 4; ++i) {
+                    dst[i] = static_cast<Float>(srcBytes[i]) / 255.0f;
+                }
+                return true;
+            }
             if (layout.isInteger) {
                 auto* dst = reinterpret_cast<Uint32*>(outWide.data());
                 for (SizeT i = 0; i < pixelCount; ++i) {
