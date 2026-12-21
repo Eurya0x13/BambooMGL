@@ -1,9 +1,14 @@
+<!-- Copyright (c) 2026 eurya0x13 -->
+
 # device_bench — in-game FPS benchmark harness
 
 Scripted, repeatable in-game FPS measurement for MobileGL's two Android backends
 (Espryt/DirectGLES and Magma/DirectVulkan) plus a MobileGlues reference run,
 driven through the FCL fordebug flavor. Intended for A/B performance work and
 release regression gates on real devices.
+
+For BambooLauncher, use the [Minecraft FPS comparison](../bamboo_bench/README.md).
+Keep FCL overlay results separate from Bamboo presentation measurements.
 
 ## How it measures
 
