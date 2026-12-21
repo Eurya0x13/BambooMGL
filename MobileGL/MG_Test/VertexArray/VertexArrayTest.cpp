@@ -1,5 +1,6 @@
 // MobileGL - MobileGL/MG_Test/VertexArray/VertexArrayTest.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -1402,4 +1403,60 @@ TEST_F(GeneralVertexArrayTest, ArrayFormat_BindingAndRelativeOffsetAreQueryable)
     GetVertexAttribiv(1, GL_VERTEX_ATTRIB_RELATIVE_OFFSET, &relativeOffset);
     EXPECT_EQ(relativeOffset, 0);
     EXPECT_EQ(GetError(), GL_NO_ERROR);
+}
+
+TEST_F(VertexArrayTest, FormatChangesKeepClientAttributeMaskAndAdvanceVersions) {
+    MG_State::GLState::VertexArrayObject vao(1);
+    constexpr Uint index = MG_State::GLState::VertexArrayObject::MAX_VERTEX_ATTRIBS - 1;
+    vao.EnableAttribute(index);
+    ASSERT_TRUE(vao.UsesClientAttributes());
+    const auto config = vao.GetConfigVersion();
+    const auto elements = vao.GetElementsVersion();
+    vao.SetAttributeFormat(index, 3, DataType::Float32, false, 12, 4, false);
+    EXPECT_TRUE(vao.UsesClientAttributes());
+    EXPECT_EQ(vao.GetConfigVersion(), config + 1);
+    EXPECT_EQ(vao.GetElementsVersion(), elements + 1);
+    auto buffer = MakeShared<MG_State::GLState::BufferObject>(1);
+    vao.BindAttributeBuffer(index, buffer);
+    ASSERT_FALSE(vao.UsesClientAttributes());
+    vao.SetAttributeDivisor(index, 2);
+    EXPECT_FALSE(vao.UsesClientAttributes());
+    vao.BindAttributeBuffer(index, nullptr);
+    EXPECT_TRUE(vao.UsesClientAttributes());
+    vao.DisableAttribute(index);
+    vao.SetAttributeDivisor(index, 4);
+    EXPECT_FALSE(vao.UsesClientAttributes());
+}
+
+TEST_F(VertexArrayTest, RepeatingBindingDivisorPreservesSharedAttributeVersions) {
+    MG_State::GLState::VertexArrayObject vao(1);
+    vao.SetAttributeBinding(7, 0);
+    vao.SetBindingDivisor(0, 3);
+    const auto version = vao.GetConfigVersion();
+    vao.SetBindingDivisor(0, 3);
+    EXPECT_EQ(vao.GetConfigVersion(), version);
+    vao.SetAttributeBinding(31, 0);
+    EXPECT_EQ(vao.GetAttributeDivisor(31), 3u);
+    vao.SetBindingDivisor(0, 5);
+    EXPECT_EQ(vao.GetAttributeDivisor(0), 5u);
+    EXPECT_EQ(vao.GetAttributeDivisor(7), 5u);
+    EXPECT_EQ(vao.GetAttributeDivisor(31), 5u);
+}
+
+TEST_F(VertexArrayTest, EqualAttributeDivisorStillRestoresTheOriginalBinding) {
+    MG_State::GLState::VertexArrayObject vao(1);
+    vao.SetBindingBuffer(0, nullptr, 12, 16);
+    vao.SetBindingBuffer(3, nullptr, 24, 32);
+    vao.SetBindingDivisor(0, 2);
+    vao.SetBindingDivisor(3, 2);
+    vao.SetAttributeBinding(3, 0);
+    ASSERT_EQ(vao.GetAttribute(3).Offset, 12u);
+    vao.SetAttributeDivisor(3, 2);
+    EXPECT_EQ(vao.GetAttributeBindingIndex(3), 3u);
+    EXPECT_EQ(vao.GetAttribute(3).Offset, 24u);
+    const auto version = vao.GetConfigVersion();
+    vao.SetAttributeDivisor(3, 2);
+    EXPECT_EQ(vao.GetConfigVersion(), version);
+    vao.SetBindingDivisor(0, 7);
+    EXPECT_EQ(vao.GetAttributeDivisor(3), 2u);
 }

@@ -1,6 +1,6 @@
 // MobileGL - MobileGL/MG_State/GLState/VertexArrayState/VertexArrayObject.cpp
 // Copyright (c) 2025-2026 MobileGL-Dev
-// Copyright (c) 2026 Eurya0x13
+// Copyright (c) 2026 eurya0x13
 // Licensed under the GNU Lesser General Public License v3.0:
 //   https://www.gnu.org/licenses/gpl-3.0.txt
 //   https://www.gnu.org/licenses/lgpl-3.0.txt
@@ -193,6 +193,8 @@ namespace MobileGL::MG_State::GLState {
         // would silently swap the raw pointer stride for the effective one under every
         // application that calls glVertexAttribDivisor after glVertexAttribPointer.
         if (index < MAX_VERTEX_ATTRIB_BINDINGS) {
+            // A remapped attribute must return to its own binding even when the divisor matches.
+            if (m_attributeBindingIndex[index] == index) return SetBindingDivisor(index, divisor);
             m_attributeBindingIndex[index] = index;
             m_bindingPoints[index].Divisor = divisor;
             ResolveAttributesForBinding(index, /*adopt: */ false);
@@ -270,6 +272,7 @@ namespace MobileGL::MG_State::GLState {
     void VertexArrayObject::SetBindingDivisor(Uint bindingIndex, Uint divisor) {
         if (bindingIndex >= MAX_VERTEX_ATTRIB_BINDINGS) return;
 
+        if (m_bindingPoints[bindingIndex].Divisor == divisor) return;
         m_bindingPoints[bindingIndex].Divisor = divisor;
 
         ResolveAttributesForBinding(bindingIndex, /*adopt: */ false);
@@ -318,7 +321,7 @@ namespace MobileGL::MG_State::GLState {
 
     void VertexArrayObject::BumpAttributeFormatVersion(Uint index) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
-        UpdateClientAttribute(index);
+        // Only enable and buffer changes affect the client attribute mask.
         ++m_attributeVersions[index].FormatVersion;
         ++m_configVersion;
         ++m_elementsVersion;
