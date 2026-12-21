@@ -102,7 +102,7 @@ def plan(path, text):
     spdx = [m.group(1) for m in SPDX_RE.finditer(top)]
     copyrights = [m.group(0) for m in COPYRIGHT_RE.finditer(top)]
     if (FOREIGN_LICENSE.search(top) or any(s != "LGPL-3.0-only" for s in spdx)
-            or any("MobileGL-Dev" not in line and "Eurya0x13" not in line for line in copyrights)):
+            or any("MobileGL-Dev" not in line and "eurya0x13" not in line.lower() for line in copyrights)):
         return "foreign", None
 
     if lines and lines[0].strip() == "%s %s" % (c, OWN_SPDX):
